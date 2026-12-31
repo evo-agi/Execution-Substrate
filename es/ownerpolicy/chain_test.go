@@ -2,7 +2,12 @@ package ownerpolicy_test
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
+	"hash"
 	"strings"
 	"testing"
 
@@ -139,11 +144,38 @@ func TestASignatureCountsForNothingElse(t *testing.T) {
 	flipped[len(flipped)-1] ^= 1
 	other.Signature = flipped
 	o.requireRefused(t, document, refused, other)
-	// The bytes the signature covers are these and no others.
+	// The bytes the signature covers are these and no others, and the hash is the
+	// one that the algorithm names.
 	digest := ownerpolicy.Digest(document)
-	want := "Execution Substrate owner signature\ndocument: execution-substrate.owner-policy\nrole: everyday\ndigest: sha256:" + hex.EncodeToString(digest[:]) + "\n"
-	if got := string(ownerpolicy.Statement(document, ownerpolicy.RoleEveryday)); got != want {
-		t.Fatalf("the statement is %q, want %q", got, want)
+	input := "Execution Substrate owner signature\ndocument: execution-substrate.owner-policy\nalgorithm: ecdsa-p384-sha384\nrole: everyday\ndigest: sha256:" + hex.EncodeToString(digest[:]) + "\n"
+	if got := string(ownerpolicy.SigningInput(document, "ecdsa-p384-sha384", ownerpolicy.RoleEveryday)); got != input {
+		t.Fatalf("the signing input is %q, want %q", got, input)
+	}
+	if got, want := string(ownerpolicy.SigningInput(document, "another", ownerpolicy.RoleEveryday)), strings.Replace(input, "ecdsa-p384-sha384", "another", 1); got != want {
+		t.Fatalf("the signing input of another algorithm is %q, want %q", got, want)
+	}
+	sign := func(hash hash.Hash, input string) ownerpolicy.Signature {
+		hash.Write([]byte(input))
+		signature, err := ecdsa.SignASN1(rand.Reader, o.first.Private, hash.Sum(nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ownerpolicy.Signature{Role: good.Role, Key: good.Key, Signature: signature}
+	}
+	for name, wrong := range map[string]ownerpolicy.Signature{
+		"over the SHA-256":         sign(sha256.New(), input),
+		"over the SHA-512":         sign(sha512.New(), input),
+		"for another algorithm":    sign(sha512.New384(), strings.Replace(input, "sha384", "sha512", 1)),
+		"without an algorithm":     sign(sha512.New384(), strings.Replace(input, "algorithm: ecdsa-p384-sha384\n", "", 1)),
+		"for another document":     sign(sha512.New384(), strings.Replace(input, "owner-policy", "other", 1)),
+		"over the document itself": sign(sha512.New384(), string(document)),
+	} {
+		if err := o.chain.Add(document, []ownerpolicy.Signature{wrong}); err == nil || err.Error() != refused {
+			t.Fatalf("a signature %s: %v, want %q", name, err, refused)
+		}
+	}
+	if err := o.chain.Add(document, []ownerpolicy.Signature{sign(sha512.New384(), input)}); err != nil {
+		t.Fatalf("control: %v", err)
 	}
 }
 
@@ -275,13 +307,21 @@ func TestSignaturesHaveOneStoredForm(t *testing.T) {
 			t.Fatalf("another spelling was read: %q", other)
 		}
 	}
+	// As many of ML-DSA-87, the longest of ML-DSA with 4,627 bytes, fit too, so
+	// that algorithm needs no other limit in the installation database.
+	for i := range most {
+		most[i].Signature = bytes.Repeat([]byte{0xff}, 4627)
+	}
+	if stored, err = ownerpolicy.EncodeSignatures(most); err != nil {
+		t.Fatal(err)
+	}
 	// The limit itself: a longer role fills what the signatures leave.
-	most[0].Role += strings.Repeat("x", 8192-len(stored))
-	if stored, err := ownerpolicy.EncodeSignatures(most); err != nil || len(stored) != 8192 {
+	most[0].Role += strings.Repeat("x", 131072-len(stored))
+	if stored, err := ownerpolicy.EncodeSignatures(most); err != nil || len(stored) != 131072 {
 		t.Fatalf("signatures of %d bytes: %v", len(stored), err)
 	}
 	most[0].Role += "x"
-	if _, err := ownerpolicy.EncodeSignatures(most); err == nil || !strings.Contains(err.Error(), "are 8193 bytes long, and ES takes at most 8192") {
+	if _, err := ownerpolicy.EncodeSignatures(most); err == nil || !strings.Contains(err.Error(), "are 131073 bytes long, and ES takes at most 131072") {
 		t.Fatalf("signatures over the limit: %v", err)
 	}
 }

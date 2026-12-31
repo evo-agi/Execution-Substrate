@@ -756,7 +756,7 @@ remote_alpha_deploy_es_binaries_main --apply --summary-path %q
 	}
 	// The old ES can refuse a database that the new one has used, so the notes
 	// say what to do before the restart.
-	const database = `If the old ES refuses the format of the installation database, put back the copy of the state.dir folder made before the deployment and run es state restore with the old ES before you start it (.docs/system_overview/configuration.md, ES, "state").`
+	const database = `If the old ES refuses the format of the installation database, put back the copy of the state.dir folder made before the deployment and apply the restore rule with the old ES before you start it (.docs/system_overview/configuration.md, ES, "state").`
 	if last := len(rollbackNotes) - 1; last < 1 || rollbackNotes[last-1] != any(database) || !strings.HasPrefix(fmt.Sprint(rollbackNotes[last]), "Restart ") {
 		t.Fatalf("the rollback notes do not say what to do about the installation database before the restart: %q", rollbackNotes)
 	}

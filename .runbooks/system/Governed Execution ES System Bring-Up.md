@@ -147,25 +147,25 @@ ES keeps its trust floor, the highest EGS `publication.update_revision` it has s
 
 ```bash
 mkdir -m 0700 /abs/path/es-state
-go run ./cmd/es state init -config "${ES_CONFIG}" -trust-floor 0
+go run ./cmd/es state init -config "${ES_CONFIG}" -highest-egs-revision 0
 ```
 
 Expect `es state init: installation <id>, epoch 1, trust floor sequence 0; ES accepts only EGS trust under a sequence above 0, and starts only once es policy install has installed the owner policy of this installation`. Use `0` only for a new host; on a host where ES ran before without this database, give the highest `publication.update_revision` EGS ever published there, then set EGS's `publication.update_revision` above that value and restart EGS before ES starts: the new floor names no lists, so ES accepts EGS trust only under a higher sequence ([configuration.md](../../.docs/system_overview/configuration.md), ES, "state").
 
-ES runs only what the owner policy permits, and does not start without one. The owner policy is a list of rules that the owner signs with their own keys. [configuration.md](../../.docs/system_overview/configuration.md), ES, "The owner policy", explains it, and says how to keep the keys and how to replace one. The commands below make three keys as files, sign the first policy and install it. Run the ones that use a private key on the machine that keeps the keys, not on ES's host: there, `draft` and `statement` need only the files they name. Before `draft`, copy the template to `rules.cedar` and change it to the callers and publishers that this ES is for. `openssl` asks you for a passphrase for each key:
+ES runs only what the owner policy permits, and does not start without one. The owner policy is a list of rules that the owner signs with their own keys. [configuration.md](../../.docs/system_overview/configuration.md), ES, "The owner policy", explains it, and says how to keep the keys and how to replace one. The commands below make three keys as files, sign the first policy and install it. Run the ones that use a private key on the machine that keeps the keys, not on ES's host: there, `draft` and `signing-input` need only the files they name. Before `draft`, copy the template to `rules.cedar` and change it to the callers and publishers that this ES is for. `openssl` asks you for a passphrase for each key:
 
 ```bash
 mkdir -m 0700 /abs/path/owner
 cp .examples/config/owner_policy.cedar /abs/path/owner/rules.cedar
 cd /abs/path/owner
 for key in desk laptop safe; do
-  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -aes256 -out "$key.key.pem"
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -aes256 -out "$key.key.pem"
   openssl pkey -in "$key.key.pem" -pubout -out "$key.pub.pem"
 done
 /abs/path/es policy draft -installation <id> -rules rules.cedar -owner-key everyday:desk:desk.pub.pem -owner-key everyday:laptop:laptop.pub.pem -owner-key spare:safe:safe.pub.pem > policy-1.json
-/abs/path/es policy statement -policy policy-1.json -role new > policy-1.new
+/abs/path/es policy signing-input -policy policy-1.json -role new > policy-1.new
 for key in desk laptop safe; do
-  openssl dgst -sha256 -sign "$key.key.pem" -out "policy-1.$key.sig" policy-1.new
+  openssl dgst -sha384 -sign "$key.key.pem" -out "policy-1.$key.sig" policy-1.new
 done
 ```
 
@@ -180,10 +180,10 @@ Expect `es policy install: installed revision 1 of the owner policy of installat
 ES keeps its record of admission decisions in the same database: which `:prepare` and `:submit` requests it admitted and refused, and why. Read it with ES stopped, as the account that runs ES:
 
 ```bash
-go run ./cmd/es state decisions -config "${ES_CONFIG}" > /abs/path/es-decisions.jsonl
+go run ./cmd/es decisions export -config "${ES_CONFIG}" > /abs/path/es-decisions.jsonl
 ```
 
-Expect one JSON object on each line of the file, and on the terminal `es state decisions: installation <id>, epoch <n>: the record has entries 1 to <last> and each names the one before it; printed <count>; entry <last> has the hash sha256:<hash>`, or `the record has no entry` before the first request. ES deletes no entry; [configuration.md](../../.docs/system_overview/configuration.md), ES, "state", says how to remove old ones. An ES that is upgraded to one with an owner policy does not start before you have installed one, and until then it leaves the database as it was, so the older ES can start again. The first `es policy install` changes the format of a database made before it, and the older ES then refuses the database: if you may go back, stop ES and copy the folder before you install. `go run ./cmd/es policy show -config "${ES_CONFIG}"` prints the installation ID for `draft`. The upgraded ES also refuses to start while `es.json` still has `admission_policy.configured_static_script_literal_deny`: remove that. [configuration.md](../../.docs/system_overview/configuration.md), ES, "The owner policy", has the order of the steps on such a host.
+Expect one JSON object on each line of the file, and on the terminal `es decisions export: installation <id>, epoch <n>: the record has entries 1 to <last> and each names the one before it; printed <count>; entry <last> has the hash sha256:<hash>`, or `the record has no entry` before the first request. ES deletes no entry; [configuration.md](../../.docs/system_overview/configuration.md), ES, "state", says how to remove old ones. An ES that is upgraded to one with an owner policy does not start before you have installed one, and until then it leaves the database as it was, so the older ES can start again. The first `es policy install` changes the format of a database made before it, and the older ES then refuses the database: if you may go back, stop ES and copy the folder before you install. `go run ./cmd/es policy show -config "${ES_CONFIG}"` prints the installation ID for `draft`. The upgraded ES also refuses to start while `es.json` still has `admission_policy.configured_static_script_literal_deny`: remove that. [configuration.md](../../.docs/system_overview/configuration.md), ES, "The owner policy", has the order of the steps on such a host.
 
 The database is the whole folder: copy or move it only while ES is stopped, and after a crash leave `es-state.sqlite3-journal` where it is. If `state.dir` lies on a volume of its own, start ES only after that volume is mounted, and keep no database under its mount point. Keep `state.dir` on a disk that only the host ES runs on writes, with ext4, xfs, btrfs or tmpfs, or APFS on macOS, and in no folder that a sync tool such as iCloud Drive, Dropbox, OneDrive or Syncthing copies: the lock that keeps one ES at a time holds only within one kernel. To tell local storage from shared storage, ES checks only the type of file system. It refuses NFS, SMB, sshfs, 9p, virtiofs and other FUSE file systems, but it cannot see a disk that two hosts or VMs mount at once, or a sync tool. Docker Desktop for macOS, which is not a supported host, runs ES's container in a Linux VM: ES refuses a `state.dir` that Docker Desktop shares from the Mac through virtiofs or gRPC FUSE, but a share that Docker Desktop keeps as a copy inside the VM, synced with the Mac, is a sync tool that ES cannot see: never keep `state.dir` on one.
 
@@ -645,3 +645,4 @@ failed executions retain staging.
 - **2026-12-23:** step 1 says that ES keeps its record of admission decisions in the installation database, how to read it with `es state decisions`, and to copy the folder before an upgrade that may be undone; the readiness row files `503 decision_record_unavailable`, after which nothing was started, under readiness, as the helpers do. No existing command changed. The new command is tested against a running ES (`TestARunningESRecordsItsAnswersToPrepareAndSubmit`); step 1 was not run end to end (PR #246).
 - **2026-12-23:** step 1 makes the owner policy: three keys, the first policy, its signatures and `es policy install`, which ES needs before it starts, and says what an upgraded ES needs; the policy row names the refusals of the owner policy and of a payload with a wrong shape, in place of the two content policies, which are gone. The commands from the keys to `es policy show` were run by hand on 2026-12-23 against a new installation database, without starting ES; step 1 was not run end to end.
 - **2026-12-24:** step 1 says that an upgraded ES without an owner policy leaves the installation database as it was, and that the first `es policy install` changes its format, so the copy of the folder is made before the install. No command changed.
+- **2026-12-31:** step 1 uses the new names of ES's commands: `es state init` takes `-highest-egs-revision`, `es policy signing-input` prints what the owner's keys sign, and `es decisions export` prints the record of admission decisions. The owner's keys are ECDSA P-384 and sign over the SHA-384, and the policy file names the algorithm of each. The commands from `es state init` to `es decisions export` were run by hand on 2026-12-31 against a new installation database, with ES's program in place of `go run` and the passphrases given by a script, without starting ES; step 1 was not run end to end.

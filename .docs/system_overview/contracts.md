@@ -1319,7 +1319,7 @@ Its signed `trust_model` shape:
   Prepare, both reads of each Submit, each `GET /health`, and the keyed
   handoff's reads. An answer under a lower sequence is refused. An answer
   under the floor's sequence must carry the floor's lists, and a floor that
-  names no lists, as `es state init` and `es state restore` leave it,
+  names no lists, as `es state init` and `es state mark-restored` leave it,
   accepts no answer under its own sequence. An answer under a higher
   sequence is stored as the new floor, with its lists, before anything uses
   it; when the write fails, or its outcome is unknown, the answer is refused
@@ -1360,7 +1360,7 @@ Its signed `trust_model` shape:
 - Limits of this rule: the floor holds only while the installation database
   holds it. A database restored from a copy holds the floor of that copy,
   and a new one starts from the floor it is given, so after a loss or a
-  restore the operator runs `es state restore` with the highest
+  restore the operator runs `es state mark-restored` with the highest
   `publication.update_revision` from a record kept off the host
   (`.docs/system_overview/configuration.md`, ES, "state"). The database is
   the whole of `state.dir`: ES writes each floor into `es-state.sqlite3`,

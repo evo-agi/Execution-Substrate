@@ -46,9 +46,11 @@ var policyLayerRecordBullets = []string{
 		"No request, caller, publisher or other service can supply, select or change a rule. " +
 		"The owner signs one document that holds the rules, the owner's public keys, the installation it is for and the number of the revision, each revision naming the one before it. " +
 		"The owner keeps at least two keys. " +
-		"One signs new rules; a change of the keys needs two, so that one lost or stolen key can be replaced and cannot take over. A policy does not expire. " +
-		"ES never goes back to an older revision. " +
-		"It takes a new one when it starts, from its installation database, where only `es policy install` on ES's host puts one. " +
+		"One signs new rules; a change of the keys needs two, so that one lost or stolen key can be replaced and cannot take over. " +
+		"Each key names its signature algorithm. " +
+		"The first is ECDSA with P-384 and SHA-384, and a post-quantum one, such as ML-DSA, comes as a new value and not as a new format. " +
+		"A policy does not expire. ES never goes back to an older revision. " +
+		"Today it takes a new one when it starts, from its installation database, where only `es policy install` on ES's host puts one. " +
 		"A way to take one while ES runs is open.",
 	"- Decision record: " +
 		"ES records its admission decisions on a `:prepare` or a `:submit`, refusals as well as admits, in its installation database (`.docs/execution_lifecycle/contracts.md`, section 5C). " +
@@ -98,7 +100,7 @@ var ownerPolicyContract = []string{
 	"Cedar's own tools can read this schema, so rules can be checked and tried without an ES.",
 	"### What a rule looks like",
 	"```cedar @id(\"team-builds\") permit ( principal == ES::Caller::\"spiffe://execution.internal/user/alice\", action == ES::Action::\"run\", resource ) when { resource.publisher == ES::Caller::\"spiffe://execution.internal/service/ci\" && context has timeout_seconds && context.timeout_seconds <= 3600 && context.memory_mb <= 2048 }; ```",
-	"ES takes only rules that meet all of these, when a policy is drafted, before its statement is written for signing, when it is installed and when ES starts:",
+	"ES takes only rules that meet all of these, when a policy is drafted, before its signing input is written, when it is installed and when ES starts:",
 	"- Each rule is a `permit`. " +
 		"A `forbid` is refused: with permits only, what a rule gives can be read from that rule alone, and no rule can be lost and take a ban with it.",
 	"- Each rule has its own `@id`, of at most 64 lowercase letters, digits, dots, dashes and underscores, starting with a letter or a digit. " +
@@ -173,15 +175,20 @@ var ownerPolicyContract = []string{
 	"| `installation` | The ID of the one installation the policy is for, as 64 hexadecimal digits. |",
 	"| `revision` | 1 for the first policy, and one more for each next one. |",
 	"| `previous` | The digest of the revision before, as `sha256:` and 64 hexadecimal digits; 64 zeros in revision 1. |",
-	"| `owner_keys` | The public keys whose signatures ES accepts for the next revision: 2 to 8, each with a `name`, spelled like the `@id` of a rule, a `role` and `public_key`, the 65 bytes of an uncompressed ECDSA P-256 point in hexadecimal. |",
+	"| `owner_keys` | The public keys whose signatures ES accepts for the next revision: 2 to 8, each with a `name`, spelled like the `@id` of a rule, a `role`, an `algorithm` and `public_key`. " +
+		"The last is the key as its PEM file has it between the two marker lines, without line breaks: the base64 of its SubjectPublicKeyInfo in DER. |",
 	"| `rules` | The text of the Cedar rules. |",
 	"- The document has exactly one spelling, the one `es policy draft` writes, and ES refuses any other. " +
 		"The digest of a revision is the SHA-256 of those exact bytes, and the owner signs that digest.",
 	"- A policy holds no secret, but it names callers and publishers, so it is as private as `es.json`.",
 	"- A policy does not expire. It is in force until the owner installs the next one.",
 	"### Owner keys and signatures",
-	"- A key signs with ECDSA P-256 over the SHA-256 of a statement: four lines that name what is signed, the role and the digest of the document. " +
-		"A signature made for anything else, or in another role, counts for nothing here.",
+	"- `algorithm` says how a key signs. ES takes one: `ecdsa-p384-sha384`, ECDSA with a P-384 key over the SHA-384 of what is signed. " +
+		"ES reads it from the key in the policy and never from a signature, so nobody can choose another one. " +
+		"A later ES can take another one beside it, such as ML-DSA, as a new value here, and the owner then moves to it with a change of the keys.",
+	"- A key signs the signing input of a document: five lines that name what is signed, the algorithm, the role and the digest of the document. " +
+		"A signature made for anything else, with another algorithm or in another role, counts for nothing here.",
+	"- The fingerprint of a key is `sha256:` and the SHA-256 of its `public_key` in DER, so it stands for the kind of key as well.",
 	"- A key has the role `everyday` or `spare`. One everyday key signs a revision that leaves the keys as they are. " +
 		"A spare key signs no such revision, so using a spare is always a change of the keys.",
 	"- A revision that adds, removes, renames or re-roles a key needs two different keys of the revision in force, and the signature of each key it adds, in the role `new`, which shows that the key works before anything depends on it. " +
@@ -194,16 +201,18 @@ var ownerPolicyContract = []string{
 		"The person who installs it gives the fingerprint of each key, from the owner's own record, as `-trust-owner-key`.",
 	"- ES holds no private key and signs nothing here.",
 	"### How a revision reaches ES",
-	"- Only `es policy install`, run on ES's host by the user ES runs as while ES is stopped, brings a revision in. " +
+	"- Only `es policy install`, run on ES's host by the user ES runs as, brings a revision in, and today only while ES is stopped. " +
 		"No route takes one, and no request, caller, publisher or other service supplies, selects or changes a rule.",
 	"- ES keeps every revision with its signatures in its installation database (`.docs/system_overview/configuration.md`, ES, \"state\"). " +
 		"Each time ES starts it verifies them all again from revision 1 and takes the newest.",
 	"- The database also has a floor: the highest revision this installation has had, with its digest. " +
 		"ES does not start under an older one, so putting an old policy back needs a new revision that the owner signs.",
-	"- After a restore of the database, the owner's own record gives the floor: the number and the digest of the newest revision (`es state restore -policy-floor -policy-digest`). " +
+	"- After a restore of the database, the owner's own record gives the floor: the number and the digest of the newest revision (`es state mark-restored -highest-policy-revision -policy-digest`). " +
 		"The number alone would not do. In an older copy, a key that a later revision took out still counts, and could sign another revision with that number. " +
 		"ES takes the revision at the floor only with the floor's digest.",
-	"- A running ES keeps the revision it started with. A new one is in force from the next start.",
+	"- Today a running ES keeps the revision it started with, so a new one is in force from the next start. " +
+		"That is how this ES works, and not a promise: a later ES may take a new revision while it runs, by the same checks. " +
+		"Go by the revision in ES's log and in each decision.",
 	"- ES writes the revision, its digest and the owner keys to its log when it starts, and each decision records the revision it was made under (section 5C).",
 	"### Reliable submit",
 	"The private reliable-submit path decides by the same policy. " +
@@ -235,7 +244,7 @@ var ownerPolicyContract = []string{
 		"To a new question that is a no, but a fact that a rule does not look at holds no run back.",
 	"- A new fact describes a run and gives it nothing. " +
 		"A fact, a type or an action never gets another name, type, unit or meaning once an owner can have signed a rule with it.",
-	"- An ES that takes a new version of the policy document still takes the earlier ones, because it verifies every revision from the first at each start.",
+	"- An ES that takes a new version of the policy document, or another algorithm of the owner's keys, still takes the earlier ones, because it verifies every revision from the first at each start.",
 	"- A change of the facts changes the schema above and the tests that compare it with the code.",
 }
 
@@ -247,15 +256,16 @@ var ownerPolicyProcedures = []string{
 		"Cedar rules that the owner signs (`.docs/execution_lifecycle/contracts.md`, section 5D, has the facts a rule can use and what each refusal means). " +
 		"ES does not start without one, and it runs nothing that no rule permits. `es policy` makes, installs and shows it. " +
 		"It holds no private key: the owner signs with a tool of their own.",
-	"**The keys.** The owner has two to eight ECDSA P-256 keys of their own, each `everyday` or `spare`. One everyday key signs new rules. " +
+	"**The keys.** The owner has two to eight ECDSA P-384 keys of their own, each `everyday` or `spare`. One everyday key signs new rules. " +
 		"Two keys together change the keys. " +
 		"Have at least three, and keep a spare where a thief or a fire that takes the others does not reach it: with only two, one lost key means that the keys can never change again. " +
 		"ES needs only the public halves. Do not keep a private key on ES's host. Whoever has an everyday key can change what ES runs.",
 	"A key made with OpenSSL, where its private half is a file:",
-	"```bash openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -aes256 -out desk.key.pem openssl pkey -in desk.key.pem -pubout -out desk.pub.pem ```",
+	"```bash openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -aes256 -out desk.key.pem openssl pkey -in desk.key.pem -pubout -out desk.pub.pem ```",
 	"A key that never leaves a hardware token is safer. " +
-		"ES takes any ECDSA P-256 signature in ASN.1 form over the SHA-256 of the statement below, however it was made.",
-	"**The first policy.** `draft` and `statement` read only the files they name, so they also run on a machine without an ES, such as the one with the keys.",
+		"ES takes any ECDSA P-384 signature in ASN.1 form over the SHA-384 of the signing input below, however it was made. ES takes no other kind of key yet. " +
+		"A policy names the algorithm of each key, so a later ES can take another one beside this.",
+	"**The first policy.** `draft` and `signing-input` read only the files they name, so they also run on a machine without an ES, such as the one with the keys.",
 	"1. On ES's host, make the installation database (`es state init`, above) and note the installation ID it prints. " +
 		"On a host that already has one, `es policy show -config <es.json>` prints the ID.",
 	"2. Write the rules. `.examples/config/owner_policy.cedar` is a start. " +
@@ -263,9 +273,11 @@ var ownerPolicyProcedures = []string{
 		"Try every rule on runs that it must refuse, and a rule that limits the time also on a run without a time limit, with Cedar's own tools and the schema in section 5D.",
 	"3. Make revision 1 and read it, because that file is what you sign:",
 	"```bash es policy draft -installation <id> -rules rules.cedar \\ -owner-key everyday:desk:desk.pub.pem \\ -owner-key everyday:laptop:laptop.pub.pem \\ -owner-key spare:safe:safe.pub.pem > policy-1.json ```",
-	"It prints the fingerprint of each key. Write them into your own record.",
-	"4. Every key that the first revision names signs it, in the role `new`:",
-	"```bash es policy statement -policy policy-1.json -role new > policy-1.new openssl dgst -sha256 -sign desk.key.pem -out policy-1.desk.sig policy-1.new ```",
+	"It prints the fingerprint of each key. Compare each with the one that the key's own file gives, and write them into your own record:",
+	"```bash openssl pkey -pubin -in desk.pub.pem -outform DER | openssl dgst -sha256 ```",
+	"4. Every key that the first revision names signs it, in the role `new`. " +
+		"A key does not sign the policy file itself, but its signing input, five lines with the digest of that file:",
+	"```bash es policy signing-input -policy policy-1.json -role new > policy-1.new openssl dgst -sha384 -sign desk.key.pem -out policy-1.desk.sig policy-1.new ```",
 	"5. On ES's host, with ES stopped, as the user ES runs as, install it. " +
 		"Give the fingerprint of each key from your record, not from the policy file: nothing else tells ES that these are your keys.",
 	"```bash es policy install -config <es.json> -policy policy-1.json \\ -signature new:policy-1.desk.sig \\ -signature new:policy-1.laptop.sig \\ -signature new:policy-1.safe.sig \\ -trust-owner-key sha256:<desk> \\ -trust-owner-key sha256:<laptop> \\ -trust-owner-key sha256:<safe> ```",
@@ -283,13 +295,13 @@ var ownerPolicyProcedures = []string{
 	"5. Replace the older `es` with the new one, and start it. On a Remote Alpha host `scripts/remote_alpha_deploy_es_binaries.sh` does both.",
 	"Where the new ES is already in place and does not start, leave it stopped and go through the same steps, or put the older `es` back first.",
 	"**New rules.** Draft the next revision from the newest one, sign it with one everyday key, and install it with ES stopped:",
-	"```bash es policy draft -after policy-1.json -rules rules.cedar > policy-2.json es policy statement -policy policy-2.json -role everyday > policy-2.everyday openssl dgst -sha256 -sign desk.key.pem -out policy-2.desk.sig policy-2.everyday es policy install -config <es.json> -policy policy-2.json -signature everyday:policy-2.desk.sig ```",
+	"```bash es policy draft -previous policy-1.json -rules rules.cedar > policy-2.json es policy signing-input -policy policy-2.json -role everyday > policy-2.everyday openssl dgst -sha384 -sign desk.key.pem -out policy-2.desk.sig policy-2.everyday es policy install -config <es.json> -policy policy-2.json -signature everyday:policy-2.desk.sig ```",
 	"A revision that takes a permission away does not stop a run that ES has already admitted. ES cancels a run only for the caller that submitted it. " +
 		"A run of another caller is stopped in Nomad, as in step 5 of `.runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md`. " +
 		"To go back to earlier rules, draft them as a new revision.",
 	"**A lost or stolen key.** Draft a revision with the keys you want from now on: give `-owner-key` for each of them, and no `-rules`. " +
 		"Two different present keys sign it, each in its own role, and each key that is not in the present revision signs it in the role `new`:",
-	"```bash es policy draft -after policy-2.json \\ -owner-key everyday:laptop:laptop.pub.pem \\ -owner-key everyday:desk2:desk2.pub.pem \\ -owner-key spare:safe:safe.pub.pem > policy-3.json es policy statement -policy policy-3.json -role everyday > policy-3.everyday es policy statement -policy policy-3.json -role spare > policy-3.spare es policy statement -policy policy-3.json -role new > policy-3.new ```",
+	"```bash es policy draft -previous policy-2.json \\ -owner-key everyday:laptop:laptop.pub.pem \\ -owner-key everyday:desk2:desk2.pub.pem \\ -owner-key spare:safe:safe.pub.pem > policy-3.json es policy signing-input -policy policy-3.json -role everyday > policy-3.everyday es policy signing-input -policy policy-3.json -role spare > policy-3.spare es policy signing-input -policy policy-3.json -role new > policy-3.new ```",
 	"When a key was stolen, look at the installed revision as well: `es policy show -config <es.json>` prints it. " +
 		"Whoever had the key and could reach ES's host may have installed rules of their own.",
 	"**Your record.** Keep the policy file and the signatures of every revision, and the fingerprints of the keys, off ES's host. " +
@@ -802,10 +814,10 @@ var ownerPolicyMentions = map[string][]string{
 		"ES runs only what the owner policy permits, and does not start without one. " +
 			"The owner policy is a list of rules that the owner signs with their own keys. [configuration.md](../../.docs/system_overview/configuration.md), ES, \"The owner policy\", explains it, and says how to keep the keys and how to replace one. " +
 			"The commands below make three keys as files, sign the first policy and install it. " +
-			"Run the ones that use a private key on the machine that keeps the keys, not on ES's host: there, `draft` and `statement` need only the files they name. " +
+			"Run the ones that use a private key on the machine that keeps the keys, not on ES's host: there, `draft` and `signing-input` need only the files they name. " +
 			"Before `draft`, copy the template to `rules.cedar` and change it to the callers and publishers that this ES is for. " +
 			"`openssl` asks you for a passphrase for each key: " +
-			"```bash mkdir -m 0700 /abs/path/owner cp .examples/config/owner_policy.cedar /abs/path/owner/rules.cedar cd /abs/path/owner for key in desk laptop safe; do openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -aes256 -out \"$key.key.pem\" openssl pkey -in \"$key.key.pem\" -pubout -out \"$key.pub.pem\" done /abs/path/es policy draft -installation <id> -rules rules.cedar -owner-key everyday:desk:desk.pub.pem -owner-key everyday:laptop:laptop.pub.pem -owner-key spare:safe:safe.pub.pem > policy-1.json /abs/path/es policy statement -policy policy-1.json -role new > policy-1.new for key in desk laptop safe; do openssl dgst -sha256 -sign \"$key.key.pem\" -out \"policy-1.$key.sig\" policy-1.new done ``` `/abs/path/es` is ES's program: " +
+			"```bash mkdir -m 0700 /abs/path/owner cp .examples/config/owner_policy.cedar /abs/path/owner/rules.cedar cd /abs/path/owner for key in desk laptop safe; do openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -aes256 -out \"$key.key.pem\" openssl pkey -in \"$key.key.pem\" -pubout -out \"$key.pub.pem\" done /abs/path/es policy draft -installation <id> -rules rules.cedar -owner-key everyday:desk:desk.pub.pem -owner-key everyday:laptop:laptop.pub.pem -owner-key spare:safe:safe.pub.pem > policy-1.json /abs/path/es policy signing-input -policy policy-1.json -role new > policy-1.new for key in desk laptop safe; do openssl dgst -sha384 -sign \"$key.key.pem\" -out \"policy-1.$key.sig\" policy-1.new done ``` `/abs/path/es` is ES's program: " +
 			"`go build -o /abs/path/es ./cmd/es` in the checkout makes it. `draft` prints the revision, its digest and the fingerprint of each key. " +
 			"Read `policy-1.json`, and write the digest and the fingerprints into your own record. " +
 			"Then copy `policy-1.json` and the three `.sig` files to ES's host, and install the policy there as the account that runs ES, with the fingerprints from your record: " +
@@ -818,6 +830,8 @@ var ownerPolicyMentions = map[string][]string{
 			"`go run ./cmd/es policy show -config \"${ES_CONFIG}\"` prints the installation ID for `draft`. " +
 			"The upgraded ES also refuses to start while `es.json` still has `admission_policy.configured_static_script_literal_deny`: remove that. " +
 			"[configuration.md](../../.docs/system_overview/configuration.md), ES, \"The owner policy\", has the order of the steps on such a host.",
+		"- **2026-12-31:** step 1 uses the new names of ES's commands: `es state init` takes `-highest-egs-revision`, `es policy signing-input` prints what the owner's keys sign, and `es decisions export` prints the record of admission decisions. The owner's keys are ECDSA P-384 and sign over the SHA-384, and the policy file names the algorithm of each. " +
+			"The commands from `es state init` to `es decisions export` were run by hand on 2026-12-31 against a new installation database, with ES's program in place of `go run` and the passphrases given by a script, without starting ES; step 1 was not run end to end.",
 		"- **2026-12-24:** step 1 says that an upgraded ES without an owner policy leaves the installation database as it was, " +
 			"and that the first `es policy install` changes its format, so the copy of the folder is made before the install. No command changed.",
 		"- **2026-12-23:** step 1 makes the owner policy: three keys, the first policy, its signatures and `es policy install`, which ES needs before it starts, and says what an upgraded ES needs; the policy row names the refusals of the owner policy and of a payload with a wrong shape, in place of the two content policies, which are gone. " +
@@ -847,11 +861,16 @@ func TestThePolicyNonClaimsAreDocumented(t *testing.T) {
 	}
 }
 
-// TestNoDocumentStillDescribesTheContentPolicies refuses the names of what ES
-// Admission Policy Layer v0 had, outside the history of a runbook: a reader
-// must not configure or expect a check that is gone.
-func TestNoDocumentStillDescribesTheContentPolicies(t *testing.T) {
-	retired := regexp.MustCompile(`selected-destructive-shell-command|configured-static-script-literal-deny|destructive_shell_command_denied|configured_static_script_content_denied|admission_policy_input_unavailable|static_script_payload_text|configured_literal_policy_demo|AdmissionPolicyEvaluator|admissionPolicySet|RequiredInputClasses|contextObserved`)
+// TestNoDocumentStillNamesWhatIsGone refuses the names of what ES Admission
+// Policy Layer v0 had, and the first names of ES's commands, outside the
+// history of a runbook: a reader must not configure or expect a check, or type a
+// command, that is gone.
+func TestNoDocumentStillNamesWhatIsGone(t *testing.T) {
+	retired := regexp.MustCompile(`selected-destructive-shell-command|configured-static-script-literal-deny|destructive_shell_command_denied|configured_static_script_content_denied|admission_policy_input_unavailable|static_script_payload_text|configured_literal_policy_demo|AdmissionPolicyEvaluator|admissionPolicySet|RequiredInputClasses|contextObserved|` +
+		`es state (restore|decisions|trim-decisions)|es policy statement|es policy draft -after|-(trust|policy)-floor\b`)
+	if got := retired.FindAllString("`es state restore -policy-floor 1`, `es policy draft -after x`", -1); len(got) != 3 {
+		t.Fatalf("control: found %q", got)
+	}
 	dated := regexp.MustCompile(`(?m)^- \*\*\d{4}-\d{2}-\d{2}:\*\*.*$`)
 	checked := 0
 	for _, root := range []string{"PLANS.md", "README.md", "AGENTS.md", ".docs", ".runbooks", ".examples", "scripts"} {
@@ -860,7 +879,7 @@ func TestNoDocumentStillDescribesTheContentPolicies(t *testing.T) {
 				return err
 			}
 			checked++
-			if found := retired.FindString(dated.ReplaceAllString(mustRead(t, path), "")); found != "" {
+			if found := retired.FindString(compactText(dated.ReplaceAllString(mustRead(t, path), ""))); found != "" {
 				t.Errorf("%s still names %s, which ES no longer has", path, found)
 			}
 			return nil

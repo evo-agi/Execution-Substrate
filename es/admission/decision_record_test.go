@@ -880,8 +880,8 @@ func TestTheLogNamesEachEntryAndItsHash(t *testing.T) {
 func TestESSaysInItsLogWhenTheRecordIsNearlyFull(t *testing.T) {
 	const (
 		plenty     = 50_000
-		recordLine = "es decision: the record has room for %s more entries, and without room ES admits nothing: copy the oldest entries elsewhere and remove them with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")"
-		callerLine = "es decision: the record has room for %s more entries of the caller " + testGrantCaller + ", and without room ES refuses that caller: check why it sends so many requests, and trim the record with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")"
+		recordLine = "es decision: the record has room for %s more entries, and without room ES admits nothing: copy the oldest entries elsewhere and remove them with es decisions trim (.docs/system_overview/configuration.md, \"state\")"
+		callerLine = "es decision: the record has room for %s more entries of the caller " + testGrantCaller + ", and without room ES refuses that caller: check why it sends so many requests, and trim the record with es decisions trim (.docs/system_overview/configuration.md, \"state\")"
 	)
 	for _, test := range []struct {
 		room controlstate.DecisionRoom

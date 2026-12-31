@@ -1548,7 +1548,7 @@ create_supported_local_es_state() {
   )
   if ! run_as_root sh -c 'umask 022 && mkdir -p -- "$1"' sh "$(dirname "${state_dir}")" ||
      ! run_as_root mkdir -m 0700 -- "${state_dir}" ||
-     ! run_as_root "${tool}" state init -config "${proof_dir}/es.json" -trust-floor 0; then
+     ! run_as_root "${tool}" state init -config "${proof_dir}/es.json" -highest-egs-revision 0; then
     echo "supported-local ES installation database could not be created" >&2
     return 1
   fi
@@ -1629,18 +1629,17 @@ permit (
 PY
   for index in 0 1 2; do
     key="${names[index]}"
-    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "${keys_dir}/${key}.key.pem"
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "${keys_dir}/${key}.key.pem"
     openssl pkey -in "${keys_dir}/${key}.key.pem" -pubout -out "${policy_dir}/${key}.pub.pem"
     owner_keys+=(-owner-key "${roles[index]}:${key}:${policy_dir}/${key}.pub.pem")
     signatures+=(-signature "new:${policy_dir}/policy-1.${key}.sig")
-    # A key's fingerprint is the SHA-256 of its uncompressed point, the last
-    # 65 bytes of the public key's DER form.
-    trusted+=(-trust-owner-key "sha256:$(openssl pkey -pubin -in "${policy_dir}/${key}.pub.pem" -outform DER | tail -c 65 | openssl dgst -sha256 -r | cut -d ' ' -f 1)")
+    # A key's fingerprint is the SHA-256 of its public half in DER.
+    trusted+=(-trust-owner-key "sha256:$(openssl pkey -pubin -in "${policy_dir}/${key}.pub.pem" -outform DER | openssl dgst -sha256 -r | cut -d ' ' -f 1)")
   done
   "${tool}" policy draft -installation "${installation}" -rules "${policy_dir}/rules.cedar" "${owner_keys[@]}" > "${policy_dir}/policy-1.json"
-  "${tool}" policy statement -policy "${policy_dir}/policy-1.json" -role new > "${policy_dir}/policy-1.new"
+  "${tool}" policy signing-input -policy "${policy_dir}/policy-1.json" -role new > "${policy_dir}/policy-1.new"
   for key in "${names[@]}"; do
-    openssl dgst -sha256 -sign "${keys_dir}/${key}.key.pem" -out "${policy_dir}/policy-1.${key}.sig" "${policy_dir}/policy-1.new"
+    openssl dgst -sha384 -sign "${keys_dir}/${key}.key.pem" -out "${policy_dir}/policy-1.${key}.sig" "${policy_dir}/policy-1.new"
   done
   rm -rf -- "${keys_dir}"
   keys_dir=""

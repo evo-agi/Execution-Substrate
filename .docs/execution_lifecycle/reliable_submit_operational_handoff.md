@@ -523,17 +523,17 @@ confirmation of that view's trust with EGS inside the deadline below.
 
 The digest covers trust, verifier, owner policy and the release
 (`CP-RELEASE` in §8). A new revision of the owner policy is other content, also
-when its rules would permit the same: ES takes it at its next start, and the
-domain stays closed to it until the owner advances the domain. Two ES builds of different releases present different
-digests for the same configuration. A process of another release finds the
-enabled row's digest different, so Commission refuses it, and only Advance
-enables the domain for it; the advance fences every process of the earlier
-release at its next first-effect cut. Through the executable's hash the
-digest covers the compiled code that evaluates the rules and makes the fixed
-checks: two processes present one digest only when the executables they read at start-up
-are byte for byte the same.
-It does not cover what the executable reads when it runs and is not ES's
-configuration: a process of the same executable started with another
+when its rules would permit the same: the domain stays closed to it until the
+owner advances the domain. Today ES takes a new revision when it starts. Two ES
+builds of different releases present different digests for the same
+configuration. A process of another release finds the enabled row's digest
+different, so Commission refuses it, and only Advance enables the domain for
+it; the advance fences every process of the earlier release at its next
+first-effect cut. Through the executable's hash the digest covers the compiled
+code that evaluates the rules and makes the fixed checks: two processes present
+one digest only when the executables they read at start-up are byte for byte
+the same. It does not cover what the executable reads when it runs and is not
+ES's configuration: a process of the same executable started with another
 `GODEBUG` setting presents the same digest.
 
 Three private store operations are the only writers of the admission row.

@@ -3,7 +3,6 @@ package app
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -21,27 +20,28 @@ import (
 
 // policyUsage is how `es policy` is called.
 const policyUsage = `usage: es policy draft -installation <id> -rules <file> -owner-key <role>:<name>:<public key file> -owner-key ...
-       es policy draft -after <policy file> -rules <file>
-       es policy draft -after <policy file> -owner-key <role>:<name>:<public key file> -owner-key ...
-       es policy statement -policy <policy file> -role everyday|spare|new
+       es policy draft -previous <policy file> -rules <file>
+       es policy draft -previous <policy file> -owner-key <role>:<name>:<public key file> -owner-key ...
+       es policy signing-input -policy <policy file> -role everyday|spare|new
        es policy install -config <es.json> -policy <policy file> -signature <role>:<file> ... [-trust-owner-key <sha256:...> ...]
        es policy show -config <es.json> [-revision <n>]`
 
-// maxKeyFileBytes is more than the PEM file of a P-256 public key has.
+// maxKeyFileBytes is more than the PEM file of a public key has, also of the
+// longest post-quantum one, ML-DSA-87 with 3.6 KB.
 const maxKeyFileBytes = 4 << 10
 
 // RunPolicy runs a command of `es policy` with the arguments after
 // `es policy`, and returns the process's exit code: 0 done, 1 refused, 2 a
 // usage error (.docs/system_overview/configuration.md, "The owner policy").
 // It holds no private key: the owner signs with a tool of their own. draft
-// and statement read only the files they name, so they also run on a machine
-// that has no ES. install and show need ES stopped.
+// and signing-input read only the files they name, so they also run on a
+// machine that has no ES. install and show need ES stopped.
 func RunPolicy(args []string, stdout, stderr io.Writer) int {
 	return runCommand("es policy", policyUsage, map[string]command{
-		"draft":     draftCommand,
-		"statement": statementCommand,
-		"install":   withConfig(installCommand),
-		"show":      withConfig(showCommand),
+		"draft":         draftCommand,
+		"signing-input": signingInputCommand,
+		"install":       withConfig(installCommand),
+		"show":          withConfig(showCommand),
 	}, args, stdout, stderr)
 }
 
@@ -85,17 +85,17 @@ func policySummary(document []byte, d ownerpolicy.Document) string {
 // stdout the policy file, on stderr what it is.
 func draftCommand(flags *flag.FlagSet) func() (commandWork, error) {
 	installation := flags.String("installation", "", "the installation ID that es state init printed, for revision 1")
-	after := flags.String("after", "", "the policy file of the newest installed revision, for the revision after it")
+	previous := flags.String("previous", "", "the policy file of the newest installed revision, for the revision after it")
 	rules := flags.String("rules", "", "the file with the Cedar rules")
 	var ownerKeys repeated
 	flags.Var(&ownerKeys, "owner-key", "<role>:<name>:<file> of one owner key: role everyday or spare, and the PEM file of its public key; give every key the revision is to have")
 	return func() (commandWork, error) {
 		switch {
-		case (*installation == "") == (*after == ""):
-			return nil, errors.New("give -installation for revision 1, or -after for a later one")
+		case (*installation == "") == (*previous == ""):
+			return nil, errors.New("give -installation for revision 1, or -previous for a later one")
 		case *installation != "" && (*rules == "" || len(ownerKeys) == 0):
 			return nil, errors.New("revision 1 needs -rules, and -owner-key for each owner key")
-		case *after != "" && (*rules == "") == (len(ownerKeys) == 0):
+		case *previous != "" && (*rules == "") == (len(ownerKeys) == 0):
 			return nil, errors.New("a revision changes either the rules, with -rules, or the owner keys, with -owner-key for each key it is to have")
 		}
 		return func(_ context.Context, stdout, stderr io.Writer) error {
@@ -105,13 +105,13 @@ func draftCommand(flags *flag.FlagSet) func() (commandWork, error) {
 				Revision:     1,
 				Previous:     ownerpolicy.NoRevision,
 			}
-			if *after != "" {
-				data, err := readFile(*after, ownerpolicy.MaxDocumentBytes)
+			if *previous != "" {
+				data, err := readFile(*previous, ownerpolicy.MaxDocumentBytes)
 				if err != nil {
-					return fmt.Errorf("-after: %w", err)
+					return fmt.Errorf("-previous: %w", err)
 				}
 				if document, err = ownerpolicy.Decode(data); err != nil {
-					return fmt.Errorf("-after %s: %w", *after, err)
+					return fmt.Errorf("-previous %s: %w", *previous, err)
 				}
 				document.Revision++
 				document.Previous = controlstate.DigestText(ownerpolicy.Digest(data))
@@ -175,8 +175,7 @@ func readOwnerKey(text string) (ownerpolicy.OwnerKey, error) {
 	if err != nil {
 		return ownerpolicy.OwnerKey{}, fmt.Errorf("the file has no public key: %w", err)
 	}
-	public, _ := parsed.(*ecdsa.PublicKey)
-	return ownerpolicy.NewOwnerKey(fields[1], fields[0], public)
+	return ownerpolicy.NewOwnerKey(fields[1], fields[0], parsed)
 }
 
 // onePublicKeyBlock gives the bytes of the one PEM block PUBLIC KEY that data
@@ -193,9 +192,12 @@ func onePublicKeyBlock(data []byte) ([]byte, error) {
 	return block.Bytes, nil
 }
 
-// statementCommand writes the bytes that an owner key signs. It checks the
-// policy first, so that the owner is not asked to sign one that ES refuses.
-func statementCommand(flags *flag.FlagSet) func() (commandWork, error) {
+// signingInputCommand writes the bytes that an owner key signs. It checks the
+// policy first, so that the owner is not asked to sign one that ES refuses. All
+// owner keys have the one algorithm that ES takes. Once there are two, the
+// person has to say which one the key has: the policy file does not name the
+// present keys that sign a change of the keys.
+func signingInputCommand(flags *flag.FlagSet) func() (commandWork, error) {
 	path := flags.String("policy", "", "the policy file")
 	role := flags.String("role", "", "the role the key signs in: everyday, spare, or new for a key that this revision adds")
 	return func() (commandWork, error) {
@@ -214,10 +216,10 @@ func statementCommand(flags *flag.FlagSet) func() (commandWork, error) {
 			if err != nil {
 				return fmt.Errorf("-policy %s: %w", *path, err)
 			}
-			if _, err := stdout.Write(ownerpolicy.Statement(document, *role)); err != nil {
-				return fmt.Errorf("write the statement: %w", err)
+			if _, err := stdout.Write(ownerpolicy.SigningInput(document, ownerpolicy.AlgorithmECDSAP384, *role)); err != nil {
+				return fmt.Errorf("write the signing input: %w", err)
 			}
-			fmt.Fprintf(stderr, "es policy statement: sign these bytes with ECDSA P-256 over their SHA-256, for revision %d with the digest %s and %d rules\n",
+			fmt.Fprintf(stderr, "es policy signing-input: sign these bytes with ECDSA P-384 over their SHA-384, for revision %d with the digest %s and %d rules\n",
 				policy.Revision, controlstate.DigestText(policy.Digest), policy.Rules.Count())
 			return nil
 		}, nil
@@ -272,7 +274,7 @@ func installPolicy(ctx context.Context, database controlstate.Database, document
 	// one with the same number. The digest from the owner's record tells them
 	// apart.
 	if installed.Revision == floor.Value && digest != floor.Digest {
-		return "", ownerpolicy.Document{}, fmt.Errorf("this revision %d has the digest %s, and es state restore was given %s for it: install the file from your record that has that digest", installed.Revision, controlstate.DigestText(digest), controlstate.DigestText(floor.Digest))
+		return "", ownerpolicy.Document{}, fmt.Errorf("this revision %d has the digest %s, and es state mark-restored was given %s for it: install the file from your record that has that digest", installed.Revision, controlstate.DigestText(digest), controlstate.DigestText(floor.Digest))
 	}
 	// An older ES may have taken rules that this one does not. A revision up to
 	// the floor is one this installation had, and a restore needs them all back
@@ -327,7 +329,7 @@ func checkTrustedKeys(d ownerpolicy.Document, first bool, trusted []string) erro
 func installCommand(flags *flag.FlagSet) func() (stateWork, error) {
 	path := flags.String("policy", "", "the policy file")
 	var signatureTexts, trusted repeated
-	flags.Var(&signatureTexts, "signature", "<role>:<file> of one signature: the role it was made in, and the file with the ECDSA signature in ASN.1 form")
+	flags.Var(&signatureTexts, "signature", "<role>:<file> of one signature: the role it was made in, and the file with the signature, for ECDSA in ASN.1 form")
 	flags.Var(&trusted, "trust-owner-key", "for revision 1, the fingerprint of an owner key you compared with the owner's own record; give each")
 	return func() (stateWork, error) {
 		if *path == "" || len(signatureTexts) == 0 {

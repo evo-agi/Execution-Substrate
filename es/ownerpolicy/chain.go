@@ -2,7 +2,6 @@ package ownerpolicy
 
 import (
 	"bytes"
-	"crypto/ecdsa"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,39 +14,37 @@ import (
 // proves that the key exists and works before anything depends on it.
 const RoleNew = "new"
 
-const (
-	// MaxSignatureBytes is the longest ECDSA P-256 signature in ASN.1 form.
-	MaxSignatureBytes = 72
-	// MaxSignaturesBytes is the longest EncodeSignatures writes. A revision
-	// that replaces every owner key has 2*MaxOwnerKeys signatures, each under
-	// 256 bytes.
-	MaxSignaturesBytes = 8 << 10
-)
+// MaxSignaturesBytes is the longest EncodeSignatures writes. A revision that
+// replaces every owner key has 2*MaxOwnerKeys signatures. The installation
+// database has this limit in its format, so it has room for that many of
+// ML-DSA-87, the longest of ML-DSA, although ES takes none yet.
+const MaxSignaturesBytes = 128 << 10
 
 // Signature is one owner key's signature under a revision.
 type Signature struct {
 	Role string `json:"role"`
 	// Key is the fingerprint of the owner key.
 	Key string `json:"key"`
-	// Signature is the ECDSA signature in ASN.1 form.
+	// Signature is in the form of the key's algorithm. The key names that
+	// algorithm, so the signature does not: ES would not go by it.
 	Signature []byte `json:"signature"`
 }
 
-// Statement returns the bytes an owner key signs, with ECDSA over their
-// SHA-256, to sign document in role. It names what is signed and the role, so
-// a signature counts for nothing else, and it stays short whatever the size
-// of the policy.
-func Statement(document []byte, role string) []byte {
+// SigningInput returns the bytes an owner key signs, with algorithm, to sign
+// document in role. It names what is signed, the algorithm and the role, so a
+// signature counts for nothing else, and it stays short whatever the size of
+// the policy.
+func SigningInput(document []byte, algorithm, role string) []byte {
 	return []byte("Execution Substrate owner signature\n" +
 		"document: " + SchemaName + "\n" +
+		"algorithm: " + algorithm + "\n" +
 		"role: " + role + "\n" +
 		"digest: " + digestText(Digest(document)) + "\n")
 }
 
 func (k OwnerKey) verifies(document []byte, role string, signature []byte) bool {
-	public, err := k.public()
-	statement := sha256.Sum256(Statement(document, role))
-	return err == nil && ecdsa.VerifyASN1(public, statement[:], signature)
+	verify, err := k.verifier()
+	return err == nil && verify(SigningInput(document, k.Algorithm, role), signature)
 }
 
 // EncodeSignatures writes the signatures of a revision for the installation
@@ -155,7 +152,7 @@ func (c *Chain) Add(document []byte, signatures []Signature) error {
 	keysChange := !slices.Equal(next.OwnerKeys, c.current.OwnerKeys)
 	if c.document != nil {
 		if next.Previous != digestText(Digest(c.document)) {
-			return fmt.Errorf("the policy was not made from revision %d as this installation has it: make it again with es policy draft -after that revision", c.current.Revision)
+			return fmt.Errorf("the policy was not made from revision %d as this installation has it: make it again with es policy draft and that revision as -previous", c.current.Revision)
 		}
 		if keysChange && next.Rules != c.current.Rules {
 			return errors.New("the policy changes the owner keys and the rules at once: change them in two revisions")

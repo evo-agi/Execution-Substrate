@@ -12,7 +12,7 @@ import (
 )
 
 // newESStateFolder makes a folder with a new installation database, its
-// trust floor at 0, as `es state init -trust-floor 0` makes on a new host, and
+// trust floor at 0, as `es state init -highest-egs-revision 0` makes on a new host, and
 // an owner policy that permits everything. The database is reached through
 // es/app here, and the policy through ES's test support for it
 // (service_layout_test.go).

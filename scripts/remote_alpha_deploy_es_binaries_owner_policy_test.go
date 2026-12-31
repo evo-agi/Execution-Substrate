@@ -272,7 +272,7 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 		"a stopped ES that lacks a later revision": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
 			installed(t, f)
 			config := esconfig.Config{State: esconfig.StateConfig{Dir: f.StateDir}}
-			if _, err := esapp.RestoreState(context.Background(), config, 0, 2, [32]byte{1}); err != nil {
+			if _, err := esapp.MarkStateRestored(context.Background(), config, 0, 2, [32]byte{1}); err != nil {
 				t.Fatal(err)
 			}
 		}, state: "inactive/dead", classification: "blocker", summary: "...the newest one installed; ES starts only under revision 2 or a later one: install the missing ones",

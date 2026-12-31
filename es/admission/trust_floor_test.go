@@ -736,7 +736,7 @@ func TestOperationalAdmissionConfirmationUnderAnUnconfirmedFloorConfirmsNothing(
 	}
 }
 
-// After es state restore -trust-floor n over a backup whose floor named
+// After es state mark-restored -highest-egs-revision n over a backup whose floor named
 // lists, an EGS that serves those lists under exactly n is refused: the
 // restored floor names no lists, so an EGS put back with the backup's
 // egs.json and update_revision n starts nothing, and only a higher sequence

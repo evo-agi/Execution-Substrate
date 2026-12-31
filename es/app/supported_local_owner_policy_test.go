@@ -67,7 +67,7 @@ func TestSupportedLocalSetupInstallsItsOwnerPolicy(t *testing.T) {
 		if err := os.Symlink(tool, filepath.Join(proof, "bin", "es")); err != nil {
 			t.Fatal(err)
 		}
-		if output, err := exec.Command(tool, "state", "init", "-config", filepath.Join(proof, "es.json"), "-trust-floor", "0").CombinedOutput(); err != nil {
+		if output, err := exec.Command(tool, "state", "init", "-config", filepath.Join(proof, "es.json"), "-highest-egs-revision", "0").CombinedOutput(); err != nil {
 			t.Fatalf("es state init: %v\n%s", err, output)
 		}
 		return proof, stateDir

@@ -8,7 +8,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"strings"
 	"testing"
@@ -35,7 +35,7 @@ type Key struct {
 // NewKey makes an owner key.
 func NewKey(t testing.TB, name, role string) Key {
 	t.Helper()
-	private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	private, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		t.Fatalf("make owner key %s: %v", name, err)
 	}
@@ -49,8 +49,8 @@ func NewKey(t testing.TB, name, role string) Key {
 // Sign signs document in role.
 func (k Key) Sign(t testing.TB, document []byte, role string) ownerpolicy.Signature {
 	t.Helper()
-	statement := sha256.Sum256(ownerpolicy.Statement(document, role))
-	signature, err := ecdsa.SignASN1(rand.Reader, k.Private, statement[:])
+	digest := sha512.Sum384(ownerpolicy.SigningInput(document, k.Algorithm, role))
+	signature, err := ecdsa.SignASN1(rand.Reader, k.Private, digest[:])
 	if err != nil {
 		t.Fatalf("sign with owner key %s: %v", k.Name, err)
 	}

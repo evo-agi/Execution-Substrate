@@ -1215,11 +1215,11 @@ one record can have entries of more than one.
   owner gives, and ES does not check their length for the record: SPIFFE IDs
   must keep to the 2,048 bytes that the SPIFFE standard allows, and the signer's
   key ID to the 256 bytes that a workload grant takes.
-- The owner reads and trims the record with `es state decisions` and `es state
-  trim-decisions`, with ES stopped (`.docs/system_overview/configuration.md`,
-  ES, "state"). Only the user ES runs as, and root, can read it: no route serves
-  it, and `GET /health` says of it only whether it takes entries, as far as ES
-  knows.
+- The owner reads and trims the record with `es decisions export` and `es
+  decisions trim`, with ES stopped (`.docs/system_overview/configuration.md`,
+  ES, "state"). Only the user ES runs as, and root, can read it: no route
+  serves it, and `GET /health` says of it only whether it takes entries, as far
+  as ES knows.
 
 ### Without a record there is no admission
 
@@ -1290,10 +1290,10 @@ one record can have entries of more than one.
 - A record adds up as well when its newest entries are gone, as after the
   database was restored from a copy, or its oldest, as after a trim. ES cannot
   tell either from a cut by someone else: that shows only beside a longer copy
-  or a log. After `es state restore` the numbers go on from the restored record
-  under a higher epoch, so the same `sequence` can be in two copies with two
-  epochs. Two restores from one copy give the same epoch: then only the hash
-  tells the entries apart.
+  or a log. After `es state mark-restored` the numbers go on from the restored
+  record under a higher epoch, so the same `sequence` can be in two copies with
+  two epochs. Two restores from one copy give the same epoch: then only the
+  hash tells the entries apart.
 - An ES that is killed, or whose code panics, while it judges a request can
   leave no entry for it, or only the admit.
 - An entry whose write had an unknown outcome can be in the record although ES
@@ -1470,7 +1470,7 @@ permit (
 ```
 
 ES takes only rules that meet all of these, when a policy is drafted, before its
-statement is written for signing, when it is installed and when ES starts:
+signing input is written, when it is installed and when ES starts:
 
 - Each rule is a `permit`. A `forbid` is refused: with permits only, what a rule
   gives can be read from that rule alone, and no rule can be lost and take a ban
@@ -1607,7 +1607,7 @@ A policy is one JSON document, with these fields in this order:
 | `installation` | The ID of the one installation the policy is for, as 64 hexadecimal digits. |
 | `revision` | 1 for the first policy, and one more for each next one. |
 | `previous` | The digest of the revision before, as `sha256:` and 64 hexadecimal digits; 64 zeros in revision 1. |
-| `owner_keys` | The public keys whose signatures ES accepts for the next revision: 2 to 8, each with a `name`, spelled like the `@id` of a rule, a `role` and `public_key`, the 65 bytes of an uncompressed ECDSA P-256 point in hexadecimal. |
+| `owner_keys` | The public keys whose signatures ES accepts for the next revision: 2 to 8, each with a `name`, spelled like the `@id` of a rule, a `role`, an `algorithm` and `public_key`. The last is the key as its PEM file has it between the two marker lines, without line breaks: the base64 of its SubjectPublicKeyInfo in DER. |
 | `rules` | The text of the Cedar rules. |
 
 - The document has exactly one spelling, the one `es policy draft` writes, and
@@ -1619,9 +1619,17 @@ A policy is one JSON document, with these fields in this order:
 
 ### Owner keys and signatures
 
-- A key signs with ECDSA P-256 over the SHA-256 of a statement: four lines that
-  name what is signed, the role and the digest of the document. A signature made
-  for anything else, or in another role, counts for nothing here.
+- `algorithm` says how a key signs. ES takes one: `ecdsa-p384-sha384`, ECDSA with
+  a P-384 key over the SHA-384 of what is signed. ES reads it from the key in the
+  policy and never from a signature, so nobody can choose another one. A later ES
+  can take another one beside it, such as ML-DSA, as a new value here, and the
+  owner then moves to it with a change of the keys.
+- A key signs the signing input of a document: five lines that name what is
+  signed, the algorithm, the role and the digest of the document. A signature made
+  for anything else, with another algorithm or in another role, counts for nothing
+  here.
+- The fingerprint of a key is `sha256:` and the SHA-256 of its `public_key` in
+  DER, so it stands for the kind of key as well.
 - A key has the role `everyday` or `spare`. One everyday key signs a revision
   that leaves the keys as they are. A spare key signs no such revision, so using
   a spare is always a change of the keys.
@@ -1642,9 +1650,10 @@ A policy is one JSON document, with these fields in this order:
 
 ### How a revision reaches ES
 
-- Only `es policy install`, run on ES's host by the user ES runs as while ES is
-  stopped, brings a revision in. No route takes one, and no request, caller,
-  publisher or other service supplies, selects or changes a rule.
+- Only `es policy install`, run on ES's host by the user ES runs as, brings a
+  revision in, and today only while ES is stopped. No route takes one, and no
+  request, caller, publisher or other service supplies, selects or changes a
+  rule.
 - ES keeps every revision with its signatures in its installation database
   (`.docs/system_overview/configuration.md`, ES, "state"). Each time ES starts it
   verifies them all again from revision 1 and takes the newest.
@@ -1652,12 +1661,15 @@ A policy is one JSON document, with these fields in this order:
   with its digest. ES does not start under an older one, so putting an old policy
   back needs a new revision that the owner signs.
 - After a restore of the database, the owner's own record gives the floor: the
-  number and the digest of the newest revision (`es state restore -policy-floor
-  -policy-digest`). The number alone would not do. In an older copy, a key that a
-  later revision took out still counts, and could sign another revision with that
-  number. ES takes the revision at the floor only with the floor's digest.
-- A running ES keeps the revision it started with. A new one is in force from the
-  next start.
+  number and the digest of the newest revision (`es state mark-restored
+  -highest-policy-revision -policy-digest`). The number alone would not do. In
+  an older copy, a key that a later revision took out still counts, and could
+  sign another revision with that number. ES takes the revision at the floor
+  only with the floor's digest.
+- Today a running ES keeps the revision it started with, so a new one is in force
+  from the next start. That is how this ES works, and not a promise: a later ES
+  may take a new revision while it runs, by the same checks. Go by the revision in
+  ES's log and in each decision.
 - ES writes the revision, its digest and the owner keys to its log when it
   starts, and each decision records the revision it was made under (section 5C).
 
@@ -1711,8 +1723,9 @@ which rule failed. The rule that failed, and why, is in ES's log.
 - A new fact describes a run and gives it nothing. A fact, a type or an action
   never gets another name, type, unit or meaning once an owner can have signed a
   rule with it.
-- An ES that takes a new version of the policy document still takes the earlier
-  ones, because it verifies every revision from the first at each start.
+- An ES that takes a new version of the policy document, or another algorithm of
+  the owner's keys, still takes the earlier ones, because it verifies every
+  revision from the first at each start.
 - A change of the facts changes the schema above and the tests that compare it
   with the code.
 

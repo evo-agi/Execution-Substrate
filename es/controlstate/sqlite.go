@@ -133,8 +133,8 @@ BEGIN SELECT RAISE(ABORT, 'only the oldest entry is removed, and never the newes
 var ownerPolicySchema = []schemaObject{
 	{"table", "es_owner_policy", `CREATE TABLE es_owner_policy (
     revision INTEGER PRIMARY KEY CHECK (revision >= 1),
-    document BLOB NOT NULL CHECK (length(document) BETWEEN 1 AND 278528),
-    signatures BLOB NOT NULL CHECK (length(signatures) BETWEEN 1 AND 8192)
+    document BLOB NOT NULL CHECK (length(document) BETWEEN 1 AND 327680),
+    signatures BLOB NOT NULL CHECK (length(signatures) BETWEEN 1 AND 131072)
 ) STRICT`},
 	{"trigger", "es_owner_policy_kept", `CREATE TRIGGER es_owner_policy_kept BEFORE UPDATE ON es_owner_policy
 BEGIN SELECT RAISE(ABORT, 'a revision never changes'); END`},

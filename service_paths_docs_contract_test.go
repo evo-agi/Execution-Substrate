@@ -43,7 +43,7 @@ func TestPathsAServiceTrustsAreDocumented(t *testing.T) {
 		"- Some files have stricter rules of their own: the retained-result key and the Nomad token must belong to ES's user, AGS and EGS refuse a config that other users can read (see \"Signing keys\"), and other users can neither read nor write the key file of a `secret_store` group.",
 		"- The rule follows a bind mount only to a source that the table of mounts shows. Where only a part of a file system is mounted, nothing shows the folders above that part, and nothing shows what a mount hides: let only root and the service's user write those folders.",
 		"- `execution.spire_workload_api_socket_path` is not on the list: ES does not open the socket, and the SPIRE agent may run as another user. Let only root and the agent's user write the folders above it.",
-		"- `es state init` and `es state restore` hold `state.dir` to the rule, and not the config file they read, because an operator may run them as root over a config of their own.",
+		"- `es state init` and `es state mark-restored` hold `state.dir` to the rule, and not the config file they read, because an operator may run them as root over a config of their own.",
 		"- The check is made when the service starts, and later only for the two files that ES reads again and for ARS's blobs. On a path it accepted, only root and the service's user can put something else there later, as long as what is there stays. The sticky bit protects only what exists: once root or the service's user removes a file or folder below `/tmp`, as a cleaner of old files does, anyone can make it again. So keep no path of a service below `/tmp`.",
 	)
 	assertContainsAll(t, "configuration.md, ARS", compactText(doc),

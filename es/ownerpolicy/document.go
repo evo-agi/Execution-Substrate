@@ -9,9 +9,8 @@ package ownerpolicy
 
 import (
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -25,8 +24,10 @@ const (
 	SchemaName    = "execution-substrate.owner-policy"
 	SchemaVersion = "v1"
 	// MaxDocumentBytes is the longest document. It holds the longest rules
-	// even when every character of them is escaped in JSON.
-	MaxDocumentBytes = 2*MaxRulesBytes + 16<<10
+	// even when every character of them is escaped in JSON, and beside them
+	// MaxOwnerKeys keys of ML-DSA, whose public halves are much longer than
+	// those of ECDSA.
+	MaxDocumentBytes = 2*MaxRulesBytes + 64<<10
 	// MinOwnerKeys and MaxOwnerKeys are how many owner keys a policy names.
 	// Two are the fewest that can still change the keys.
 	MinOwnerKeys = 2
@@ -73,8 +74,12 @@ type OwnerKey struct {
 	// hardware key that holds it.
 	Name string `json:"name"`
 	Role string `json:"role"`
-	// PublicKey is the ECDSA P-256 public key as the 65 bytes of its
-	// uncompressed point, in hexadecimal.
+	// Algorithm is how the key signs, one of those in algorithm.go. ES reads
+	// it here and never from a signature.
+	Algorithm string `json:"algorithm"`
+	// PublicKey is the base64 of the key's SubjectPublicKeyInfo in DER, as a
+	// PEM file has it between its marker lines. That form says what kind of
+	// key it is, for every algorithm alike.
 	PublicKey string `json:"public_key"`
 }
 
@@ -188,7 +193,7 @@ func checkOwnerKeys(keys []OwnerKey) error {
 		default:
 			return fmt.Errorf("owner key %s has the role %q: it is %s or %s", key.Name, key.Role, RoleEveryday, RoleSpare)
 		}
-		if _, err := key.public(); err != nil {
+		if _, err := key.verifier(); err != nil {
 			return err
 		}
 		for _, other := range keys[:i] {
@@ -203,34 +208,19 @@ func checkOwnerKeys(keys []OwnerKey) error {
 	return nil
 }
 
-// public returns the key for verifying. The uncompressed point is the only
-// spelling of a key ES takes, so two names never hide one key.
-func (k OwnerKey) public() (*ecdsa.PublicKey, error) {
-	point, err := hex.DecodeString(k.PublicKey)
-	if err != nil || !lowerHex.MatchString(k.PublicKey) {
-		return nil, fmt.Errorf("the public key of owner key %s is not lowercase hexadecimal", k.Name)
+// der returns the bytes of the key's SubjectPublicKeyInfo. It takes only the
+// spelling that NewOwnerKey writes.
+func (k OwnerKey) der() ([]byte, error) {
+	der, err := base64.StdEncoding.DecodeString(k.PublicKey)
+	if err != nil || base64.StdEncoding.EncodeToString(der) != k.PublicKey {
+		return nil, fmt.Errorf("the public key of owner key %s is not base64 on one line", k.Name)
 	}
-	public, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), point)
-	if err != nil {
-		return nil, fmt.Errorf("the public key of owner key %s is not the 65-byte uncompressed point of an ECDSA P-256 key", k.Name)
-	}
-	return public, nil
+	return der, nil
 }
 
-// Fingerprint is the SHA-256 of the key's 65 bytes, for a person to compare.
+// Fingerprint is the SHA-256 of the key's SubjectPublicKeyInfo in DER, for a
+// person to compare. It covers the kind of the key.
 func (k OwnerKey) Fingerprint() string {
-	point, _ := hex.DecodeString(k.PublicKey)
-	return digestText(sha256.Sum256(point))
-}
-
-// NewOwnerKey names public as an owner key.
-func NewOwnerKey(name, role string, public *ecdsa.PublicKey) (OwnerKey, error) {
-	if public == nil || public.Curve != elliptic.P256() {
-		return OwnerKey{}, fmt.Errorf("owner key %s is not an ECDSA P-256 key, the one kind ES takes", name)
-	}
-	point, err := public.Bytes()
-	if err != nil {
-		return OwnerKey{}, fmt.Errorf("owner key %s: %w", name, err)
-	}
-	return OwnerKey{Name: name, Role: role, PublicKey: hex.EncodeToString(point)}, nil
+	der, _ := k.der()
+	return digestText(sha256.Sum256(der))
 }

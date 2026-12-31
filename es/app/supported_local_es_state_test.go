@@ -167,9 +167,9 @@ shift; exec "$@"
 				}
 				want += "mkdir -m 0700 -- " + state + "\n"
 				if asRoot != "" {
-					want += asRoot + proof + "/bin/es state init -config " + proof + "/es.json -trust-floor 0\n"
+					want += asRoot + proof + "/bin/es state init -config " + proof + "/es.json -highest-egs-revision 0\n"
 				}
-				want += "es state init -config " + proof + "/es.json -trust-floor 0\n"
+				want += "es state init -config " + proof + "/es.json -highest-egs-revision 0\n"
 			}
 			if string(calls) != want {
 				t.Fatalf("calls\n%s\nwant\n%s", calls, want)

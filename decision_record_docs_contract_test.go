@@ -123,7 +123,7 @@ var decisionRecordContract = []string{
 		"Of that, an entry holds digests, a trace ID and the limits, whose form bounds their length, for each artifact whether it asks for the network and a type of at most 128 characters, and for each of at most eight mounts a target path of at most 512 bytes, which JSON can make up to six times as long. " +
 		"Of the owner's rules it holds at most 4 ids for each effect. " +
 		"It also holds names that the owner gives, and ES does not check their length for the record: SPIFFE IDs must keep to the 2,048 bytes that the SPIFFE standard allows, and the signer's key ID to the 256 bytes that a workload grant takes.",
-	"- The owner reads and trims the record with `es state decisions` and `es state trim-decisions`, with ES stopped (`.docs/system_overview/configuration.md`, ES, \"state\"). " +
+	"- The owner reads and trims the record with `es decisions export` and `es decisions trim`, with ES stopped (`.docs/system_overview/configuration.md`, ES, \"state\"). " +
 		"Only the user ES runs as, and root, can read it: no route serves it, and `GET /health` says of it only whether it takes entries, as far as ES knows.",
 	"### Without a record there is no admission",
 	"- When ES cannot store the entry of a decision, it answers `503` `decision_record_unavailable` in place of that decision, admits nothing, and writes the reason to its log. " +
@@ -154,7 +154,7 @@ var decisionRecordContract = []string{
 		"Only a hash that they cannot change, in a printed copy or in logs on another host, can show that, to someone who compares it with the record, and only for the entries up to that one.",
 	"- A record adds up as well when its newest entries are gone, as after the database was restored from a copy, or its oldest, as after a trim. " +
 		"ES cannot tell either from a cut by someone else: that shows only beside a longer copy or a log. " +
-		"After `es state restore` the numbers go on from the restored record under a higher epoch, so the same `sequence` can be in two copies with two epochs. " +
+		"After `es state mark-restored` the numbers go on from the restored record under a higher epoch, so the same `sequence` can be in two copies with two epochs. " +
 		"Two restores from one copy give the same epoch: then only the hash tells the entries apart.",
 	"- An ES that is killed, or whose code panics, while it judges a request can leave no entry for it, or only the admit.",
 	"- An entry whose write had an unknown outcome can be in the record although ES answered its caller `decision_record_unavailable`. " +
@@ -188,12 +188,12 @@ var decisionRecordContract = []string{
 // decisionRecordProcedures are the bullets on the record in the operator's
 // section on the installation database.
 var decisionRecordProcedures = []string{
-	"- Read the record of admission decisions with ES stopped, as the user ES runs as: `es state decisions -config <es.json> > <file>`. " +
+	"- Read the record of admission decisions with ES stopped, as the user ES runs as: `es decisions export -config <es.json> > <file>`. " +
 		"It writes the entries to standard output as they are stored, the oldest first, one JSON object on each line, and then one line to standard error that names the installation, its epoch, the first and the last entry, and the hash of the last. " +
 		"With `-after <n>` it writes only the entries after number `<n>`, and fails when the record ends before `<n>`. " +
 		"It checks the whole record as it reads, and fails on one that does not add up. Keep the file where only you can read it: it is as private as the record.",
-	"- Remove old entries only from a record you have printed, and keep that copy on another host. " +
-		"With ES stopped, run `es state trim-decisions -config <es.json> -through <n> -hash <hash>`, which removes the entries up to number `<n>`. " +
+	"- Remove old entries only from a record you have exported, and keep that copy on another host. " +
+		"With ES stopped, run `es decisions trim -config <es.json> -through <n> -hash <hash>`, which removes the entries up to number `<n>`. " +
 		"`<hash>` is the `previous` value of the entry after `<n>` in your copy. " +
 		"The command removes nothing when entry `<n>` of the record has another hash, so it removes no entry that differs from your copy. " +
 		"The newest entry always stays, because the next one names its hash: to remove all others, give the number before the newest entry and the newest entry's `previous` value. " +
@@ -202,8 +202,8 @@ var decisionRecordProcedures = []string{
 	"- The record has room for 1,000,000 entries, and ES deletes none. " +
 		"Full, it takes about 2 GB on the disk that holds `state.dir`, and about 6 GB when most entries are of runs with eight mounts. " +
 		"When their target paths are as long as they can be, the entries of one caller alone can take about 3 GB. " +
-		"Each start of ES, each `es state` command but `init`, `es policy install` and `es policy show` read all of it. " +
-		"For a full record that can take a minute or more after a reboot of the host, when the file is not in memory. `es state decisions` and `es state restore` read it twice. " +
+		"Each start of ES, `es state mark-restored`, both `es decisions` commands, `es policy install` and `es policy show` read all of it. " +
+		"For a full record that can take a minute or more after a reboot of the host, when the file is not in memory. `es decisions export` and `es state mark-restored` read it twice. " +
 		"`scripts/01_bringup.sh` and `scripts/10_health_check.sh` wait 30 seconds for ES: give them a higher `READY_TIMEOUT_SECONDS` when the record is large. " +
 		"Once there is room for fewer than 100,000 more entries, ES says so in its log, every 1,000 entries. " +
 		"A full record stops every admission until you trim it.",
@@ -224,12 +224,12 @@ var decisionRecordProcedures = []string{
 		"So look for the `503` and its line in the log too.",
 	"- The database has a format, 3 since it holds the owner policy. " +
 		"ES and its commands leave a database of an older format as it is until there is a policy to store: " +
-		"`es policy install` brings it to format 3 with the first revision, and `es state restore` does with a `-policy-floor` above 0. " +
+		"`es policy install` brings it to format 3 with the first revision, and `es state mark-restored` does with a `-highest-policy-revision` above 0. " +
 		"Both keep the installation, the floors and the record. " +
 		"An older ES refuses a database of format 3. So before you install the first policy on a host where you may go back, stop ES and copy the folder. " +
 		"To go back, stop ES, keep the folder of format 3 elsewhere for its record, put the copy in its place, and apply the restore rule above with the older ES. " +
 		"That ES keeps no floor for the owner policy. " +
-		"So when you upgrade it again, apply the restore rule with the new ES as well, before you install a policy: without `-policy-floor` and `-policy-digest` from your record, the new ES would also start under a revision older than your newest.",
+		"So when you upgrade it again, apply the restore rule with the new ES as well, before you install a policy: without `-highest-policy-revision` and `-policy-digest` from your record, the new ES would also start under a revision older than your newest.",
 }
 
 func TestTheDecisionRecordContractIsPinned(t *testing.T) {
@@ -323,7 +323,7 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 	}
 	assertContainsAll(t, "bring-up runbook", compactText(mustRead(t, ".runbooks/system/Governed Execution ES System Bring-Up.md")),
 		"ES keeps its record of admission decisions in the same database: which `:prepare` and `:submit` requests it admitted and refused, and why. "+
-			"Read it with ES stopped, as the account that runs ES: ```bash go run ./cmd/es state decisions -config \"${ES_CONFIG}\" > /abs/path/es-decisions.jsonl ``` Expect one JSON object on each line of the file, and on the terminal `es state decisions: installation <id>, epoch <n>: the record has entries 1 to <last> and each names the one before it; printed <count>; entry <last> has the hash sha256:<hash>`, or `the record has no entry` before the first request. "+
+			"Read it with ES stopped, as the account that runs ES: ```bash go run ./cmd/es decisions export -config \"${ES_CONFIG}\" > /abs/path/es-decisions.jsonl ``` Expect one JSON object on each line of the file, and on the terminal `es decisions export: installation <id>, epoch <n>: the record has entries 1 to <last> and each names the one before it; printed <count>; entry <last> has the hash sha256:<hash>`, or `the record has no entry` before the first request. "+
 			"ES deletes no entry; [configuration.md](../../.docs/system_overview/configuration.md), ES, \"state\", says how to remove old ones.",
 		"- **2026-12-23:** step 1 says that ES keeps its record of admission decisions in the installation database, how to read it with `es state decisions`, and to copy the folder before an upgrade that may be undone; the readiness row files `503 decision_record_unavailable`, after which nothing was started, under readiness, as the helpers do. "+
 			"No existing command changed. The new command is tested against a running ES (`TestARunningESRecordsItsAnswersToPrepareAndSubmit`); step 1 was not run end to end",

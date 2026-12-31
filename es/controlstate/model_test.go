@@ -15,7 +15,7 @@ import (
 )
 
 // modelMaxTrustFloor is the highest floor that Init and Restore accept.
-// .docs/system_overview/configuration.md, ES, "state": "-trust-floor takes
+// .docs/system_overview/configuration.md, ES, "state": "-highest-egs-revision takes
 // a whole number from 0 to 9007199254740990, one below the highest
 // sequence EGS can sign, so that EGS can always publish above the floor."
 const modelMaxTrustFloor int64 = 9007199254740990
@@ -163,7 +163,7 @@ func (m *stateModel) init(trustFloor int64, ended bool) (Installation, Floor, er
 // database open."
 // .docs/system_overview/configuration.md, ES, "state": "One ES at a time:
 // ES holds the database's lock while it runs, and a second ES, es state
-// init or es state restore on the same folder is refused."
+// init or es state mark-restored on the same folder is refused."
 // sqlite.go, uncancelable: "uncancelable refuses a context that has
 // already ended and returns one that its end does not reach, for a
 // transaction." An ended context is refused as ErrUnavailable before a
