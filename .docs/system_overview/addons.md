@@ -53,7 +53,7 @@ ES has a list `addons`, which may be empty or left out:
 ```
 
 - `name` is what a lane's `addon.name` refers to: 1 to 63 lower-case letters,
-  digits and hyphens, starting with a letter or a digit.
+  digits and hyphens, with no hyphen at either end.
 - `health_url` is the whole `https` address of the add-on's health answer.
 - `spiffe_id` is who the add-on is, in both directions: the server certificate
   at `health_url` must carry it, and so must the client certificate of a caller
@@ -155,8 +155,8 @@ An active run gets `200` with its facts:
 | Field | Meaning |
 | --- | --- |
 | `active` | Whether the add-on may still do something for this run |
-| `run_id` | The run, as in every answer of ES |
-| `scope` | The scope that the run's lane named when ES started the run |
+| `run_id` | The run, as in every answer of ES: 1 to 63 lower-case letters, digits and hyphens, with no hyphen at either end. So an add-on can use it as the name of a file |
+| `scope` | The scope that the run's lane named when ES started the run, in the same form |
 | `expires_at` | The time by which the runtime ends the run at the latest, in UTC and whole seconds |
 
 Everything else gets `200` with `{"active": false}` and no more. That is the
@@ -219,8 +219,8 @@ add-on tests them.
    with `wait=15` open. It stops at once when ES says that the run is not
    active, and at `expires_at`. It does not rely on the run's connection to
    end.
-4. It never asks twice about one run within one second. A platform that does
-   not know `wait` answers at once.
+4. It never asks twice about one run identity within one second. A platform
+   that does not know `wait` answers at once.
 5. When it gets no answer about a run, it goes on only for a run that ES has
    already called active, and only for a time that the owner has set. It
    refuses a run that it does not know.

@@ -223,7 +223,7 @@ Every limit is always on:
 | Headers of a request | 32 KiB |
 | Time to send the headers | 10 seconds |
 | Body of a request | 8 MiB |
-| Time to send the body | 60 seconds |
+| Time to send the body, from when MAGS knows the run | 60 seconds |
 | Time to connect to the vendor, name lookup and TLS handshake included | 10 seconds |
 | Wait for the vendor's first answer | 10 minutes |
 | Silence within an answer | 5 minutes |
@@ -234,7 +234,7 @@ Every limit is always on:
 | Requests at the same time for one run | 8 |
 | Bodies that MAGS checks at the same time, over all runs | 4. More wait |
 | Connections at the same time for one scope | 64, of which one address has at most 16 |
-| Questions to ES at the same time about identities that MAGS does not know | 8 for one scope, of which one address has at most 2 |
+| Questions to ES about identities that MAGS does not know, open or begun in the last second | 8 for one scope, of which one address has at most 2 |
 | Requests of one run in total, refused ones included | 10,000, then its budget ends |
 | One line of a ledger | 2 KiB |
 
@@ -371,9 +371,12 @@ run identity or a key.
 - MAGS begins a ledger at the first request of a run that ES calls active, and
   never for anyone else. A request that MAGS refuses because of its identity,
   or because ES gives no answer, leaves no line, and MAGS only counts it for
-  the scope. `GET /health` shows the count as `refused_run_identities`. A
+  the scope, as it does one that it refuses because too many questions are
+  under way. `GET /health` shows the count as `refused_run_identities`. A
   request that MAGS refuses because it cannot read or write the ledger leaves
   no line either, only one in MAGS's own log.
+- The request that ends a budget by being the 10,000th is the last one with a
+  line. A later request of that run leaves none.
 - A line has no `status` when the run hung up or was cut off, or MAGS stopped,
   before the vendor answered, and no `refusal` when a refusal has no code.
 - A run must not choose what fills the disk. So the path and the model asked
