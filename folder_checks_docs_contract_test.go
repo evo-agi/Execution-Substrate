@@ -27,5 +27,6 @@ func TestDocsSayHowTheScriptsJudgeAFolder(t *testing.T) {
 		t.Error(difference)
 	}
 	assertContainsAll(t, "what to do on a host that differs", compactDocSection(t, page, "### The one layout", "### Nomad's release"),
-		"- a folder that cannot be entered: repair or end what mounts a file system there (section \"How The Scripts Judge A Folder\"), then run `check` again: until then its other lines may be incomplete or wrong;")
+		"- a folder that cannot be entered: repair or end what mounts a file system there (section \"How The Scripts Judge A Folder\"), then run `check` again: until then its other lines may be incomplete or wrong;",
+		"`remove-window` works on a host that differs too, but refuses, before it changes anything, while a folder that leads to one of the window's files cannot be entered: the files could still be there.")
 }

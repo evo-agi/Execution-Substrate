@@ -10275,8 +10275,10 @@ rollback makes a file or a state folder that is gone.
 
 `upgrade-nomad`, `rollback-nomad`, `install-window` and `run-window` refuse a
 host that differs, before they stop or change anything, and the output says how.
-`check` names each difference. The upgrade looks once more when ES and Nomad are
-stopped, just before it copies. The tool changes no such host itself; what to do
+`check` names each difference. `remove-window` works on a host that differs too,
+but refuses, before it changes anything, while a folder that leads to one of the
+window's files cannot be entered: the files could still be there. The upgrade
+looks once more when ES and Nomad are stopped, just before it copies. The tool changes no such host itself; what to do
 depends on the difference:
 
 - a link, a mount, an entry that does not belong there, a mask, settings beside
