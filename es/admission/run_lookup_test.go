@@ -271,13 +271,21 @@ func TestAnActiveRunGetsItsFactsAndEveryOtherOneIsNotActive(t *testing.T) {
 			// A question that may be held back gets every answer but "active"
 			// at once.
 			for _, wait := range []time.Duration{0, time.Second} {
-				began := time.Now()
+				began, asked := time.Now(), nomad.count("/v1/job/exec-"+lookupRunID)
 				got, err := lookupService(t, nomad, 2).LookupRun(t.Context(), addon, lookupIdentity(t, tc.identity), wait)
 				if err != nil {
 					t.Fatalf("with a wait of %v: %v", wait, err)
 				}
 				if took := time.Since(began); !tc.active && took > 500*time.Millisecond || tc.active && took < wait {
 					t.Errorf("with a wait of %v the answer came after %v", wait, took)
+				}
+				// Only an answer that was held back is asked for again.
+				most := 1
+				if tc.active && wait > 0 {
+					most = 2
+				}
+				if asked = nomad.count("/v1/job/exec-"+lookupRunID) - asked; asked > most {
+					t.Errorf("with a wait of %v ES asked Nomad %d times for the job, want at most %d", wait, asked, most)
 				}
 				if !tc.active {
 					if got != (RunLookup{}) {
