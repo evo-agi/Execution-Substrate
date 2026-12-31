@@ -109,16 +109,22 @@ nothing and makes no token (`.docs/system_overview/architecture.md`, section
   contract. ES accepts an identity of up to 16 KiB, so that the longer
   signatures of algorithms that resist quantum computers fit.
 - It is a secret. Whoever has it can use the run's add-on in the run's name
-  while the run lasts, from the run's own lane. The scheduler may also accept
-  it for something of its own, so ES stores nothing in the scheduler that such
-  an identity opens, and no run can reach the scheduler. ES and an add-on keep
-  it out of every log, record, answer and error.
+  while the run lasts, but only from a lane with the same exit
+  (`.docs/system_overview/egress_lanes.md`, section 4, item 5). Section 9 says
+  what follows from that.
+- ES and an add-on never write it into a log, a record, an answer or an error
+  themselves.
+- The scheduler may accept it for something of its own. So ES stores nothing in
+  the scheduler that such an identity opens, and no run that gets one can reach
+  the scheduler (`.docs/system_overview/egress_lanes.md`, section 5).
 - A good signature does not prove that the run is still going. Only the lookup
   says that.
 
 It is no workload identity (`.docs/system_overview/runtime_identity_handoff.md`,
-section 11): it is not a SPIFFE ID, opens no Vault, and no service takes it as
-a caller. A run without a workload identity can have one.
+section 11) and no workload credential: it is not a SPIFFE ID, opens no Vault,
+and no service takes it as a caller. A run without a workload identity can have
+one. What other pages say about the handoff of workload identities and
+credentials does not speak of it.
 
 ## 6. Asking about a run: `POST /v1/executions:lookup`
 
@@ -148,16 +154,16 @@ An active run gets `200` with its facts:
 ```json
 {
   "active": true,
-  "run_id": "run-0123456789abcdef",
+  "run": {"id": "run-0123456789abcdef"},
   "scope": "anthropic-coding",
-  "expires_at": "2027-01-02T15:04:05Z"
+  "expires_at": "2027-01-02T16:04:05Z"
 }
 ```
 
 | Field | Meaning |
 | --- | --- |
 | `active` | Whether the add-on may still do something for this run |
-| `run_id` | The run, as in every answer of ES: 1 to 63 lower-case letters, digits and hyphens, with no hyphen at either end. So an add-on can use it as the name of a file |
+| `run.id` | The run, as in every answer of ES: 1 to 63 lower-case letters, digits and hyphens, with no hyphen at either end. So an add-on can use it as the name of a file |
 | `scope` | The scope that the run's lane named when ES started the run, in the same form |
 | `expires_at` | The time by which the runtime ends the run at the latest, in UTC and whole seconds |
 
@@ -228,8 +234,15 @@ add-on tests them.
    refuses a run that it does not know.
 6. It limits how many questions one scope and one address can cause. A value
    that is too long or cannot be an identity causes none.
-7. It counts and records under the `run_id` that ES named, never under
+7. It counts and records under the `run.id` that ES named, never under
    something that the run says about itself.
+8. It serves a run at one network address only: the one from which the run's
+   identity first came to it. It keeps that address with what it records about
+   the run, so that a restart changes nothing, and refuses the identity from
+   every other address until the run ends. A runtime gives a run one address for
+   as long as it lasts (`.docs/system_overview/egress_lanes.md`, section 4, item
+   3). Should it change all the same, the add-on refuses the run from then on
+   and says why.
 
 ## 8. What ES does not take on
 
@@ -237,7 +250,11 @@ This interface keeps the deliberate absences of
 `.docs/system_overview/architecture.md`, section 7:
 
 - ES mints no token. The scheduler signs the identity of a run that it starts
-  anyway.
+  anyway. ES has it put into the run's environment and checks it when an add-on
+  asks. That is the one exception to the rule that ES handles no credential
+  material (`PLANS.md`, "Primary Program Orientation").
+- ES issues nothing of Vault. The run identity opens no Vault, and an add-on
+  reads its own secrets with a login of its own.
 - ES keeps no store of the state of runs. It answers a lookup from the
   scheduler.
 - ES decides nothing about what an add-on allows, and passes nothing on for
@@ -246,16 +263,23 @@ This interface keeps the deliberate absences of
   nothing in ES: not the run's status, and not whether another run is admitted.
 
 The design of named workload identities turned down identity tokens signed by
-the scheduler, because other services would then depend on one scheduler
-(`.docs/system_overview/named_workload_identities.md`, section 11). That reason
-does not apply here: only ES reads this identity, and ES already depends on the
-scheduler that it uses.
+the scheduler, because such an identity would belong to one scheduler, and ES is
+to work with more than one runtime
+(`.docs/system_overview/named_workload_identities.md`, section 11). The run
+identity keeps to that aim in another way: only ES reads it. Another runtime can
+bring an identity in another form, and no add-on changes.
 
 ## 9. What this does not stop
 
 - An add-on that breaks the rules of section 7 can serve a run that ES has
   stopped. The add-on's own tests hold it to them, not ES.
-- A run can hand its identity to nobody outside its lane, but every process of
-  the run can use it.
+- Every process of a run can use its identity, and a run can give it away: in a
+  request to the exit, in its output, or in any other way that data leaves a
+  run. The rules above limit its use, not the leak. Whoever gets it is served
+  only on a lane with the same exit, only while the run lasts, and only when
+  the run itself has not used the add-on yet: after that the add-on knows the
+  run's address. In that one case another run uses the add-on in the name of
+  the first one. The first one is then refused, so it does not stay unseen, and
+  the limits of the add-on hold for what is used.
 - An add-on that is taken over can use the identities of the runs that call it,
   while they last. It can ask about them, and nothing else, at ES.

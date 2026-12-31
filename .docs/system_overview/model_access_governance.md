@@ -65,7 +65,9 @@ section 4.
 
 - `run_lookup` says where MAGS asks about a run. The address is a setting, and
   MAGS's code names no product, so any platform that answers the call of
-  `.docs/system_overview/addons.md`, section 6, will do.
+  `.docs/system_overview/addons.md`, section 6, will do. `timeout_seconds` is
+  the time for an answer that is not held back. MAGS adds the `wait` to it for a
+  question that may be.
 - Each scope has an address of its own. `bind_address` and `port` are the
   `exit` of the lanes that name it. MAGS closes a connection from an address
   outside `client_subnet`. No two scopes share an address or a part of a
@@ -103,10 +105,17 @@ in progress too, and what they have spent stays spent.
   that address.
 - It asks ES before a request when it has no answer about the run or the last
   one is older than 15 seconds. While it does something for a run, it keeps one
-  question open that ES answers when the run ends. As soon as ES says that the
-  run is not active, or its `expires_at` passes, MAGS cuts the vendor's request
-  off, also when the connection from the run stays open. The full reservation
-  is then charged.
+  question open that ES answers when the run ends. An add-on can have 256
+  questions open, so MAGS can work for that many runs at the same time. As soon
+  as ES says that the run is not active, or its `expires_at` passes, MAGS cuts
+  the vendor's request off, also when the connection from the run stays open.
+  The full reservation is then charged.
+- MAGS serves a run at one address only, the one that its first request came
+  from. The first line of the ledger keeps it. A request with the same identity
+  from another address gets `403` with `run_identity_refused`. It counts neither
+  as a request of the run nor against its cap, leaves no line in the ledger, and
+  MAGS writes one line about it into its log. When the address of the run itself
+  changes, the same happens: the run has to be started anew.
 - When ES gives no answer, a run that ES has called active goes on until its
   last answer is `max_answer_age_seconds` old. Then MAGS refuses it and cuts
   off what is in progress. A run that MAGS does not know is refused at once.
@@ -114,10 +123,11 @@ in progress too, and what they have spent stays spent.
 - MAGS asks nothing for a value that is longer than 16 KiB or has a character
   that no signed identity has.
 - MAGS keeps the identity in memory only, and there only its SHA-256 and what a
-  waiting question needs. It is in no ledger, log, record, error or answer, and
-  never goes to a vendor.
-- Every process in a run can use its identity. The budget, not secrecy inside
-  the run, limits what it can do.
+  waiting question needs. MAGS writes it into no ledger, log, record, error or
+  answer, and never sends on the header that it came in.
+- Every process in a run can use its identity, and a run can give it away, for
+  one in the text of a request (`.docs/system_overview/addons.md`, section 9).
+  The budget, not secrecy inside the run, limits what it can do.
 
 ## 5. What MAGS does with a request
 
@@ -352,12 +362,12 @@ second cap, because a bill can pass it.
 ## 7. Records
 
 The ledger is also the access record. It is a file of JSON lines. The first
-line names the format, the run, its scope and its end. A request that goes out
-has one line when it is reserved and one when it ends, and a request that MAGS
-refuses has one line:
+line names the format, the run, its address, its scope and its end. A request
+that goes out has one line when it is reserved and one when it ends, and a
+request that MAGS refuses has one line:
 
 ```jsonl
-{"schema":{"name":"model-access-governance.spend-ledger","version":"v1"},"run":{"id":"run-0123456789abcdef"},"scope":"anthropic-coding","expires_at":"2027-01-02T16:04:05Z"}
+{"schema":{"name":"model-access-governance.spend-ledger","version":"v1"},"run":{"id":"run-0123456789abcdef","address":"10.0.0.7"},"scope":"anthropic-coding","expires_at":"2027-01-02T16:04:05Z"}
 {"event":"reserved","request":1,"started_at":"2027-01-02T15:04:05Z","model_api":"anthropic-messages","path":"/v1/messages","model":"claude-sonnet-5-5","request_bytes":61234,"reserved_usd":"0.335040000"}
 {"event":"ended","request":1,"duration_ms":8120,"status":200,"response_bytes":20480,"vendor":{"model":"claude-sonnet-5-5","request_id":"req_011CExample"},"tokens":{"input_tokens":12,"cache_write_5m_tokens":15020,"cache_write_1h_tokens":0,"cache_read_tokens":0,"output_tokens":640},"charged_usd":"0.043974000"}
 {"event":"refused","request":2,"started_at":"2027-01-02T15:04:31Z","duration_ms":3,"model_api":"anthropic-messages","path":"/v1/messages","request_bytes":812,"status":403,"refusal":"model_not_allowed"}
@@ -412,7 +422,7 @@ what to do next.
 
 | Code | Status | When |
 | --- | --- | --- |
-| `run_identity_refused` | `403` | The run identity is missing, sent twice, too long or in a wrong form, ES does not call the run active, or its scope is not the one of this address |
+| `run_identity_refused` | `403` | The run identity is missing, sent twice, too long or in a wrong form, ES does not call the run active, its scope is not the one of this address, or the run is known at another address |
 | `run_lookup_unavailable` | `503` | ES gives no answer about the run, and MAGS may not go on without one |
 | `model_not_allowed` | `403` | The scope does not list the model, or the model has no current price |
 | `vendor_key_unavailable` | `403`, or `503` when it may work later | MAGS does not have the vendor key of the scope. It may work later when the secret store is unavailable |
