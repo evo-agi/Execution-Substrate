@@ -31,6 +31,13 @@ func TestDockerLogIsWhatDockerMakesOfTheOutput(t *testing.T) {
 		{"one unfinished line", "one", "", "one"},
 		{"other languages", "größer\n東京", "größer\n", "東京"},
 		{"control characters", "\x00\r\x1b[0m\x7f\u2028\n", "\x00\r\x1b[0m\x7f\u2028\n", ""},
+		{
+			"a carriage return in a long line whose part ends inside a character",
+			x(part-12) + "\r" + x(10) + "東" + x(part) + "\n",
+			x(part-12) + "\r" + x(10) + replaced + replaced + replaced + x(part) + "\n",
+			"",
+		},
+		{"a carriage return at the end of an unfinished last line", "one\ntwo\r", "one\n", "two\r"},
 		{"a byte that is not UTF-8", "a\xffb\n", "a" + replaced + "b\n", ""},
 		{"each such byte by itself", "\xff\xfe\n\x80\x80\x80", replaced + replaced + "\n", replaced + replaced + replaced},
 		{"the start of a character", "a\xe6\x9db\n\xe6\x9d", "a" + replaced + replaced + "b\n", replaced + replaced},

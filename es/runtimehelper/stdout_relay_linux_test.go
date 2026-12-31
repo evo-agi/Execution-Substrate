@@ -257,6 +257,52 @@ func TestRelayLooksAgainWhenItCannotLookIntoThePipe(t *testing.T) {
 	}
 }
 
+func TestHoldsPiecesSaysWhetherAPipeHoldsAnything(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		content     string
+		closeWriter bool
+		want        bool
+	}{
+		{"an empty pipe", "", false, false},
+		{"a pipe with one byte", "x", false, true},
+		{"a pipe whose writer is closed", "", true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var pipe [2]int
+			if err := unix.Pipe2(pipe[:], unix.O_NONBLOCK|unix.O_CLOEXEC); err != nil {
+				t.Fatal(err)
+			}
+			writerOpen := true
+			t.Cleanup(func() {
+				if err := unix.Close(pipe[0]); err != nil {
+					t.Errorf("close reader: %v", err)
+				}
+				if writerOpen {
+					if err := unix.Close(pipe[1]); err != nil {
+						t.Errorf("close writer: %v", err)
+					}
+				}
+			})
+			if test.content != "" {
+				count, err := unix.Write(pipe[1], []byte(test.content))
+				if err != nil || count != len(test.content) {
+					t.Fatalf("wrote %d of %d bytes: %v", count, len(test.content), err)
+				}
+			}
+			if test.closeWriter {
+				if err := unix.Close(pipe[1]); err != nil {
+					t.Fatal(err)
+				}
+				writerOpen = false
+			}
+			if got := holdsPieces(pipe[0]); got != test.want {
+				t.Fatalf("holdsPieces = %t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
 func TestRelayKeepsItsOwnPipeToItself(t *testing.T) {
 	relay, _ := relayTo(t)
 	own := relay.output.(*splicedOutput).own
