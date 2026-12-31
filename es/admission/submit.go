@@ -426,6 +426,8 @@ func refuseNomadRedirect(*http.Request, []*http.Request) error {
 }
 
 func (c *nomadClient) submitJob(ctx context.Context, jobSpec map[string]any) (string, error) {
+	jobSpec["EnforceIndex"] = true
+	jobSpec["JobModifyIndex"] = 0
 	body, err := json.Marshal(jobSpec)
 	if err != nil {
 		return "", fmt.Errorf("marshal nomad job: %w", err)

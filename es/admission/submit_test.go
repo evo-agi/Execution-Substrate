@@ -18,8 +18,11 @@ import (
 	"testing"
 
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/controlstate"
 	"golang.org/x/sys/unix"
 )
+
+const nomadCreateOnlyRefusalText = "Enforcing job modify index 0: job already exists"
 
 func TestSubmitNomadResponseBoundAndOneDocument(t *testing.T) {
 	job := map[string]any{"Job": map[string]any{"ID": "exec-run"}}
@@ -200,6 +203,116 @@ func TestSubmitPublicNomadFailureIsFixedAndProviderBodyFree(t *testing.T) {
 	}
 	if bytes.Contains(payload, []byte(marker)) || strings.Contains(logs.String(), marker) {
 		t.Fatalf("provider marker escaped: response=%s logs=%q", payload, logs.String())
+	}
+}
+
+func TestSubmitJobRegistersCreateOnly(t *testing.T) {
+	var body []byte
+	client := fakeNomadClientWithResponse(t, func(request *http.Request) *http.Response {
+		var err error
+		body, err = io.ReadAll(request.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fakeNomadResponse(http.StatusOK, []byte(`{"EvalID":"eval-create-only"}`), -1)
+	})
+	evalID, err := client.submitJob(context.Background(), map[string]any{"Job": map[string]any{"ID": "exec-run"}})
+	if err != nil || evalID != "eval-create-only" {
+		t.Fatalf("create-only registration = eval %q, err %v", evalID, err)
+	}
+	var request map[string]json.RawMessage
+	if err := json.Unmarshal(body, &request); err != nil {
+		t.Fatal(err)
+	}
+	if string(request["EnforceIndex"]) != "true" {
+		t.Fatalf("registration EnforceIndex = %s, want true", request["EnforceIndex"])
+	}
+	if string(request["JobModifyIndex"]) != "0" {
+		t.Fatalf("registration JobModifyIndex = %s, want 0", request["JobModifyIndex"])
+	}
+	if _, present := request["Job"]; !present || len(request) != 3 {
+		t.Fatalf("registration body fields = %v, want Job, EnforceIndex and JobModifyIndex", request)
+	}
+}
+
+func TestSubmitNomadCreateOnlyRefusalLeavesExistingJobAndStageRootAlone(t *testing.T) {
+	fixture := newPreparedArtifactFixture(t)
+	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
+	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	})
+	fixture = fixture.withPayload(t, policyPayload)
+	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
+	record, err := controlstate.Open(context.Background(), newTestStateDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if closeErr := record.Close(); closeErr != nil {
+			t.Error(closeErr)
+		}
+	})
+	service.decisions = record
+	logs := captureLog(t)
+	var requests []string
+	service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		requests = append(requests, request.Method+" "+request.URL.Path)
+		if request.Method != http.MethodPost || request.URL.Path != "/v1/jobs" {
+			t.Errorf("Submit sent %s %s after Nomad refused the registration", request.Method, request.URL.Path)
+			w.WriteHeader(http.StatusTeapot)
+			return
+		}
+		var registration map[string]json.RawMessage
+		if decodeErr := json.NewDecoder(request.Body).Decode(&registration); decodeErr != nil {
+			t.Errorf("decode Nomad registration: %v", decodeErr)
+		} else if string(registration["EnforceIndex"]) != "true" || string(registration["JobModifyIndex"]) != "0" {
+			t.Errorf("registration EnforceIndex=%s JobModifyIndex=%s, want true and 0",
+				registration["EnforceIndex"], registration["JobModifyIndex"])
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(nomadCreateOnlyRefusalText))
+	}))
+	result, publicErr := service.Submit(testCallerContext(), fixture.prepareRequest())
+	t.Logf("Nomad create-only refusal answer: %+v", publicErr)
+	if publicErr == nil || publicErr.Status != http.StatusServiceUnavailable ||
+		publicErr.Code != codeSubmissionFailed || publicErr.Message != "execution submission failed" {
+		t.Fatalf("submit refusal = %+v, want 503 %s %q", publicErr, codeSubmissionFailed, "execution submission failed")
+	}
+	if result != (SubmitResult{}) {
+		t.Fatalf("refused submit returned result %+v", result)
+	}
+	if len(requests) != 1 || requests[0] != "POST /v1/jobs" {
+		t.Fatalf("Nomad requests after create-only refusal = %v, want only POST /v1/jobs", requests)
+	}
+	recordEntries := recordedEntries(t, record)
+	if len(recordEntries) != 2 || recordEntries[0].Outcome != controlstate.DecisionAdmit ||
+		recordEntries[1].Outcome != controlstate.DecisionUnknown || recordEntries[1].Stage != "nomad_register" ||
+		recordEntries[0].Run == nil || recordEntries[1].Run == nil || recordEntries[0].Run.ID == "" ||
+		recordEntries[0].Run.ID != recordEntries[1].Run.ID {
+		t.Fatalf("decision record after create-only refusal = %+v, want admit then unknown for one run", recordEntries)
+	}
+	answer, err := json.Marshal(ErrorResponse{Success: false, Error: publicErr.Message, Code: publicErr.Code})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"Enforcing job modify index", "job already exists"} {
+		if strings.Contains(logs.String(), text) || strings.Contains(string(answer), text) {
+			t.Fatalf("Nomad refusal text %q leaked into logs=%q answer=%s", text, logs.String(), answer)
+		}
+	}
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), "run-") || !entries[0].IsDir() {
+		t.Fatalf("staging root after create-only refusal = %v, want one retained run folder", entries)
+	}
+	staged, err := os.ReadDir(filepath.Join(stagingRoot, entries[0].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(staged) == 0 {
+		t.Fatal("failed create-only registration left an empty staged run folder")
 	}
 }
 

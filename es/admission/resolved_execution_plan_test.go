@@ -2266,6 +2266,7 @@ func resignPreparedArtifactFixture(t *testing.T, fixture *preparedArtifactFixtur
 }
 
 const planDefaultNomadJobGolden = `{
+  "EnforceIndex": true,
   "Job": {
     "Datacenters": [
       "dc1"
@@ -2383,7 +2384,8 @@ const planDefaultNomadJobGolden = `{
       }
     ],
     "Type": "batch"
-  }
+  },
+  "JobModifyIndex": 0
 }`
 
 const planDefaultAuthorityHandoffGolden = `{
@@ -2419,6 +2421,7 @@ const planDefaultAuthorityHandoffGolden = `{
 }`
 
 const fullRequestNomadJobGolden = `{
+  "EnforceIndex": true,
   "Job": {
     "Datacenters": [
       "dc1"
@@ -2546,7 +2549,8 @@ const fullRequestNomadJobGolden = `{
       }
     ],
     "Type": "batch"
-  }
+  },
+  "JobModifyIndex": 0
 }`
 
 const fullRequestAuthorityHandoffGolden = `{

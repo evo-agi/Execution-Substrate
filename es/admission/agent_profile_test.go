@@ -249,7 +249,7 @@ func (run *agentRun) agentJob(t *testing.T, runID string, limits agentRunLimits)
 	}
 	identity := run.fixture.evidence.Claims.Package.Identity
 	derivation := run.fixture.evidence.Claims.Admission.Authorization.Derivation
-	return planGenericJSON(t, map[string]any{"Job": map[string]any{
+	return planGenericJSON(t, map[string]any{"EnforceIndex": true, "Job": map[string]any{
 		"ID":          "exec-" + runID,
 		"Name":        "exec-" + runID,
 		"Namespace":   "es-submit-v1",
@@ -331,7 +331,7 @@ func (run *agentRun) agentJob(t *testing.T, runID string, limits agentRunLimits)
 				},
 			}},
 		}},
-	}})
+	}, "JobModifyIndex": 0})
 }
 
 func TestAgentProfileLiteralNomadJob(t *testing.T) {

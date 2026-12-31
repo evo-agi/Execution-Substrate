@@ -30,6 +30,93 @@ import (
 	"execution-substrate/internal/knownkeys"
 )
 
+type failingLifecycleRandomReader struct{}
+
+func (failingLifecycleRandomReader) Read([]byte) (int, error) {
+	return 0, fmt.Errorf("random source unavailable")
+}
+
+func TestNewServiceDrawsALifecycleRevisionKeyForEachProcess(t *testing.T) {
+	cfg := newExecutionRootStartupTestConfig(t, physicalTestTempDir(t), physicalTestTempDir(t))
+	logs := captureLog(t)
+	first, err := NewService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstKey := first.lifecycleRevisionKey
+	if firstKey == ([32]byte{}) {
+		t.Fatal("NewService left the lifecycle revision key zero")
+	}
+	firstProjection := first.lifecycleProjectionFromNomad(7, 19)
+	if again := first.lifecycleProjectionFromNomad(7, 19); again != firstProjection {
+		t.Fatalf("one service gave %+v and %+v for the same indexes", firstProjection, again)
+	}
+	if changed := first.lifecycleProjectionFromNomad(8, 19); changed.Revision == firstProjection.Revision {
+		t.Fatalf("another index gave the same revision %q", changed.Revision)
+	}
+	if strings.Contains(logs.String(), hex.EncodeToString(firstKey[:])) {
+		t.Fatal("startup logging showed the lifecycle revision key")
+	}
+	encodedProjection, err := json.Marshal(first.lifecycleProjectionFromNomad(7, 19))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encodedProjection), hex.EncodeToString(firstKey[:])) {
+		t.Fatal("a public lifecycle projection showed the lifecycle revision key")
+	}
+	entries, err := os.ReadDir(cfg.State.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		content, readErr := os.ReadFile(filepath.Join(cfg.State.Dir, entry.Name()))
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if bytes.Contains(content, firstKey[:]) {
+			t.Fatalf("the lifecycle revision key is stored in %s", entry.Name())
+		}
+	}
+	stopped(t, first)
+	second, err := NewService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopped(t, second)
+	if second.lifecycleRevisionKey == firstKey {
+		t.Fatal("two services drew the same lifecycle revision key")
+	}
+	secondProjection := second.lifecycleProjectionFromNomad(7, 19)
+	if secondProjection == firstProjection {
+		t.Fatalf("two services gave the same revision %q for the same indexes", secondProjection.Revision)
+	}
+	if again := second.lifecycleProjectionFromNomad(7, 19); again != secondProjection {
+		t.Fatalf("one service gave %+v and %+v for the same indexes", secondProjection, again)
+	}
+	if changed := second.lifecycleProjectionFromNomad(8, 19); changed.Revision == secondProjection.Revision {
+		t.Fatalf("another index gave the same revision %q", changed.Revision)
+	}
+}
+
+func TestNewServiceDoesNotStartWhenRandomSourceFails(t *testing.T) {
+	cfg := newExecutionRootStartupTestConfig(t, physicalTestTempDir(t), physicalTestTempDir(t))
+	cfg.Nomad = esconfig.NomadConfig{}
+	cfg.Execution = esconfig.ExecutionConfig{}
+	previous := rand.Reader
+	rand.Reader = failingLifecycleRandomReader{}
+	defer func() { rand.Reader = previous }()
+	service, err := NewService(cfg)
+	if err == nil || service != nil {
+		t.Fatalf("NewService with failing random source = service %v, err %v; want nil service and an error", service != nil, err)
+	}
+	if !strings.Contains(err.Error(), "lifecycle revision key") {
+		t.Fatalf("NewService random source failure = %v, want a lifecycle revision key error", err)
+	}
+}
+
 func TestNewServiceRejectsDualMissingExecutionRootsBeforeMutation(t *testing.T) {
 	workspace := physicalTestTempDir(t)
 	stagingRoot := filepath.Join(workspace, "es-stage")

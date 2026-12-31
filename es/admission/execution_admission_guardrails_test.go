@@ -12092,7 +12092,7 @@ func TestLifecycleCompatibilityDTOsAndEvidenceStayNonAuthority(t *testing.T) {
 		t.Fatalf("runtime profile annotation compatibility key changed to %q", runtimeProfileAnnotationKey)
 	}
 
-	projection := lifecycleProjectionFromNomad(42, 314)
+	projection := lifecycleProjectionFromNomad(testLifecycleRevisionKey(), 42, 314)
 	assertOpaqueLifecycleProjectionRevision(t, projection.Revision)
 	if strings.Contains(projection.Revision, "42") ||
 		strings.Contains(projection.Revision, "314") ||
@@ -12178,7 +12178,7 @@ func TestLifecycleProjectionAuthorityLabelsStayNomadReadModelOnly(t *testing.T) 
 		}
 	}
 
-	projection := lifecycleProjectionFromNomad(101, 202, 303)
+	projection := lifecycleProjectionFromNomad(testLifecycleRevisionKey(), 101, 202, 303)
 	if projection.Source != lifecycleProjectionSourceNomad {
 		t.Fatalf("expected current documented projection source nomad, got %+v", projection)
 	}
