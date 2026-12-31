@@ -1089,6 +1089,50 @@ func TestRemoteAlphaRuntimeSecurityBoundaryValidateSummaryRejectsSecretLikeMater
 	}
 }
 
+// runtimeSecurityBoundaryKeyForms returns one made-up key for each form that
+// Vault and the model providers give out.
+func runtimeSecurityBoundaryKeyForms() []string {
+	return []string{
+		"hvs.made-up_key-0000",
+		"hvb.made-up_key-0000",
+		"hvr.made-up_key-0000",
+		"s.made-up_key-0000",
+		"b.made-up_key-0000",
+		"r.made-up_key-0000",
+		"sk-madeupkey00000000000",
+		"sk-ant-api03-made-up_key",
+		"sk-ant-admin01-made-up_key",
+		"sk-proj-made-up_key-0000",
+		"sk-svcacct-made-up_key-0000",
+		"sk-admin-made-up_key-0000",
+	}
+}
+
+func TestRemoteAlphaRuntimeSecurityBoundaryValidateSummaryAllowsWordsThatOnlyLookLikeKeys(t *testing.T) {
+	t.Parallel()
+
+	summaryPath := filepath.Join(t.TempDir(), "summary.json")
+	summary := `{"notes":[
+  "/usr/libexec/disk-health-check-for-the-build-host",
+  "accept-mitigation-risk-for-the-internal-alpha-host",
+  "first line\ntask-runner-for-the-nightly-build",
+  "first line\r.containers-registries.conf",
+  "containers.example-registry.internal",
+  "hvs.short",
+  "sk-learn-tools"
+]}`
+	if err := os.WriteFile(summaryPath, []byte(summary), 0o600); err != nil {
+		t.Fatalf("write summary: %v", err)
+	}
+	output, err := runSourcedRuntimeSecurityBoundaryHelper(t, os.Environ(), fmt.Sprintf(
+		"remote_alpha_runtime_security_boundary_validate_summary_file %q",
+		summaryPath,
+	))
+	if err != nil {
+		t.Fatalf("expected validator to allow ordinary words, got err=%v output=%s", err, output)
+	}
+}
+
 func TestRemoteAlphaRuntimeSecurityBoundaryValidateSummaryRejectsLabeledSecretLikeMaterial(t *testing.T) {
 	t.Parallel()
 
@@ -1133,6 +1177,13 @@ func TestRemoteAlphaRuntimeSecurityBoundaryValidateSummaryRejectsLabeledSecretLi
 		{name: "JWT-SVID", payload: `{"schema":"execution-substrate.remote-alpha.runtime-security-boundary-check.v1","jwt":"eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.signature"}`},
 		{name: "hvs token", payload: `{"schema":"execution-substrate.remote-alpha.runtime-security-boundary-check.v1","token":"hvs.secretmaterial123456"}`},
 	}
+	for _, key := range runtimeSecurityBoundaryKeyForms() {
+		tests = append(tests, struct{ name, payload string }{"key form " + key, fmt.Sprintf(`{"note":"%s"}`, key)})
+		for _, before := range []string{`first line\n`, `first line\r`, `column\t`, `\u001b`, `\u00e9`, `KEY=`, `--key `} {
+			tests = append(tests, struct{ name, payload string }{"key form " + key + " after " + before, fmt.Sprintf(`{"note":"%s%s"}`, before, key)})
+		}
+	}
+	tests = append(tests, struct{ name, payload string }{"label in JSON inside a string", `{"note":"{\"root_token\":\"supersecretvalue1234\"}"}`})
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1405,21 +1456,22 @@ func TestRemoteAlphaRuntimeSecurityBoundaryRules(t *testing.T) {
 			t.Fatalf("summary artifact mode err=%v info=%v, want 0644", statErr, info)
 		}
 	})
-	t.Run("summary validation failure does not print or install secret material", func(t *testing.T) {
-		t.Parallel()
-		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		configPath, workloadPath, _ := writeRuntimeSecurityBoundaryStandardConfig(t, host)
-		secret := "sk-abcdefghijklmnopqrstuvwx"
-		writeJSONFile(t, configPath, map[string]any{"execution": map[string]any{"runtime_support_binary": secret, "spire_workload_api_socket_path": host.spireSocket}})
-		summaryPath := filepath.Join(remoteAlphaOutputDirTempDir(t), "summary.json")
-		output, err := runRuntimeSecurityBoundaryFakeHost(t, host.binDir, dataDir, nil, "--config-path", configPath, "--workload-zone-config-path", workloadPath, "--summary-path", summaryPath)
-		if err == nil || !strings.Contains(string(output), "summary contains secret-like material") || strings.Contains(string(output), secret) {
-			t.Fatalf("validation failure output=%q err=%v", output, err)
-		}
-		if _, statErr := os.Lstat(summaryPath); !os.IsNotExist(statErr) {
-			t.Fatalf("summary artifact should not exist after failed validation: %v", statErr)
-		}
-	})
+	for _, secret := range runtimeSecurityBoundaryKeyForms() {
+		t.Run("summary validation failure does not print or install "+secret, func(t *testing.T) {
+			t.Parallel()
+			dataDir := newRuntimeSecurityBoundaryFakeData(t)
+			configPath, workloadPath, _ := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+			writeJSONFile(t, configPath, map[string]any{"execution": map[string]any{"runtime_support_binary": secret, "spire_workload_api_socket_path": host.spireSocket}})
+			summaryPath := filepath.Join(remoteAlphaOutputDirTempDir(t), "summary.json")
+			output, err := runRuntimeSecurityBoundaryFakeHost(t, host.binDir, dataDir, nil, "--config-path", configPath, "--workload-zone-config-path", workloadPath, "--summary-path", summaryPath)
+			if err == nil || !strings.Contains(string(output), "summary contains secret-like material") || strings.Contains(string(output), secret) {
+				t.Fatalf("validation failure output=%q err=%v", output, err)
+			}
+			if _, statErr := os.Lstat(summaryPath); !os.IsNotExist(statErr) {
+				t.Fatalf("summary artifact should not exist after failed validation: %v", statErr)
+			}
+		})
+	}
 	t.Run("default config paths and environment overrides", func(t *testing.T) {
 		t.Parallel()
 		body := `remote_alpha_runtime_security_boundary_defaults
