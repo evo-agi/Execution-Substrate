@@ -985,6 +985,9 @@ of the installation is to join this database rather than a second store.
   holds what the next open needs to undo a write that a crash cut short. Copy
   or move the folder only while ES is stopped, and after a crash leave
   `es-state.sqlite3-journal` where it is.
+- When ES refuses a write with `another file is at <path> now`, something
+  replaced the database file or its folder while ES was running: stop ES, look
+  which of the two is the right one, and start it again.
 - When ES cannot tell whether a new floor reached the disk, as after a disk
   error at the last sync of a write, it refuses every EGS answer under the
   floor it then reads back until it has stored a higher one: check the disk
