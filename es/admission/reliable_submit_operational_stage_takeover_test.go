@@ -123,7 +123,7 @@ func assertOperationalStageRefused(t *testing.T, out operationalHandoffResult, w
 }
 
 func operationalStageLogLine(folder string, name string, problem string) string {
-	return fmt.Sprintf("es submit refused: staging folder %q holds object %q: %s\n", folder, name, problem)
+	return fmt.Sprintf("es submit refused: staging folder %q has object %q: %s\n", folder, name, problem)
 }
 
 func TestOperationalStageLeftUnfinishedIsCompletedUnderTheSameKey(t *testing.T) {

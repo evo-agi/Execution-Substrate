@@ -170,7 +170,7 @@ func logStageRefusal(folder string, name string, problem string) {
 	if len(name) > maximumStageLogNameBytes {
 		name = name[:maximumStageLogNameBytes]
 	}
-	log.Printf("es submit refused: staging folder %q holds object %q: %s", folder, name, problem)
+	log.Printf("es submit refused: staging folder %q has object %q: %s", folder, name, problem)
 }
 
 func stageObjectTypeName(mode uint32) string {

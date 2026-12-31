@@ -1503,7 +1503,7 @@ nothing in the stage, and the run keeps its one stage and one capacity charge.
 ES writes one log line for each refused try. The line begins `es submit
 refused:` and names the folder below `execution.staging_root_dir`, which starts
 with the run's stage folder, the object's name in it, and what is wrong with
-it, for example `es submit refused: staging folder "esoh-…/payload" holds
+it, for example `es submit refused: staging folder "esoh-…/payload" has
 object "extra": a name too many`. A `.` folder names the staging root itself.
 The folder and the object name are written with Go quoting (`%q`), and at most
 the first 255 bytes of the object name are used, so a name with a line break or
