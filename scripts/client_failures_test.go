@@ -55,6 +55,12 @@ const logsIncompleteAdvice = "ES cannot show that the run's log is complete, and
 
 const logsUnavailableAdvice = "The run has not started yet or its logs are gone: check the run's status; if the run has not ended, ask again later, and if it has ended, the lifecycle helpers report that its logs are gone and how the run ended."
 
+const executionTimeoutAdviceBody = "The run may still start or be working: ask for its status again later. If that never changes, cancel the run: " +
+	"that stops it if it still works, and if it had ended before, ES then gives the exit code and the result it ended with. " +
+	"If its status is still submitted, ES has not started it yet; if it is still running, the run may have ended without ES knowing, " +
+	"for example in a power cut. In either case, ask the operator to check for its container, and for its files under " +
+	"execution.staging_root_dir/<run_id>, before you submit it as a new run."
+
 // clientFailureAdviceEnd is how every next step ends: with the diagnostics
 // command of its category and the runbook that holds the failure matrix.
 func clientFailureAdviceEnd(categoryKey string) string {
@@ -1048,10 +1054,11 @@ func TestLifecycleScriptExplainsHowARunEndedWhoseLogsAreRefused(t *testing.T) {
 	}
 }
 
-// ES reports a run as running also when it cannot know that the run ended. A
+// ES can report a run as going on also when it cannot know that the run ended:
+// running once Nomad showed its task started, or submitted if it never did. A
 // caller who waited in vain must learn that, and that the workload may be done.
 func TestHelpersSayWhyARunMayNeverBecomeTerminal(t *testing.T) {
-	const advice = "The run may still be working: ask for its status again later. If that never changes, cancel the run: that stops it if it still works, and if it had ended before, ES then gives the exit code and the result it ended with. If its status is still running after that, the run may have ended without ES knowing, for example in a power cut: ask the operator to check for its container, and for its files under execution.staging_root_dir/<run_id>, before you submit it as a new run. Run scripts/70_diagnostics.sh --run-id <run_id> if you have the run_id"
+	const advice = executionTimeoutAdviceBody + " Run scripts/70_diagnostics.sh --run-id <run_id> if you have the run_id"
 	ws := newClientStubWorkspace(t)
 	specPath := executeLoopSpec(t, t.TempDir(), false)
 	spec, err := os.ReadFile(specPath)
@@ -1087,6 +1094,54 @@ func TestHelpersSayWhyARunMayNeverBecomeTerminal(t *testing.T) {
 	}
 	if !strings.Contains(loop.output, "execution_timeout") {
 		t.Errorf("the loop names no execution_timeout:\n%s", loop.output)
+	}
+}
+
+// While the status stays submitted, the loop neither asks for logs nor calls
+// the run working: it times out with advice that tells the caller ES has not
+// started the run yet.
+func TestExecuteLoopTimeoutWhileStatusStaysSubmitted(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	specPath := executeLoopSpec(t, t.TempDir(), false)
+	spec, err := os.ReadFile(specPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	short := strings.Replace(string(spec), `"timeout_seconds":60`, `"timeout_seconds":1`, 1)
+	if short == string(spec) {
+		t.Fatalf("the input sets no timeout_seconds of 60: %s", spec)
+	}
+	if err := os.WriteFile(specPath, []byte(short), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+		[]string{"--artifact-digest", stubRunDigest, specPath},
+		map[string]string{
+			"WORKDIR_BASE":                 filepath.Join(ws.dir, "workdirs"),
+			"AGS_URL":                      "",
+			"POLL_INTERVAL_SECONDS":        "1",
+			"STUB_STATUS_SUBMITTED_MARKER": filepath.Join(ws.dir, "submitted-status"),
+		})
+	if run.exitCode != 1 {
+		t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+	}
+	if got := countStubRequests(run.calls, "/status"); got < 1 {
+		t.Errorf("status requests = %d, want at least 1:\n%s", got, run.output)
+	}
+	for _, path := range stubCallPaths(run.calls) {
+		if strings.HasSuffix(path, "/logs") || strings.HasSuffix(path, "/result") || strings.HasSuffix(path, ":cancel") {
+			t.Errorf("while submitted, the loop requested %s:\n%s", path, run.output)
+		}
+	}
+	if !strings.Contains(run.output, "message: execution status polling timed out\n") {
+		t.Errorf("output does not name the timeout:\n%s", run.output)
+	}
+	if !strings.Contains(run.output, executionTimeoutAdviceBody) {
+		t.Errorf("timeout advice does not cover the submitted status:\n%s", run.output)
+	}
+	summary := readExecuteLoopSummary(t, run)
+	if summary.OK || summary.FailedPhase != "execution" || summary.ErrorCode != "execution_timeout" {
+		t.Fatalf("summary %+v, want execution timeout", summary)
 	}
 }
 

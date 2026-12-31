@@ -545,6 +545,16 @@ func TestLifecycleKeepsNotReadyAndOtherLogAnswers(t *testing.T) {
 			wantNot: []string{endedRunLogsGoneLine},
 		},
 		{
+			name:       "submitted not over yet",
+			statusMode: "submitted",
+			logsMode:   "gone",
+			wantExit:   0,
+			wantLines: []string{
+				"logs: not ready yet (current execution status is submitted); retry later or set WAIT_FOR_TERMINAL=1",
+			},
+			wantNot: []string{endedRunLogsGoneLine},
+		},
+		{
 			name:       "409 with another code",
 			statusMode: "terminal_zero",
 			logsMode:   "gone_other_code",
