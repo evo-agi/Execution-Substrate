@@ -1731,9 +1731,7 @@ func TestUserIdentityAllowBindingRefusalNamesRestartCommands(t *testing.T) {
 	for _, want := range []string{
 		"binds 'user' to another CA",
 		"systemctl reset-failed ags.service es.service",
-		"systemctl restart ags.service",
-		"systemctl restart es.service",
-		"run allow again",
+		"then `systemctl restart ags.service`, then `systemctl restart es.service`, and run allow again",
 	} {
 		if !strings.Contains(message, want) {
 			t.Fatalf("allow binding refusal %q does not contain %q", message, want)
