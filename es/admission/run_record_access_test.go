@@ -868,15 +868,14 @@ func TestRunRecordNotConfirmedWithoutConfiguredRuntimeAnswersRuntimeUnavailable(
 func TestRunRecordPortIsWiredIntoNewService(t *testing.T) {
 	source := mustReadAdmissionSource(t, "service.go")
 	field := "\t// runs is the port to the run records in the same database. NewService sets\n" +
-		"\t// it once. It is nil while the database has none, as in a Service made\n" +
-		"\t// without NewService.\n" +
+		"\t// it once. It is nil in a Service made without NewService.\n" +
 		"\truns controlstate.RunRecords\n"
 	if count := strings.Count(source, field); count != 1 {
 		t.Fatalf("es/admission/service.go has the runs field block %d times, want once", count)
 	}
-	line := "\tservice.runs, _ = trustFloor.(controlstate.RunRecords)\n"
+	line := "\t\truns:                       trustFloor,\n"
 	if count := strings.Count(source, line); count != 1 {
-		t.Fatalf("es/admission/service.go assigns service.runs %d times, want once", count)
+		t.Fatalf("es/admission/service.go sets runs in the literal of NewService %d times, want once", count)
 	}
 }
 

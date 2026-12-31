@@ -2986,7 +2986,7 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 		// Service state after the request is frozen. The lifecycle routes read it
 		// in their access check.
 		{"Service", "runs", map[string]int{
-			service + "NewService|assignment": 1, service + "NewService|zero-initializer": 1,
+			service + "NewService|initializer":                               1,
 			"es/admission/decision_record.go:Service.beginDecision|read":     1,
 			"es/admission/run_record_access.go:Service.accessRunRecord|read": 1,
 		}},
