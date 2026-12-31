@@ -28,7 +28,7 @@ func runEndRecordForTest(exitCode string) string {
 }
 
 // recordEndForTest returns the exit code that the supervisor would end with and
-// what the run's log then says.
+// what the supervisor then says on standard error.
 func recordEndForTest(t *testing.T, platformDir string, outcome error) (exitCode int, printed string) {
 	t.Helper()
 	stderr, err := os.CreateTemp(t.TempDir(), "stderr")
@@ -133,7 +133,7 @@ func TestASupervisorThatCannotRecordTheEndSaysSo(t *testing.T) {
 					t.Errorf("the supervisor ends with %d, want %d", exitCode, wantCode)
 				}
 				if !strings.Contains(printed, "record the end of the run: ") || !strings.Contains(printed, tc.want) || strings.HasPrefix(printed, "how it ended\n") != (outcome != 0) {
-					t.Errorf("the run's log says %q, want %q and how the workload ended", printed, tc.want)
+					t.Errorf("the supervisor says on standard error %q, want %q and how the workload ended", printed, tc.want)
 				}
 			})
 		}
@@ -141,9 +141,9 @@ func TestASupervisorThatCannotRecordTheEndSaysSo(t *testing.T) {
 }
 
 // Whatever moment a power loss picks, ES must find no record or the whole one.
-// What the supervisor has to say is in the run's log by then: the write can wait
-// for a Docker that does not read, and the record says that nothing runs any
-// more.
+// What the supervisor has to say is on standard error by then: the write can
+// wait for a Docker that does not read, and the record says that nothing runs
+// any more.
 func TestTheRecordAppearsWholeAndIsOnTheDiskBeforeTheSupervisorEnds(t *testing.T) {
 	platformDir, path := newRunForEndRecordTest(t)
 	original := syncFile
@@ -155,7 +155,7 @@ func TestTheRecordAppearsWholeAndIsOnTheDiskBeforeTheSupervisorEnds(t *testing.T
 			t.Errorf("while %s goes to disk the record is visible=%v", file.Name(), visible)
 		}
 		if printed, err := os.ReadFile(os.Stderr.Name()); err != nil || string(printed) != "exit status 7\n" {
-			t.Errorf("while %s goes to disk the run's log says %q, %v", file.Name(), printed, err)
+			t.Errorf("while %s goes to disk the supervisor says on standard error %q, %v", file.Name(), printed, err)
 		}
 		if file.Name() == path+".tmp" {
 			if content, err := os.ReadFile(path + ".tmp"); err != nil || string(content) != runEndRecordForTest("7") {

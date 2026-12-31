@@ -2413,6 +2413,10 @@ printed. These rules hold on every runtime profile:
 
 How ES knows what the log of a run has to be:
 
+- The run's stdout holds only what the workload printed. The lines
+  `RUNTIME-HELPER-CAPS`, `RUNTIME-HELPER-READY` and
+  `RUNTIME-WORKLOAD-BOUNDARY` go to the task's standard error, which the logs
+  response does not include.
 - The supervisor passes the run's stdout on and works out the log that Docker
   makes of it. When the workload has ended, it writes the stdout record,
   `platform/stdout-record.json`, in the run's staging folder. That folder and

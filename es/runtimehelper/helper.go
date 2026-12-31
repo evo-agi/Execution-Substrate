@@ -111,9 +111,7 @@ func runHelper(args []string) error {
 	if err != nil {
 		return fmt.Errorf("drop helper steady-state privileges: %w", err)
 	}
-	fmt.Printf("%s cap_eff=%s cap_prm=%s cap_amb=%s cap_bnd=%s no_new_privs=%t\n",
-		helperCapsLogPrefix, snapshot.CapEff, snapshot.CapPrm, snapshot.CapAmb, snapshot.CapBnd, snapshot.NoNewPrivs)
-	fmt.Printf("%s endpoint=%s target=%s\n", helperReadyLogMarker, paths.endpointPath, endpointRequestTargetWorkload)
+	reportHelperStarterLines(snapshot, paths.endpointPath)
 
 	serveErrCh := make(chan error, 1)
 	refreshErrCh := make(chan error, 1)

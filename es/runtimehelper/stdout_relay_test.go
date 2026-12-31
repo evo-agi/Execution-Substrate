@@ -356,6 +356,35 @@ func TestSupervisorLeavesTheRecordAndWaitsForNomadsCopy(t *testing.T) {
 	}
 }
 
+// A run that prints nothing still has a whole log: its record is the sum of no
+// bytes, and Nomad's empty copy of it matches.
+func TestSupervisorCountsAnEmptyRunAsComplete(t *testing.T) {
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	for _, test := range []struct {
+		name string
+		copy bool
+	}{
+		{name: "no copy of the log", copy: false},
+		{name: "an empty copy of the log", copy: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, platformDir := newPostWorkloadNormalizationFixture(t, "run-0123456789abcdef")
+			folder := nomadLogFolder(t)
+			if test.copy {
+				appendTo(t, filepath.Join(folder, "task.stdout.0"), "")
+			}
+			if err := finishRunLog(finishedRelay(t, ""), platformDir, false, nil); err != nil {
+				t.Fatal(err)
+			}
+			want, err := json.Marshal(stdoutRecordOf(""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireFile(t, filepath.Join(platformDir, "stdout-record.json"), string(want)+"\n", 0o640)
+		})
+	}
+}
+
 // Docker passes the end of a last line without a line break on only when the
 // container ends, so the supervisor does not wait for that.
 func TestSupervisorDoesNotWaitForAnUnfinishedLine(t *testing.T) {

@@ -673,16 +673,17 @@ print(json.dumps({"status": "ok", "artifact_digest": os.environ.get("EXEC_ARTIFA
 	}
 
 	logs := stack.nomad.allocLogs(t, alloc.ID)
-	if !strings.Contains(logs, helperReadyLogMarker) {
-		t.Fatalf("expected helper readiness marker in logs, got %q", logs)
+	messages := stack.nomad.allocStderrLogs(t, alloc.ID)
+	if !strings.Contains(messages, helperReadyLogMarker) {
+		t.Fatalf("expected helper readiness marker in Nomad's stderr log, got %q", messages)
 	}
-	if !strings.Contains(logs, helperCapsLogPrefix+" cap_eff=0000000000000000") ||
-		!strings.Contains(logs, "cap_prm=0000000000000000") ||
-		!strings.Contains(logs, "cap_amb=0000000000000000") {
-		t.Fatalf("expected helper capability drop markers in logs, got %q", logs)
+	if !strings.Contains(messages, helperCapsLogPrefix+" cap_eff=0000000000000000") ||
+		!strings.Contains(messages, "cap_prm=0000000000000000") ||
+		!strings.Contains(messages, "cap_amb=0000000000000000") {
+		t.Fatalf("expected helper capability drop markers in Nomad's stderr log, got %q", messages)
 	}
-	if !strings.Contains(logs, workloadBoundaryLogPrefix+" uid=10000 gid=10000 groups=[]") || !strings.Contains(logs, "no_new_privs=true") {
-		t.Fatalf("expected workload boundary marker in logs, got %q", logs)
+	if !strings.Contains(messages, workloadBoundaryLogPrefix+" uid=10000 gid=10000 groups=[]") || !strings.Contains(messages, "no_new_privs=true") {
+		t.Fatalf("expected workload boundary marker in Nomad's stderr log, got %q", messages)
 	}
 	if !strings.Contains(logs, "MODEPROBE-SANITIZED") || !strings.Contains(logs, "RAW-SPIRE-DENIED") || !strings.Contains(logs, "JWT-RECEIVED") {
 		t.Fatalf("expected workload runtime identity markers in logs, got %q", logs)
@@ -690,10 +691,16 @@ print(json.dumps({"status": "ok", "artifact_digest": os.environ.get("EXEC_ARTIFA
 	if !strings.Contains(logs, `"status":"ok"`) && !strings.Contains(logs, `"status": "ok"`) {
 		t.Fatalf("expected final success marker in logs, got %q", logs)
 	}
-	helperReadyIndex := strings.Index(logs, helperReadyLogMarker)
+	for _, marker := range []string{helperReadyLogMarker, helperCapsLogPrefix, workloadBoundaryLogPrefix} {
+		if strings.Contains(logs, marker) {
+			t.Fatalf("expected %q only in Nomad's stderr log, got logs=%q", marker, logs)
+		}
+	}
+	helperReadyIndex := strings.Index(messages, helperReadyLogMarker)
+	workloadBoundaryIndex := strings.Index(messages, workloadBoundaryLogPrefix)
 	workloadStartIndex := strings.Index(logs, "WORKLOAD-START")
-	if helperReadyIndex < 0 || workloadStartIndex < 0 || helperReadyIndex > workloadStartIndex {
-		t.Fatalf("expected helper readiness before workload start, got logs=%q", logs)
+	if helperReadyIndex < 0 || workloadBoundaryIndex < 0 || workloadStartIndex < 0 || helperReadyIndex > workloadBoundaryIndex {
+		t.Fatalf("expected helper readiness before the workload boundary and start, got stderr=%q logs=%q", messages, logs)
 	}
 }
 
