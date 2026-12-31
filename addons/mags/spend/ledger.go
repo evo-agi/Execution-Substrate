@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"regexp"
 	"time"
 
@@ -50,6 +51,8 @@ type header struct {
 
 type headerRun struct {
 	ID string `json:"id"`
+	// Address is where the first request of the run came from.
+	Address netip.Addr `json:"address"`
 }
 
 const (
@@ -119,6 +122,7 @@ func recordableVendor(model, requestID string) *vendorAnswer {
 
 // account is what a ledger adds up to.
 type account struct {
+	address  netip.Addr           // of the run
 	requests int                  // the number of the last request
 	spent    money.Amount         // the charges of ended requests
 	open     map[int]money.Amount // the reservations of requests without an end
@@ -203,6 +207,10 @@ func readLedger(content []byte, runID, scope string) (*account, []byte, error) {
 			if first.Run.ID != runID || first.Scope != scope {
 				return nil, nil, errors.New("line 1: it belongs to another run or scope")
 			}
+			if !first.Run.Address.IsValid() {
+				return nil, nil, errors.New("line 1: it names no address of the run")
+			}
+			result.address = first.Run.Address
 			continue
 		}
 		var next line

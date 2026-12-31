@@ -188,17 +188,19 @@ func parse(body []byte) (Answer, error) {
 	case !bytes.Equal(active, []byte("true")):
 		return Answer{}, errors.New(`the answer does not say "active" with true or false`)
 	}
-	text := func(name string) string {
+	// What is missing or has another type stays empty, which no check accepts.
+	text := func(of map[string]json.RawMessage, name string) string {
 		var value string
-		// What is missing or no string stays empty, which no check accepts.
-		_ = json.Unmarshal(fields[name], &value)
+		_ = json.Unmarshal(of[name], &value)
 		return value
 	}
-	answer := Answer{Active: true, RunID: text("run_id"), Scope: text("scope")}
+	var run map[string]json.RawMessage
+	_ = json.Unmarshal(fields["run"], &run)
+	answer := Answer{Active: true, RunID: text(run, "id"), Scope: text(fields, "scope")}
 	if !ValidName(answer.RunID) || !ValidName(answer.Scope) {
-		return Answer{}, errors.New("the answer names no run_id and scope of 1 to 63 lower-case letters, digits and hyphens")
+		return Answer{}, errors.New("the answer names no run.id and scope of 1 to 63 lower-case letters, digits and hyphens")
 	}
-	expires, err := time.Parse(TimeLayout, text("expires_at"))
+	expires, err := time.Parse(TimeLayout, text(fields, "expires_at"))
 	// time.Parse takes a fraction of a second that its layout does not name.
 	if err != nil || expires.Nanosecond() != 0 {
 		return Answer{}, errors.New("the answer has no expires_at in UTC and whole seconds")

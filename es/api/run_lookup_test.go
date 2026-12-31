@@ -90,7 +90,7 @@ func TestTheAnswerAboutARunHasTheFormOfTheContract(t *testing.T) {
 		lookups    *fakeLookups
 		status     int
 	}{
-		{"active", `{"active":true,"run_id":"run-0123456789abcdef","scope":"anthropic-coding","expires_at":"2027-01-02T15:04:05Z"}`, &fakeLookups{answer: active}, 200},
+		{"active", `{"active":true,"run":{"id":"run-0123456789abcdef"},"scope":"anthropic-coding","expires_at":"2027-01-02T15:04:05Z"}`, &fakeLookups{answer: active}, 200},
 		{"not active", `{"active":false}`, &fakeLookups{}, 200},
 		{"not active, whatever else is known", `{"active":false}`, &fakeLookups{answer: admission.RunLookup{RunID: "run-0123456789abcdef", Scope: "x", ExpiresAt: time.Now()}}, 200},
 		{"no answer", `{"success":false,"error":"it is away","code":"execution_runtime_unavailable"}`, &fakeLookups{answer: active, err: &admission.Error{Status: 503, Code: "execution_runtime_unavailable", Message: "it is away"}}, 503},

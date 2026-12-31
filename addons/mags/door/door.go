@@ -179,6 +179,8 @@ func (d *Door) refusedRun(err error) *refusal {
 		no = refuse(http.StatusServiceUnavailable, runLookupUnavailable, "MAGS cannot find out now whether this run may go on; try again later")
 	case errors.Is(err, activeruns.ErrTooManyQuestions):
 		no = refuse(http.StatusTooManyRequests, tooManyRequests, "MAGS is already finding out about too many runs; try again in a second")
+	case errors.Is(err, spend.ErrOtherAddress):
+		no = refuse(http.StatusForbidden, runIdentityRefused, "the run of this identity is known at another address; use the identity only in its own run, or start a new run")
 	default:
 		no = refuse(http.StatusForbidden, runIdentityRefused, "no active run of this scope has this run identity; start a new run")
 	}
@@ -198,8 +200,8 @@ func (d *Door) refusedByStore(err error, reservation money.Amount) *refusal {
 		return refuse(http.StatusForbidden, spendLimitReached, "the most this request can cost, %s US dollars, does not fit under what is left of the run's cap; ask for less output or start a run with a higher cap", reservation)
 	case errors.Is(err, spend.ErrBudgetEnded):
 		return refuse(http.StatusForbidden, spendLimitReached, "the budget of this run has ended; start a new run")
-	case errors.Is(err, spend.ErrExpired):
-		return d.refusedRun(activeruns.ErrRefused)
+	case errors.Is(err, spend.ErrExpired), errors.Is(err, spend.ErrOtherAddress):
+		return d.refusedRun(err)
 	case errors.As(err, &record) && record.Permanent:
 		// spend has logged it, once.
 		no = refuse(http.StatusForbidden, spendRecordUnavailable, "the spend record of this run cannot be used; start a new run")
@@ -268,7 +270,7 @@ func (d *Door) ServeHTTP(plain http.ResponseWriter, r *http.Request) {
 		return
 	}
 	access := d.access(r)
-	use, err := d.begin(r, access.API)
+	use, address, err := d.begin(r, access.API)
 	if err != nil {
 		if r.Context().Err() != nil {
 			panic(http.ErrAbortHandler) // Nobody is there to answer.
@@ -280,7 +282,7 @@ func (d *Door) ServeHTTP(plain http.ResponseWriter, r *http.Request) {
 	limitBody() // The question about the run has taken a part of the time.
 
 	run := use.Run
-	request, err := d.Store.Begin(spend.Run{ID: run.RunID, Scope: run.Scope, ExpiresAt: run.ExpiresAt}, d.scope.MaxRunSpend)
+	request, err := d.Store.Begin(spend.Run{ID: run.RunID, Scope: run.Scope, ExpiresAt: run.ExpiresAt, Address: address}, d.scope.MaxRunSpend)
 	if request != nil {
 		defer request.Close()
 	}
@@ -314,18 +316,21 @@ func (d *Door) ServeHTTP(plain http.ResponseWriter, r *http.Request) {
 	d.pass(ctx, w, use, request, order)
 }
 
-// begin finds out which run sends the request, and that it may go on. An error
-// is of package activeruns, or the end of the request's context.
-func (d *Door) begin(r *http.Request, api modelapi.API) (*activeruns.Use, error) {
+// begin finds out which run sends the request, from which address, and that it
+// may go on. An error is of package activeruns, or the end of the request's
+// context.
+func (d *Door) begin(r *http.Request, api modelapi.API) (*activeruns.Use, netip.Addr, error) {
 	identity, ok := api.Identity(r.Header)
 	if !ok || runlookup.CheckIdentity(identity) != nil {
-		return nil, activeruns.ErrRefused
+		return nil, netip.Addr{}, activeruns.ErrRefused
 	}
 	client, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", activeruns.ErrRefused, err)
+		return nil, netip.Addr{}, fmt.Errorf("%w: %w", activeruns.ErrRefused, err)
 	}
-	return d.Runs.Begin(r.Context(), identity, activeruns.Scope{Name: d.scope.Name, MaxAnswerAge: d.scope.MaxAnswerAge}, client.Addr().Unmap())
+	address := client.Addr().Unmap()
+	use, err := d.Runs.Begin(r.Context(), identity, activeruns.Scope{Name: d.scope.Name, MaxAnswerAge: d.scope.MaxAnswerAge}, address)
+	return use, address, err
 }
 
 // order is a request that may go to the vendor once its reservation is

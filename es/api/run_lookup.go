@@ -55,10 +55,15 @@ func (s *Server) WithAddons(service runLookupService, addons ...Addon) *Server {
 // RunLookupResponse is the answer about a run. A run that is not active gets
 // only the first field.
 type RunLookupResponse struct {
-	Active    bool   `json:"active"`
-	RunID     string `json:"run_id,omitempty"`
-	Scope     string `json:"scope,omitempty"`
-	ExpiresAt string `json:"expires_at,omitempty"`
+	Active    bool         `json:"active"`
+	Run       RunLookupRun `json:"run,omitzero"`
+	Scope     string       `json:"scope,omitempty"`
+	ExpiresAt string       `json:"expires_at,omitempty"`
+}
+
+// RunLookupRun names the run.
+type RunLookupRun struct {
+	ID string `json:"id"`
 }
 
 func (s *Server) handleRunLookup(w http.ResponseWriter, r *http.Request) {
@@ -101,7 +106,7 @@ func (s *Server) handleRunLookup(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, RunLookupResponse{})
 	default:
 		httpx.WriteJSON(w, http.StatusOK, RunLookupResponse{
-			Active: true, RunID: run.RunID, Scope: run.Scope,
+			Active: true, Run: RunLookupRun{ID: run.RunID}, Scope: run.Scope,
 			ExpiresAt: run.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"),
 		})
 	}

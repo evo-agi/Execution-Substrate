@@ -251,7 +251,7 @@ func TestAnAddonLearnsFromRealNomadWhetherARunMayGoOn(t *testing.T) {
 		t.Parallel()
 		run := nomad.startLookupRun(t, 1, nil)
 		expires := nomad.lookupRunEnd(t, run).UTC().Format(time.RFC3339)
-		active := fmt.Sprintf(`200 {"active":true,"run_id":"%s","scope":"anthropic-coding","expires_at":"%s"}`, run.runID, expires)
+		active := fmt.Sprintf(`200 {"active":true,"run":{"id":"%s"},"scope":"anthropic-coding","expires_at":"%s"}`, run.runID, expires)
 		if got := es.ask(es.client, run.identity, ""); got.text != active {
 			t.Errorf("the run: %s, want %s", got.text, active)
 		}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"net/netip"
 	"os"
 	"sync"
 	"syscall"
@@ -31,6 +32,7 @@ type run struct {
 	ends      []line       // ends of requests that are not in the ledger yet
 	begun     int          // requests in total, with or without a line
 	active    int          // requests begun and not closed
+	stranger  bool         // a request came from another address
 }
 
 func (r *run) closeLedger() {
@@ -137,7 +139,7 @@ func (r *run) write(l line) error {
 	return r.account.apply(l)
 }
 
-func (r *run) begin(most money.Amount) (*Request, error) {
+func (r *run) begin(from netip.Addr, most money.Amount) (*Request, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.forgotten {
@@ -149,7 +151,16 @@ func (r *run) begin(most money.Amount) (*Request, error) {
 	// A request counts even when the ledger cannot be read, so a run cannot
 	// go on asking forever while the disk fails.
 	r.begun++
-	if err := r.load(); err != nil {
+	err := r.load()
+	if r.account != nil && r.account.address != from {
+		r.begun--
+		if !r.stranger {
+			r.stranger = true
+			log.Printf("mags: the identity of %s came from %s, but the run is at %s, so MAGS refuses it there", r.ID, from, r.account.address)
+		}
+		return nil, ErrOtherAddress
+	}
+	if err != nil {
 		return nil, err
 	}
 	r.begun = max(r.begun, r.account.requests+1)
