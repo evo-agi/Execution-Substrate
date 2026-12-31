@@ -177,7 +177,7 @@ func (host nextStartHost) plant(t *testing.T, files ...string) {
 
 func (host nextStartHost) check(t *testing.T) (string, error) {
 	t.Helper()
-	cmd := exec.Command("python3", "-I", remoteAlphaNextStartDefinitionPath, "ags", host.root+"/bin/ags", host.root+"/etc/ags.json", "ars", "egs", "es")
+	cmd := exec.Command("python3", "-I", filepath.Join(executionSubstrateRepoRoot, remoteAlphaNextStartDefinitionPath), "ags", host.root+"/bin/ags", host.root+"/etc/ags.json", "ars", "egs", "es")
 	cmd.Dir = executionSubstrateRepoRoot
 	cmd.Env = envWithPath(filepath.Join(host.root, "bin"))
 	output, err := cmd.CombinedOutput()
@@ -383,7 +383,9 @@ func TestRemoteAlphaNextStartIsWhatSystemdSays(t *testing.T) {
 // TestRemoteAlphaNextStartLeavesOutWhatIsInMemoryAsRoot runs the look itself on
 // the machine of the test, in the machine's own systemd.
 func TestRemoteAlphaNextStartLeavesOutWhatIsInMemoryAsRoot(t *testing.T) {
-	if output, err := exec.Command("unshare", "--mount", "true").CombinedOutput(); err != nil {
+	may := exec.Command("unshare", "--mount", "true")
+	may.Dir = executionSubstrateRepoRoot
+	if output, err := may.CombinedOutput(); err != nil {
 		t.Skipf("needs root to empty the folders in memory: %v: %s", err, output)
 	}
 	definition, _, _ := strings.Cut(mustRead(t, remoteAlphaNextStartDefinitionPath), "\nproblems = ")
@@ -393,6 +395,7 @@ touch "$0/usr/marker"
 mount -t overlay -o "lowerdir=$0/usr:/usr" none /usr
 mount --bind /etc/group /etc/passwd
 exec python3 -I - "$0"`, t.TempDir())
+	cmd.Dir = executionSubstrateRepoRoot
 	cmd.Stdin = strings.NewReader(definition + `
 import tempfile
 
