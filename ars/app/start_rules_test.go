@@ -381,19 +381,27 @@ func startStartRulesApp(t *testing.T, cfg config.Config) *App {
 	return service
 }
 
-func runStartRulesCommand(t *testing.T, binary string, args ...string) (string, int) {
+func runStartRulesCommand(t *testing.T, binary string, args ...string) (string, string, int) {
 	t.Helper()
-	command := exec.Command(binary, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, binary, args...)
 	command.Dir = t.TempDir()
-	output, err := command.CombinedOutput()
-	if err != nil {
-		exitErr, ok := err.(*exec.ExitError)
-		if !ok {
-			t.Fatalf("command failed: %v\n%s", err, output)
-		}
-		return string(output), exitErr.ExitCode()
+	var stdout, stderr bytes.Buffer
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	err := command.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("command did not finish within 60s: %v stderr %q", ctx.Err(), stderr.String())
 	}
-	return string(output), 0
+	if err == nil {
+		return stdout.String(), stderr.String(), 0
+	}
+	exit, ok := err.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("command failed: %v stderr %q", err, stderr.String())
+	}
+	return stdout.String(), stderr.String(), exit.ExitCode()
 }
 
 func newStartRulesBinary(t *testing.T) string {
@@ -961,14 +969,15 @@ func TestStartRulesServeErrorLogging(t *testing.T) {
 
 func TestStartRulesCommandExitCodes(t *testing.T) {
 	binary := newStartRulesBinary(t)
-	output, code := runStartRulesCommand(t, binary)
-	t.Logf("no config: exit %d output %q", code, output)
-	if code != 2 || output != "-config is required\n" {
-		t.Fatalf("without -config: exit %d output %q, want exit 2 and requirement message", code, output)
+	stdout, stderr, code := runStartRulesCommand(t, binary)
+	t.Logf("no config: exit %d stdout %q stderr %q", code, stdout, stderr)
+	if code != 2 || stdout != "" || stderr != "-config is required\n" {
+		t.Fatalf("without -config: exit %d stdout %q stderr %q, want exit 2 and requirement message", code, stdout, stderr)
 	}
-	output, code = runStartRulesCommand(t, binary, "-config", "")
-	if code != 2 || output != "-config is required\n" {
-		t.Fatalf("with empty -config: exit %d output %q, want exit 2 and requirement message", code, output)
+	stdout, stderr, code = runStartRulesCommand(t, binary, "-config", "")
+	t.Logf("with empty -config: exit %d stdout %q stderr %q", code, stdout, stderr)
+	if code != 2 || stdout != "" || stderr != "-config is required\n" {
+		t.Fatalf("with empty -config: exit %d stdout %q stderr %q, want exit 2 and requirement message", code, stdout, stderr)
 	}
 	folder := filepath.Join(t.TempDir(), "shared")
 	if err := os.Mkdir(folder, 0o775); err != nil {
@@ -981,23 +990,73 @@ func TestStartRulesCommandExitCodes(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte(`{"http":{"bind_address":"127.0.0.1"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	output, code = runStartRulesCommand(t, binary, "-config", configPath)
-	t.Logf("refused folder: exit %d output %q", code, output)
-	if code != 1 || !strings.HasPrefix(output, "load config: ") || !strings.Contains(output, "above the config file") {
-		t.Fatalf("config in shared folder: exit %d output %q, want exit 1 and path refusal", code, output)
+	stdout, stderr, code = runStartRulesCommand(t, binary, "-config", configPath)
+	t.Logf("refused folder: exit %d stdout %q stderr %q", code, stdout, stderr)
+	if code != 1 || stdout != "" || !strings.HasPrefix(stderr, "load config: ") ||
+		!strings.Contains(stderr, "above the config file") || strings.Contains(stderr, "build app:") {
+		t.Fatalf("config in shared folder: exit %d stdout %q stderr %q, want exit 1 and path refusal", code, stdout, stderr)
 	}
 	trusted := filepath.Join(t.TempDir(), "etc")
 	if err := os.Mkdir(trusted, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	malformed := filepath.Join(trusted, "bad.json")
-	if err := os.WriteFile(malformed, []byte("{"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	output, code = runStartRulesCommand(t, binary, "-config", malformed)
-	t.Logf("malformed config: exit %d output %q", code, output)
-	if code != 1 || !strings.HasPrefix(output, "load config: ") || !strings.Contains(output, "decode config") {
-		t.Fatalf("malformed config: exit %d output %q, want exit 1 and decode config refusal", code, output)
+	for _, tc := range []struct {
+		name  string
+		file  string
+		data  string
+		write bool
+		want  string
+	}{
+		{
+			name:  "missing config file",
+			file:  "missing.json",
+			write: false,
+			want:  "no such file or directory",
+		},
+		{
+			name:  "text that is no JSON",
+			file:  "no-json.json",
+			data:  "this is not JSON",
+			write: true,
+			want:  "decode config: invalid character 'h' in literal true (expecting 'r')",
+		},
+		{
+			name:  "field the config does not know",
+			file:  "unknown-field.json",
+			data:  `{"unknown_field": true}`,
+			write: true,
+			want:  `decode config: json: unknown field "unknown_field"`,
+		},
+		{
+			name:  "JSON that ends in the middle",
+			file:  "truncated.json",
+			data:  `{"http":`,
+			write: true,
+			want:  "decode config: unexpected EOF",
+		},
+		{
+			name:  "empty file",
+			file:  "empty.json",
+			data:  "",
+			write: true,
+			want:  "decode config: EOF\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(trusted, tc.file)
+			if tc.write {
+				if err := os.WriteFile(path, []byte(tc.data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stdout, stderr, code := runStartRulesCommand(t, binary, "-config", path)
+			t.Logf("%s: exit %d stdout %q stderr %q", tc.name, code, stdout, stderr)
+			if code != 1 || stdout != "" || !strings.Contains(stderr, "load config:") ||
+				!strings.Contains(stderr, tc.want) || strings.Contains(stderr, "build app:") {
+				t.Fatalf("%s: exit %d stdout %q stderr %q, want load config refusal naming %q",
+					tc.name, code, stdout, stderr, tc.want)
+			}
+		})
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -542,6 +543,155 @@ func TestStartRulesEGSTimeoutsAndLogs(t *testing.T) {
 	})
 }
 
+type startRulesLogWriter struct {
+	mu   sync.Mutex
+	data bytes.Buffer
+}
+
+func (w *startRulesLogWriter) Write(data []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.data.Write(data)
+}
+
+func (w *startRulesLogWriter) Text() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.data.String()
+}
+
+// startRulesServeGoroutines finds the goroutines whose stack contains symbol, so
+// the serve tests can wait until the serving goroutine has ended, not for a fixed time.
+func startRulesServeGoroutines(t *testing.T, symbol string) map[uint64]bool {
+	t.Helper()
+	buffer := make([]byte, 1<<20)
+	var stack string
+	for {
+		size := runtime.Stack(buffer, true)
+		if size < len(buffer) {
+			stack = string(buffer[:size])
+			break
+		}
+		buffer = make([]byte, len(buffer)*2)
+	}
+	found := make(map[uint64]bool)
+	for _, block := range strings.Split(stack, "\n\n") {
+		if !strings.Contains(block, symbol) {
+			continue
+		}
+		line, _, _ := strings.Cut(block, "\n")
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] != "goroutine" {
+			t.Fatalf("unexpected goroutine stack header %q", line)
+		}
+		id, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			t.Fatalf("parse goroutine header %q: %v", line, err)
+		}
+		found[id] = true
+	}
+	return found
+}
+
+func startRulesWaitForNewServeGoroutine(t *testing.T, symbol string, before map[uint64]bool) map[uint64]bool {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		current := startRulesServeGoroutines(t, symbol)
+		added := make(map[uint64]bool)
+		for id := range current {
+			if !before[id] {
+				added[id] = true
+			}
+		}
+		if len(added) > 0 {
+			return added
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no goroutine for %s within 60s", symbol)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func startRulesWaitForServeGoroutinesEnd(t *testing.T, symbol string, ids map[uint64]bool) {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		current := startRulesServeGoroutines(t, symbol)
+		alive := false
+		for id := range ids {
+			if current[id] {
+				alive = true
+				break
+			}
+		}
+		if !alive {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("serve goroutine %s did not end within 60s", symbol)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func startRulesAppListener(t *testing.T, service any) net.Listener {
+	t.Helper()
+	field := reflect.ValueOf(service).Elem().FieldByName("listener")
+	if !field.IsValid() || field.Kind() != reflect.Interface || field.IsNil() {
+		t.Fatalf("%T has no started listener", service)
+	}
+	value := reflect.NewAt(field.Type(), field.Addr().UnsafePointer()).Elem()
+	listener, ok := value.Interface().(net.Listener)
+	if !ok || listener == nil {
+		t.Fatalf("%T has no net.Listener", service)
+	}
+	return listener
+}
+
+func TestStartRulesServeErrorLogging(t *testing.T) {
+	oldWriter := log.Writer()
+	oldFlags := log.Flags()
+	oldPrefix := log.Prefix()
+	defer log.SetOutput(oldWriter)
+	defer log.SetFlags(oldFlags)
+	defer log.SetPrefix(oldPrefix)
+	writer := &startRulesLogWriter{}
+	log.SetOutput(writer)
+	log.SetFlags(0)
+	log.SetPrefix("")
+	const symbol = "execution-substrate/egs/app.(*App).Start.func1"
+	fixture := newTLSFixture(t)
+	before := startRulesServeGoroutines(t, symbol)
+	service := StartRulesStartEGS(t, buildConfig(fixture))
+	served := startRulesWaitForNewServeGoroutine(t, symbol, before)
+	beforeShutdown := writer.Text()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	if err := service.Shutdown(shutdownCtx); err != nil {
+		cancel()
+		t.Fatalf("Shutdown: %v", err)
+	}
+	cancel()
+	startRulesWaitForServeGoroutinesEnd(t, symbol, served)
+	if logged := strings.TrimPrefix(writer.Text(), beforeShutdown); logged != "" {
+		t.Fatalf("normal Shutdown logged %q", logged)
+	}
+
+	before = startRulesServeGoroutines(t, symbol)
+	second := StartRulesStartEGS(t, buildConfig(newTLSFixture(t)))
+	served = startRulesWaitForNewServeGoroutine(t, symbol, before)
+	addr := second.Addr()
+	if err := startRulesAppListener(t, second).Close(); err != nil {
+		t.Fatal(err)
+	}
+	startRulesWaitForServeGoroutinesEnd(t, symbol, served)
+	want := "egs serve error: accept tcp " + addr + ": use of closed network connection"
+	if !strings.Contains(writer.Text(), want) {
+		t.Fatalf("closed listener log = %q, want %q", writer.Text(), want)
+	}
+}
+
 func StartRulesWaitForEGSStartedFalse(t *testing.T, service *egsapp.App) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -883,13 +1033,53 @@ func TestStartRulesEGSCommand(t *testing.T) {
 		}
 	})
 
-	t.Run("config load error", func(t *testing.T) {
+	t.Run("missing config file", func(t *testing.T) {
 		missing := filepath.Join(t.TempDir(), "missing.json")
 		stdout, stderr, code := StartRulesRunCommand(t, bin, "-config", missing)
-		if code != 1 || stdout != "" || !strings.Contains(stderr, "load config:") || strings.Contains(stderr, "build app:") {
+		t.Logf("missing config file: exit %d stdout %q stderr %q", code, stdout, stderr)
+		if code != 1 || stdout != "" || !strings.Contains(stderr, "load config:") ||
+			!strings.Contains(stderr, "no such file or directory") || strings.Contains(stderr, "build app:") {
 			t.Fatalf("missing config file: exit %d stdout %q stderr %q, want load config refusal", code, stdout, stderr)
 		}
 	})
+	for _, tc := range []struct {
+		name string
+		data string
+		want string
+	}{
+		{
+			name: "text that is no JSON",
+			data: "this is not JSON",
+			want: "decode config: invalid character 'h' in literal true (expecting 'r')",
+		},
+		{
+			name: "field the config does not know",
+			data: `{"unknown_field": true}`,
+			want: `decode config: json: unknown field "unknown_field"`,
+		},
+		{
+			name: "JSON that ends in the middle",
+			data: `{"http":`,
+			want: "decode config: unexpected EOF",
+		},
+		{
+			name: "empty file",
+			data: "",
+			want: "decode config: EOF\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			StartRulesWriteFile(t, path, []byte(tc.data))
+			stdout, stderr, code := StartRulesRunCommand(t, bin, "-config", path)
+			t.Logf("%s: exit %d stdout %q stderr %q", tc.name, code, stdout, stderr)
+			if code != 1 || stdout != "" || !strings.Contains(stderr, "load config:") ||
+				!strings.Contains(stderr, tc.want) || strings.Contains(stderr, "build app:") {
+				t.Fatalf("%s: exit %d stdout %q stderr %q, want load config refusal naming %q",
+					tc.name, code, stdout, stderr, tc.want)
+			}
+		})
+	}
 
 	t.Run("app build error", func(t *testing.T) {
 		cfg := buildConfig(fixture)
