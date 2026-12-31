@@ -949,12 +949,13 @@ func TestTheRecordHoldsNoFreeTextOfTheCaller(t *testing.T) {
 	// The messages that quote the request: the quote, which only the answer has,
 	// and what stands before and after it, which the record holds too.
 	quoting := map[string]struct{ before, quote, after string }{
-		"environment key":   {"environment key is not allowed by the runtime interface", ": " + canary, ""},
-		"malformed env key": {"environment key must be ASCII letters, digits and underscores, not starting with a digit", `: "` + canary + `-"`, ""},
-		"reserved env key":  {"environment key is reserved for runtime identity or control-plane use", ": EXEC_" + canary, ""},
-		"runtime profile":   {"unsupported runtime profile", ` "` + canary + `"`, ""},
-		"mount target":      {"mount target_path is not declared by the runtime interface", ": /execution/mounts/" + canary, ""},
-		"long env entry":    {"environment entry", " APP_MODE", " is longer than 131071 bytes, which Linux cannot start a program with: put the value in a mount"},
+		"environment key":    {"environment key is not allowed by the runtime interface", ": " + canary, ""},
+		"malformed env key":  {"environment key must be ASCII letters, digits and underscores, not starting with a digit", `: "` + canary + `-"`, ""},
+		"reserved env key":   {"environment key is reserved for runtime identity or control-plane use", ": EXEC_" + canary, ""},
+		"runtime profile":    {"unsupported runtime profile", ` "` + canary + `"`, ""},
+		"profile look-alike": {"annotation", ` "Execution-Substrate. Runtime-Profile"`, ` is not a runtime profile annotation: write it as "execution_substrate.runtime_profile"`},
+		"mount target":       {"mount target_path is not declared by the runtime interface", ": /execution/mounts/" + canary, ""},
+		"long env entry":     {"environment entry", " APP_MODE", " is longer than 131071 bytes, which Linux cannot start a program with: put the value in a mount"},
 	}
 	for name, change := range map[string]func(*PrepareRequest){
 		"schema version":    func(r *PrepareRequest) { r.SchemaVersion = canary },
@@ -972,6 +973,9 @@ func TestTheRecordHoldsNoFreeTextOfTheCaller(t *testing.T) {
 		},
 		"runtime profile": func(r *PrepareRequest) {
 			r.Invocation.Annotations = map[string]string{runtimeProfileAnnotationKey: canary}
+		},
+		"profile look-alike": func(r *PrepareRequest) {
+			r.Invocation.Annotations = map[string]string{"Execution-Substrate. Runtime-Profile": canary}
 		},
 		"annotation":             func(r *PrepareRequest) { r.Invocation.Annotations = map[string]string{canary: canary} },
 		"mount digest":           func(r *PrepareRequest) { r.Invocation.Mounts[0].Source.ArtifactDigest = canary },
@@ -1346,6 +1350,7 @@ func TestEveryMessageThatIsNotFixedIsKnown(t *testing.T) {
 		want := []string{
 			// Messages that quote the request: the record leaves the quote out.
 			`quotingRequestError(quoted): " %q" of requested`,
+			`quotingRequestError(quoted): " %q" of lookalikes[0]`,
 			`quotingRequestError(quoted): ": %q" of key`,
 			`quotingRequestError(quoted): ": " + key`,
 			`quotingRequestError(quoted): ": " + key`,

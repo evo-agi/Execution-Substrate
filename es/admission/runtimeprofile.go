@@ -98,8 +98,7 @@ func validateRuntimeProfileAnnotationKeys(annotations map[string]string) *Error 
 		return nil
 	}
 	sort.Strings(lookalikes)
-	message := fmt.Sprintf("annotation %q is not a runtime profile annotation: write it as %q", lookalikes[0], runtimeProfileAnnotationKey)
-	return unsupportedRuntimeProfileError(message)
+	return quotingRequestError(http.StatusBadRequest, codeUnsupportedRuntimeProfile, "annotation", fmt.Sprintf(" %q", lookalikes[0]), fmt.Sprintf(" is not a runtime profile annotation: write it as %q", runtimeProfileAnnotationKey))
 }
 
 // normalizedRuntimeProfileAnnotationKey copies key with ASCII letters A to Z
