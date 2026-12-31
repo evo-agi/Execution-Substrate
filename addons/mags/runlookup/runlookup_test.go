@@ -21,7 +21,7 @@ import (
 	"execution-substrate/internal/secretstore/secretstoretest"
 )
 
-const active = `{"active":true,"run_id":"run-0123456789abcdef","scope":"coding","expires_at":"2027-01-02T15:04:05Z"}`
+const active = `{"active":true,"run":{"id":"run-0123456789abcdef"},"scope":"coding","expires_at":"2027-01-02T15:04:05Z"}`
 
 // platform is a server that answers questions, and the settings of a client
 // that may ask it.
@@ -119,14 +119,16 @@ func TestTheAnswer(t *testing.T) {
 		`{"active":1}`:      `the answer does not say "active" with true or false`,
 		`{"Active":true}`:   `the answer does not say "active" with true or false`,
 
-		strings.Replace(active, "run_id", "Run_ID", 1):                         "the answer names no run_id and scope",
-		strings.Replace(active, "run-0123456789abcdef", "../run", 1):           "the answer names no run_id and scope",
-		strings.Replace(active, `"run-0123456789abcdef"`, `17`, 1):             "the answer names no run_id and scope",
-		strings.Replace(active, `"coding"`, `""`, 1):                           "the answer names no run_id and scope",
-		strings.Replace(active, `"coding"`, `"Coding"`, 1):                     "the answer names no run_id and scope",
-		strings.Replace(active, `,"expires_at":"2027-01-02T15:04:05Z"`, "", 1): "the answer has no expires_at",
-		strings.Replace(active, "05Z", "05.5Z", 1):                             "the answer has no expires_at",
-		strings.Replace(active, "05Z", "05+01:00", 1):                          "the answer has no expires_at",
+		strings.Replace(active, `"run"`, `"Run"`, 1):                                          "the answer names no run.id and scope",
+		strings.Replace(active, `"id"`, `"ID"`, 1):                                            "the answer names no run.id and scope",
+		strings.Replace(active, `{"id":"run-0123456789abcdef"}`, `"run-0123456789abcdef"`, 1): "the answer names no run.id and scope",
+		strings.Replace(active, "run-0123456789abcdef", "../run", 1):                          "the answer names no run.id and scope",
+		strings.Replace(active, `"run-0123456789abcdef"`, `17`, 1):                            "the answer names no run.id and scope",
+		strings.Replace(active, `"coding"`, `""`, 1):                                          "the answer names no run.id and scope",
+		strings.Replace(active, `"coding"`, `"Coding"`, 1):                                    "the answer names no run.id and scope",
+		strings.Replace(active, `,"expires_at":"2027-01-02T15:04:05Z"`, "", 1):                "the answer has no expires_at",
+		strings.Replace(active, "05Z", "05.5Z", 1):                                            "the answer has no expires_at",
+		strings.Replace(active, "05Z", "05+01:00", 1):                                         "the answer has no expires_at",
 	} {
 		answer, err := parse([]byte(body))
 		if want == "" {

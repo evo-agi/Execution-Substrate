@@ -64,19 +64,25 @@ host. Each has a test that tries to break it from inside a run.
    public address, a public name, each address of the host on every port where
    the host serves something, the workload-zone Vault included, other ports at
    the exit's own address, the local network, the metadata address that cloud
-   hosts offer, the exit of another lane, IPv6, and a protocol other than TCP.
+   hosts offer, an exit that is not its own, IPv6, and a protocol other than
+   TCP.
 2. **No change from inside.** Nothing a run does, as any user it can become,
    changes what it can reach. The test tries item 1 again with sockets bound
    to the lane's interface and, as a user that may, with added addresses and
    routes.
 3. **Runs stay apart.** A run cannot reach another run, on its own lane or on
    any other. A runtime that cannot separate two runs on one lane gives each
-   run its own copy of the lane.
+   run its own copy of the lane. A run has one address on its lane from its
+   start to its end, no other run has it meanwhile, and a run cannot send from
+   an address that is not its own.
 4. **From the first instruction to the last.** The lane is in force before the
    run's first process starts and until its last one has ended. When part of
    the lane fails, the run reaches less, never more.
-5. **The exit knows the lane.** The service at the exit can tell which lane a
-   connection came from without trusting anything the run sends.
+5. **Only its lanes reach an exit.** Nobody can connect to an exit but the runs
+   on the lanes that name it: no other run, and no other program of the host.
+   So the service there knows from the address where a connection came in what
+   the owner allows it, without trusting anything the run sends. The test also
+   tries it from outside every lane, as a program of the host.
 6. **A second wall.** Rules on the host, separate from the code of the service
    at the exit and from the lane itself, let a lane reach only its exit. They
    also let that service reach only what it needs. For MAGS that is public
@@ -144,9 +150,14 @@ A run whose request sets a variable of its lane itself is refused with
 `400 invalid_request`. The owner's list may hold variables that a caller may
 never set, such as the address and the key of a client program.
 
-A run on a lane with an add-on needs a time limit, because the answer of ES
-about a run names its end. ES refuses a grant rule that gives such a lane to a
-runtime profile that has no owner limit on the run time.
+ES refuses a grant rule that gives a lane with an add-on to a runtime profile
+that does not keep both of these:
+
+- The owner limits the run time, because the answer of ES about a run names its
+  end.
+- No process of the run can reach the scheduler, also not through a socket or a
+  file that the scheduler puts into the run by itself, because the scheduler may
+  accept the run identity.
 
 ## 6. What the run sees
 
@@ -185,7 +196,8 @@ a credential can run on them.
 
 These are settled by the change that needs them:
 
-- whether the runs of a lane share it or each get a copy (section 4, item 3);
+- whether the runs of a lane share it or each get a copy (section 4, item 3),
+  and how two lanes with the same exit are set up;
 - how the lane, the add-on and the scope of a run get into the run record and
   the decision record, beside the run's submitter;
 - how a run on a lane is delivered by a reliable submit.

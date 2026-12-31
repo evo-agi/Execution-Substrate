@@ -224,6 +224,7 @@ Stable semantic contracts for this next package:
 - ES must not bypass ARS artifact storage/discoverability, EGS runtime-trust publication, or configured runtime-config ownership to make admission easier.
 - ES-owned retained results remain opaque output bundles and must not become Control Plane checkpoint, review, finalization, or orchestration state.
 - ES-owned runtime identity and workload-credential handoff must remain platform-owned, non-secret, and non-brokering: workloads use the discovered endpoint and workload-Vault metadata; ES does not fetch, mint, store, rotate, parse, or validate Vault tokens or any other credential material.
+- On 2026-12-23 the owner decided on one exception to that rule, the run identity of an add-on's lane (`.docs/system_overview/addons.md`, section 5). The scheduler signs it, ES has it put into the environment of its run, and ES checks it when an add-on asks about the run. It is a secret, but neither a workload identity nor a workload credential. ES signs nothing, stores no such identity, and issues nothing in exchange for one.
 - Orchestration, workflow state, review, checkpoint, finalization,
   intervention, and operator-facing control semantics belong to a
   consumer, not to ES, and no consumer defines ES core contracts.

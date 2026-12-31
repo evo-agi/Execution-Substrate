@@ -163,7 +163,7 @@ func (p *platform) answer(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"active":false}`)
 		return
 	}
-	fmt.Fprintf(w, `{"active":true,"run_id":%q,"scope":"agents","expires_at":%q}`, runID, p.expires.Format("2006-01-02T15:04:05Z"))
+	fmt.Fprintf(w, `{"active":true,"run":{"id":%q},"scope":"agents","expires_at":%q}`, runID, p.expires.Format("2006-01-02T15:04:05Z"))
 }
 
 func writeFile(t *testing.T, path, kind string, content []byte) {
