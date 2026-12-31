@@ -429,16 +429,19 @@ type signingFailureEvent struct {
 // maxLogFieldBytes bounds each free-text field of registryFailureEvent.
 const maxLogFieldBytes = 512
 
+// cutLogField returns value as such a field carries it. The registry, or
+// whoever answers at its address, chose part of it.
 func cutLogField(value string) string {
+	value = observability.LogText(value)
 	if len(value) > maxLogFieldBytes {
 		return value[:maxLogFieldBytes]
 	}
 	return value
 }
 
-// registryFailureEvent is the log line registryUnavailable writes. JSON
-// encoding escapes any control character, so no field can start another log
-// line. AnswerBytes is how much of the registry's answer AGS read, at most
+// registryFailureEvent is the log line registryUnavailable writes. cutLogField
+// leaves only printable ASCII in a field, so none can start another log line.
+// AnswerBytes is how much of the registry's answer AGS read, at most
 // maxRegistryAnswerBytes, and AnswerTruncated says whether there was more.
 type registryFailureEvent struct {
 	Event           string `json:"event"`

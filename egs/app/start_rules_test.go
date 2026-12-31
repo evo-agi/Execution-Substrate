@@ -29,6 +29,7 @@ import (
 
 	egsapp "execution-substrate/egs/app"
 	egsconfig "execution-substrate/egs/config"
+	"execution-substrate/internal/callerauth/callerauthtest"
 )
 
 func StartRulesCaptureStderr(t *testing.T) (func(want ...string) string, func() string) {
@@ -525,6 +526,8 @@ func TestStartRulesEGSTimeoutsAndLogs(t *testing.T) {
 			t.Error(closeErr)
 		}
 		waitForLog("egs-http: ", "http: TLS handshake error from ")
+		callerauthtest.SendCertificateNaming(t, service.Addr(), callerauthtest.ForgingName())
+		waitForLog("certificate signed by unknown authority")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := service.Shutdown(shutdownCtx); err != nil {
@@ -532,6 +535,7 @@ func TestStartRulesEGSTimeoutsAndLogs(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 		captured := finish()
+		callerauthtest.CheckRefusalLine(t, captured, "egs-http: ", "http: TLS handshake error from 127.0.0.1:")
 		if strings.Contains(captured, "egs serve error") {
 			t.Fatalf("clean shutdown logged a serve error: %q", captured)
 		}

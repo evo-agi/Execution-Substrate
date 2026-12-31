@@ -612,6 +612,10 @@ func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 		}
 		next.signal(t, syscall.SIGTERM)
 		next.requireExit(t, 0)
+		// The failure line of the refused upload repeats the text.
+		if again := `"operation":"upload","digest":"` + store.DigestBytes([]byte("an upload cut short")) + `","error":"store blob: ` + strings.TrimSuffix(want, "\n") + `"}`; !strings.Contains(next.log.String(), again) {
+			t.Fatalf("log = %q, want a failure line with %q", next.log, again)
+		}
 		if record := l.record(t); !strings.Contains(record, `"sync_under_way":"`+held+`"`) {
 			t.Fatalf("runtime record = %q, want the mark kept until the host reboots", record)
 		}
