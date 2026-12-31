@@ -7554,10 +7554,11 @@ When the unit was renamed, replaced or enabled before the 180 seconds were over,
 systemd may say that Vault does not run while its process is still there.
 `ps -o pid,stat,args -C vault` shows it, with a `T` when it is suspended. Do not
 kill it, and do not let it go on: systemd 255 can end with it. Run
-`sudo systemctl disable <unit>` and then restart the host, which ends the
-process in order. Without that command an enabled Vault starts again with the
-host, and is open to anyone who reaches it when it was not initialized. Then run
-the helper again, and enable the unit again when Vault is initialized.
+`sudo systemctl disable <unit>`, also with a new name of the unit, and then
+restart the host, which ends the process in order. Without that command an
+enabled Vault starts again with the host, and is open to anyone who reaches it
+when it was not initialized. Then run the helper again, and enable the unit
+again when Vault is initialized.
 
 After an `--unseal-only` that ended early, systemd may stop Vault within 180
 seconds. Run `--unseal-only` again, which prevents that, unless it refuses the

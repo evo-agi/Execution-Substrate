@@ -1179,7 +1179,7 @@ stop_started_vault() {
   left="$(sudo sh -c "${VAULT_STOP}" sh "${unit}" "${VAULT_CONTROL_GROUPS}")" && [[ "${left}" != *again* ]] || die "${unit} may still run${old_data}; stop it with: sudo systemctl stop ${unit}"
   # Nothing is left for the guard.
   sudo systemctl stop "${VAULT_GUARD}" 2>/dev/null || true
-  [[ -z "${left}" ]] || die "systemd did not stop process ${left} of ${unit}, so it was suspended and answers nobody${old_data}; do not kill it; run this and then restart the host: sudo systemctl disable ${unit}"
+  [[ -z "${left}" ]] || die "systemd did not stop process ${left} of ${unit}, so it was suspended and answers nobody${old_data}; do not kill it; run this, also with a new name of the unit, and then restart the host: sudo systemctl disable ${unit}"
   die "${unit} was stopped again${old_data:+${old_data}; run --execute-reset again}"
 }
 
