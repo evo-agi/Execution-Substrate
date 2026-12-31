@@ -1245,6 +1245,9 @@ func TestNewServiceRecordsIntoTheInstallationDatabase(t *testing.T) {
 	if service.decisions == nil || service.decisions != controlstate.DecisionRecord(service.trustFloor.(controlstate.Database)) {
 		t.Fatalf("NewService set the record %v over the database %v", service.decisions, service.trustFloor)
 	}
+	if service.runs == nil || service.runs != controlstate.RunRecords(service.trustFloor.(controlstate.Database)) {
+		t.Fatalf("NewService set the run records %v over the database %v", service.runs, service.trustFloor)
+	}
 	ctx := WithRequestBody(testCallerContext(), []byte("not a request"))
 	refusal := &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "invalid request body"}
 	if got := service.RefuseRequest(ctx, OperationSubmit, refusal); got != refusal {
