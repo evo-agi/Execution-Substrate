@@ -25,6 +25,8 @@ There are two calls, and no others:
 | `GET` on the add-on's health address (section 4) | ES | Before it starts a run on a lane that names the add-on |
 | `POST /v1/executions:lookup` (section 6) | The add-on | When a run calls it, and while it does something for a run |
 
+On both, the side that connects accepts nothing older than TLS 1.3.
+
 ES sends an add-on nothing about a run in advance: no run ID, no limit and no
 permission. An add-on learns of a run only when the run calls it. What an
 add-on allows a run is written in the add-on's own configuration, under the
