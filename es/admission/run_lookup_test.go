@@ -456,6 +456,21 @@ func TestNoAnswerFromNomadIsNoAnswerAboutTheRun(t *testing.T) {
 	new(Service).StopRunLookups()
 }
 
+// Without the number of its state, Nomad cannot be asked for what changes after
+// it, and ES would ask again and again without a pause.
+func TestAHeldAnswerNeedsTheNumberOfNomadsState(t *testing.T) {
+	t.Parallel()
+	nomad := newLookupNomad()
+	nomad.index = 0
+	got := within(t, "an answer without its number", hold(t.Context(), lookupService(t, nomad, 2), lookupIdentity(t, nil), 15*time.Second), 3*time.Second)
+	if got.err == nil || got.err.Code != codeExecutionRuntimeUnavailable {
+		t.Errorf("%+v, %v; want no answer", got.run, got.err)
+	}
+	if asked := nomad.count("/v1/allocations"); asked != 1 {
+		t.Errorf("ES asked Nomad %d times which runs go on", asked)
+	}
+}
+
 // A redirect could lead ES's Nomad token to anybody.
 func TestALookupFollowsNoRedirect(t *testing.T) {
 	t.Parallel()
