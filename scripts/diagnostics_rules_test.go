@@ -457,7 +457,10 @@ func TestDiagnosticsRulesCategoryBundlesHoldTheirOwnComponents(t *testing.T) {
 			components: []clientDiagnosticsRulesExpectedComponent{
 				{"log:es", "collected", "optional", "logs/es.log"},
 			},
-			notes: []string{"note=ES workload grant rules live in ES configuration at admission_policy.workload_grants; only the operator can add one."},
+			notes: []string{
+				"note=ES workload grant rules live in ES configuration at admission_policy.workload_grants; only the operator can add one.",
+				"note=The owner policy is in ES's installation database, and only its owner can sign a new revision; with ES stopped, es policy show prints the one ES decides by.",
+			},
 			logs:  []string{"es"},
 		},
 	} {
@@ -1573,6 +1576,7 @@ func TestDiagnosticsRulesCombinedCategoryAndRunBundle(t *testing.T) {
 		"run_id=" + runID,
 		"category_bundle=policy",
 		"note=ES workload grant rules live in ES configuration at admission_policy.workload_grants; only the operator can add one.",
+		"note=The owner policy is in ES's installation database, and only its owner can sign a new revision; with ES stopped, es policy show prints the one ES decides by.",
 		"run_bundle=" + runID,
 		"bundle_status=complete",
 	}
