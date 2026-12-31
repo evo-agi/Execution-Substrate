@@ -3043,17 +3043,6 @@ then
     touch "$s/inactive-$unit"
 elif [[ "$1" == "start" ]]
 then
-    count=0
-    if [[ -e "$s/starts-$2" ]]
-    then
-        count="$(cat "$s/starts-$2")"
-    fi
-    if (( count >= 5 ))
-    then
-        echo "Job for $2 failed because start of the service was attempted too often." >&2
-        exit 1
-    fi
-    echo $((count + 1)) > "$s/starts-$2"
     rm -f "$s/inactive-$2"
     if [[ "$2" == "nomad" ]]
     then
@@ -3069,11 +3058,8 @@ then
             touch "$s/tls"
         else
             rm -f "$s/tls"
-      fi
+        fi
     fi
-elif [[ "$1" == "reset-failed" ]]
-then
-    rm -f "$s/starts-$2"
 else
     exit 2
 fi

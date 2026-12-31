@@ -1852,10 +1852,6 @@ def apply_nomad_tls(log):
     atomic_replace(host(NOMAD_HCL), new_text, ruid, rgid, NOMAD_CONFIG_MODE)
     log("tls block added to nomad.hcl")
     started_at = int(time.time())
-    # systemd refuses to start a unit that started too often in a short
-    # time; forget its earlier starts first. A unit it has not loaded
-    # refuses this, which is ignored.
-    run(["systemctl", "reset-failed", "nomad"], timeout=120, check=False)
     run(["systemctl", "start", "nomad"], timeout=120, check=True)
     if not wait_for(lambda: nomad_leader_named(nomad_https_addr()), LEADER_WAIT_SECONDS):
         raise Refusal(f"Nomad named no leader at {nomad_https_addr()} within {LEADER_WAIT_SECONDS} s of its start")
@@ -1975,14 +1971,9 @@ def restore_host(backup_dir, log):
         raise RestoreFailed(restore_failed_message(failed), result)
     log(f"files restored from {backup_dir}; removed {result['removed']}")
     try:
-        # systemd refuses to start a unit that started too often in a short
-        # time; forget its earlier starts first. A unit it has not loaded
-        # refuses this, which is ignored.
-        run(["systemctl", "reset-failed", "nomad"], timeout=120, check=False)
         run(["systemctl", "start", "nomad"], timeout=120, check=True)
         addr = live_nomad_addr()
         leader = bool(wait_for(lambda: nomad_leader_named(addr), LEADER_WAIT_SECONDS))
-        run(["systemctl", "reset-failed", "es"], timeout=120, check=False)
         run(["systemctl", "start", "es"], timeout=120, check=True)
     except Exception as exc:  # noqa: BLE001 - reported with what was put back
         raise RestoreFailed(str(exc), result) from None
@@ -2196,10 +2187,6 @@ def cmd_apply(args):
             pin = apply_nomad_tls(log)
             migrated, _ = migrate_config(config, pin, START_ES_PATHS)
             install_es(stage_dir, migrated, log)
-            # systemd refuses to start a unit that started too often in a
-            # short time; forget its earlier starts first. A unit it has not
-            # loaded refuses this, which is ignored.
-            run(["systemctl", "reset-failed", "es"], timeout=120, check=False)
             run(["systemctl", "start", "es"], timeout=120, check=True)
             log("es started")
             verify_after(log)

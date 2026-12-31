@@ -1003,9 +1003,7 @@ payload = {
     "material_dir": str(material_dir),
     "items": items,
     "private_key_material_in_summary": False,
-    "rollback_note": "Restore the backed-up files to their original absolute paths, restore owner/group/mode policy, then run "
-    "`systemctl reset-failed <service>`, then `systemctl restart <service>` for each service named by the active scope's "
-    "exact_affected_service_set.",
+    "rollback_note": "Restore the backed-up files to their original absolute paths, restore owner/group/mode policy, then restart the services named by the active scope's exact_affected_service_set.",
 }
 backup_meta_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
@@ -1166,7 +1164,6 @@ remote_alpha_es_service_tls_renew_restart_services() {
   local overall="pass"
 
   for service in "${services[@]}"; do
-    systemctl reset-failed "${service}" >/dev/null 2>&1 || true
     if systemctl restart "${service}"; then
       statuses+=("${service}:pass")
     else
@@ -1203,7 +1200,6 @@ remote_alpha_es_governance_tls_renew_restart_services() {
   local overall="pass"
 
   for service in "${services[@]}"; do
-    systemctl reset-failed "${service}" >/dev/null 2>&1 || true
     if systemctl restart "${service}"; then
       statuses+=("${service}:pass")
     else
