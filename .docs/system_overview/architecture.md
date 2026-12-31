@@ -58,7 +58,7 @@ Top-level interaction notes:
 - AGS is the write-time publication boundary. It publishes artifacts through ARS rather than owning storage itself.
 - ES is the main composition boundary. It consumes ARS, EGS, and startup-owned runtime-config inputs to admit and submit work.
 - Nomad is the execution backend and lifecycle authority for submitted work.
-- ES status exposes a bounded `lifecycle_projection` fact derived from Nomad observation so consumers can compare status reads made by the same ES process without inferring scheduler identifiers or ES-owned run persistence.
+- ES status exposes a bounded `lifecycle_projection` fact derived from Nomad observation so consumers can compare status answers of the same ES process without inferring scheduler identifiers or ES-owned run persistence.
 - ES submit/status expose a bounded non-secret `authority_handoff` fact when ES can state the submitted runtime authority path from facts it selected and handed off. This is not live credential state or scheduler identity.
 - The Workstream E E0 runtime-config ownership decision lives in
   `.docs/system_overview/runtime_config_ownership.md`: runtime-config

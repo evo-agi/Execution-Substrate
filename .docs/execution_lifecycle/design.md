@@ -241,7 +241,7 @@ At a design level:
   content into scheduler, CP run-control, credential, or policy authority
 
 This is a bounded projection model, not rich execution tracking. ES does not maintain a run store, aggregate multiple allocations into its own timeline, or synthesize lifecycle state from staging side effects.
-The lifecycle projection revision lets consumers compare equality or change for the same run only when made by the same ES process, without treating Nomad job IDs, allocation IDs, or ES staging side effects as contract. It is not parseable or orderable scheduler state.
+The lifecycle projection revision lets consumers compare equality or change for the same run only, and only between answers of the same ES process, without treating Nomad job IDs, allocation IDs, or ES staging side effects as contract. It is not parseable or orderable scheduler state.
 The outcome evidence descriptors let consumers distinguish what ES observed or retained for the current response without treating those labels as scheduler IDs, write preconditions, log/result revisions, policy truth, credential truth, or a global ES run revision.
 The authority handoff fact lets consumers see the ES-selected runtime authority path without treating it as live credential state, scheduler identity, or Control Plane orchestration truth.
 

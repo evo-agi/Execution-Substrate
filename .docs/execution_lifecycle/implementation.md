@@ -646,7 +646,7 @@ Cancel path:
 - ES does not consult any ES-owned run store for lifecycle lookup.
 - `projectAllocations` is the only allocation-selection logic in the current implementation.
 - Post-submit lifecycle reads are read-through from Nomad rather than reconstructed from staging directories or ES memory. How a run ended is the one exception: the supervisor's end record in the run's staging folder goes before what Nomad says ([contracts](contracts.md) section 12).
-- The lifecycle projection revision is a same-run status read token only; callers may compare it for the same run only when made by the same ES process, and no lifecycle write path accepts it as a precondition.
+- The lifecycle projection revision is a same-run status read token only; callers may compare it for the same run only, and only between answers of the same ES process, and no lifecycle write path accepts it as a precondition.
 - Outcome-evidence descriptors are response labels only; no lifecycle write path accepts them as preconditions and no descriptor is a scheduler identifier.
 - Status `authority_handoff` recovery is also read-through from the submitted runtime spec. It does not add ES run persistence, and it does not expose backend job/allocation IDs.
 
