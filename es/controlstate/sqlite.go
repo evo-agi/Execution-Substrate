@@ -25,8 +25,9 @@ const (
 	// applicationID marks an installation database ("ESST").
 	applicationID = 0x45535354
 	// schemaVersion is the one format this ES reads and writes. Open brings a
-	// database of format 1, which has the floors only, to it.
-	schemaVersion = 2
+	// database of format 1, which has the floors only, or of format 2, which
+	// adds the record of admission decisions, to it.
+	schemaVersion = 3
 	// maxTrustFloor is the highest trust sequence floor Init and Restore
 	// set: one below the highest sequence EGS can sign, so that EGS can
 	// still publish above it. A floor is never lowered.
@@ -37,10 +38,14 @@ const (
 	sqliteWriteFailed = 778
 )
 
+// formatTwoSchema is format 2: the floors and the record of admission
+// decisions.
+var formatTwoSchema = append(append([]schemaObject(nil), floorSchema...), decisionSchema...)
+
 // schema is the whole schema of the current format, statement by statement.
 // Open compares the stored schema with it, so a database whose rules were
 // changed, a dropped trigger among them, is refused.
-var schema = append(append([]schemaObject(nil), floorSchema...), decisionSchema...)
+var schema = append(append([]schemaObject(nil), formatTwoSchema...), runRecordSchema...)
 
 // floorSchema is the installation and the floors: the whole of format 1.
 var floorSchema = []schemaObject{
@@ -141,8 +146,8 @@ type sqliteStore struct {
 // a folder or file that is not safe (checkFolder, checkFile), a database of
 // another kind or format, one that fails SQLite's quick check or this
 // package's rules, and one that another process holds. It brings a database
-// of format 1 to the current format, in one transaction; an ES that reads
-// format 1 only refuses it from then on.
+// of format 1 or 2 to the current format, in one transaction; an ES that
+// reads only the older format refuses it from then on.
 func Open(ctx context.Context, dir string) (Database, error) {
 	path, err := databasePath(dir)
 	if err != nil {
@@ -166,10 +171,10 @@ func Open(ctx context.Context, dir string) (Database, error) {
 	return store, nil
 }
 
-// upgrade brings a database of format 1 to the current format: it checks the
-// whole database as format 1 and adds the empty record of admission decisions
-// and the new format number in one transaction. It leaves any other database
-// as it is, for verify to judge.
+// upgrade brings a database of format 1 or 2 to the current format: it checks
+// the whole database as its old format and adds what the old format lacks and
+// the new format number in one transaction. It leaves any other database as
+// it is, for verify to judge.
 func (s *sqliteStore) upgrade(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -180,14 +185,25 @@ func (s *sqliteStore) upgrade(ctx context.Context) error {
 	if err := s.conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return mapError(err)
 	}
-	if id != applicationID || version != 1 {
+	if id != applicationID {
 		return nil
 	}
-	if err := s.verifyLocked(ctx, 1, floorSchema); err != nil {
+	var old, added []schemaObject
+	switch version {
+	case 1:
+		old = floorSchema
+		added = append(append([]schemaObject(nil), decisionSchema...), runRecordSchema...)
+	case 2:
+		old = formatTwoSchema
+		added = runRecordSchema
+	default:
+		return nil
+	}
+	if err := s.verifyLocked(ctx, version, old); err != nil {
 		return err
 	}
 	return s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		for _, object := range decisionSchema {
+		for _, object := range added {
 			if _, err := tx.ExecContext(ctx, object.sql); err != nil {
 				return err
 			}
@@ -619,9 +635,15 @@ func (s *sqliteStore) verifyLocked(ctx context.Context, format int64, objects []
 		return mapError(err)
 	}
 	// SQLite adds an automatic index for each TEXT primary key.
-	expected := map[string]schemaObject{"sqlite_autoindex_es_floor_1": {kind: "index", name: "sqlite_autoindex_es_floor_1"}}
+	expected := map[string]schemaObject{}
 	for _, object := range objects {
 		expected[object.name] = object
+		switch object.name {
+		case "es_floor":
+			expected["sqlite_autoindex_es_floor_1"] = schemaObject{kind: "index", name: "sqlite_autoindex_es_floor_1"}
+		case "es_run":
+			expected["sqlite_autoindex_es_run_1"] = schemaObject{kind: "index", name: "sqlite_autoindex_es_run_1"}
+		}
 	}
 	if len(stored) != len(expected) {
 		return fmt.Errorf("%w: the schema has %d objects, not %d", ErrCorrupt, len(stored), len(expected))
@@ -920,7 +942,12 @@ func syncFolder(dir string) error {
 }
 
 func isOwnError(err error) bool {
-	for _, own := range []error{ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown, ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed, ErrRecordFull, ErrCallerRoomUsed, ErrDecisionTooLong, ErrNotInRecord} {
+	for _, own := range []error{
+		ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown,
+		ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed,
+		ErrRecordFull, ErrCallerRoomUsed, ErrDecisionTooLong, ErrNotInRecord,
+		ErrNoRunRecord, ErrRunRecorded, ErrHandoffKnown,
+	} {
 		if errors.Is(err, own) {
 			return true
 		}
