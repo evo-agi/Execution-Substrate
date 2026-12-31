@@ -525,6 +525,7 @@ evidence.
 | `GET /v1/executions/{run_id}/logs` | `bounded slice rule` | Current projected-allocation stdout retrieval surface through ES. | Not streaming, pagination, stderr aggregation, multi-allocation merge, or log authority beyond the served bytes. |
 | `GET /v1/executions/{run_id}/result` | `temporary compatibility edge` | Current retained-result retrieval route for ES-owned opaque bundles keyed by public `run_id`. | Not a logs wrapper, checkpoint API, finalization record, semantic result interpretation surface, artifact-serving authority, or CP materialization authority. |
 | `POST /v1/executions/{run_id}:cancel` | `bounded slice rule` | Bounded Nomad stop-request receipt through ES. | Not cancel-completion truth, purge authority, or a broad orchestration/cancellation state model. |
+| `POST /v1/executions:lookup` | `bounded slice rule` | Tells an add-on whether a run may still use it (`.docs/system_overview/addons.md`, section 6). It answers for that add-on's own runs only. | Not a run's status, a token issuer, a store of the state of runs, or a decision about what an add-on allows. |
 
 ### 4B. Admission, handoff, and projection ownership surfaces
 

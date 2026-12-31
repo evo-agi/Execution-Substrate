@@ -440,6 +440,7 @@ type Service struct {
 	trustModelVerifier       *ed25519Verifier
 	provenanceVerifier       *ed25519Verifier
 	nomadClient              *nomadClient
+	lookups                  *runLookups
 	admissionPolicyEvaluator AdmissionPolicyEvaluator
 	// operationalRelease names this ES build in the admission digest
 	// (operationalReleaseOf): its build information and the SHA-256 of its
@@ -599,6 +600,7 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 	}
 
 	var nomadClient *nomadClient
+	var lookups *runLookups
 	var resultAuth *retainedResultAuthenticator
 	if cfg.SubmitConfigured() {
 		resultAuth, err = loadRetainedResultAuthenticator(cfg.Execution)
@@ -611,6 +613,10 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		nomadClient, err = newNomadClient(cfg.Nomad)
 		if err != nil {
 			return nil, fmt.Errorf("build nomad client: %w", err)
+		}
+		lookups, err = newRunLookups(cfg.Nomad, nomadClient)
+		if err != nil {
+			return nil, fmt.Errorf("build run lookups: %w", err)
 		}
 		roots, err := provisionExecutionRoots(cfg.Execution.StagingRootDir, cfg.Execution.ResultsRootDir, nil)
 		if err != nil {
@@ -653,6 +659,7 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		trustModelVerifier:         trustModelVerifier,
 		provenanceVerifier:         provenanceVerifier,
 		nomadClient:                nomadClient,
+		lookups:                    lookups,
 		admissionPolicyEvaluator:   admissionPolicyEvaluatorFromConfig(cfg.AdmissionPolicy),
 		operationalRelease:         operationalReleaseOf(debug.ReadBuildInfo, runningExecutableSHA256),
 		trustFloor:                 trustFloor,

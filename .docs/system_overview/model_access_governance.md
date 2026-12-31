@@ -11,8 +11,8 @@ from going around it is in `.docs/system_overview/egress_lanes.md`.
 ## 1. Status
 
 MAGS is implemented, in `addons/mags`. No run reaches it yet: ES gives no run a
-lane or an identity to show, and does not answer when MAGS asks about one. The
-changes that bring this are in
+lane or an identity to show. ES has no setting yet that names MAGS as an
+add-on, so it refuses the questions of MAGS. The changes that bring this are in
 `.docs/system_overview/runtime_identity_handoff.md`, section 11.10. All that
 its configuration has to hold, and what it needs to start, is in
 `.docs/system_overview/configuration.md`, "MAGS".

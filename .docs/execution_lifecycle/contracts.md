@@ -190,6 +190,7 @@ These labels are intentionally different. A contract may be live today, relied o
 | `GET /v1/executions/{run_id}/logs` | Return execution logs | Active and bounded | `200` `text/plain` | Nomad-backed stdout retrieval through ES |
 | `GET /v1/executions/{run_id}/result` | Return retained terminal result bundle | Active and bounded | `200` `application/gzip` | ES-owned retained opaque bundle for current static-script slice |
 | `POST /v1/executions/{run_id}:cancel` | Request cancellation of a submitted execution | Active and bounded | `200` JSON `ExecutionCancelResult` | Bounded Nomad stop request through ES |
+| `POST /v1/executions:lookup` | Tell an add-on whether a run may still use it | Active; it refuses every caller while ES knows no add-on | `200` JSON `RunLookupResponse` | Nomad-backed answer through ES. Its contract is `.docs/system_overview/addons.md`, sections 5 and 6 |
 
 `POST /v1/executions:prepare` is a live public endpoint in the current repo. It must not be omitted from contract documentation just because it is bounded.
 
@@ -210,6 +211,7 @@ These labels are intentionally different. A contract may be live today, relied o
   allowlist matching.
 - Bootstrap PKI callers are rejected for execution operations.
 - Accepted caller identities are the SPIFFE paths whose prefixes match `authorization.allowed_spiffe_path_prefixes` in ES config.
+- `POST /v1/executions:lookup` is the one exception: only an add-on may use it, and an add-on may use no other route that checks its caller (`.docs/system_overview/addons.md`, section 6).
 - Prefix matching is exact-or-subpath: a caller path is accepted only when it
   equals a configured prefix or starts with that prefix followed by `/`.
 - ES startup config validation keeps those prefixes narrow. Each configured
@@ -2559,6 +2561,38 @@ Successful response is `200` JSON with these fields:
 - The current bounded cancellation receipt shape
 - The long-term scope of the public cancel surface
 
+## 10A. Run lookup contract
+
+`POST /v1/executions:lookup` tells an add-on whether a run may still use it.
+The request, the answers and who may ask are in
+`.docs/system_overview/addons.md`, sections 5 and 6. That page is about any
+runtime. This section says what the lookup is with Nomad.
+
+**Observed current contract**
+
+- The run identity is a workload identity of Nomad for the run's task, with
+  `execution-substrate.run-lookup` as its only audience. ES checks it with the
+  keys that Nomad publishes. The only algorithm in ES's list is `RS256` with a
+  key of at least 2048 bits, because Nomad signs with it.
+- The run's job says in its meta which add-on its lane names
+  (`execution_substrate.addon`) and with which scope
+  (`execution_substrate.addon_scope`). `run_id` and `scope` in the answer come
+  from the meta of the job, and never from the identity.
+- A run is active only while its job is not stopped and the allocation that the
+  identity names is still running and meant to run.
+- `expires_at` is the creation time of that allocation plus the
+  `max_run_duration` of its task group. A run without that limit is not active,
+  because nothing says when it ends.
+- After a cancel that Nomad accepted, ES answers every waiting question about
+  the run at once, without waiting for Nomad to report it.
+- The lookup needs only the `read-job` that ES's Nomad token has.
+
+**What this contract does not imply**
+
+- `"active": false` is no status of a run. A caller that wants to know whether
+  a run is over uses section 7.
+- ES keeps no record of a question or an answer.
+
 ## 11. Run-ID and scheduler lookup contract
 
 **Observed current contract**
@@ -2668,6 +2702,8 @@ Successful response is `200` JSON with these fields:
 | Submit ended while ES resolved the run, checked Nomad's access control, or staged or checked the run's files, and no refusal of a step stands | `:submit` | `500` | JSON | `submission_failed`; no run was started |
 | Nomad unavailable or malformed runtime response, or a run folder or end record that ES cannot read (section 12) | `status`, `logs`, `result` when it still needs terminal lookup, `cancel`, and submit runtime path | `503` | JSON | `execution_runtime_unavailable` or `submission_failed` depending on operation |
 | Workload failure reflected in status | `status` | `200` | JSON | failure is expressed in Nomad-derived fields, not a separate HTTP error |
+
+The answers of `POST /v1/executions:lookup` are not in this table: `.docs/system_overview/addons.md`, section 6, has them.
 
 `execution_not_found` is a lifecycle observation absence on the current Nomad-backed lookup for the supplied `run_id`, or the same answer to a caller that is not the run's submitter (section 4, run submitter), or the answer for a run that Nomad no longer shows and that is not known to have ended (section 12). It is not a producer declaration incompatibility and not, by itself, a submit-readiness or substrate-health result.
 

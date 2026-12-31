@@ -11,9 +11,11 @@ Model Access Governance Service, is the first add-on
 
 ## 1. Status
 
-MAGS keeps its side of this page (sections 4 and 7). ES has none of it yet: no
-list of add-ons, no question before a run, no run identity and no lookup. The
-changes that bring this are in
+MAGS keeps its side of this page (sections 4 and 7). ES answers
+`POST /v1/executions:lookup` as sections 5 and 6 say. The settings of section 3
+and the health question of section 4 are not yet implemented, so ES knows no
+add-on and refuses every caller of that route. No lane can name an add-on yet,
+so no run has a run identity. The changes that bring both are in
 `.docs/system_overview/runtime_identity_handoff.md`, section 11.10.
 
 ## 2. What passes between them
@@ -121,6 +123,9 @@ nothing and makes no token (`.docs/system_overview/architecture.md`, section
 It is no workload identity (`.docs/system_overview/runtime_identity_handoff.md`,
 section 11): it is not a SPIFFE ID, opens no Vault, and no service takes it as
 a caller. A run without a workload identity can have one.
+
+What ES gives the runtime for it, and how it checks it, is in
+`.docs/execution_lifecycle/contracts.md`, section 10A.
 
 ## 6. Asking about a run: `POST /v1/executions:lookup`
 

@@ -478,6 +478,7 @@ a temporary compatibility edge; whole-root reclamation remains reopened.
   - `/v1/executions/{run_id}/logs`
   - `/v1/executions/{run_id}/result`
   - `/v1/executions/{run_id}:cancel`
+  - `/v1/executions:lookup`, for add-ons only (`.docs/system_overview/addons.md`)
 - Admission validation and execution request shaping
 - Composition across startup-owned runtime-config references, ARS, and EGS during prepare and submit
 - Current runtime-config consumer and lookup orchestration during prepare and

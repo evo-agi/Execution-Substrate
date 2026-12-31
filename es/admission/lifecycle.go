@@ -334,6 +334,7 @@ func (s *Service) Cancel(ctx context.Context, runID string) (ExecutionCancelResu
 	if err := s.nomadClient.stopJob(ctx, locator.JobID()); err != nil {
 		return ExecutionCancelResult{}, err
 	}
+	s.lookups.runStopped(locator)
 
 	return ExecutionCancelResult{
 		Success:         true,

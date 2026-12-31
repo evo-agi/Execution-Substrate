@@ -387,6 +387,11 @@ func (n *recordingNomad) ServeHTTP(w http.ResponseWriter, request *http.Request)
 		_, _ = w.Write([]byte(`[{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":4,"TaskStates":{}}]`))
 	case request.Method == http.MethodGet && request.URL.Path == "/v1/client/fs/logs/alloc-1":
 		_, _ = w.Write([]byte("log"))
+	case request.Method == http.MethodGet && request.URL.Path == "/v1/allocations":
+		w.Header().Set("X-Nomad-Index", "8")
+		_, _ = w.Write([]byte(`[]`))
+	case request.Method == http.MethodGet && request.URL.Path == "/.well-known/jwks.json":
+		_, _ = w.Write([]byte(`{"keys":[]}`))
 	case request.Method == http.MethodDelete && request.URL.Path == "/v1/job/exec-run-0123456789abcdef":
 		_, _ = w.Write([]byte(`{"EvalID":"eval-2"}`))
 	default:
@@ -413,6 +418,18 @@ func TestEveryNomadJobRequestCarriesTheTokenAndTheSubmitNamespace(t *testing.T) 
 	if err := client.stopJob(ctx, "exec-run-0123456789abcdef"); err != nil {
 		t.Fatalf("stop job: %v", err)
 	}
+	if _, _, err := client.fetchLookedUpJob(ctx, "exec-run-0123456789abcdef"); err != nil {
+		t.Fatalf("look up job: %v", err)
+	}
+	if _, err := client.fetchLookedUpAllocations(ctx, "exec-run-0123456789abcdef"); err != nil {
+		t.Fatalf("look up allocations: %v", err)
+	}
+	if _, err := client.fetchRunningAllocations(ctx, 7); err != nil {
+		t.Fatalf("fetch running allocations: %v", err)
+	}
+	if _, err := client.fetchRunIdentityKeys(ctx); err != nil {
+		t.Fatalf("fetch run identity keys: %v", err)
+	}
 
 	recorder.mu.Lock()
 	defer recorder.mu.Unlock()
@@ -438,6 +455,8 @@ func TestEveryNomadJobRequestCarriesTheTokenAndTheSubmitNamespace(t *testing.T) 
 		"GET /v1/job/exec-run-0123456789abcdef/allocations",
 		"GET /v1/client/fs/logs/alloc-1",
 		"DELETE /v1/job/exec-run-0123456789abcdef",
+		"GET /v1/allocations",
+		"GET /.well-known/jwks.json",
 	} {
 		if !seen[want] {
 			t.Errorf("request %s was not made; saw %v", want, seen)
