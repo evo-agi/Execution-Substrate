@@ -6,9 +6,11 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -38,39 +40,63 @@ func requirePrintable(t *testing.T, out string, lines int) {
 	}
 }
 
-// TestPrintsTheNamesInAServersCertificateOnItsOwnLine: Go's error for a
-// certificate of another name lists the names in it, before anything shows
-// who made that certificate.
-func TestPrintsTheNamesInAServersCertificateOnItsOwnLine(t *testing.T) {
-	f := newFixture(t)
-	f.revoke(carriedOverRevocations...)
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), DNSNames: []string{foreignText}}
-	certificate, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.pki.egsCertPath, f.pki.egsKeyPath = filepath.Join(f.dir, "own-cert.pem"), filepath.Join(f.dir, "own-key.pem")
-	writeFile(t, f.pki.egsCertPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate}))
-	writeFile(t, f.pki.egsKeyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))
-	f.serveAsEGS(func(http.ResponseWriter, *http.Request) {
-		t.Error("the command sent its request to a server it cannot verify")
-	})
+// TestPrintsNothingFromACertificateItCannotVerify: before anything shows that
+// it is EGS that answers, the error has only the command's own words.
+func TestPrintsNothingFromACertificateItCannotVerify(t *testing.T) {
+	egsName := []string{egsServerName}
+	for _, tc := range []struct {
+		name           string
+		server, issuer x509.Certificate
+		problem        string
+	}{
+		{"another name", x509.Certificate{DNSNames: []string{foreignText}}, x509.Certificate{}, "its certificate is not for the configured server name"},
+		{"an issuer of its own", x509.Certificate{DNSNames: egsName}, x509.Certificate{Subject: pkix.Name{CommonName: foreignText}}, "its certificate is not from a configured CA"},
+		{"an issuer that cannot be read", x509.Certificate{DNSNames: egsName}, x509.Certificate{URIs: []*url.URL{{Scheme: "https", Host: "[", Path: foreignText}}}, "what answers there does not speak HTTPS as EGS does"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.revoke(carriedOverRevocations...)
+			key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var chain []byte
+			for _, template := range []*x509.Certificate{&tc.server, &tc.issuer} {
+				template.SerialNumber, template.NotBefore, template.NotAfter = big.NewInt(1), time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+				template.BasicConstraintsValid = true
+				der, err := x509.CreateCertificate(rand.Reader, template, &tc.issuer, &key.PublicKey, key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				chain = append(chain, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
+			}
+			keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.pki.egsCertPath, f.pki.egsKeyPath = filepath.Join(f.dir, "own-cert.pem"), filepath.Join(f.dir, "own-key.pem")
+			writeFile(t, f.pki.egsCertPath, chain)
+			writeFile(t, f.pki.egsKeyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))
+			f.serveAsEGS(func(http.ResponseWriter, *http.Request) {
+				t.Error("the command sent its request to a server it cannot verify")
+			})
+			var address string
+			f.changeESConfig(func(egs map[string]any) { address = egs["base_url"].(string) })
 
-	code, out, errOut := f.run()
-	if code != 2 || out != "" {
-		t.Errorf("exit %d, stdout %q, want 2 and nothing", code, out)
+			code, out, errOut := f.run()
+			if want := "revocationcarryover: ask EGS for its list: cannot reach EGS at " + address + ": " + tc.problem + "\n" + stopped + "\n"; code != 2 || out != "" || errOut != want {
+				t.Errorf("exit %d, stdout %q, stderr %q, want 2, nothing and %q", code, out, errOut, want)
+			}
+		})
 	}
-	requirePrintable(t, errOut, 1)
-	if !strings.HasPrefix(errOut, "revocationcarryover: ask EGS for its list: ") || !strings.Contains(errOut, foreignTextPrinted) {
-		t.Errorf("stderr %q, want the error of the request with the name %q", errOut, foreignTextPrinted)
+}
+
+// TestPrintsAnUnexpectedArgumentOnItsOwnLine: the text is the user's own, and
+// follows the same rule.
+func TestPrintsAnUnexpectedArgumentOnItsOwnLine(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code, want := run([]string{"caf\u00e9\n"}, &out, &errOut), `revocationcarryover: unexpected argument "caf\u00e9\n"`+"\n"; code != 2 || out.Len() != 0 || errOut.String() != want {
+		t.Errorf("exit %d, stdout %q, stderr %q, want 2, nothing and %q", code, out.String(), errOut.String(), want)
 	}
 }
 
@@ -94,21 +120,53 @@ func TestPrintsTheTextOfARefusedRecordOnItsOwnLine(t *testing.T) {
 	}
 }
 
+// TestEndsWithItsOwnWordsAfterAnError: an error can quote a text that fills
+// the terminal, here a key in ARS's index.
+func TestEndsWithItsOwnWordsAfterAnError(t *testing.T) {
+	f := newFixture(t)
+	f.revoke(operatorV1Digest)
+	f.writeIndex(map[string]indexEntry{strings.Repeat(" ", 1200) + foreignText: {}})
+	code, out, errOut := f.run()
+	if code != 2 || out != "" || !strings.Contains(errOut, foreignTextPrinted) || !strings.HasSuffix(errOut, "\n"+stopped+"\n") {
+		t.Errorf("exit %d, stdout %q, stderr %q, want 2, nothing and the error with %q before %q", code, out, errOut, foreignTextPrinted, stopped)
+	}
+	requirePrintable(t, errOut, 2)
+}
+
+// TestCutsALongLine: a text can take 2,048 bytes of the terminal with the
+// words around it, and then the line ends.
+func TestCutsALongLine(t *testing.T) {
+	f := newFixture(t)
+	f.revoke(operatorV1Digest)
+	long := strings.Repeat("x", 3000)
+	f.rewrite(operatorV1Digest, nil, func(d map[string]any) { d["artifact"].(map[string]any)["artifact_digest"] = long })
+	_, out, _ := f.run()
+	line := "refused: " + operatorV1Digest + " in registry current: discovery record " + f.index()[operatorV1Digest].DiscoveryDigest + " names artifact " + long
+	requireLines(t, out, line[:2048]+"...")
+}
+
 // TestPrintsOneLineForEachEntryOfTheReport gives every text in the report the
 // same treatment, also in a field that is added later.
 func TestPrintsOneLineForEachEntryOfTheReport(t *testing.T) {
 	var r report
 	lines := 2 // the counts and the verdict
+	// The fields are not exported: reach each one through its address.
+	address := func(fields reflect.Value, i int) any {
+		return reflect.NewAt(fields.Field(i).Type(), fields.Field(i).Addr().UnsafePointer()).Interface()
+	}
 	fields := reflect.ValueOf(&r).Elem()
 	for i := range fields.NumField() {
-		// The fields are not exported: reach each one through its address.
-		field := reflect.NewAt(fields.Field(i).Type(), fields.Field(i).Addr().UnsafePointer()).Elem()
-		switch list := field.Addr().Interface().(type) {
+		switch list := address(fields, i).(type) {
 		case *[]string:
 			*list = []string{foreignText}
 			lines++
 		case *[]carried:
-			*list = []carried{{from: foreignText, to: foreignText, publisher: foreignText, registry: foreignText}}
+			var entry carried
+			texts := reflect.ValueOf(&entry).Elem()
+			for j := range texts.NumField() {
+				*address(texts, j).(*string) = foreignText
+			}
+			*list = []carried{entry}
 			lines++
 		case *bool, *int:
 		default:

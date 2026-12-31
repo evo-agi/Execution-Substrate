@@ -146,7 +146,8 @@ func TestBuildsItsEGSClientWithTheFieldsESSets(t *testing.T) {
 		}},
 		{commandRel, "servedRevocations", map[string]string{
 			"base64": "encoding/base64", "egscontract": "execution-substrate/egs/contract", "errors": "errors", "esconfig": "execution-substrate/es/config",
-			"fmt": "fmt", "http": "net/http", "io": "io", "net": "net", "os": "os", "rand": "crypto/rand", "time": "time", "tls": "crypto/tls", "url": "net/url",
+			"fmt": "fmt", "http": "net/http", "io": "io", "net": "net",
+			"observability": "execution-substrate/internal/observability", "os": "os", "rand": "crypto/rand", "time": "time", "tls": "crypto/tls", "url": "net/url",
 			"x509": "crypto/x509",
 		}},
 	} {
@@ -734,7 +735,7 @@ const wantServedRevocations = `func servedRevocations(d esconfig.DependencyConfi
 	query := url.Values{egscontract.NoncedTrustModelNonceParameter: {nonce}}
 	response, err := client.Get(base.ResolveReference(&url.URL{Path: egscontract.NoncedTrustModelPath, RawQuery: query.Encode()}).String())
 	if err != nil {
-		return nil, fmt.Errorf("ask EGS for its list: %v", err)
+		return nil, fmt.Errorf("ask EGS for its list: cannot reach EGS at %s: %s", d.BaseURL, observability.ConnectionProblem(err, "EGS"))
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusNotFound {

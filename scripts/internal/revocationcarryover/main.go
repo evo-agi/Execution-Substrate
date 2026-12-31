@@ -122,6 +122,9 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
+// stopped is the last line after an error.
+const stopped = "revocationcarryover: this error stopped the check, so this run says nothing about the revocations"
+
 type digestList []string
 
 func (d *digestList) String() string { return strings.Join(*d, ",") }
@@ -148,13 +151,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if flags.NArg() != 0 {
-		fmt.Fprintf(stderr, "revocationcarryover: unexpected argument %q\n", flags.Arg(0))
+		printLine(stderr, "revocationcarryover: unexpected argument %q", flags.Arg(0))
 		return 2
 	}
 
 	report, err := carryOver(*egsPath, *arsPath, *esPath, *backupsDir, lapses, *rollback)
 	if err != nil {
 		printLine(stderr, "revocationcarryover: %v", err)
+		// The error can quote a text long enough to fill the terminal, so the
+		// last word is the command's own.
+		printLine(stderr, stopped)
 		return 2
 	}
 	report.write(stdout)
@@ -580,7 +586,7 @@ func servedRevocations(d esconfig.DependencyConfig) ([]string, error) {
 	query := url.Values{egscontract.NoncedTrustModelNonceParameter: {nonce}}
 	response, err := client.Get(base.ResolveReference(&url.URL{Path: egscontract.NoncedTrustModelPath, RawQuery: query.Encode()}).String())
 	if err != nil {
-		return nil, fmt.Errorf("ask EGS for its list: %v", err)
+		return nil, fmt.Errorf("ask EGS for its list: cannot reach EGS at %s: %s", d.BaseURL, observability.ConnectionProblem(err, "EGS"))
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusNotFound {
