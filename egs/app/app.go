@@ -117,6 +117,7 @@ func (a *App) Start(ctx context.Context) (string, error) {
 	a.listener = listener
 	a.started = true
 	a.mu.Unlock()
+	a.warnIfTrustModelNearTheLimit()
 
 	go func() {
 		err := a.httpServer.Serve(tlsListener)
@@ -126,6 +127,17 @@ func (a *App) Start(ctx context.Context) (string, error) {
 	}()
 
 	return listener.Addr().String(), nil
+}
+
+func (a *App) warnIfTrustModelNearTheLimit() {
+	v1Bytes, v2Bytes := contract.TrustModelResponseLengths(a.runtimeTrust, a.publication, a.cfg.Signer.KeyID)
+	length := max(v1Bytes, v2Bytes)
+	if length <= contract.MaxTrustModelResponseBytes*3/4 {
+		return
+	}
+	log.Printf("trust model warning: the answer would be %d bytes, more than three quarters of the %d-byte limit; "+
+		"%d revoked artifacts among the entries",
+		length, contract.MaxTrustModelResponseBytes, len(a.runtimeTrust.ArtifactPolicy.RevokedArtifacts))
 }
 
 func (a *App) Shutdown(ctx context.Context) error {

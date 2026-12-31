@@ -2,23 +2,9 @@ package api
 
 import "execution-substrate/egs/contract"
 
-type SignedRuntimeTrustResponse struct {
-	RuntimeTrust  contract.RuntimeTrustPolicy  `json:"runtime_trust"`
-	Algorithm     string                       `json:"algorithm"`
-	KeyID         string                       `json:"key_id"`
-	PayloadDigest string                       `json:"payload_digest"`
-	Signature     string                       `json:"signature"`
-	Publication   contract.PublicationMetadata `json:"publication"`
-}
+type SignedRuntimeTrustResponse = contract.SignedRuntimeTrustResponse
 
-// SignedNoncedTrustModelResponse is the answer of the v2 trust model route
-// (.docs/system_overview/contracts.md, section 8).
-type SignedNoncedTrustModelResponse struct {
-	TrustModel contract.NoncedTrustModel `json:"trust_model"`
-	Algorithm  string                    `json:"algorithm"`
-	KeyID      string                    `json:"key_id"`
-	Signature  string                    `json:"signature"`
-}
+type SignedNoncedTrustModelResponse = contract.SignedNoncedTrustModelResponse
 
 type HealthResponse struct {
 	Status               string                     `json:"status"`

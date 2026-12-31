@@ -254,7 +254,7 @@ func (s *Service) operationalAdmissionContent() (admissionstate.Content, bool) {
 		return admissionstate.Content{}, false
 	}
 	trustBytes, err := json.Marshal(s.trustModel)
-	if err != nil || int64(len(trustBytes)) > maxDependencyJSONResponseBytes {
+	if err != nil || int64(len(trustBytes)) > egscontract.MaxTrustModelResponseBytes {
 		return admissionstate.Content{}, false
 	}
 	configured := s.provenanceVerifier

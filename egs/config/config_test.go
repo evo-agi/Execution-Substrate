@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -126,6 +127,68 @@ func TestValidateChecksPublication(t *testing.T) {
 	cfg := validTestConfig()
 	cfg.Publication.Version = ""
 	checkValidate(t, "publication version required", cfg, "publication.version")
+}
+
+// trustModelConfigAtAnswerLength returns cfg with an extra allowed signer
+// whose length makes the longer trust model answer body exactly target bytes,
+// measured with the real encoder.
+func trustModelConfigAtAnswerLength(t *testing.T, cfg Config, target int64) Config {
+	t.Helper()
+	cfg.RuntimeTrust.SignerPolicy.AllowedSigners = append(append([]string(nil), cfg.RuntimeTrust.SignerPolicy.AllowedSigners...), "x")
+	cfg.RuntimeTrust.SignerPolicy.RevokedSigners = append([]string(nil), cfg.RuntimeTrust.SignerPolicy.RevokedSigners...)
+	cfg.RuntimeTrust.ArtifactPolicy.RevokedArtifacts = append([]string(nil), cfg.RuntimeTrust.ArtifactPolicy.RevokedArtifacts...)
+	v1Bytes, v2Bytes := contract.TrustModelResponseLengths(cfg.RuntimeTrust, cfg.Publication, cfg.Signer.KeyID)
+	base := max(v1Bytes, v2Bytes)
+	if target <= base {
+		t.Fatalf("target %d is not above the %d-byte base answer", target, base)
+	}
+	filler := strings.Repeat("x", int(target-base)+1)
+	cfg.RuntimeTrust.SignerPolicy.AllowedSigners[len(cfg.RuntimeTrust.SignerPolicy.AllowedSigners)-1] = filler
+	v1Bytes, v2Bytes = contract.TrustModelResponseLengths(cfg.RuntimeTrust, cfg.Publication, cfg.Signer.KeyID)
+	if got := max(v1Bytes, v2Bytes); got != target {
+		t.Fatalf("measured answer is %d bytes, want %d", got, target)
+	}
+	return cfg
+}
+
+func writeLoadedConfig(t *testing.T, cfg Config) string {
+	t.Helper()
+	payload, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "egs.json")
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// EGS accepts a trust model answer of exactly the limit and refuses a config
+// whose answer would be one byte longer, naming both the length and the limit.
+func TestValidateTrustModelResponseSizeBoundary(t *testing.T) {
+	atLimit := trustModelConfigAtAnswerLength(t, validTestConfig(), contract.MaxTrustModelResponseBytes)
+	if err := atLimit.Validate(); err != nil {
+		t.Fatalf("Validate() at the limit = %v, want nil", err)
+	}
+	if _, err := Load(writeLoadedConfig(t, atLimit)); err != nil {
+		t.Fatalf("Load() at the limit = %v, want nil", err)
+	}
+
+	over := trustModelConfigAtAnswerLength(t, validTestConfig(), contract.MaxTrustModelResponseBytes+1)
+	want := fmt.Sprintf("the trust model answer would be %d bytes, longer than the %d-byte limit; ES reads no longer one",
+		contract.MaxTrustModelResponseBytes+1, contract.MaxTrustModelResponseBytes)
+	err := over.Validate()
+	if err == nil {
+		t.Fatal("Validate() one byte over the limit = nil, want a refusal")
+	}
+	t.Logf("Validate refused one byte over the limit: %v", err)
+	if err.Error() != want {
+		t.Fatalf("Validate() one byte over the limit = %q, want %q", err, want)
+	}
+	if _, loadErr := Load(writeLoadedConfig(t, over)); loadErr == nil || loadErr.Error() != want {
+		t.Fatalf("Load() one byte over the limit = %v, want %q", loadErr, want)
+	}
 }
 
 func TestTimeoutMethodsUseTheirOwnSeconds(t *testing.T) {

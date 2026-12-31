@@ -15,6 +15,12 @@ import (
 
 const validDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
+func TestMaxTrustModelResponseBytesIs256KiB(t *testing.T) {
+	if contract.MaxTrustModelResponseBytes != 256<<10 {
+		t.Fatalf("MaxTrustModelResponseBytes = %d, want %d", contract.MaxTrustModelResponseBytes, 256<<10)
+	}
+}
+
 // refusedDigest is EGS's refusal of a revoked-artifact entry, which names the
 // entry so that the journal shows which one to fix.
 func refusedDigest(entry string) string {

@@ -28,6 +28,7 @@ import (
 
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 
+	egscontract "execution-substrate/egs/contract"
 	"execution-substrate/es/admission/internal/admissionstate"
 	"execution-substrate/es/admission/internal/reliablesubmit"
 	"execution-substrate/internal/contracts/evidence"
@@ -1897,7 +1898,7 @@ func TestOperationalAdmissionContentTrustModelSizeBoundaries(t *testing.T) {
 	f := makeOperationalFixture(t, "")
 	for name, delta := range map[string]int{"one byte below": -1, "at the limit": 0, "one byte above": 1} {
 		t.Run(name, func(t *testing.T) {
-			target := int(maxDependencyJSONResponseBytes) + delta
+			target := int(egscontract.MaxTrustModelResponseBytes) + delta
 			trust := snapshotRuntimeTrustModel(*f.service.trustModel)
 			trust.SignerPolicy.AllowedSigners = []string{"a"}
 			base, err := json.Marshal(&trust)

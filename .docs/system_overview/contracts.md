@@ -1295,6 +1295,20 @@ Its signed `trust_model` shape:
 - The sequenced trust bytes of a v2 trust model are its canonical bytes without
   the `nonce` key. Two answers of the same lists at the same sequence have
   equal sequenced trust bytes, whatever nonce they answer.
+- EGS measures each trust model answer, `GET /v2/trust-model` and
+  `GET /v1/trust-model`, with the real JSON encoder over the normalized lists,
+  publication metadata and configured signing key ID, and the longest nonce,
+  signature and payload digest that can occur, trailing newline included. It
+  refuses to start when the longer answer would be longer than 262,144 bytes (256 KiB,
+  `MaxTrustModelResponseBytes`), naming how long the answer would be, the
+  limit and that ES reads no longer one. At its start it writes one warning
+  line when the answer would be longer than three quarters of the limit,
+  196,608 bytes, naming both numbers and how many entries are revoked
+  artifacts, and none at or below three quarters. A trust model with 1,000
+  revoked artifacts, 200 revoked signers and 200 publishers' allowed signer
+  keys of the longest names that the configuration takes (256 bytes each),
+  together with the trusted keys of an ordinary installation, fits in the
+  limit.
 - ES refuses a v2 trust model whose format differs, whose nonce is not the
   one it sent, whose sequence is out of range, whose lists the v1 payload
   rules refuse, or whose signature does not verify under
