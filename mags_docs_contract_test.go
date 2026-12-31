@@ -1,7 +1,6 @@
 package executionsubstrate_test
 
 import (
-	"strings"
 	"testing"
 
 	"execution-substrate/internal/testutil"
@@ -41,9 +40,9 @@ var magsConfigurationText = []string{
 	"- Only one MAGS may use a `state.dir`. A second one does not start",
 	"### Vendor keys",
 	"- The key is an API key that starts with `sk-ant-api`. MAGS refuses the token of a subscription login.",
-	"- The operator puts it into the store. In Vault it is the field `value` of the secret `<role>/<key_name>` in the engine `secrets/`, such as `mags/agent-runs` ([secret_store.md](secret_store.md#6-vault)). MAGS's role may read that folder and nothing else. `scripts/vault_setup.sh` does not make this role yet.",
+	"- The operator puts it into the store. In Vault it is the field `value` of the secret `<role>/<key_name>` in the engine `secrets/`, such as `mags/agent-runs` ([secret_store.md](secret_store.md#6-vault)). MAGS's role may read that folder and nothing else. `scripts/vault_setup.sh configure --addon mags` makes this role, and `scripts/vault_setup.sh put-secret mags/agent-runs` asks for the key and stores it.",
 	"- To replace a key, store the new one under the same name. MAGS needs no restart: the new key serves every request that starts after that.",
-	"- To take a key away, delete the secret. MAGS then refuses every request that needs it with `vendor_key_unavailable`, and says that it is not ready.",
+	"- To take a key away, delete the secret, with `scripts/vault_setup.sh delete-secret mags/agent-runs`. MAGS then refuses every request that needs it with `vendor_key_unavailable`, and says that it is not ready.",
 	"- There is no file, variable or command that gives MAGS a key.",
 	"### How much `state.max_bytes` must allow",
 	"A run may write a ledger of up to 40 MiB, so MAGS counts that much for each run whose `expires_at` has not passed. It counts the real size for each other run. It begins no new ledger, and refuses that run with `spend_record_unavailable`, when the total would pass `state.max_bytes`. For example, 4 GiB is room for about 100 runs at the same time.",
@@ -110,18 +109,4 @@ func TestTheSectionsAboutMAGSAreDocumented(t *testing.T) {
 	assertContainsAll(t, "example configs MAGS", compactText(mustRead(t, ".examples/config/README.md")),
 		"`mags.json` is the template of MAGS, the Model Access Governance Service. ES does not use MAGS yet. The file holds no vendor key: the operator puts the key into the secret store (`.docs/system_overview/configuration.md`, \"MAGS\"). The network of its scope, `10.0.0.0/24`, is a placeholder.",
 	)
-}
-
-// The pages say that the setup of Vault makes no role for MAGS. The change that
-// gives it one has to change them.
-func TestTheMissingVaultRoleOfMAGSIsDocumentedWhileItIsMissing(t *testing.T) {
-	made := strings.Contains(strings.ToLower(mustRead(t, "scripts/internal/vault_setup.py")), "mags")
-	for doc, sentence := range map[string]string{
-		".docs/system_overview/configuration.md": "`scripts/vault_setup.sh` does not make this role yet.",
-		secretStoreDoc:                           "`scripts/vault_setup.sh` sets Vault up for this contract (section 7), but not yet for MAGS.",
-	} {
-		if says := strings.Contains(compactText(mustRead(t, doc)), sentence); says == made {
-			t.Errorf("%s says %q: %v, and scripts/internal/vault_setup.py names MAGS: %v", doc, sentence, says, made)
-		}
-	}
 }

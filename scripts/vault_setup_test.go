@@ -56,6 +56,8 @@ type vaultHost struct {
 	layout   map[string]any
 	accounts map[string]string
 	key      string // the unseal key that init showed last
+	// addons are the optional services that this host has.
+	addons []string
 	// prefix goes before the command that runs the tool.
 	prefix []string
 	// tool is the tool's own folder.
@@ -104,10 +106,10 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &vaultHost{folder: t.TempDir(), accounts: map[string]string{"vault": current.Username, "ags": current.Username, "egs": current.Username, "es": current.Username}}
+	h := &vaultHost{folder: t.TempDir(), accounts: map[string]string{"vault": current.Username, "ags": current.Username, "egs": current.Username, "es": current.Username, "mags": current.Username}}
 	if os.Geteuid() == 0 {
 		own := accountsWithAGroupOfTheirOwn(t)
-		h.accounts = map[string]string{"vault": own[0], "ags": own[1], "egs": own[2], "es": own[3]}
+		h.accounts = map[string]string{"vault": own[0], "ags": own[1], "egs": own[2], "es": own[3], "mags": own[4]}
 		// The other accounts have to reach the folder.
 		for above := h.folder; above != filepath.Dir(os.TempDir()) && above != "/"; above = filepath.Dir(above) {
 			if info, err := os.Stat(above); err != nil || info.Mode().Perm()&0o011 != 0o011 {
@@ -164,7 +166,7 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 	return h
 }
 
-// accountsWithAGroupOfTheirOwn names four accounts of the system whose group
+// accountsWithAGroupOfTheirOwn names five accounts of the system whose group
 // has no other member. Which ones have, depends on the system: on Ubuntu's
 // cloud images, for one, the group daemon is also that of pollinate.
 func accountsWithAGroupOfTheirOwn(t *testing.T) []string {
@@ -198,8 +200,8 @@ func accountsWithAGroupOfTheirOwn(t *testing.T) []string {
 			own = append(own, name)
 		}
 	}
-	if len(own) < 4 {
-		t.Fatalf("this test needs four accounts whose group has no other member, and found %v", own)
+	if len(own) < 5 {
+		t.Fatalf("this test needs five accounts whose group has no other member, and found %v", own)
 	}
 	return own
 }
@@ -299,7 +301,11 @@ func (h *vaultHost) command(t *testing.T, layout map[string]any, answers any, ar
 }
 
 func (h *vaultHost) accountOptions() []string {
-	return []string{"--account", "ags=" + h.accounts["ags"], "--account", "egs=" + h.accounts["egs"], "--account", "es=" + h.accounts["es"]}
+	options := []string{"--account", "ags=" + h.accounts["ags"], "--account", "egs=" + h.accounts["egs"], "--account", "es=" + h.accounts["es"]}
+	for _, addon := range h.addons {
+		options = append(options, "--account", addon+"="+h.accounts[addon])
+	}
+	return options
 }
 
 // run runs one action, with its options if it has any, at a terminal and
@@ -3216,6 +3222,7 @@ func TestVaultSetupRefusals(t *testing.T) {
 		{"a program that ends at once", setUnit("package_exec", "/bin/false server -config=/etc/vault.d/vault.hcl"), "init", yes, "Vault does not answer after 1 seconds"},
 		{"nothing to configure", nil, "configure", nil, "this host has no Vault made by this script: run its action init"},
 		{"nothing to unseal", nil, "unseal", nil, "this host has no Vault made by this script: run its action init"},
+		{"nowhere to put a secret", nil, "put-secret es/token", nil, "this host has no Vault made by this script: run its action init"},
 		{"nothing to check", nil, "check", nil, "this host has no Vault made by this script: run its action init"},
 		{"a folder that others can change", func(t *testing.T, h *vaultHost) {
 			if err := os.MkdirAll(h.path("etc/vault"), 0o755); err != nil {
@@ -3295,8 +3302,8 @@ func TestVaultSetupRefusals(t *testing.T) {
 
 	t.Run("without a terminal", func(t *testing.T) {
 		h := newHostWithoutVault(t, "/bin/false")
-		for _, action := range []string{"init", "configure", "unseal"} {
-			out, err := h.command(t, h.layout, nil, append([]string{action}, h.accountOptions()...)...).CombinedOutput()
+		for _, action := range []string{"init", "configure", "unseal", "put-secret es/token", "delete-secret es/token"} {
+			out, err := h.command(t, h.layout, nil, append(strings.Fields(action), h.accountOptions()...)...).CombinedOutput()
 			if err == nil || !strings.Contains(string(out), "this needs a terminal") {
 				t.Errorf("%s: %v\n%s", action, err, out)
 			}
@@ -3354,7 +3361,9 @@ func TestVaultSetupRefusals(t *testing.T) {
 	t.Run("arguments", func(t *testing.T) {
 		h := newHostWithoutVault(t, "/bin/false")
 		for _, arguments := range [][]string{{}, {"reset"}, {"check", "--account", "mags=mags"}, {"check", "--account", "ags"}, {"check", "--account", "ags="},
-			{"check", "--new-signing-key", "ags"}, {"init", "--new-signing-key", "ags"}, {"unseal", "--new-signing-key", "ags"}, {"configure", "--new-signing-key", "es"}, {"configure", "--new-signing-key"}} {
+			{"check", "--new-signing-key", "ags"}, {"init", "--new-signing-key", "ags"}, {"unseal", "--new-signing-key", "ags"}, {"configure", "--new-signing-key", "es"}, {"configure", "--new-signing-key"},
+			{"configure", "--new-signing-key", "mags", "--addon", "mags"}, {"check", "--addon", "mags"}, {"unseal", "--addon", "mags"}, {"put-secret", "es/token", "--addon", "mags"}, {"configure", "--addon"}, {"init", "--remove-addon", "mags"}, {"configure", "--remove-addon", "mags"}, {"configure", "--remove-addon", "ags"},
+			{"put-secret"}, {"delete-secret"}, {"check", "es/token"}, {"configure", "es/token"}, {"put-secret", "es/token", "es/key"}} {
 			command := h.command(t, h.layout, nil, arguments...)
 			out, _ := command.CombinedOutput()
 			if command.ProcessState.ExitCode() != 2 || !strings.Contains(string(out), "usage: vault_setup.sh") {

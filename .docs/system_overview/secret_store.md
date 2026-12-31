@@ -18,7 +18,7 @@ place without a change to a service.
 its vendor keys from it ([MAGS](configuration.md#mags)). ES still reads its
 Nomad token and result key from files. They move in a change of their own,
 which updates this paragraph. `scripts/vault_setup.sh` sets Vault up for this
-contract (section 7), but not yet for MAGS.
+contract (section 7).
 
 This contract is about the secrets of the services. It is not about workloads:
 a run never reaches this store, and what a workload gets from Vault is
@@ -210,7 +210,7 @@ works, without a restart of the service.
 `Bounded slice rule`
 
 `scripts/vault_setup.sh` gives a host the Vault of section 6, for AGS, EGS and
-ES. It runs as root on that host, and only from a copy that no other user can
+ES, and for each add-on that the owner names. It runs as root on that host, and only from a copy that no other user can
 change, because whoever can change it can take the unseal key. The steps for an
 operator are in the runbook
 [Secret Store Setup](../../.runbooks/system/Governed%20Execution%20ES%20Secret%20Store%20Setup.md).
@@ -218,9 +218,11 @@ operator are in the runbook
 | Action | What it does | What it asks for |
 | --- | --- | --- |
 | `init` | makes a new, empty Vault, then does what `configure` does | a confirmation, and the new unseal key typed back |
-| `configure` | makes everything as this page says, and keeps the signing keys, and the certificates that are good. With `--new-signing-key ags`, or `egs`, or both, it also makes the next signing key | the unseal key |
+| `configure` | makes everything as this page says, and keeps the signing keys, and the certificates that are good. With `--new-signing-key ags`, or `egs`, or both, it also makes the next signing key. With `--addon mags` it does all this for MAGS too | the unseal key |
 | `unseal` | opens Vault after a restart | the unseal key |
 | `check` | says whether Vault runs as the script set it up, and whether each service can do its work in it. It also tries a list of things that the service must not be able to do, as the service's user, and changes nothing | nothing |
+| `put-secret` | stores the secret `<service>/<name>`, which that service reads, or puts a new value in its place | the secret, and the unseal key |
+| `delete-secret` | deletes the secret `<service>/<name>` | the unseal key |
 
 | Place on the host | What | Who can read it |
 | --- | --- | --- |
@@ -244,6 +246,17 @@ operator are in the runbook
   key. At its end it revokes that token, and at its start every other token
   that Vault has stored. When new ones have come since then, it says so and
   fails.
+- **An add-on is named once.** `--addon <name>`, with `init` or `configure`,
+  gives an optional service a role, a policy, a login certificate and settings
+  like those of ES: it reads the secrets in its own folder and does nothing
+  else. Every later run finds the certificate and treats the add-on like the
+  other services. `configure --remove-addon <name>` takes its rights, its
+  secrets and its files away again. The script refuses a name whose files or
+  policy would be those of somebody else, such as `vault-ca`.
+- **A secret is typed in at a terminal.** `put-secret` asks for it without
+  showing it, and it goes to Vault only. It is one line of up to 2,048
+  characters. Vault keeps no value from before. The service gets the new one the
+  next time it reads: most read only when they start (section 5).
 - **What the script does not know is a fault.** When Vault holds a login
   method, an engine, a role, a policy, a signing key or an audit log that the
   script does not make, `configure` names it, leaves it alone and fails. It

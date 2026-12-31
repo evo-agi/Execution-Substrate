@@ -1157,11 +1157,14 @@ section 5 of that page.
 - The operator puts it into the store. In Vault it is the field `value` of the
   secret `<role>/<key_name>` in the engine `secrets/`, such as
   `mags/agent-runs` ([secret_store.md](secret_store.md#6-vault)). MAGS's role
-  may read that folder and nothing else. `scripts/vault_setup.sh` does not make
-  this role yet.
+  may read that folder and nothing else.
+  `scripts/vault_setup.sh configure --addon mags` makes this role, and
+  `scripts/vault_setup.sh put-secret mags/agent-runs` asks for the key and
+  stores it.
 - To replace a key, store the new one under the same name. MAGS needs no
   restart: the new key serves every request that starts after that.
-- To take a key away, delete the secret. MAGS then refuses every request that
+- To take a key away, delete the secret, with
+  `scripts/vault_setup.sh delete-secret mags/agent-runs`. MAGS then refuses every request that
   needs it with `vendor_key_unavailable`, and says that it is not ready.
 - There is no file, variable or command that gives MAGS a key.
 
