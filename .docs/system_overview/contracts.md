@@ -279,6 +279,22 @@ route, stays with each service and is described in that service's section.
   `.docs/execution_lifecycle/contracts.md` for ES). Go's HTTP server may then
   read and discard up to 524,289 bytes of the unread body (all of a declared
   body under 256 KiB), as it does for any refused request.
+- ES refuses a cross-site browser request whose method is not `GET`, `HEAD`
+  or `OPTIONS` with `403` JSON `error` `cross-origin request denied` and code
+  `cross_origin_request_denied`, using Go's `http.CrossOriginProtection`
+  around its mux with no trusted origin and no bypass pattern. The refusal
+  comes before ES looks at the caller or reads a body, so such a request gets
+  neither the caller refusal above nor a body size refusal. The request log
+  writes its usual `inbound_request_complete` line for it, with its method,
+  the path as `LogText` cleans and cuts it, its trace and request IDs, its
+  status (`client_error` for a `403`) and its duration, as for every other
+  request; a cross-site `GET`, `HEAD` or `OPTIONS` always passes and writes
+  the same line. The two headers, the query and the body are neither recorded
+  nor logged, and the refusal writes no entry in the admission decision
+  record. A request without `Origin` and `Sec-Fetch-Site`, as every client
+  sends today, is answered as before; `GET`, `HEAD` and `OPTIONS` always
+  pass, so every ES route that changes something is `POST`. ES still has no
+  browser client and holds no client certificate for a browser.
 - ARS, AGS, and ES check and match their path-prefix allowlists with the one
   shared package `internal/callerallowlist`. A configured prefix must be the
   path of a SPIFFE ID that this section accepts, without its leading slash,
@@ -1001,6 +1017,7 @@ Current successful response shapes:
 `Current invariant`
 
 - ES requires authenticated SPIFFE caller identity and rejects bootstrap-PKI callers under the caller authentication contract in section 3A.
+- ES refuses cross-site browser requests with `403` `cross_origin_request_denied` under the rule in section 3A.
 - ES authorizes execution and lifecycle callers by configured SPIFFE path prefixes from `authorization.allowed_spiffe_path_prefixes`.
 - ES prefix matching is exact-or-subpath: the authenticated caller path must
   equal a configured prefix or start with that prefix followed by `/`.
