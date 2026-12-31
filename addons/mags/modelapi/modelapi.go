@@ -1,20 +1,94 @@
-// Package modelapi holds what only MAGS knows about model APIs: their names,
-// and what each model costs
-// (.docs/system_overview/egress_lanes.md, section 9). ES never needs it.
+// Package modelapi is what MAGS has to know about a vendor's model API, and
+// what a request to one costs
+// (.docs/system_overview/model_access_governance.md, sections 5 and 6).
+//
+// Package door takes the steps of a request with this interface alone. So one
+// more vendor is one more implementation, and no change to those steps.
 package modelapi
 
 import (
 	"fmt"
+	"io"
+	"net/http"
+	"slices"
 	"time"
 
 	"execution-substrate/addons/mags/money"
 )
 
-// AnthropicMessages is the model API of Anthropic's Messages format.
-const AnthropicMessages = "anthropic-messages"
+// API is one vendor's model API.
+type API interface {
+	// Name is what a scope calls it in "api".
+	Name() string
+	// Identity returns the run identity from the headers in which the vendor
+	// accepts a key. It reports false unless the identity is there exactly
+	// once.
+	Identity(header http.Header) (string, bool)
+	// OnList returns the path of a request whose method, path and query
+	// string are on the closed list, and an error for every other.
+	OnList(r *http.Request) (path string, err error)
+	// Check holds the headers and the body of a request to the closed list.
+	// An error says in one line what the list does not hold.
+	Check(r *http.Request, body []byte) (Request, error)
+	// PriceOf returns the row of a model that is valid at now.
+	PriceOf(model string, now time.Time) (ModelPrice, error)
+	// CheckKey refuses what is not a key of this API. The error holds no
+	// part of it.
+	CheckKey(key string) error
+	// SetKey puts the vendor key where the vendor wants it.
+	SetKey(header http.Header, key string)
+	// AnswerHeader is the part of the vendor's headers that goes back to the
+	// run.
+	AnswerHeader(vendor http.Header) http.Header
+	// RequestID is the vendor's own name for a request, from the headers of
+	// its answer, or empty.
+	RequestID(vendor http.Header) string
+	// NewMeter reads the cost from an answer to a request for model.
+	NewMeter(model string) Meter
+	// WriteError answers a request with an error in the vendor's format.
+	WriteError(w http.ResponseWriter, status int, message string)
+}
 
-// Known are the model APIs that MAGS knows.
-var Known = []string{AnthropicMessages}
+// Request is a request that the closed list holds.
+type Request struct {
+	Model string
+	// MaxOutputTokens is the request's own limit, or 0 when it has none.
+	MaxOutputTokens int64
+	Tools           bool
+	// TextBytes bounds the tokens of what the run sent.
+	TextBytes int64
+	// URL is where the vendor takes it. It is a constant of the code.
+	URL string
+	// Header is what goes on to the vendor, without the vendor key.
+	Header http.Header
+}
+
+// Meter reads what an answer costs as it passes through.
+type Meter interface {
+	// Write never fails: what the meter cannot read makes the cost unclear.
+	io.Writer
+	// Complete reports whether the answer has come to its end. Nothing after
+	// it changes the reading.
+	Complete() bool
+	// Reading returns what the answer has said so far.
+	Reading() Reading
+}
+
+// Reading is what the vendor's answer says about its cost.
+type Reading struct {
+	// VendorModel is the model that the answer names.
+	VendorModel string
+	// Tokens are the vendor's counts so far. The answer cost at least that.
+	Tokens TokenCounts
+	// Complete says that the answer came to its end, so that no higher count
+	// follows.
+	Complete bool
+	// Unclear says why the counts do not settle the cost, or is empty.
+	Unclear string
+	// UnknownPrice names a price that the price table does not hold, or is
+	// empty.
+	UnknownPrice string
+}
 
 // TokenPrices are the prices of one token of each kind.
 type TokenPrices struct {
@@ -32,9 +106,8 @@ type PriceTier struct {
 	Prices            TokenPrices
 }
 
-// ModelPrice is one row of the price table.
+// ModelPrice is one row of a price table.
 type ModelPrice struct {
-	API   string
 	Model string
 	// Tiers start at 0 tokens and rise.
 	Tiers []PriceTier
@@ -42,6 +115,8 @@ type ModelPrice struct {
 	ContextTokens int64
 	// MaxOutputTokens is the most the model can write in one answer.
 	MaxOutputTokens int64
+	// AddedTokens is what the vendor adds to every request on its own.
+	AddedTokens int64
 	// ToolPromptTokens is what the vendor adds to a request that offers the
 	// model tools of the client.
 	ToolPromptTokens int64
@@ -49,98 +124,26 @@ type ModelPrice struct {
 	ValidUntil time.Time
 }
 
-// usdPerMillion is a price as the vendor writes it: thousandths of a US dollar
-// for a million tokens.
-func usdPerMillion(thousandths int64) money.Amount { return money.Amount(thousandths) }
-
-// anthropicPrices were read on 2026-12-23 from
-// https://platform.claude.com/docs/en/about-claude/pricing (prices, prices by
-// prompt length, tool use tokens) and
-// https://platform.claude.com/docs/en/about-claude/models/overview (context
-// window, longest output). A model is here only when those pages give every
-// value of its row. Read them again before moving the date.
-var anthropicPricesValidUntil = time.Date(2027, time.April, 1, 0, 0, 0, 0, time.UTC)
-
-var priceTable = []ModelPrice{
-	{
-		API: AnthropicMessages, Model: "claude-opus-5-6",
-		Tiers: []PriceTier{{Prices: TokenPrices{
-			Input: usdPerMillion(4_000), CacheWrite5m: usdPerMillion(5_000), CacheWrite1h: usdPerMillion(8_000),
-			CacheRead: usdPerMillion(200), Output: usdPerMillion(20_000),
-		}}},
-		ContextTokens: 1_000_000, MaxOutputTokens: 128_000, ToolPromptTokens: 285,
-		ValidUntil: anthropicPricesValidUntil,
-	},
-	{
-		API: AnthropicMessages, Model: "claude-opus-5-5",
-		Tiers: []PriceTier{{Prices: TokenPrices{
-			Input: usdPerMillion(4_000), CacheWrite5m: usdPerMillion(5_000), CacheWrite1h: usdPerMillion(8_000),
-			CacheRead: usdPerMillion(200), Output: usdPerMillion(20_000),
-		}}},
-		ContextTokens: 1_000_000, MaxOutputTokens: 128_000, ToolPromptTokens: 286,
-		ValidUntil: anthropicPricesValidUntil,
-	},
-	{
-		API: AnthropicMessages, Model: "claude-sonnet-5-6",
-		Tiers: []PriceTier{{Prices: TokenPrices{
-			Input: usdPerMillion(2_000), CacheWrite5m: usdPerMillion(2_500), CacheWrite1h: usdPerMillion(4_000),
-			CacheRead: usdPerMillion(100), Output: usdPerMillion(10_000),
-		}}},
-		ContextTokens: 1_000_000, MaxOutputTokens: 128_000, ToolPromptTokens: 285,
-		ValidUntil: anthropicPricesValidUntil,
-	},
-	{
-		API: AnthropicMessages, Model: "claude-sonnet-5-5",
-		Tiers: []PriceTier{{Prices: TokenPrices{
-			Input: usdPerMillion(2_000), CacheWrite5m: usdPerMillion(2_500), CacheWrite1h: usdPerMillion(4_000),
-			CacheRead: usdPerMillion(100), Output: usdPerMillion(10_000),
-		}}},
-		ContextTokens: 1_000_000, MaxOutputTokens: 128_000, ToolPromptTokens: 286,
-		ValidUntil: anthropicPricesValidUntil,
-	},
-	{
-		API: AnthropicMessages, Model: "claude-haiku-5-5",
-		Tiers: []PriceTier{
-			{Prices: TokenPrices{
-				Input: usdPerMillion(100), CacheWrite5m: usdPerMillion(125), CacheWrite1h: usdPerMillion(200),
-				CacheRead: usdPerMillion(10), Output: usdPerMillion(500),
-			}},
-			{AbovePromptTokens: 100_000, Prices: TokenPrices{
-				Input: usdPerMillion(500), CacheWrite5m: usdPerMillion(625), CacheWrite1h: usdPerMillion(1_000),
-				CacheRead: usdPerMillion(50), Output: usdPerMillion(2_500),
-			}},
-		},
-		ContextTokens: 1_000_000, MaxOutputTokens: 128_000, ToolPromptTokens: 286,
-		ValidUntil: anthropicPricesValidUntil,
-	},
-}
-
-// PriceOf returns the row of a model that is valid at now.
-func PriceOf(api, model string, now time.Time) (ModelPrice, error) {
-	for _, row := range priceTable {
-		if row.API != api || row.Model != model {
-			continue
-		}
-		if !now.Before(row.ValidUntil) {
-			return ModelPrice{}, fmt.Errorf("the price of model %q was valid until %s: update the price table in opt/mags/modelapi", model, row.ValidUntil.Format(time.DateOnly))
-		}
+// PriceOf finds the row of a model that is valid at now. An implementation of
+// API calls it with its own price table.
+func PriceOf(table []ModelPrice, model string, now time.Time) (ModelPrice, error) {
+	at := slices.IndexFunc(table, func(row ModelPrice) bool { return row.Model == model })
+	if at < 0 {
+		return ModelPrice{}, fmt.Errorf("model %q is not in the price table: use a model that is", model)
+	}
+	if row := table[at]; now.Before(row.ValidUntil) {
 		return row, nil
 	}
-	return ModelPrice{}, fmt.Errorf("model %q of model API %q is not in the price table: use a model that opt/mags/modelapi lists", model, api)
+	return ModelPrice{}, fmt.Errorf("the price of model %q was valid until %s: use a MAGS with a newer price table", model, table[at].ValidUntil.Format(time.DateOnly))
 }
-
-// UnpublishedPromptTokens stands for what the vendor adds to a request without
-// saying how much: Anthropic adds a system prompt while thinking is active and
-// gives no size for it.
-const UnpublishedPromptTokens = 4_096
 
 // Reservation is the most that a request can cost. textBytes bounds the
 // tokens of what the run sent, one for each byte; maxOutputTokens is the
 // request's own limit, or 0 when it has none. Input counts at the price of a
-// 5-minute cache write, the highest that a request on the closed list can
-// ask for.
+// 5-minute cache write when that is the higher one. No closed list has a
+// request that can ask for an hour.
 func (p ModelPrice) Reservation(textBytes int64, tools bool, maxOutputTokens int64) money.Amount {
-	input := textBytes + UnpublishedPromptTokens
+	input := textBytes + p.AddedTokens
 	if tools {
 		input += p.ToolPromptTokens
 	}

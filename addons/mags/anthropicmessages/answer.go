@@ -12,29 +12,13 @@ import (
 	"execution-substrate/addons/mags/modelapi"
 )
 
-// Reading is what the vendor's answer says about its cost.
-type Reading struct {
-	// VendorModel is the model that the answer names.
-	VendorModel string
-	// Tokens are the vendor's counts so far. The answer cost at least that.
-	Tokens modelapi.TokenCounts
-	// Complete says that the answer came to its end, so that no higher count
-	// follows.
-	Complete bool
-	// Unclear says why the counts do not settle the cost, or is empty.
-	Unclear string
-	// UnknownPrice names a price that the price table does not hold, or is
-	// empty.
-	UnknownPrice string
-}
-
 // maxEventBytes is the longest event of an answer that MAGS reads. Longer ones
 // still reach the run, but then the cost stays unclear. The longest that a
 // model of the price table should send is the signature of a thinking block.
 const maxEventBytes = 4 << 20
 
-// Meter reads the vendor's token counts from an answer as it passes through.
-type Meter struct {
+// meter implements modelapi.Meter for a stream of server-sent events.
+type meter struct {
 	asked string // the model that the request asked for
 
 	line  []byte // a line without its end so far
@@ -57,14 +41,13 @@ const (
 	broken
 )
 
-// NewMeter reads the answer to a request for model.
-func NewMeter(model string) *Meter {
-	return &Meter{asked: model, counts: map[string]int64{}}
+// NewMeter implements modelapi.API.
+func (API) NewMeter(model string) modelapi.Meter {
+	return &meter{asked: model, counts: map[string]int64{}}
 }
 
-// Write takes the next bytes of the answer. It never fails: what it cannot
-// read makes the cost unclear.
-func (m *Meter) Write(chunk []byte) (int, error) {
+// Write takes the next bytes of the answer.
+func (m *meter) Write(chunk []byte) (int, error) {
 	size := len(chunk)
 	for m.state != stopped && m.state != broken {
 		end := bytes.IndexByte(chunk, '\n')
@@ -79,7 +62,7 @@ func (m *Meter) Write(chunk []byte) (int, error) {
 	return size, nil
 }
 
-func (m *Meter) keep(buffer *[]byte, more []byte) {
+func (m *meter) keep(buffer *[]byte, more []byte) {
 	if len(*buffer)+len(more) > maxEventBytes {
 		m.fail("an event of the answer is too long to read")
 		return
@@ -87,14 +70,14 @@ func (m *Meter) keep(buffer *[]byte, more []byte) {
 	*buffer = append(*buffer, more...)
 }
 
-func (m *Meter) fail(reason string) {
+func (m *meter) fail(reason string) {
 	m.state, m.unclear = broken, reason
 	m.line, m.event = nil, nil
 }
 
 // endLine handles one line of a stream of server-sent events. Only the lines
 // with data matter: the vendor repeats the name of an event in its data.
-func (m *Meter) endLine() {
+func (m *meter) endLine() {
 	line := bytes.TrimSuffix(m.line, []byte("\r"))
 	if data, ok := bytes.CutPrefix(line, []byte("data:")); ok {
 		m.keep(&m.event, data)
@@ -106,7 +89,7 @@ func (m *Meter) endLine() {
 	m.line = m.line[:0]
 }
 
-func (m *Meter) endEvent(data []byte) {
+func (m *meter) endEvent(data []byte) {
 	var event struct {
 		Type string `json:"type"`
 	}
@@ -167,7 +150,7 @@ const (
 // charged as this one.
 const maxCount = 1_000_000_000
 
-func (m *Meter) usage(fields map[string]json.RawMessage) {
+func (m *meter) usage(fields map[string]json.RawMessage) {
 	for _, name := range slices.Sorted(maps.Keys(fields)) {
 		value := fields[name]
 		if isEmpty(value) {
@@ -236,7 +219,7 @@ func isEmpty(value json.RawMessage) bool {
 	return false
 }
 
-func (m *Meter) count(name string, value json.RawMessage) {
+func (m *meter) count(name string, value json.RawMessage) {
 	var count int64
 	if json.Unmarshal(value, &count) != nil || count < 0 || count > maxCount {
 		m.doubt(name)
@@ -244,7 +227,7 @@ func (m *Meter) count(name string, value json.RawMessage) {
 	m.counts[name] = max(m.counts[name], min(count, maxCount))
 }
 
-func (m *Meter) expect(name string, value json.RawMessage, known ...string) {
+func (m *meter) expect(name string, value json.RawMessage, known ...string) {
 	var text string
 	if json.Unmarshal(value, &text) != nil || !slices.Contains(known, text) {
 		m.surprise(name)
@@ -252,26 +235,25 @@ func (m *Meter) expect(name string, value json.RawMessage, known ...string) {
 }
 
 // doubt notes a part of the usage that MAGS cannot turn into a cost.
-func (m *Meter) doubt(name string) {
+func (m *meter) doubt(name string) {
 	m.unclear = fmt.Sprintf("the answer has a usage field that MAGS cannot read: %.64q", name)
 }
 
 // surprise notes a price that the table does not hold. name is one of this
 // file, never one that only the vendor knows.
-func (m *Meter) surprise(name string) { m.price = name }
+func (m *meter) surprise(name string) { m.price = name }
 
-// Complete reports whether the answer has come to its end. Nothing after it
-// changes the reading.
-func (m *Meter) Complete() bool { return m.state == stopped }
+// Complete implements modelapi.Meter.
+func (m *meter) Complete() bool { return m.state == stopped }
 
 // snapshotDate ends the name of a model that the vendor names by a dated
 // version of it.
 var snapshotDate = regexp.MustCompile(`^-[0-9]{8}$`)
 
-// Reading returns what the answer has said so far.
-func (m *Meter) Reading() Reading {
+// Reading implements modelapi.Meter.
+func (m *meter) Reading() modelapi.Reading {
 	hour := m.counts[cacheWrite1h]
-	reading := Reading{
+	reading := modelapi.Reading{
 		VendorModel: m.model, Complete: m.Complete(), Unclear: m.unclear, UnknownPrice: m.price,
 		Tokens: modelapi.TokenCounts{
 			Input: m.counts[inputTokens],
@@ -308,8 +290,8 @@ var errorTypes = map[int]string{
 	http.StatusTooManyRequests:       "rate_limit_error",
 }
 
-// WriteError answers a request with an error in the vendor's format.
-func WriteError(w http.ResponseWriter, status int, message string) {
+// WriteError implements modelapi.API.
+func (API) WriteError(w http.ResponseWriter, status int, message string) {
 	kind, ok := errorTypes[status]
 	if !ok {
 		kind = "api_error"

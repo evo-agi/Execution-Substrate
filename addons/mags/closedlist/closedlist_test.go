@@ -123,6 +123,27 @@ func TestWhatTheListDoesNotHoldIsRefused(t *testing.T) {
 	}
 }
 
+// Every way to write half of a pair is refused, in a value, in a name and in a
+// free part, and whole pairs and every other escape pass.
+func TestHalfOfAUnicodePairIsRefused(t *testing.T) {
+	t.Parallel()
+
+	const high, low = `\ud83d`, `\uDE42`
+	for text, half := range map[string]bool{
+		high: true, low: true, low + high: true, high + high + low: true, high + low + low: true, high + "x" + low: true,
+		high + `\n`: true, high + `\u0041`: true, `\\` + low: true, high + `\\ude42`: true, `\ud800`: true, `\udbff`: true, `\udc00`: true, `\udfff`: true,
+		high + low: false, high + low + high + low: false, `\\ud83d`: false, `\ud7ff\ue000\uffff`: false, `\"\\\/\b\f\n\r\t`: false, "": false,
+	} {
+		for _, document := range []string{`{"name":"` + text + `"}`, `{"name":"","free":{"` + text + `":0}}`, `{"name":"","free":["a\u0041b` + text + `c",1]}`} {
+			if _, err := Check([]byte(document), testShape); (err != nil) != half {
+				t.Errorf("%s: %v", document, err)
+			} else if half && err.Error() != `the body has half of a Unicode pair, such as \ud800` {
+				t.Errorf("%s: %v", document, err)
+			}
+		}
+	}
+}
+
 func TestARefusalShowsNoValueAndNoLongName(t *testing.T) {
 	t.Parallel()
 

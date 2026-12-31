@@ -106,14 +106,14 @@ func TestSecretStoreDocsSayWhichServicesUseIt(t *testing.T) {
 	for _, user := range users {
 		services = append(services, strings.Split(user, "/")[0])
 	}
-	if services = slices.Compact(services); !slices.Equal(services, []string{"ags", "egs"}) {
+	if services = slices.Compact(services); !slices.Equal(services, []string{"addons", "ags", "egs"}) {
 		t.Errorf("%q use the secret store: say so in %s, section 1, .docs/system_overview/contracts.md, sections 3B and 3C, and PLANS.md, and then change this test", services, secretStoreDoc)
 	}
 	for path, sentence := range map[string]string{
-		secretStoreDoc:                           "AGS and EGS sign through the store ([Signing keys](configuration.md#signing-keys)). ES still reads its Nomad token and result key from files.",
-		".docs/system_overview/contracts.md":     "AGS and EGS sign through the interface; ES does not use it yet.",
+		secretStoreDoc:                           "AGS and EGS sign through the store ([Signing keys](configuration.md#signing-keys)). MAGS, an optional add-on, reads its vendor keys from it ([MAGS](configuration.md#mags)). ES still reads its Nomad token and result key from files.",
+		".docs/system_overview/contracts.md":     "AGS and EGS sign through the interface, and MAGS, an optional add-on, reads its vendor keys through it; ES does not use it yet.",
 		".docs/system_overview/observability.md": "AGS and EGS log one more event when they get no signature from the secret store: `signing_failure`.",
-		"PLANS.md":                               "(contract: `.docs/system_overview/secret_store.md`), which `scripts/vault_setup.sh` sets up; AGS and EGS sign through it, and ES's secrets are to move there too.",
+		"PLANS.md":                               "(contract: `.docs/system_overview/secret_store.md`), which `scripts/vault_setup.sh` sets up; AGS and EGS sign through it, MAGS reads its vendor keys from it, and ES's secrets are to move there too.",
 	} {
 		assertContainsAll(t, path, compactText(mustRead(t, path)), sentence)
 	}
@@ -152,6 +152,7 @@ var secretStoreRules = []string{
 	"- At start, a service reads every secret it needs and has the signer check its key. If one of these fails, the service writes the error and exits. It does not listen before they have all succeeded.",
 	"- There is no other source. A service never falls back to a file, an environment variable or a built-in key. That is why this contract has no setting that turns the store off.",
 	"- A service keeps what it read in memory and does not read it again. A changed secret needs a restart of the service.",
+	"- MAGS is the one exception. It reads a vendor key again for each request, so a replaced one counts at once, and goes on with the key that it read last only while the store is unavailable ([model_access_governance.md](model_access_governance.md), section 5, \"Vendor keys\"). An owner replaces a vendor key when it may have leaked, and then a restart would cut off every run in progress.",
 	"- Each signature asks the store. While the store is unavailable, what needs a signature fails, and what does not goes on.",
 	"- A caller gets that answer also when the store says nothing. A service waits for a signature only as long as it can still answer: four fifths of the time that `http.write_timeout_seconds` leaves for the request, also when `timeout_seconds` is longer.",
 	"- `GET /health` of AGS and EGS has the signer check its key, but not once for each request. One check is made at a time, and at most four begin in a second. All requests that came since the last one began share the next. So health requests cannot fill the store with work, and each answer comes from a check that began after its request came.",

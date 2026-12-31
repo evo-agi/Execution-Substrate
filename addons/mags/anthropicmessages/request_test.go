@@ -11,8 +11,8 @@ import (
 )
 
 // agentBody has every part of the bodies that Claude Code 2.1.353 sent in a
-// measurement, and a thinking block, which a real answer adds to the next
-// request.
+// measurement, and the two kinds of block with thinking, which a real answer
+// adds to the next request.
 const agentBody = `{
 	"model": "claude-sonnet-5-5",
 	"messages": [
@@ -20,6 +20,7 @@ const agentBody = `{
 		{"role": "system", "content": "A note of the agent.", "output_config": {"effort": "medium"}},
 		{"role": "assistant", "content": [
 			{"type": "thinking", "thinking": "", "signature": "c2lnbmF0dXJl"},
+			{"type": "redacted_thinking", "data": "aGlkZGVu"},
 			{"type": "text", "text": "I run ls."},
 			{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls", "nested": {"type": "image", "source": [1, 2]}}}
 		]},
@@ -36,12 +37,15 @@ const agentBody = `{
 	"stream": true
 }`
 
-// agentHeaders are the headers of the same requests.
+// agentHeaders are the headers of the same requests, and the two that the
+// agent sends when it works with others.
 var agentHeaders = map[string]string{
 	"Accept":                                    "application/json",
 	"Content-Type":                              "application/json",
 	"User-Agent":                                "claude-cli/2.1.353 (external, sdk-cli)",
 	"X-Claude-Code-Session-Id":                  "00000000-0000-4000-8000-000000000000",
+	"X-Claude-Code-Agent-Id":                    "00000000-0000-4000-8000-000000000001",
+	"X-Claude-Code-Parent-Agent-Id":             "00000000-0000-4000-8000-000000000002",
 	"X-Stainless-Arch":                          "x64",
 	"X-Stainless-Lang":                          "js",
 	"X-Stainless-OS":                            "Linux",
@@ -53,7 +57,7 @@ var agentHeaders = map[string]string{
 	"anthropic-beta":                            "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24,thinking-display-updates-2026-08-18",
 	"anthropic-dangerous-direct-browser-access": "true",
 	"anthropic-version":                         "2023-06-01",
-	"x-api-key":                                 "the run token",
+	"x-api-key":                                 "the run identity",
 	"x-app":                                     "cli",
 	"Connection":                                "keep-alive",
 	"Accept-Encoding":                           "gzip, deflate, br, zstd",
@@ -72,17 +76,17 @@ func TestTheRequestsOfTheFirstAgentAreOnTheList(t *testing.T) {
 	t.Parallel()
 
 	r := agentRequest()
-	if err := OnList(r); err != nil {
-		t.Fatal(err)
+	if path, err := api.OnList(r); err != nil || path != "/v1/messages" {
+		t.Fatal(path, err)
 	}
-	request, err := Check(r, []byte(agentBody))
+	request, err := api.Check(r, []byte(agentBody))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if request.Model != "claude-sonnet-5-5" || request.MaxOutputTokens != 128_000 || !request.Tools || request.TextBytes < int64(len(agentBody)) {
+	if request.URL != "https://api.anthropic.com/v1/messages?beta=true" || request.Model != "claude-sonnet-5-5" || request.MaxOutputTokens != 128_000 || !request.Tools || request.TextBytes < int64(len(agentBody)) {
 		t.Fatalf("request = %+v", request)
 	}
-	// What goes on is every header but the run token and those about the
+	// What goes on is every header but the run identity and those about the
 	// connection.
 	passed := map[string]string{}
 	for name, value := range agentHeaders {
@@ -110,7 +114,7 @@ func TestTheSmallestRequest(t *testing.T) {
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Anthropic-Version", "2023-06-01")
 	r.Header.Set("Authorization", "Bearer token")
-	request, err := Check(r, []byte(`{"model":"m","messages":[],"stream":true}`))
+	request, err := api.Check(r, []byte(`{"model":"m","messages":[],"stream":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +137,7 @@ func TestOnlyOneMethodAndTargetAreOnTheList(t *testing.T) {
 		method, path, _ := strings.Cut(target, " ")
 		r := httptest.NewRequest(http.MethodPost, "/", nil)
 		r.Method, r.RequestURI = method, path
-		if err := OnList(r); err == nil {
+		if _, err := api.OnList(r); err == nil {
 			t.Errorf("%s is on the list", target)
 		}
 	}
@@ -165,14 +169,14 @@ func TestHeadersThatAreNotOnTheList(t *testing.T) {
 	} {
 		r := agentRequest()
 		change(r.Header)
-		if _, err := Check(r, []byte(agentBody)); err == nil {
+		if _, err := api.Check(r, []byte(agentBody)); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
 
 	r := agentRequest()
 	r.Trailer = http.Header{"X-Late": nil}
-	if _, err := Check(r, []byte(agentBody)); err == nil {
+	if _, err := api.Check(r, []byte(agentBody)); err == nil {
 		t.Error("a trailer: accepted")
 	}
 
@@ -180,7 +184,7 @@ func TestHeadersThatAreNotOnTheList(t *testing.T) {
 	for _, value := range append(betaValues, strings.Join(betaValues, ", ")) {
 		r := agentRequest()
 		r.Header.Set("Anthropic-Beta", value)
-		if _, err := Check(r, []byte(agentBody)); err != nil {
+		if _, err := api.Check(r, []byte(agentBody)); err != nil {
 			t.Errorf("beta %s: %v", value, err)
 		}
 	}
@@ -192,7 +196,6 @@ func TestTheListIsClosedAtEveryDepth(t *testing.T) {
 	t.Parallel()
 
 	content := strings.NewReplacer(
-		`"signature": "c2lnbmF0dXJl"`, `"signature": "c2lnbmF0dXJl", "cache_control": {"type": "ephemeral"}`,
 		`"name": "Bash", "input"`, `"cache_control": {"type": "ephemeral"}, "name": "Bash", "input"`,
 	).Replace(agentBody)
 	var root map[string]any
@@ -204,7 +207,7 @@ func TestTheListIsClosedAtEveryDepth(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = Check(agentRequest(), changed)
+		_, err = api.Check(agentRequest(), changed)
 		return err == nil
 	}
 	if !accepted() {
@@ -249,7 +252,6 @@ func TestTheListIsClosedAtEveryDepth(t *testing.T) {
 		"context_management",
 		"context_management/edits",
 		"max_tokens",
-		"messages=assistant/content=thinking/cache_control",
 		"messages=assistant/content=tool_use/cache_control",
 		"messages=system/output_config",
 		"messages=system/output_config/effort",
@@ -277,7 +279,7 @@ func TestTheHighestOutputLimit(t *testing.T) {
 	t.Parallel()
 
 	for limit, want := range map[string]int64{"1": 1, "1000000": 1_000_000, "1000001": 0} {
-		request, err := Check(agentRequest(), []byte(strings.Replace(agentBody, "128000", limit, 1)))
+		request, err := api.Check(agentRequest(), []byte(strings.Replace(agentBody, "128000", limit, 1)))
 		if (err == nil) != (want != 0) || request.MaxOutputTokens != want {
 			t.Errorf("%s: %+v, %v", limit, request, err)
 		}
@@ -317,13 +319,15 @@ func TestBodiesThatAreNotOnTheList(t *testing.T) {
 		"a tool without a schema":       {`"input_schema"`, `"inputs"`},
 		"an image":                      {`{"type": "text", "text": "I run ls."}`, `{"type": "image", "source": {"type": "url", "url": "https://example.com"}}`},
 		"a document":                    {`{"type": "text", "text": "I run ls."}`, `{"type": "document", "source": {"type": "file", "file_id": "f"}}`},
-		"hidden thinking":               {`{"type": "text", "text": "I run ls."}`, `{"type": "redacted_thinking", "data": "x"}`},
+		"a cache mark on thinking":      {`"signature": "c2lnbmF0dXJl"`, `"signature": "c2lnbmF0dXJl", "cache_control": {"type": "ephemeral"}`},
+		"a cache mark on data":          {`"data": "aGlkZGVu"`, `"data": "aGlkZGVu", "cache_control": {"type": "ephemeral"}`},
+		"half of a Unicode pair":        {`"I run ls."`, `"I run ls. \ud83d"`},
 		"citations":                     {`"text": "I run ls."`, `"text": "I run ls.", "citations": []`},
 		"thinking without its proof":    {`, "signature": "c2lnbmF0dXJl"`, ``},
 		"a list as tool result":         {`"content": "README.md"`, `"content": [{"type": "text", "text": "README.md"}]`},
 		"a caller of a tool":            {`"name": "Bash", "input"`, `"name": "Bash", "caller": {"type": "direct"}, "input"`},
 		"another role":                  {`"role": "system"`, `"role": "tool"`},
-		"more effort":                   {`"output_config": {"effort": "medium"},`, `"output_config": {"effort": "max"},`},
+		"an effort nobody knows":        {`"output_config": {"effort": "medium"},`, `"output_config": {"effort": "ultra"},`},
 		"an output format":              {`"output_config": {"effort": "medium"},`, `"output_config": {"effort": "medium", "format": {}},`},
 		"a thinking budget":             {`{"type": "adaptive", "display": "updates"}`, `{"type": "enabled", "budget_tokens": 1024}`},
 		"thinking in summary":           {`"display": "updates"`, `"display": "summarized"`},
@@ -337,13 +341,45 @@ func TestBodiesThatAreNotOnTheList(t *testing.T) {
 			t.Fatalf("%s: the body has no %s", name, change.old)
 		}
 		body := strings.Replace(agentBody, change.old, change.new, 1)
-		if _, err := Check(agentRequest(), []byte(body)); err == nil {
+		if _, err := api.Check(agentRequest(), []byte(body)); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
 }
 
-func TestTheRunTokenIsInExactlyOneHeader(t *testing.T) {
+// More effort writes more, but never more than max_tokens.
+func TestEveryLevelOfEffortIsOnTheList(t *testing.T) {
+	t.Parallel()
+
+	for _, effort := range []string{"low", "medium", "high", "xhigh", "max"} {
+		if _, err := api.Check(agentRequest(), []byte(strings.ReplaceAll(agentBody, `"effort": "medium"`, `"effort": "`+effort+`"`))); err != nil {
+			t.Errorf("%s: %v", effort, err)
+		}
+	}
+}
+
+func TestOnlyAKeyForTheAPIIsAKey(t *testing.T) {
+	t.Parallel()
+
+	const good = "sk-ant-api03-stand-in-key-for-tests"
+	if err := api.CheckKey(good); err != nil {
+		t.Error(err)
+	}
+	for name, key := range map[string]string{
+		"nothing": "", "a subscription login": "sk-ant-oat01-stand-in-key-for-tests", "an admin key": "sk-ant-admin01-stand-in-key-for-tests",
+		"a line break after it": good + "\n", "a line break before it": "\n" + good, "a second line": good + "\n" + good, "a space": good + " x",
+		"too short": "sk-ant-api03-short", "too long": "sk-ant-api" + strings.Repeat("x", 257), "JSON": `{"key":"` + good + `"}`,
+	} {
+		err := api.CheckKey(key)
+		if err == nil {
+			t.Errorf("%s: it is a key", name)
+		} else if key != "" && strings.Contains(err.Error(), key) || strings.Contains(err.Error(), "stand-in") {
+			t.Errorf("%s: the error shows it: %v", name, err)
+		}
+	}
+}
+
+func TestTheRunIdentityIsInExactlyOneHeader(t *testing.T) {
 	t.Parallel()
 
 	for name, test := range map[string]struct {
@@ -359,26 +395,27 @@ func TestTheRunTokenIsInExactlyOneHeader(t *testing.T) {
 		"twice as a bearer":  {http.Header{"Authorization": {"Bearer t", "Bearer t"}}, "", false},
 		"key and two bearer": {http.Header{"X-Api-Key": {"t"}, "Authorization": {"Bearer t", "Bearer t"}}, "", false},
 	} {
-		if got, ok := RunToken(test.header); ok != test.ok || got != test.want {
+		if got, ok := api.Identity(test.header); ok != test.ok || got != test.want {
 			t.Errorf("%s: %q, %v", name, got, ok)
 		}
 	}
-	if token, ok := RunToken(http.Header{"Authorization": {"Basic t"}}); ok {
+	if token, ok := api.Identity(http.Header{"Authorization": {"Basic t"}}); ok {
 		t.Errorf("another scheme gives %q", token)
 	}
 }
 
-func TestTheVendorKeyTakesTheTokensPlace(t *testing.T) {
+func TestTheVendorKeyTakesThePlaceOfTheIdentity(t *testing.T) {
 	t.Parallel()
 
 	r := agentRequest()
 	r.Header.Del("X-Api-Key")
-	r.Header.Set("Authorization", "Bearer the run token")
-	request, err := Check(r, []byte(agentBody))
+	r.Header.Set("Authorization", "Bearer the run identity")
+	request, err := api.Check(r, []byte(agentBody))
 	if err != nil {
 		t.Fatal(err)
 	}
-	header := WithVendorKey(request.Header, "the vendor key")
+	header := request.Header
+	api.SetKey(header, "the vendor key")
 	if got := header.Values("X-Api-Key"); len(got) != 1 || got[0] != "the vendor key" || header.Get("Authorization") != "" {
 		t.Fatalf("header = %v", header)
 	}
@@ -390,7 +427,7 @@ func TestTheVendorKeyTakesTheTokensPlace(t *testing.T) {
 func TestOnlyFourHeadersOfAnAnswerGoBack(t *testing.T) {
 	t.Parallel()
 
-	got := AnswerHeader(http.Header{
+	got := api.AnswerHeader(http.Header{
 		"Content-Type": {"text/event-stream"}, "Request-Id": {"req_1"}, "Retry-After": {"3"}, "X-Should-Retry": {"true"},
 		"Set-Cookie": {"a=b"}, "Anthropic-Organization-Id": {"org"}, "Location": {"https://example.com"}, "Content-Length": {"3"},
 		"Anthropic-Ratelimit-Requests-Remaining": {"7"},
@@ -404,7 +441,7 @@ func TestOnlyFourHeadersOfAnAnswerGoBack(t *testing.T) {
 			t.Errorf("%s = %q", name, got.Get(name))
 		}
 	}
-	if got := AnswerHeader(http.Header{"Content-Type": {"a"}}); len(got) != 1 {
+	if got := api.AnswerHeader(http.Header{"Content-Type": {"a"}}); len(got) != 1 {
 		t.Errorf("missing headers appear: %v", got)
 	}
 }
@@ -416,7 +453,7 @@ func TestAnErrorHasTheVendorsForm(t *testing.T) {
 		400: "invalid_request_error", 403: "permission_error", 413: "request_too_large", 429: "rate_limit_error", 502: "api_error", 503: "api_error",
 	} {
 		recorder := httptest.NewRecorder()
-		WriteError(recorder, status, `code: "quoted"`)
+		api.WriteError(recorder, status, `code: "quoted"`)
 		var body struct {
 			Type  string `json:"type"`
 			Error struct {

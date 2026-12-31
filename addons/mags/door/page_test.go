@@ -7,7 +7,7 @@ import (
 	"execution-substrate/internal/testutil"
 )
 
-const page = ".docs/system_overview/egress_lanes.md"
+const page = ".docs/system_overview/model_access_governance.md"
 
 // Every code of a refusal is on the contract page with its status, and the
 // page has no other. The tests of the refusals check the same statuses.
@@ -16,9 +16,10 @@ func TestTheRefusalsOnTheContractPage(t *testing.T) {
 
 	section := testutil.Section(t, testutil.Read(t, page), "| Code | Status | When |", "\n\n")
 	refusals := []struct{ code, status string }{
-		{runTokenRefused, "`403`"},
+		{runIdentityRefused, "`403`"},
+		{runLookupUnavailable, "`503`"},
 		{modelNotAllowed, "`403`"},
-		{vendorKeyUnavailable, "`403`"},
+		{vendorKeyUnavailable, "`403`, or `503` when it may work later"},
 		{spendLimitReached, "`403`"},
 		{requestNotSupported, "`400`"},
 		{requestTooLarge, "`413`"},
@@ -34,7 +35,7 @@ func TestTheRefusalsOnTheContractPage(t *testing.T) {
 	}
 }
 
-// TestDefaultLimits and TestWhichConnectionsALaneTakes hold the code to the same values.
+// TestDefaultLimits and TestWhichConnectionsAScopeTakes hold the code to the same values.
 func TestTheLimitsOnTheContractPage(t *testing.T) {
 	t.Parallel()
 
@@ -42,11 +43,11 @@ func TestTheLimitsOnTheContractPage(t *testing.T) {
 		"| Headers of a request | 32 KiB |",
 		"| Time to send the headers | 10 seconds |",
 		"| Body of a request | 8 MiB |",
-		"| Time to send the body | 60 seconds |",
+		"| Time to send the body, from when MAGS knows the run | 60 seconds |",
 		"| Time for the run to take the next piece of an answer | 5 minutes |",
-		"| One request from start to end | 1 hour, or until its allowance ends when that comes first |",
+		"| One request from start to end | 1 hour, or until ES says that the run is not active, or until its `expires_at` |",
 		"| Idle connection | 2 minutes |",
 		"| Bodies that MAGS checks at the same time, over all runs | 4. More wait |",
-		"| Connections at the same time for one lane | 64, of which one address has at most 16 |",
+		"| Connections at the same time for one scope | 64, of which one address has at most 16 |",
 	)
 }

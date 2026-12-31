@@ -14,10 +14,11 @@ knows that the store is HashiCorp Vault. So another store can take Vault's
 place without a change to a service.
 
 **Status.** AGS and EGS sign through the store
-([Signing keys](configuration.md#signing-keys)). ES still reads its Nomad token
-and result key from files. They move in a change of their own, which updates
-this paragraph. `scripts/vault_setup.sh` sets Vault up for this contract
-(section 7).
+([Signing keys](configuration.md#signing-keys)). MAGS, an optional add-on, reads
+its vendor keys from it ([MAGS](configuration.md#mags)). ES still reads its
+Nomad token and result key from files. They move in a change of their own,
+which updates this paragraph. `scripts/vault_setup.sh` sets Vault up for this
+contract (section 7), but not yet for MAGS.
 
 This contract is about the secrets of the services. It is not about workloads:
 a run never reaches this store, and what a workload gets from Vault is
@@ -135,6 +136,12 @@ other users: they can neither read nor write it.
   setting that turns the store off.
 - A service keeps what it read in memory and does not read it again. A changed
   secret needs a restart of the service.
+- MAGS is the one exception. It reads a vendor key again for each request, so a
+  replaced one counts at once, and goes on with the key that it read last only
+  while the store is unavailable
+  ([model_access_governance.md](model_access_governance.md), section 5, "Vendor
+  keys"). An owner replaces a vendor key when it may have leaked, and then a
+  restart would cut off every run in progress.
 - Each signature asks the store. While the store is unavailable, what needs a
   signature fails, and what does not goes on.
 - A caller gets that answer also when the store says nothing. A service waits

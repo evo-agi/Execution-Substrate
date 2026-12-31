@@ -79,7 +79,7 @@ func (v *Vendor) Dial(ctx context.Context, network, address string) (net.Conn, e
 	v.mu.Lock()
 	v.dialed = append(v.dialed, address)
 	v.mu.Unlock()
-	return (&net.Dialer{}).DialContext(ctx, network, v.Address)
+	return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, v.Address)
 }
 
 // Dialed returns the addresses that the client asked for.

@@ -65,7 +65,7 @@ itself. [Components](#components) below says what each part does.
    ES, and can ask ES to cancel. Status is derived from what Nomad reports. A
    cancel is a request to stop, not proof that the workload has stopped.
 
-Each of the four core services in this repository (ARS, AGS, EGS and ES)
+Each of the four services in this repository (ARS, AGS, EGS and ES)
 requires mutual TLS on every connection. MAGS, an optional add-on, does too,
 but for the address where runs call it. Routes that check who is calling read
 a SPIFFE ID from the caller's certificate, and each service allows only the
@@ -108,7 +108,7 @@ work without it, and no other code in this repository may need it.
 | --- | --- |
 | MAGS (Model Access Governance Service) | The way from a run to a model API, for runs such as coding agents. Holds the vendor keys, lets a run use only the models that the owner listed, and stops it at its spending cap. No run uses it yet: ES gives no run a way to it. |
 
-ARS, AGS, EGS and ES are the core Go services in this repository. Nomad,
+ARS, AGS, EGS and ES are the Go services in this repository. Nomad,
 Docker, SPIRE and Vault are third-party software that ES uses. In the terms of
 the design docs, this repository contains the current Go implementation of the
 platform's governed publication, storage, policy, admission, and bounded
@@ -181,9 +181,9 @@ governed migration contract.
 
 High-level layout:
 
-- `ars/`, `ags/`, `egs/`, `es/` for the four core Go services, one folder each
+- `ars/`, `ags/`, `egs/`, `es/` for the four Go services, one folder each
 - `addons/` for optional add-ons, one folder each: `addons/mags/`
-- `cmd/` for the programs: one per core service, plus `es-runtime-support` and `es-workload-api-mock`. An add-on keeps its programs in its own folder, such as `addons/mags/cmd/mags`
+- `cmd/` for the programs: one per service, plus `es-runtime-support` and `es-workload-api-mock`. An add-on keeps its programs in its own folder, such as `addons/mags/cmd/mags`
 - `internal/` for code that several services share: the shared contracts in `internal/contracts/`, caller authentication in `internal/callerauth/` and `internal/callerallowlist/`, the exact-key check of config files in `internal/exactkeys/`, HTTP and logging helpers in `internal/httpx/` and `internal/observability/`, the refusal of signing keys anyone can know in `internal/knownkeys/`, the services' way to the store that holds their secrets in `internal/secretstore/`, the limit for configured timeouts in `internal/timeoutlimit/`, and test helpers in `internal/testacl/`, `internal/testports/`, `internal/testroot/`, `internal/testtmpdir/` and `internal/testutil/`
 - `.docs/` for authoritative design, contract, boundary, lifecycle, and governance docs
 - `.runbooks/` for operator-facing bring-up and verification steps
@@ -194,7 +194,7 @@ The folder of every service and add-on has the same shape:
 - `api/` holds the HTTP handlers.
 - `app/` starts the service.
 - `config/` holds the config file format and its loader.
-- `contract/` holds the types that another service's code needs, and imports no service code. Only a service that others read has one: `ars/contract` (artifact discovery records), `egs/contract` (the signed trust policy) and `es/contract` (the allowance of a run and its run token).
+- `contract/` holds the types that another service's code needs, and imports no service code. Only a service that others read has one: `ars/contract` (artifact discovery records) and `egs/contract` (the signed trust policy).
 - Other packages are named for what they do, such as `ars/store` or `es/admission`.
 - `internal/` holds packages that only that service may use. For example, `es/internal/staticarchive` is shared by ES's admission code and its runtime helper.
 

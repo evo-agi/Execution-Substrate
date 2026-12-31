@@ -78,12 +78,14 @@ var (
 	Scripts = Range{low: 16500, high: 17000, owner: "scripts"}
 	// SecretStores is the part of the tests that run every secret store.
 	SecretStores = Range{low: 17000, high: 17200, owner: "internal/secretstore/secretstoretest"}
+	// MAGSCommand is the part of the test that runs MAGS as a program.
+	MAGSCommand = Range{low: 17200, high: 17300, owner: "addons/mags/cmd/mags"}
 )
 
 // parts holds every part. Its test checks that each lies inside the test port
 // range and below the supported-local default ports, and that no two
 // overlap.
-var parts = []Range{ESApp, AGSApp, ownTests, Scripts, SecretStores}
+var parts = []Range{ESApp, AGSApp, ownTests, Scripts, SecretStores, MAGSCommand}
 
 var testPorts = struct {
 	sync.Mutex

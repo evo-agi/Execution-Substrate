@@ -13,14 +13,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
 
-	"execution-substrate/internal/testutil"
 	"execution-substrate/addons/mags/vendorclient"
 	"execution-substrate/addons/mags/vendorclient/standin"
+	"execution-substrate/internal/testutil"
 )
 
 const url = "https://" + standin.Host + "/v1/messages?beta=true"
@@ -223,12 +224,16 @@ func TestACanceledRequestEnds(t *testing.T) {
 func TestTheLimitsOfTheClient(t *testing.T) {
 	t.Parallel()
 
-	connect, silence, first, headerBytes := vendorclient.Limits(vendorclient.NewStandIn(nil, nil))
-	if connect != 10*time.Second || silence != 5*time.Minute || first != 10*time.Minute || headerBytes != 64<<10 {
-		t.Fatalf("connect %v, silence %v, first answer %v, headers %d", connect, silence, first, headerBytes)
+	connect, handshake, silence, first, headerBytes := vendorclient.Limits(vendorclient.NewStandIn(nil, nil))
+	if connect != 10*time.Second || handshake != connect || silence != 5*time.Minute || first != 10*time.Minute || headerBytes != 64<<10 {
+		t.Fatalf("connect %v, handshake %v, silence %v, first answer %v, headers %d", connect, handshake, silence, first, headerBytes)
 	}
 }
 
+// A vendor address that accepts a connection and then says nothing gets no
+// request, and costs no connection that stays. net/http does not end one that
+// it is making when the request has ended, so the test waits for the end of
+// each of them.
 func TestAVendorThatDoesNotFinishTheHandshake(t *testing.T) {
 	t.Parallel()
 
@@ -237,25 +242,80 @@ func TestAVendorThatDoesNotFinishTheHandshake(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
+	const requests = 20
+	ended := make(chan struct{}, requests)
 	go func() {
-		// Accepts and never answers.
-		connection, err := listener.Accept()
-		if err == nil {
-			_, _ = io.Copy(io.Discard, connection)
-			connection.Close()
+		for {
+			connection, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				_, _ = io.Copy(io.Discard, connection)
+				connection.Close()
+				ended <- struct{}{}
+			}()
 		}
 	}()
 	client := vendorclient.NewStandIn(nil, func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, listener.Addr().String())
 	})
 	vendorclient.SetLimits(client, 50*time.Millisecond, time.Hour)
-	answer, err := client.Post(t.Context(), url, header(), []byte("body"))
-	if err == nil {
+	var wait sync.WaitGroup
+	for range requests {
+		wait.Go(func() {
+			answer, err := client.Post(t.Context(), url, header(), []byte("body"))
+			if err == nil {
+				answer.Body.Close()
+				t.Error("an answer")
+			} else if !notSent(err) {
+				t.Errorf("%v", err)
+			}
+		})
+	}
+	wait.Wait()
+	for i := range requests {
+		select {
+		case <-ended:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%d of %d connections stay open", requests-i, requests)
+		}
+	}
+}
+
+// The same for an address that never accepts: the limit reaches the dial
+// although net/http hides the end of the request from it.
+func TestAnAddressThatDoesNotAnswer(t *testing.T) {
+	t.Parallel()
+
+	ended := make(chan error, 1)
+	client := vendorclient.NewStandIn(nil, func(ctx context.Context, _, _ string) (net.Conn, error) {
+		<-ctx.Done()
+		ended <- ctx.Err()
+		return nil, ctx.Err()
+	})
+	vendorclient.SetLimits(client, 50*time.Millisecond, time.Hour)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if answer, err := client.Post(ctx, url, header(), nil); err == nil {
 		answer.Body.Close()
 		t.Fatal("an answer")
-	}
-	if !notSent(err) || !strings.Contains(err.Error(), "no verified connection in time") {
+	} else if !notSent(err) {
 		t.Errorf("%v", err)
+	}
+	if answer, err := client.Post(t.Context(), url, header(), nil); err == nil {
+		answer.Body.Close()
+		t.Fatal("an answer")
+	} else if !notSent(err) {
+		t.Errorf("%v", err)
+	}
+	select {
+	case err := <-ended:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("the dial ended with %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the dial goes on")
 	}
 }
 
@@ -383,9 +443,9 @@ func TestTheLimitsOnTheContractPage(t *testing.T) {
 	t.Parallel()
 
 	// TestTheLimitsOfTheClient holds the code to the same values.
-	const page = ".docs/system_overview/egress_lanes.md"
+	const page = ".docs/system_overview/model_access_governance.md"
 	testutil.ContainsAll(t, page, testutil.Read(t, page),
-		"| Time to connect to the vendor | 10 seconds |",
+		"| Time to connect to the vendor, name lookup and TLS handshake included | 10 seconds |",
 		"| Wait for the vendor's first answer | 10 minutes |",
 		"| Silence within an answer | 5 minutes |",
 		"| Headers of the vendor's answer | 64 KiB |",
@@ -418,7 +478,7 @@ func TestOnlyTestsUseAStandIn(t *testing.T) {
 		}
 		read++
 		text := testutil.Read(t, path)
-		if strings.Contains(text, "NewStandIn") && relative != "opt/mags/vendorclient/vendorclient.go" && relative != "opt/mags/vendorclient/standin/standin.go" {
+		if strings.Contains(text, "NewStandIn") && relative != "addons/mags/vendorclient/vendorclient.go" && relative != "addons/mags/vendorclient/standin/standin.go" {
 			t.Errorf("%s names NewStandIn", relative)
 		}
 		if strings.Contains(text, "mags/vendorclient/standin\"") {
@@ -429,7 +489,7 @@ func TestOnlyTestsUseAStandIn(t *testing.T) {
 	if err != nil || read < 100 {
 		t.Fatalf("read %d files: %v", read, err)
 	}
-	if uses := strings.Count(testutil.Read(t, "opt/mags/vendorclient/vendorclient.go"), "NewStandIn("); uses != 1 {
+	if uses := strings.Count(testutil.Read(t, "addons/mags/vendorclient/vendorclient.go"), "NewStandIn("); uses != 1 {
 		t.Errorf("vendorclient.go has NewStandIn( %d times, want its declaration only", uses)
 	}
 }

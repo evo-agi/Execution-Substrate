@@ -7,11 +7,11 @@ import (
 	"strings"
 	"testing"
 
-	"execution-substrate/internal/testutil"
 	"execution-substrate/addons/mags/closedlist"
+	"execution-substrate/internal/testutil"
 )
 
-const page = ".docs/system_overview/egress_lanes.md"
+const page = ".docs/system_overview/model_access_governance.md"
 
 var quoted = regexp.MustCompile("`([^`]*)`")
 

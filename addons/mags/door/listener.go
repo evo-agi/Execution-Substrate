@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	// maxConnections is how many connections a lane has at the same time, and
+	// maxConnections is how many connections a scope has at the same time, and
 	// maxConnectionsPerClient how many of them one address has, so that one
 	// run cannot take them all.
 	maxConnections          = 64
@@ -22,7 +22,7 @@ const (
 	maxHeaderBytes = 28 << 10
 )
 
-// NewServer returns the HTTP server of a lane's door. It serves on a listener
+// NewServer returns the HTTP server of a scope's door. It serves on a listener
 // that Limit returned.
 func NewServer(door *Door) *http.Server {
 	return &http.Server{

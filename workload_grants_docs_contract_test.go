@@ -377,10 +377,10 @@ var f1StatusSentences = []struct {
 		[]string{"identity grants (WI-3)"}},
 	{egressLanesDoc, "Nothing on this page is implemented.",
 		[]string{"lanes and add-ons in ES (WI-4d)"}},
-	{addonsDoc, "Nothing on this page is implemented.",
-		[]string{"lanes and add-ons in ES (WI-4d)", "MAGS (WI-4b)"}},
-	{modelAccessGovernanceDoc, "Nothing on this page is implemented.",
-		[]string{"MAGS (WI-4b)"}},
+	{addonsDoc, "ES has none of it yet: no list of add-ons, no question before a run, no run identity and no lookup.",
+		[]string{"lanes and add-ons in ES (WI-4d)"}},
+	{modelAccessGovernanceDoc, "No run reaches it yet: ES gives no run a lane or an identity to show, and does not answer when MAGS asks about one.",
+		[]string{"lanes and add-ons in ES (WI-4d)"}},
 	{namedWorkloadIdentitiesDoc, "Nothing on this page is implemented.",
 		[]string{"identity grants (WI-3)"}},
 	{standingWorkstreamsPath, "Until the others land, ES refuses a configuration that names an identity.",
@@ -542,6 +542,10 @@ func TestF1StatusSentencesSayNotYetLandedOnlyWhileTrue(t *testing.T) {
 		}
 		data := mustRead(t, path)
 		for part, markers := range f1PartMarkers {
+			// An add-on names what it asks ES. That lands no part of ES.
+			if strings.HasPrefix(path, "addons/") && part != "MAGS (WI-4b)" {
+				continue
+			}
 			for _, marker := range markers {
 				if _, seen := landed[part]; !seen && strings.Contains(data, marker) {
 					landed[part] = fmt.Sprintf("%s names %q", path, marker)

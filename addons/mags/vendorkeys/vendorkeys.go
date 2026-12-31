@@ -1,132 +1,142 @@
-// Package vendorkeys keeps the keys of model vendors, each in a file that only
-// MAGS can read: <folder>/<model API>/<key name>
-// (.docs/system_overview/egress_lanes.md, section 8, "Vendor keys").
+// Package vendorkeys gives out the keys of model vendors. They are secrets in
+// MAGS's folder of the secret store, and nowhere else
+// (.docs/system_overview/model_access_governance.md, section 5, "Vendor
+// keys").
 package vendorkeys
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
+	"context"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
-	"os"
-	"path/filepath"
-	"regexp"
-	"slices"
-	"syscall"
+	"log"
+	"sync"
+	"time"
 
-	"execution-substrate/es/contract"
-	"execution-substrate/addons/mags/durable"
 	"execution-substrate/addons/mags/modelapi"
+	"execution-substrate/internal/secretstore"
 )
 
-// maxKeyBytes is the longest key of any vendor.
-const maxKeyBytes = 512
+// checkInterval is the shortest time between two times that Ready asks the
+// store.
+const checkInterval = 10 * time.Second
 
-// formats are what a key of each model API looks like. Anthropic's keys for
-// its API start with sk-ant-api; the tokens of a subscription login start
-// differently, and MAGS does not take them.
-var formats = map[string]*regexp.Regexp{
-	modelapi.AnthropicMessages: regexp.MustCompile(`^sk-ant-api[A-Za-z0-9_-]{16,256}$`),
+// Use is a key that a scope names, and the model API that it is for.
+type Use struct {
+	API  modelapi.API
+	Name string // the secret's name in the store
 }
 
-// Store is a folder of vendor keys.
-type Store struct{ folder string }
+// Keys reads the keys of all scopes. Its methods can be called from several
+// goroutines at once.
+type Keys struct {
+	store secretstore.Store
+	uses  []Use
 
-// New returns the store in folder.
-func New(folder string) *Store { return &Store{folder: folder} }
-
-func (s *Store) path(api, name string) (string, error) {
-	if !slices.Contains(modelapi.Known, api) {
-		return "", fmt.Errorf("model API %q is unknown: use one of %q", api, modelapi.Known)
-	}
-	if !contract.ValidName(name) {
-		return "", errors.New("a key name holds only lower-case letters, digits and hyphens, and at most 63 of them")
-	}
-	return filepath.Join(s.folder, api, name), nil
+	mu      sync.Mutex
+	reads   int // how many reads have begun
+	last    map[string]*held
+	checked time.Time // when Ready last began to ask the store
 }
 
-// Read returns a key. It reads the file each time, so that a replaced key
-// serves the next request. An error never holds a part of the key.
-func (s *Store) Read(api, name string) (string, error) {
-	path, err := s.path(api, name)
-	if err != nil {
-		return "", err
-	}
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return "", err
-	}
-	owner := info.Sys().(*syscall.Stat_t).Uid
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || int(owner) != os.Geteuid() {
-		return "", fmt.Errorf("%s must be a regular file of the account that runs MAGS, with mode 0600: import the key again", path)
-	}
-	content, err := io.ReadAll(io.LimitReader(file, maxKeyBytes+1))
-	if err != nil {
-		return "", err
-	}
-	if !formats[api].Match(content) {
-		return "", fmt.Errorf("%s does not hold a key of %s: import the key again", path, api)
-	}
-	return string(content), nil
+// held is what MAGS knows about one key. It is in memory only.
+type held struct {
+	// key is the key that the store gave out last, or empty when it then said
+	// that there is none for MAGS.
+	key  string
+	read int // the number of the read that said so
+	// away says that the store has not answered since.
+	away bool
 }
 
-// Import stores the key that from holds, in place of an earlier key of the
-// same name, and returns its fingerprint. When it returns, the key is on disk
-// and serves every request that starts afterwards.
-func (s *Store) Import(api, name string, from io.Reader) (string, error) {
-	path, err := s.path(api, name)
-	if err != nil {
-		return "", err
+// New returns the keys for uses. It asks the store for nothing.
+func New(store secretstore.Store, uses []Use) *Keys {
+	k := &Keys{store: store, uses: uses, last: map[string]*held{}}
+	for _, use := range uses {
+		k.last[use.Name] = &held{}
 	}
-	content, err := io.ReadAll(io.LimitReader(from, maxKeyBytes+1))
-	if err != nil {
-		return "", fmt.Errorf("read the key: %w", err)
-	}
-	if n := len(content); n > 0 && content[n-1] == '\n' {
-		content = content[:n-1]
-	}
-	if !formats[api].Match(content) {
-		return "", fmt.Errorf("the input is not an API key of %s: pass the key itself, on one line, through standard input", api)
-	}
-	for _, folder := range []string{s.folder, filepath.Dir(path)} {
-		if err := makeFolder(folder); err != nil {
-			return "", err
+	return k
+}
+
+// ReadAll reads every key, for the start of MAGS. It returns the first error.
+func (k *Keys) ReadAll(ctx context.Context) error {
+	for _, use := range k.uses {
+		if _, err := k.Read(ctx, use); err != nil {
+			return err
 		}
-	}
-	if err := durable.ReplaceFile(path, content); err != nil {
-		return "", err
-	}
-	return Fingerprint(content), nil
-}
-
-// makeFolder makes a folder for keys unless it is there. MAGS must own it, or
-// it could not read what an import by another account leaves there.
-func makeFolder(folder string) error {
-	if err := durable.MakeFolder(folder); err != nil {
-		return err
-	}
-	info, err := os.Stat(folder)
-	if err != nil {
-		return err
-	}
-	if owner := info.Sys().(*syscall.Stat_t).Uid; int(owner) != os.Geteuid() {
-		return fmt.Errorf("%s belongs to another account: run the import as the account that runs MAGS", folder)
 	}
 	return nil
 }
 
-// Missing reports whether an error of Read says that there is no such key.
-func Missing(err error) bool { return errors.Is(err, fs.ErrNotExist) }
+// Read returns a key of New's list as the store has it now, so that a replaced
+// one serves the next request. While the store is unavailable, it returns the
+// key that it read last. When it has none, the error matches
+// secretstore.ErrUnavailable. Every other error says that MAGS has no such key
+// until the owner stores one. No error holds a part of a key.
+func (k *Keys) Read(ctx context.Context, use Use) (string, error) {
+	k.mu.Lock()
+	k.reads++
+	number := k.reads
+	k.mu.Unlock()
 
-// Fingerprint names a key without giving it away.
-func Fingerprint(key []byte) string {
-	sum := sha256.Sum256(key)
-	return "sha256:" + hex.EncodeToString(sum[:])[:16]
+	key, err := k.store.Read(ctx, use.Name)
+	if err == nil {
+		if err = use.API.CheckKey(key); err != nil {
+			key, err = "", fmt.Errorf("the secret %q is no key for %s: %w", use.Name, use.API.Name(), err)
+		}
+	}
+
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	last := k.last[use.Name]
+	switch {
+	case errors.Is(err, context.Canceled):
+		// The caller gave up. That says nothing about the store.
+		return "", err
+	case errors.Is(err, secretstore.ErrUnavailable):
+		if last.key == "" {
+			return "", err
+		}
+		if !last.away {
+			last.away = true
+			log.Printf("mags: the vendor key %q is the one that the secret store gave out last: %v", use.Name, err)
+		}
+		return last.key, nil
+	}
+	// The answer to an earlier read can come after that to a later one.
+	if number > last.read {
+		*last = held{key: key, read: number}
+	}
+	return key, err
+}
+
+// Ready reports whether MAGS has every key. It asks the store first, unless it
+// has done so in the last 10 seconds: a health request must not become work for
+// the store.
+func (k *Keys) Ready(ctx context.Context) bool {
+	k.mu.Lock()
+	now := time.Now()
+	due := k.checked.IsZero() || now.Sub(k.checked) >= checkInterval
+	if due {
+		k.checked = now
+	}
+	k.mu.Unlock()
+	if due {
+		var wait sync.WaitGroup
+		for _, use := range k.uses {
+			wait.Go(func() {
+				if _, err := k.Read(ctx, use); err != nil {
+					log.Printf("mags: the vendor key %q cannot be used: %v", use.Name, err)
+				}
+			})
+		}
+		wait.Wait()
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	for _, last := range k.last {
+		if last.key == "" {
+			return false
+		}
+	}
+	return true
 }

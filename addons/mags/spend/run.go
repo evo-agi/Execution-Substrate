@@ -6,32 +6,25 @@ import (
 	"io/fs"
 	"log"
 	"os"
-	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
 
-	"execution-substrate/es/contract"
 	"execution-substrate/addons/mags/durable"
-	"execution-substrate/addons/mags/modelaccess"
 	"execution-substrate/addons/mags/modelapi"
 	"execution-substrate/addons/mags/money"
 )
 
-// run is one run with an allowance. Its account always comes from its ledger:
+// run is one run with a budget. Its account always comes from its ledger:
 // after a write that failed, MAGS reads the ledger again, as after a restart.
 // Only the ends that are not in the ledger yet stay in memory.
 type run struct {
-	store     *Store
-	folder    string
-	allowance contract.Allowance
-	access    modelaccess.Access
-	endsAt    time.Time
-
-	unreadable *RecordError // why the allowance can never be used
+	Run
+	store *Store
 
 	mu        sync.Mutex
 	forgotten bool     // the store has dropped this run
+	seen      bool     // there has been a ledger since MAGS started
 	ledger    *os.File // nil until it is read, and again after a failed write
 	account   *account
 	damage    *RecordError // why the ledger can never be used again
@@ -86,36 +79,44 @@ func (r *run) settle() bool {
 
 // read opens the ledger and adds it up. It puts the lines that count into a
 // new file first, so that what MAGS decides on is on disk, whatever an earlier
-// failed write left behind.
+// failed write left behind. Without a ledger, this is the first request of the
+// run, and its ledger begins.
 func (r *run) read() error {
-	path := filepath.Join(r.folder, ledgerFile)
+	path := r.store.ledgerPath(r.ID)
 	content, err := readFile(path, MaxLedgerBytes+MaxLineBytes)
 	if errors.Is(err, fs.ErrNotExist) {
-		return r.damaged(errors.New("it is missing"))
+		if r.seen {
+			return r.damaged(errors.New("it is missing"))
+		}
+		if err := r.store.beginLedger(r.Run); err != nil {
+			return &RecordError{err: fmt.Errorf("begin the ledger of %s: %w", r.ID, err)}
+		}
+		content, err = readFile(path, MaxLedgerBytes+MaxLineBytes)
 	}
 	if errors.Is(err, errForeignFile) {
 		return r.damaged(err)
 	}
 	if err != nil {
-		return &RecordError{err: fmt.Errorf("read the ledger of %s: %w", r.allowance.Run.ID, err)}
+		return &RecordError{err: fmt.Errorf("read the ledger of %s: %w", r.ID, err)}
 	}
-	sums, whole, err := readLedger(content, r.allowance.Run.ID, r.allowance.Lane)
+	r.seen = true
+	sums, whole, err := readLedger(content, r.ID, r.Scope)
 	if err != nil {
 		return r.damaged(err)
 	}
 	if err := durable.ReplaceFile(path, whole); err != nil {
-		return &RecordError{err: fmt.Errorf("write the ledger of %s: %w", r.allowance.Run.ID, err)}
+		return &RecordError{err: fmt.Errorf("write the ledger of %s: %w", r.ID, err)}
 	}
 	ledger, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return &RecordError{err: fmt.Errorf("open the ledger of %s: %w", r.allowance.Run.ID, err)}
+		return &RecordError{err: fmt.Errorf("open the ledger of %s: %w", r.ID, err)}
 	}
 	r.ledger, r.account = ledger, sums
 	return nil
 }
 
 func (r *run) damaged(reason error) error {
-	r.damage = &RecordError{Permanent: true, err: fmt.Errorf("the ledger of %s is damaged: %w", r.allowance.Run.ID, reason)}
+	r.damage = &RecordError{Permanent: true, err: fmt.Errorf("the ledger of %s is damaged: %w", r.ID, reason)}
 	log.Printf("mags: %v", r.damage)
 	return r.damage
 }
@@ -131,16 +132,19 @@ func (r *run) write(l line) error {
 	}
 	if err != nil {
 		r.closeLedger()
-		return &RecordError{err: fmt.Errorf("write the ledger of %s: %w", r.allowance.Run.ID, err)}
+		return &RecordError{err: fmt.Errorf("write the ledger of %s: %w", r.ID, err)}
 	}
 	return r.account.apply(l)
 }
 
-func (r *run) begin() (*Request, error) {
+func (r *run) begin(most money.Amount) (*Request, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.forgotten || r.begun >= MaxRequests {
-		return nil, ErrRunToken
+	if r.forgotten {
+		return nil, ErrExpired
+	}
+	if r.begun >= MaxRequests {
+		return nil, ErrBudgetEnded
 	}
 	// A request counts even when the ledger cannot be read, so a run cannot
 	// go on asking forever while the disk fails.
@@ -149,36 +153,29 @@ func (r *run) begin() (*Request, error) {
 		return nil, err
 	}
 	r.begun = max(r.begun, r.account.requests+1)
-	if r.account.ended || r.begun > MaxRequests {
-		return nil, ErrRunToken
+	if r.begun > MaxRequests {
+		return nil, ErrBudgetEnded
 	}
 	r.active++
-	request := &Request{run: r, start: r.store.now()}
-	if r.active > MaxConcurrentRequests {
+	request := &Request{run: r, most: most, start: r.store.now()}
+	switch {
+	case r.account.ended:
+		return request, ErrBudgetEnded
+	case r.active > MaxConcurrentRequests:
 		return request, ErrTooManyRequests
+	default:
+		return request, nil
 	}
-	return request, nil
 }
 
-// Request is one request of a run, from its token to its last line.
+// Request is one request of a run, from its begin to its last line.
 type Request struct {
 	run    *run
+	most   money.Amount // the budget of the run
 	start  time.Time
 	number int // its number in the ledger, once it has a reservation there
 	closed bool
 }
-
-// RunID is the run that makes the request.
-func (q *Request) RunID() string { return q.run.allowance.Run.ID }
-
-// Access is what the run may do with models.
-func (q *Request) Access() modelaccess.Access { return q.run.access }
-
-// Start is when the request began.
-func (q *Request) Start() time.Time { return q.start }
-
-// EndsAt is when the allowance of the request ends.
-func (q *Request) EndsAt() time.Time { return q.run.endsAt }
 
 // Close ends the request for the count of requests at the same time.
 func (q *Request) Close() {
@@ -191,7 +188,7 @@ func (q *Request) Close() {
 }
 
 // Asked is what a request asked for. Each value is set only when the closed
-// list, or the allowance, holds it.
+// list, or the scope, holds it.
 type Asked struct {
 	ModelAPI string
 	Path     string
@@ -202,7 +199,7 @@ type Asked struct {
 func (q *Request) firstLine(event string, asked Asked) line {
 	return line{
 		Event: event, Request: q.run.account.requests + 1,
-		StartedAt: contract.FormatTime(q.start),
+		StartedAt: formatTime(q.start),
 		ModelAPI:  asked.ModelAPI, Path: asked.Path, Model: asked.Model, RequestBytes: &asked.Bytes,
 	}
 }
@@ -239,9 +236,9 @@ func (q *Request) Reserve(asked Asked, amount money.Amount) error {
 		return err
 	}
 	if r.account.ended {
-		return ErrRunToken
+		return ErrBudgetEnded
 	}
-	if amount > r.access.MaxRunSpend-r.account.committed() {
+	if amount > q.most-r.account.committed() {
 		return ErrSpendLimit
 	}
 	reserved := q.firstLine(eventReserved, asked)
@@ -263,9 +260,9 @@ type Outcome struct {
 	// Tokens are the vendor's counts, or nil when they are missing.
 	Tokens *modelapi.TokenCounts
 	Charge money.Amount
-	// EndsAllowance is the reason for which the run gets no further request,
-	// or empty.
-	EndsAllowance string
+	// EndsBudget is the reason for which the run gets no further request, or
+	// empty.
+	EndsBudget string
 }
 
 // End replaces the reservation by the charge. When the line cannot be written
@@ -279,7 +276,7 @@ func (q *Request) End(outcome Outcome) {
 		Event: eventEnded, Request: q.number,
 		DurationMS: q.duration(), Status: outcome.Status, Refusal: outcome.Refusal, ResponseBytes: &outcome.Bytes,
 		Vendor: recordableVendor(outcome.VendorModel, outcome.VendorRequestID),
-		Tokens: outcome.Tokens, ChargedUSD: &outcome.Charge, EndsAllowance: outcome.EndsAllowance,
+		Tokens: outcome.Tokens, ChargedUSD: &outcome.Charge, EndsBudget: outcome.EndsBudget,
 	})
 	r.settle()
 }

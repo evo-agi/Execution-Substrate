@@ -1,7 +1,7 @@
 // Package closedlist checks a JSON document against the closed list of a
 // model API: a document passes only when the list holds every one of its
 // fields and values, at every depth
-// (.docs/system_overview/egress_lanes.md, section 8). It keeps nothing of the
+// (.docs/system_overview/model_access_governance.md, section 5). It keeps nothing of the
 // document but the values that the list asks it to remember.
 package closedlist
 
@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -104,6 +105,9 @@ func Check(document []byte, shape Shape) (Facts, error) {
 	if !json.Valid(document) {
 		return Facts{}, errors.New("the body is not one JSON document")
 	}
+	if hasHalfPair(document) {
+		return Facts{}, errors.New("the body has half of a Unicode pair, such as \\ud800")
+	}
 	w := &walk{
 		decoder: json.NewDecoder(bytes.NewReader(document)),
 		facts:   Facts{Texts: map[string]string{}, Counts: map[string]int64{}, TextBytes: int64(len(document))},
@@ -113,6 +117,45 @@ func Check(document []byte, shape Shape) (Facts, error) {
 		return Facts{}, err
 	}
 	return w.facts, nil
+}
+
+// hasHalfPair reports whether a string of a valid document has one half of a
+// surrogate pair without the other. Readers of JSON differ about it: some
+// refuse it, and Go puts U+FFFD in its place.
+func hasHalfPair(document []byte) bool {
+	// A backslash is only ever inside a string, and starts an escape there.
+	for at := bytes.IndexByte(document, '\\'); at >= 0; {
+		unit, length := escaped(document[at:])
+		if utf16.IsSurrogate(unit) {
+			next, nextLength := escaped(document[at+length:])
+			if utf16.DecodeRune(unit, next) == utf8.RuneError {
+				return true
+			}
+			length += nextLength
+		}
+		at += length
+		more := bytes.IndexByte(document[at:], '\\')
+		if more < 0 {
+			return false
+		}
+		at += more
+	}
+	return false
+}
+
+// escaped reads the escape at the start of text. It returns the number after
+// \u, or 0 for any other escape and for text that starts with none.
+func escaped(text []byte) (unit rune, length int) {
+	const long = len(`\u0000`)
+	switch {
+	case text[0] != '\\':
+		return 0, 0
+	case text[1] != 'u':
+		return 0, 2
+	}
+	// This cannot fail in a valid document.
+	number, _ := strconv.ParseUint(string(text[2:long]), 16, 16)
+	return rune(number), long
 }
 
 func (w *walk) next() (json.Token, error) {

@@ -28,7 +28,7 @@ The current Go system is a governed publication + storage + policy + admission +
 | AGS | Evidence-first artifact publication service |
 | EGS | Signed runtime-trust publication service |
 | ES | Admission, submission, and Nomad-backed lifecycle projection service |
-| MAGS | Optional add-on in `opt/mags`: the door from a run to a model API, with the vendor keys, models, and spending cap. Implemented, and not yet in use by ES |
+| MAGS | Optional add-on in `addons/mags`: the way from a run to a model API, with the vendor keys, models, and spending cap. Implemented, and not yet in use by ES |
 | Nomad | Scheduler and authoritative submitted-execution lifecycle source |
 | Docker | Task runtime under Nomad for the current bounded execution slice |
 
@@ -52,8 +52,13 @@ publish caller -> AGS -> ARS
 execution caller -> ES -> ARS
                        -> EGS
                     -> Nomad -> Docker
+```
 
-run on a lane (later) -> MAGS -> model API
+With the optional add-on MAGS, once ES gives runs a lane:
+
+```text
+run -> MAGS -> model API
+       MAGS -> ES
 ```
 
 Top-level interaction notes:

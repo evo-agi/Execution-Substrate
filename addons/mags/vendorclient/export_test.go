@@ -7,12 +7,14 @@ import (
 )
 
 // Limits returns the limits of a client.
-func Limits(c *Client) (connect, silence, firstAnswer time.Duration, headerBytes int64) {
-	return c.connect, c.silence, c.transport.ResponseHeaderTimeout, c.transport.MaxResponseHeaderBytes
+func Limits(c *Client) (connect, handshake, silence, firstAnswer time.Duration, headerBytes int64) {
+	return c.connect, c.transport.TLSHandshakeTimeout, c.silence, c.transport.ResponseHeaderTimeout, c.transport.MaxResponseHeaderBytes
 }
 
 // SetLimits makes the limits of a client short enough for a test.
-func SetLimits(c *Client, connect, silence time.Duration) { c.connect, c.silence = connect, silence }
+func SetLimits(c *Client, connect, silence time.Duration) {
+	c.connect, c.transport.TLSHandshakeTimeout, c.silence = connect, connect, silence
+}
 
 // SetDial sends the connections of a client elsewhere.
 func SetDial(c *Client, dial Dial) { c.transport.DialContext = dial }

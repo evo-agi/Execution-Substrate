@@ -9,6 +9,8 @@ import (
 
 const testModel = "claude-sonnet-5-5"
 
+var api API
+
 // The events of an answer in the vendor's published form.
 const (
 	startEvent = `event: message_start
@@ -39,9 +41,9 @@ data: {"type":"message_stop"}
 	answer = startEvent + textEvents + deltaEvent + stopEvent
 )
 
-func read(t *testing.T, text string) Reading {
+func read(t *testing.T, text string) modelapi.Reading {
 	t.Helper()
-	meter := NewMeter(testModel)
+	meter := api.NewMeter(testModel)
 	if n, err := meter.Write([]byte(text)); n != len(text) || err != nil {
 		t.Fatalf("Write = %d, %v", n, err)
 	}
@@ -52,7 +54,7 @@ func TestTheCountsOfACompleteAnswer(t *testing.T) {
 	t.Parallel()
 
 	want := modelapi.TokenCounts{Input: 25, CacheWrite5m: 300, CacheRead: 4000, Output: 15}
-	check := func(name string, reading Reading) {
+	check := func(name string, reading modelapi.Reading) {
 		t.Helper()
 		if reading.Tokens != want || !reading.Complete || reading.Unclear != "" || reading.UnknownPrice != "" || reading.VendorModel != testModel {
 			t.Errorf("%s: %+v", name, reading)
@@ -69,7 +71,7 @@ func TestTheCountsOfACompleteAnswer(t *testing.T) {
 	// In pieces of every size, the end shows with the last byte of its event
 	// and not before.
 	for size := 1; size < 200; size += 13 {
-		meter := NewMeter(testModel)
+		meter := api.NewMeter(testModel)
 		for rest := answer; rest != ""; {
 			piece := rest[:min(size, len(rest))]
 			rest = rest[len(piece):]

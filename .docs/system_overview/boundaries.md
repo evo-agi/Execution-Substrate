@@ -22,7 +22,7 @@ This document records the repository's current service ownership in the bounded 
 | AGS | Artifact publication service | Evidence-first publication assembly, caller-bound publication claims, and publication into ARS |
 | EGS | Trust model publication service | Signed signer/artifact runtime-trust publication plus separate EGS-owned publication metadata |
 | ES | Admission, submission, and lifecycle projection service | Execution request validation, composition across upstream services, Nomad submission, and bounded execution status/log projection |
-| MAGS (optional add-on) | Door from runs to model APIs | Vendor keys, the closed list of requests to a model API, the price table, and the allowance and spend ledger of each run |
+| MAGS (optional add-on) | Door from runs to model APIs | What each scope may do, the closed list of requests to a model API, the price table, and the spend ledger of each run |
 
 Important absences in the current Go repo:
 
@@ -892,27 +892,29 @@ This section described CGS, which is retired and removed ([Workstream D decision
 
 **Purpose**
 
-Be the only way from a run on an egress lane to a model API, so that a run never holds a vendor key and never spends more than its cap. MAGS is an optional add-on in `opt/mags`. ES does not depend on it: a run that calls no model needs no MAGS, and nothing outside `opt/mags` may import from it. The contract is `egress_lanes.md`.
+Be the only way from a run on an egress lane to a model API, so that a run never holds a vendor key and never spends more than its cap. MAGS is an optional add-on in `addons/mags`. ES does not depend on it: a run that calls no model needs no MAGS, and nothing outside `addons/mags` may import from it. MAGS's code names no platform either. The contract is `model_access_governance.md`.
 
 **Current ownership**
 
-- `PUT /v1/allowances/{run_id}` and the stored allowances
-- The door of each lane: the closed list of requests, headers, and answer headers of each model API
-- The vendor keys and their import (`mags key import`)
+- What a scope means: the models of its runs, the vendor key, and the most that one run may spend
+- The closed list of requests, headers, and answer headers of each model API
+- The use of the vendor keys, which it reads from its folder of the secret store
 - The price table, the reservation and charge of each request, and the spend ledger of each run
 
 **Explicit non-ownership**
 
-- Which run gets a lane, an allowance, or a time limit: ES decides that from owner configuration. ES also passes the owner's settings for the door on, unread
-- The form of an allowance and of a run token: `es/contract` holds both
+- Whether a run is active, which scope it has, and when it ends: MAGS asks ES (`addons.md`, section 6) and does not read a run identity itself
+- Which run gets a lane: ES decides that from owner configuration
 - The network of a lane and the host's rules around it: the runtime and the host own them
 - A run's status, admission, or result: the ledger decides nothing in ES
-- Workload identity, Vault tokens, and any credential other than the vendor keys
+- Storing or making a vendor key: the operator puts it into the secret store
+- Workload identity, the workload-zone Vault, and any credential other than the vendor keys and its own certificates
 
 **Current consumers / collaborators**
 
-- ES is the only caller that may write an allowance. It does not do so yet
+- ES, or another platform, which says what an identity stands for. ES has no such answer yet
 - Runs on a lane, once ES gives them one
+- The secret store
 - The vendor of each model API
 
 **Temporary compatibility edges**
@@ -921,7 +923,7 @@ Be the only way from a run on an egress lane to a model API, so that a run never
 
 **Reopened seams**
 
-- None. `egress_lanes.md`, section 13, lists what the changes that connect ES to MAGS must settle.
+- None. `model_access_governance.md`, section 10, lists what is still open.
 
 ## 11. Cross-cutting packages that are not service boundaries
 

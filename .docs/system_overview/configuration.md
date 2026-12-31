@@ -1090,48 +1090,48 @@ section "Remote ES Upgrade And Nomad HTTPS".
 
 ## MAGS
 
-MAGS, the Model Access Governance Service, is the door from a run to a model
-API (`.docs/system_overview/egress_lanes.md`). It is an optional add-on: its
-code and its program are in `opt/mags`. ES does not use it yet, so no bring-up
-runbook starts it. `.examples/config/mags.json` is a template.
+MAGS, the Model Access Governance Service, is the way from a run to a model API
+([model_access_governance.md](model_access_governance.md)). It is an optional
+add-on: its code and its program are in `addons/mags`. ES does not use it yet,
+so no bring-up runbook starts it. `mags -config <file>` starts it, and
+`.examples/config/mags.json` is a template.
 
-MAGS reads its config with exact keys, as ES does: it refuses a key repeated
-in one object and a key in another letter case.
+MAGS reads its config with exact keys, as ES does: it refuses a key that it does
+not know, a key repeated in one object and a key in another letter case.
 
 ### Required config groups
 
-- `http`: where ES reaches MAGS. No run may reach it, so `bind_address` is one
-  IP address of this host that no lane has, and never `0.0.0.0` or `::`. After
-  a stop, requests in progress have `shutdown_timeout_seconds` to end. MAGS
-  then cuts them off and charges them in full
-- `tls`
-- `security`
-- `lanes`: at least one
-- `state`
-- `vendor_keys`
+- `http`: where others ask MAGS whether it is ready. No run may reach it, so
+  `bind_address` is one IP address of this host that no scope has, and never
+  `0.0.0.0` or `::`. After a stop, requests in progress have
+  `shutdown_timeout_seconds` to end. MAGS then cuts them off and charges them
+  in full
+- `tls`: the certificate that MAGS shows there, and the CA of the callers that
+  it lets in
+- `run_lookup`: where MAGS asks about a run, and with which certificate
+- `secret_store`: where the vendor keys are
+- `scopes`: what the runs that come in at each address may do, at least one
+- `state`: the spend ledgers
 
 ### Required fields
 
-- `security.bootstrap_issuer_common_name`
-- for each lane:
-  - `name`, the name of the lane in the ES config: 1 to 63 lower-case letters,
-    digits and hyphens, and not starting with a hyphen
-  - `bind_address` and `port`, where the runs of the lane reach MAGS. The
-    address is one IP address of this host. `0.0.0.0` and `::` are refused,
-    because other networks would reach the door too
-  - `client_subnet`, the network of the lane's runs, such as `10.0.0.0/24`.
-    MAGS closes a connection from any other address. No two lanes may overlap
-- `state.dir`, the folder of the allowances and spend ledgers
+- every field of `http`, `tls` and `run_lookup`
+- every field of `secret_store` ([secret_store.md](secret_store.md#4-configuration))
+- every field of each scope but `max_answer_age_seconds`, which is 300 when it
+  is left out
+- `state.dir`, the folder of the spend ledgers
 - `state.max_bytes`, the most that they may take together
-- `vendor_keys.dir`, the folder of the vendor keys
 
-Every field is required but `port`: without it MAGS takes any free port and
-names it in its log. No field changes where a vendor is, which certificates
-MAGS trusts there, or a limit of `egress_lanes.md`, section 8.
+What the fields of `run_lookup` and of a scope mean is in
+[model_access_governance.md](model_access_governance.md), section 3. No field
+changes where a vendor is, which certificates MAGS trusts there, or a limit of
+section 5 of that page.
 
 ### Required external dependencies
 
-- an API key of the vendor, which the owner imports (below)
+- the platform that answers at `run_lookup.url` ([addons.md](addons.md), section
+  6). MAGS starts without it and refuses every run until it answers
+- the secret store, with every vendor key that a scope names (below)
 - the vendor's API on port 443, and a name resolver that finds it. MAGS trusts
   the certificate authorities of its operating system for the vendor, so its
   host or image must have them. It ignores `SSL_CERT_FILE`, `SSL_CERT_DIR` and
@@ -1139,40 +1139,43 @@ MAGS trusts there, or a limit of `egress_lanes.md`, section 8.
 
 ### Minimal valid configuration
 
-- `state.dir` and `vendor_keys.dir` are absolute paths, and neither is inside
-  the other. MAGS makes each when it is missing, with mode `0700`, but not the
-  folder around it
+- `state.dir` is an absolute path to a folder of the user that runs MAGS. Make
+  it once, before the first start, with mode `0700`. MAGS never makes it: a
+  folder that is gone would look like runs that have spent nothing
+- `http.port` and the `port` of each scope are at least 1. MAGS picks no free
+  port by itself
 - No account but root and the one that runs MAGS may be able to replace the
-  config file, a file that `tls` names, or either folder, by its own mode or
-  that of a folder above it. MAGS checks this when it starts
+  config file, a file that `tls`, `run_lookup` or `secret_store` names, or
+  `state.dir`, by its own mode or that of a folder above it ("Paths a service
+  trusts"). MAGS checks this when it starts
 - Only one MAGS may use a `state.dir`. A second one does not start
 
 ### Vendor keys
 
-- `mags key import -config <config file> -api anthropic-messages -name <key name> < <key file>`
-  stores a key under the name that a lane's `key_name` in the ES config uses.
-  Run it as the account that runs MAGS. It takes the key from standard input
-  only, never as an argument and never typed at a terminal, and prints a
-  fingerprint.
 - The key is an API key that starts with `sk-ant-api`. MAGS refuses the token
   of a subscription login.
-- Importing a key under a name that exists replaces it. MAGS needs no restart:
-  the new key serves every request that starts after the import.
-- Remove a key by deleting its file,
-  `<vendor_keys.dir>/anthropic-messages/<key name>`. Every request that needs
-  it is then refused with `vendor_key_unavailable`.
+- The operator puts it into the store. In Vault it is the field `value` of the
+  secret `<role>/<key_name>` in the engine `secrets/`, such as
+  `mags/agent-runs` ([secret_store.md](secret_store.md#6-vault)). MAGS's role
+  may read that folder and nothing else. `scripts/vault_setup.sh` does not make
+  this role yet.
+- To replace a key, store the new one under the same name. MAGS needs no
+  restart: the new key serves every request that starts after that.
+- To take a key away, delete the secret. MAGS then refuses every request that
+  needs it with `vendor_key_unavailable`, and says that it is not ready.
+- There is no file, variable or command that gives MAGS a key.
 
 ### How much `state.max_bytes` must allow
 
 A run may write a ledger of up to 40 MiB, so MAGS counts that much for each run
-whose allowance is in force. It counts the real size for each run whose
-allowance has ended. It refuses a new allowance with `503` when the total
-would pass `state.max_bytes`. For example, 4 GiB is room for about 100 runs at
-the same time.
+whose `expires_at` has not passed. It counts the real size for each other run.
+It begins no new ledger, and refuses that run with `spend_record_unavailable`,
+when the total would pass `state.max_bytes`. For example, 4 GiB is room for
+about 100 runs at the same time.
 
-- MAGS deletes nothing. Remove a run's folder, `<state.dir>/runs/<run ID>`,
-  only after its allowance has ended. The same allowance would otherwise get a
-  new budget when ES sends it again.
+- MAGS deletes nothing. Remove the file `<state.dir>/<run ID>.jsonl` only after
+  the `expires_at` in its first line. Until then the run would get its cap once
+  more.
 - After a restart or a failed write MAGS writes a run's ledger anew before it
   goes on, so for a moment that ledger is there twice. Leave that room on the
   disk.

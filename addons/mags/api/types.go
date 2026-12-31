@@ -1,5 +1,7 @@
 package api
 
+// HealthResponse has the form that every service here answers with, so the
+// platform reads the health of an add-on like that of its own services.
 type HealthResponse struct {
 	Status               string                     `json:"status"`
 	Ready                bool                       `json:"ready"`
@@ -8,17 +10,22 @@ type HealthResponse struct {
 }
 
 type HealthAdditionalProperties struct {
-	Lanes []HealthLane `json:"lanes"`
+	Readiness HealthReadiness `json:"readiness"`
+	Scopes    []HealthScope   `json:"scopes"`
 }
 
-// HealthLane is what health says about one lane.
-type HealthLane struct {
+type HealthReadiness struct {
+	ServerStarted bool `json:"server_started"`
+	// VendorKeys is "ready" while MAGS has the key of every scope, and
+	// "unavailable" otherwise.
+	VendorKeys string `json:"vendor_keys"`
+}
+
+// HealthScope is what health says about one scope.
+type HealthScope struct {
 	Name string `json:"name"`
-	// RefusedRunTokens counts, since the start of MAGS, the requests that it
-	// refused for their run token. No ledger has a line for them.
-	RefusedRunTokens int64 `json:"refused_run_tokens"`
-}
-
-type ErrorResponse struct {
-	Error string `json:"error"`
+	// RefusedRunIdentities counts, since the start of MAGS, the requests that
+	// it refused because it did not know that their run is active. No ledger
+	// has a line for them.
+	RefusedRunIdentities int64 `json:"refused_run_identities"`
 }

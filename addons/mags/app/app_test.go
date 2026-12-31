@@ -12,29 +12,36 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"execution-substrate/es/contract"
 	"execution-substrate/addons/mags/config"
 	"execution-substrate/addons/mags/modelapi"
 	"execution-substrate/addons/mags/spend"
+	"execution-substrate/addons/mags/vendorclient"
 	"execution-substrate/addons/mags/vendorclient/standin"
-	"execution-substrate/addons/mags/vendorkeys"
+	"execution-substrate/internal/secretstore/secretstoretest"
 )
 
 const (
-	runID  = "run-0123456789abcdef"
+	runID    = "run-0123456789abcdef"
+	identity = "signed.identity.of-the-tests"
+	key      = "sk-ant-api00-stand-in-key-for-tests"
+
 	body   = `{"model":"claude-sonnet-5-5","messages":[],"max_tokens":1000,"stream":true}`
 	answer = `data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","usage":{"input_tokens":100}}}` + "\n\n" +
 		`data: {"type":"message_delta","usage":{"output_tokens":20}}` + "\n\n" + `data: {"type":"message_stop"}` + "\n\n"
@@ -48,7 +55,7 @@ func now() time.Time {
 
 var started = time.Now()
 
-// issuer signs the certificates of MAGS and of its callers.
+// issuer signs the certificates of MAGS, of its callers and of the platform.
 type issuer struct {
 	certificate *x509.Certificate
 	key         *ecdsa.PrivateKey
@@ -101,6 +108,60 @@ func (i *issuer) caller(t *testing.T, path string) *http.Client {
 	return &http.Client{Transport: transport}
 }
 
+// platform answers what MAGS asks about runs, and stands for the platform that
+// runs them. It knows the caller by its certificate.
+type platform struct {
+	server *httptest.Server
+
+	mu      sync.Mutex
+	active  bool
+	expires time.Time
+}
+
+func newPlatform(t *testing.T, issuer *issuer) *platform {
+	t.Helper()
+	p := &platform{active: true, expires: now().Add(time.Hour)}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/executions:lookup", p.answer)
+	p.server = httptest.NewUnstartedServer(mux)
+	leaf, key := issuer.sign(t, &x509.Certificate{DNSNames: []string{"platform.internal"}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}})
+	clients := x509.NewCertPool()
+	clients.AddCert(issuer.certificate)
+	p.server.TLS = &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{leaf.Raw}, PrivateKey: key}},
+		ClientAuth:   tls.RequireAndVerifyClientCert, ClientCAs: clients,
+	}
+	p.server.StartTLS()
+	t.Cleanup(func() {
+		p.server.CloseClientConnections()
+		p.server.Close()
+	})
+	return p
+}
+
+func (p *platform) stop() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.active = false
+}
+
+func (p *platform) answer(w http.ResponseWriter, r *http.Request) {
+	active := func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.active && r.PostFormValue("token") == identity
+	}
+	wait, _ := strconv.Atoi(r.PostFormValue("wait"))
+	for end := time.Now().Add(time.Duration(wait) * time.Second); active() && time.Now().Before(end) && r.Context().Err() == nil; {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !active() {
+		_, _ = io.WriteString(w, `{"active":false}`)
+		return
+	}
+	fmt.Fprintf(w, `{"active":true,"run_id":%q,"scope":"agents","expires_at":%q}`, runID, p.expires.Format("2006-01-02T15:04:05Z"))
+}
+
 func writeFile(t *testing.T, path, kind string, content []byte) {
 	t.Helper()
 	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: content}), 0o600); err != nil {
@@ -108,39 +169,65 @@ func writeFile(t *testing.T, path, kind string, content []byte) {
 	}
 }
 
-func testConfig(t *testing.T, issuer *issuer) config.Config {
+// writePair signs a certificate and writes it with its key.
+func (i *issuer) writePair(t *testing.T, certificatePath, keyPath string, template *x509.Certificate) {
 	t.Helper()
-	folder := t.TempDir()
-	cfg := config.Config{
-		HTTP:     config.HTTPConfig{BindAddress: "127.0.0.1", ReadTimeoutSeconds: 10, WriteTimeoutSeconds: 10, ShutdownTimeoutSeconds: 1},
-		TLS:      config.TLSConfig{CertFile: filepath.Join(folder, "server.pem"), KeyFile: filepath.Join(folder, "server.key"), ClientCAFile: filepath.Join(folder, "clients.pem")},
-		Security: config.SecurityConfig{BootstrapIssuerCommonName: "bootstrap-ca"},
-		Lanes: []config.LaneConfig{
-			{Name: "agents", BindAddress: "10.0.1.1", ClientSubnet: "127.0.0.0/8"},
-			{Name: "elsewhere", BindAddress: "10.0.2.1", ClientSubnet: "10.0.2.0/24"},
-		},
-		State:      config.StateConfig{Dir: filepath.Join(folder, "state"), MaxBytes: 1 << 30},
-		VendorKeys: config.VendorKeysConfig{Dir: filepath.Join(folder, "keys")},
-	}
-	leaf, key := issuer.sign(t, &x509.Certificate{DNSNames: []string{"mags.internal"}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}})
+	leaf, key := i.sign(t, template)
 	encodedKey, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, cfg.TLS.CertFile, "CERTIFICATE", leaf.Raw)
-	writeFile(t, cfg.TLS.KeyFile, "PRIVATE KEY", encodedKey)
+	writeFile(t, certificatePath, "CERTIFICATE", leaf.Raw)
+	writeFile(t, keyPath, "PRIVATE KEY", encodedKey)
+}
+
+// fixture is everything that MAGS needs around it but the vendor.
+type fixture struct {
+	config.Config
+	issuer   *issuer
+	platform *platform
+	keys     *secretstoretest.Memory
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	issuer := newIssuer(t)
+	platform, store := newPlatform(t, issuer), secretstoretest.NewServer(t, "mags")
+	store.Memory.PutSecret("agent-runs", key)
+	folder := t.TempDir()
+	in := func(name string) string { return filepath.Join(folder, name) }
+	access := []config.ModelAPIConfig{{API: "anthropic-messages", KeyName: "agent-runs", Models: []string{"claude-sonnet-5-5"}}}
+	cfg := config.Config{
+		HTTP: config.HTTPConfig{BindAddress: "127.0.0.1", Port: anyPort, ReadTimeoutSeconds: 10, WriteTimeoutSeconds: 10, ShutdownTimeoutSeconds: 1},
+		TLS:  config.TLSConfig{CertFile: in("server.pem"), KeyFile: in("server.key"), ClientCAFile: in("runtime-ca.pem")},
+		RunLookup: config.RunLookupConfig{
+			URL: platform.server.URL + "/v1/executions:lookup", ServerName: "platform.internal",
+			ClientCertFile: in("client.pem"), ClientKeyFile: in("client.key"), RootCAFile: in("runtime-ca.pem"), TimeoutSeconds: 5,
+		},
+		SecretStore: store.Config(),
+		Scopes: []config.ScopeConfig{
+			{Name: "agents", BindAddress: "10.0.1.1", Port: anyPort, ClientSubnet: "127.0.0.0/8", ModelAPIs: access, MaxRunSpendUSD: "5.00"},
+			{Name: "elsewhere", BindAddress: "10.0.2.1", Port: anyPort, ClientSubnet: "10.0.2.0/24", ModelAPIs: access, MaxRunSpendUSD: "5.00"},
+		},
+		State: config.StateConfig{Dir: in("state"), MaxBytes: 1 << 30},
+	}
 	writeFile(t, cfg.TLS.ClientCAFile, "CERTIFICATE", issuer.certificate.Raw)
-	if _, err := vendorkeys.New(cfg.VendorKeys.Dir).Import(modelapi.AnthropicMessages, "dev", strings.NewReader("sk-ant-api00-stand-in-key-for-tests")); err != nil {
+	issuer.writePair(t, cfg.TLS.CertFile, cfg.TLS.KeyFile, &x509.Certificate{DNSNames: []string{"mags.internal"}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}})
+	issuer.writePair(t, cfg.RunLookup.ClientCertFile, cfg.RunLookup.ClientKeyFile, &x509.Certificate{ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})
+	if err := os.Mkdir(cfg.State.Dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	return cfg
+	return &fixture{Config: cfg, issuer: issuer, platform: platform, keys: store.Memory}
 }
 
 // start runs MAGS with a stand-in as its vendor.
-func start(t *testing.T, cfg config.Config, vendor http.HandlerFunc) (*App, Addresses) {
+func (f *fixture) start(t *testing.T, vendor http.HandlerFunc) (*App, Addresses) {
 	t.Helper()
-	return startAt(t, cfg, vendor, now)
+	return f.startAt(t, vendor, now)
 }
+
+// anyPort stands for a free port in the config of a test, which must name one.
+const anyPort = 1
 
 // listenHere listens on this host in place of an address that it does not have.
 func listenHere(network, address string) (net.Listener, error) {
@@ -148,12 +235,15 @@ func listenHere(network, address string) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
+	if port == strconv.Itoa(anyPort) {
+		port = "0"
+	}
 	return net.Listen(network, net.JoinHostPort("127.0.0.1", port))
 }
 
-func startAt(t *testing.T, cfg config.Config, vendor http.HandlerFunc, now func() time.Time) (*App, Addresses) {
+func (f *fixture) startAt(t *testing.T, vendor http.HandlerFunc, now func() time.Time) (*App, Addresses) {
 	t.Helper()
-	app, err := newApp(cfg, standin.Start(t, standin.Host, vendor).Client(), now)
+	app, err := newApp(f.Config, outside{vendor: standin.Start(t, standin.Host, vendor).Client(), modelAPIs: modelAPIs, now: now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,6 +255,11 @@ func startAt(t *testing.T, cfg config.Config, vendor http.HandlerFunc, now func(
 	return app, addresses
 }
 
+// build makes an App without a vendor.
+func (f *fixture) build() (*App, error) {
+	return newApp(f.Config, outside{vendor: new(vendorclient.Client), modelAPIs: modelAPIs, now: now})
+}
+
 func shutdown(t *testing.T, app *App, limit time.Duration) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
@@ -172,27 +267,6 @@ func shutdown(t *testing.T, app *App, limit time.Duration) {
 	if err := app.Shutdown(ctx); err != nil {
 		t.Fatal(err)
 	}
-}
-
-// allow gives the run an allowance, as ES does, and returns the run token.
-func allow(t *testing.T, client *http.Client, address, lane string) string {
-	t.Helper()
-	token, err := contract.NewRunToken(runID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	encoded, err := contract.Allowance{
-		Schema: contract.AllowanceSchema, Run: contract.Run{ID: runID, TokenDigest: contract.RunTokenDigest(token)}, Lane: lane,
-		DoorSettings: []byte(`{"model_apis":[{"api":"anthropic-messages","key_name":"dev","models":["claude-sonnet-5-5"]}],"max_run_spend_usd":"5.00"}`),
-		EndsAt:       contract.FormatTime(now().Add(time.Hour)),
-	}.Encode()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status, text := send(t, client, http.MethodPut, "https://"+address+"/v1/allowances/"+runID, encoded, nil); status != http.StatusCreated {
-		t.Fatalf("PUT: %d %s", status, text)
-	}
-	return token
 }
 
 func send(t *testing.T, client *http.Client, method, url string, content []byte, header map[string]string) (int, string) {
@@ -220,80 +294,75 @@ func do(client *http.Client, request *http.Request) (int, string) {
 	return response.StatusCode, string(text)
 }
 
-func ask(t *testing.T, address, token string) (int, string) {
+func ask(t *testing.T, address string) (int, string) {
 	t.Helper()
 	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true, DisableCompression: true}}
-	return do(client, request(t, "http://"+address, token))
+	return do(client, request(t, "http://"+address))
 }
 
 // request is a request of a run to a model.
-func request(t *testing.T, door, token string) *http.Request {
+func request(t *testing.T, door string) *http.Request {
 	t.Helper()
 	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, door+"/v1/messages?beta=true", strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, value := range map[string]string{"X-Api-Key": token, "Content-Type": "application/json", "Anthropic-Version": "2023-06-01"} {
+	for name, value := range map[string]string{"X-Api-Key": identity, "Content-Type": "application/json", "Anthropic-Version": "2023-06-01"} {
 		request.Header.Set(name, value)
 	}
 	return request
 }
 
-func ledgerPath(cfg config.Config) string {
-	return filepath.Join(cfg.State.Dir, "runs", runID, "ledger.jsonl")
-}
+func (f *fixture) ledgerPath() string { return filepath.Join(f.State.Dir, runID+".jsonl") }
 
-func ledger(t *testing.T, cfg config.Config) string {
+func (f *fixture) ledger(t *testing.T) string {
 	t.Helper()
-	content, err := os.ReadFile(ledgerPath(cfg))
+	content, err := os.ReadFile(f.ledgerPath())
 	if err != nil {
 		t.Fatal(err)
 	}
 	return string(content)
 }
 
-func TestARunFromItsAllowanceToItsLedger(t *testing.T) {
+func TestARunFromItsFirstRequestToItsLedger(t *testing.T) {
 	t.Parallel()
 
-	issuer := newIssuer(t)
-	cfg := testConfig(t, issuer)
-	app, addresses := start(t, cfg, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, answer) })
-	es := issuer.caller(t, "/service/execution")
-
-	if status, text := send(t, es, http.MethodGet, "https://"+addresses.Control+"/health", nil, nil); status != 200 || !strings.Contains(text, `"ready":true`) {
+	f := newFixture(t)
+	vendor := func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, answer) }
+	app, addresses := f.start(t, vendor)
+	health := func() (int, string) {
+		return send(t, f.issuer.caller(t, "/service/execution"), http.MethodGet, "https://"+addresses.Control+"/health", nil, nil)
+	}
+	if status, text := health(); status != 200 || !strings.Contains(text, `"ready":true`) {
 		t.Fatalf("health: %d %s", status, text)
 	}
-	// The mutual TLS of the control API holds, and the door of a lane is no
-	// way into it.
-	if status, text := send(t, issuer.caller(t, ""), http.MethodGet, "https://"+addresses.Control+"/health", nil, nil); status != 0 {
+	// The mutual TLS of the health address holds, and the door of a scope is
+	// no way to it.
+	if status, text := send(t, f.issuer.caller(t, ""), http.MethodGet, "https://"+addresses.Control+"/health", nil, nil); status != 0 {
 		t.Errorf("a caller without a certificate: %d %s", status, text)
 	}
-	if status, text := send(t, issuer.caller(t, "/service/deployment"), http.MethodPut, "https://"+addresses.Control+"/v1/allowances/"+runID, nil, nil); status != 403 {
-		t.Errorf("another service: %d %s", status, text)
-	}
-	if status, _ := send(t, http.DefaultClient, http.MethodPut, "http://"+addresses.Lanes[0]+"/v1/allowances/"+runID, nil, nil); status != 403 {
-		t.Errorf("an allowance at the door of a lane: %d", status)
+	if status, _ := send(t, http.DefaultClient, http.MethodGet, "http://"+addresses.Scopes[0]+"/health", nil, nil); status != 403 {
+		t.Errorf("health at the door of a scope: %d", status)
 	}
 
-	token := allow(t, es, addresses.Control, "agents")
-	if status, text := ask(t, addresses.Lanes[0], token); status != 200 || text != answer {
+	if status, text := ask(t, addresses.Scopes[0]); status != 200 || text != answer {
 		t.Fatalf("%d %s", status, text)
 	}
-	if status, text := ask(t, addresses.Lanes[1], token); status != 0 {
-		t.Errorf("a client from outside the lane's network: %d %s", status, text)
+	if status, text := ask(t, addresses.Scopes[1]); status != 0 {
+		t.Errorf("a client from outside the scope's network: %d %s", status, text)
 	}
-	if text := ledger(t, cfg); strings.Count(text, "\n") != 3 || !strings.Contains(text, `"charged_usd":"0.000400000"`) {
+	if text := f.ledger(t); strings.Count(text, "\n") != 3 || !strings.Contains(text, `"charged_usd":"0.000400000"`) {
 		t.Errorf("ledger %s", text)
 	}
-	if status, text := send(t, es, http.MethodGet, "https://"+addresses.Control+"/health", nil, nil); status != 200 ||
-		!strings.Contains(text, `"lanes":[{"name":"agents","refused_run_tokens":1},{"name":"elsewhere","refused_run_tokens":0}]`) {
+	if status, text := health(); status != 200 ||
+		!strings.Contains(text, `"scopes":[{"name":"agents","refused_run_identities":1},{"name":"elsewhere","refused_run_identities":0}]`) {
 		t.Errorf("health: %d %s", status, text)
 	}
 	shutdown(t, app, 10*time.Second)
 	if app.started.Load() {
 		t.Error("it says that it runs")
 	}
-	for _, address := range append(addresses.Lanes, addresses.Control) {
+	for _, address := range append(addresses.Scopes, addresses.Control) {
 		if connection, err := net.Dial("tcp", address); err == nil {
 			connection.Close()
 			t.Errorf("%s still listens", address)
@@ -301,11 +370,11 @@ func TestARunFromItsAllowanceToItsLedger(t *testing.T) {
 	}
 
 	// A new MAGS on the same folder goes on where the first one stopped.
-	app, addresses = start(t, cfg, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, answer) })
-	if status, _ := ask(t, addresses.Lanes[0], token); status != 200 {
+	app, addresses = f.start(t, vendor)
+	if status, _ := ask(t, addresses.Scopes[0]); status != 200 {
 		t.Errorf("after a restart: %d", status)
 	}
-	if text := ledger(t, cfg); strings.Count(text, "\n") != 5 {
+	if text := f.ledger(t); strings.Count(text, "\n") != 5 {
 		t.Errorf("ledger %s", text)
 	}
 	if err := app.store.Close(); err != nil {
@@ -316,21 +385,73 @@ func TestARunFromItsAllowanceToItsLedger(t *testing.T) {
 	}
 }
 
+// The way from the platform and from the secret store to a run, over the real
+// connections: a run that is stopped is cut off, and a replaced key goes out
+// with the next request.
+func TestWhatChangesWhileMAGSRuns(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	var got atomic.Value
+	hold := make(chan struct{}, 1)
+	app, addresses := f.start(t, func(w http.ResponseWriter, r *http.Request) {
+		got.Store(r.Header.Get("X-Api-Key"))
+		select {
+		case <-hold:
+			_, _ = io.WriteString(w, answer[:50])
+			_ = http.NewResponseController(w).Flush()
+			time.AfterFunc(1500*time.Millisecond, f.platform.stop)
+			<-r.Context().Done()
+		default:
+			_, _ = io.WriteString(w, answer)
+		}
+	})
+	for _, want := range []string{key, key + "-2"} {
+		f.keys.PutSecret("agent-runs", want)
+		if status, text := ask(t, addresses.Scopes[0]); status != 200 || got.Load() != want {
+			t.Errorf("%d %s with the key %v, want %s", status, text, got.Load(), want)
+		}
+	}
+	hold <- struct{}{}
+	start := time.Now()
+	if _, text := ask(t, addresses.Scopes[0]); !strings.HasPrefix(text, "broken off: ") {
+		t.Errorf("a stopped run got %q", text)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("it was cut off after %v", took)
+	}
+	if status, text := ask(t, addresses.Scopes[0]); status != 403 || !strings.Contains(text, "run_identity_refused") {
+		t.Errorf("a stopped run: %d %s", status, text)
+	}
+	shutdown(t, app, 10*time.Second)
+}
+
+func TestHealthWithoutAKey(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	app, addresses := f.start(t, http.NotFound)
+	f.keys.PutSecret("agent-runs", "no key")
+	if status, text := send(t, f.issuer.caller(t, "/service/execution"), http.MethodGet, "https://"+addresses.Control+"/health", nil, nil); status != 200 ||
+		!strings.Contains(text, `"ready":false`) || !strings.Contains(text, `"vendor_keys":"unavailable"`) {
+		t.Errorf("health: %d %s", status, text)
+	}
+	shutdown(t, app, 10*time.Second)
+}
+
 func TestShutdownLetsARequestEnd(t *testing.T) {
 	t.Parallel()
 
-	issuer := newIssuer(t)
-	cfg := testConfig(t, issuer)
+	f := newFixture(t)
 	arrived := make(chan struct{})
-	app, addresses := start(t, cfg, func(w http.ResponseWriter, _ *http.Request) {
+	app, addresses := f.start(t, func(w http.ResponseWriter, _ *http.Request) {
 		close(arrived)
 		time.Sleep(300 * time.Millisecond)
 		_, _ = io.WriteString(w, answer)
 	})
-	token := allow(t, issuer.caller(t, "/service/execution"), addresses.Control, "agents")
 	done := make(chan string)
 	go func() {
-		_, text := ask(t, addresses.Lanes[0], token)
+		_, text := ask(t, addresses.Scopes[0])
 		done <- text
 	}()
 	<-arrived
@@ -338,7 +459,7 @@ func TestShutdownLetsARequestEnd(t *testing.T) {
 	if text := <-done; text != answer {
 		t.Errorf("answer %q", text)
 	}
-	if text := ledger(t, cfg); !strings.Contains(text, `"charged_usd":"0.000400000"`) {
+	if text := f.ledger(t); !strings.Contains(text, `"charged_usd":"0.000400000"`) {
 		t.Errorf("ledger %s", text)
 	}
 }
@@ -356,8 +477,7 @@ func TestShutdownCutsOffARequestThatDoesNotEnd(t *testing.T) {
 }
 
 func shutdownCutsOff(t *testing.T, more string) {
-	issuer := newIssuer(t)
-	cfg := testConfig(t, issuer)
+	f := newFixture(t)
 	arrived := make(chan struct{})
 	// The settlement asks for the time, and takes long here.
 	var stopping atomic.Bool
@@ -367,7 +487,7 @@ func shutdownCutsOff(t *testing.T, more string) {
 		}
 		return now()
 	}
-	app, addresses := startAt(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+	app, addresses := f.startAt(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, answer[:50])
 		_ = http.NewResponseController(w).Flush()
 		close(arrived)
@@ -376,13 +496,12 @@ func shutdownCutsOff(t *testing.T, more string) {
 		case <-t.Context().Done():
 		}
 	}, now)
-	token := allow(t, issuer.caller(t, "/service/execution"), addresses.Control, "agents")
-	connection, err := net.Dial("tcp", addresses.Lanes[0])
+	connection, err := net.Dial("tcp", addresses.Scopes[0])
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer connection.Close()
-	if err := request(t, "http://"+addresses.Lanes[0], token).Write(connection); err != nil {
+	if err := request(t, "http://"+addresses.Scopes[0]).Write(connection); err != nil {
 		t.Fatal(err)
 	}
 	<-arrived
@@ -395,8 +514,8 @@ func shutdownCutsOff(t *testing.T, more string) {
 	free := make(chan string, 1)
 	go func() {
 		for t.Context().Err() == nil {
-			if next, err := spend.Open(cfg.State.Dir, cfg.State.MaxBytes, now); err == nil {
-				content, _ := os.ReadFile(ledgerPath(cfg))
+			if next, err := spend.Open(f.State.Dir, f.State.MaxBytes, now); err == nil {
+				content, _ := os.ReadFile(f.ledgerPath())
 				free <- string(content)
 				next.Close()
 				return
@@ -406,7 +525,7 @@ func shutdownCutsOff(t *testing.T, more string) {
 	}()
 	stopping.Store(true)
 	shutdown(t, app, 300*time.Millisecond)
-	for name, text := range map[string]string{"when Shutdown returns": ledger(t, cfg), "when the folder is free": <-free} {
+	for name, text := range map[string]string{"when Shutdown returns": f.ledger(t), "when the folder is free": <-free} {
 		if strings.Count(text, "\n") != 3 || strings.Contains(text, `"tokens"`) {
 			t.Errorf("ledger %s: %s", name, text)
 		}
@@ -429,8 +548,8 @@ func TestStartListensForEveryoneOrNobody(t *testing.T) {
 	}
 	defer taken.Close()
 	port := taken.Addr().(*net.TCPAddr).Port
-	cfg := testConfig(t, newIssuer(t))
-	app, err := newApp(cfg, nil, now)
+	f := newFixture(t)
+	app, err := f.build()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -447,7 +566,7 @@ func TestStartListensForEveryoneOrNobody(t *testing.T) {
 		t.Helper()
 		opened = nil
 		addresses, err := app.Start()
-		if err == nil || !strings.HasPrefix(err.Error(), want) || addresses.Control != "" || addresses.Lanes != nil || len(opened) != others {
+		if err == nil || !strings.HasPrefix(err.Error(), want) || addresses.Control != "" || addresses.Scopes != nil || len(opened) != others {
 			t.Fatalf("Start = %v, %v, with %d listeners before it", addresses, err, len(opened))
 		}
 		if app.started.Load() {
@@ -461,26 +580,26 @@ func TestStartListensForEveryoneOrNobody(t *testing.T) {
 	}
 	app.cfg.HTTP.Port = port
 	fails("listen for http: ", 0)
-	app.cfg.HTTP.Port, app.cfg.Lanes[1].Port = 0, port
-	fails("listen for lane elsewhere: ", 2)
+	app.cfg.HTTP.Port, app.cfg.Scopes[1].Port = anyPort, port
+	fails("listen for scope elsewhere: ", 2)
 }
 
 func TestTheServersFollowTheConfig(t *testing.T) {
 	t.Parallel()
 
-	cfg := testConfig(t, newIssuer(t))
-	cfg.HTTP.ReadTimeoutSeconds, cfg.HTTP.WriteTimeoutSeconds = 7, 8
-	app, err := newApp(cfg, nil, now)
+	f := newFixture(t)
+	f.HTTP.ReadTimeoutSeconds, f.HTTP.WriteTimeoutSeconds = 7, 8
+	app, err := f.build()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer app.store.Close()
 	if app.control.ReadTimeout != 7*time.Second || app.control.WriteTimeout != 8*time.Second || app.control.ErrorLog.Prefix() != "mags-http: " {
-		t.Errorf("the server for ES has %v, %v and %q", app.control.ReadTimeout, app.control.WriteTimeout, app.control.ErrorLog.Prefix())
+		t.Errorf("the server for health has %v, %v and %q", app.control.ReadTimeout, app.control.WriteTimeout, app.control.ErrorLog.Prefix())
 	}
-	for i, lane := range cfg.Lanes {
-		if got := app.lanes[i].ErrorLog.Prefix(); got != "mags-lane-"+lane.Name+": " {
-			t.Errorf("the log of lane %s starts with %q", lane.Name, got)
+	for i, scope := range f.Scopes {
+		if got := app.scopes[i].ErrorLog.Prefix(); got != "mags-scope-"+scope.Name+": " {
+			t.Errorf("the log of scope %s starts with %q", scope.Name, got)
 		}
 	}
 }
@@ -512,40 +631,60 @@ func TestAServerThatFailsIsInTheLog(t *testing.T) {
 func TestWhatKeepsMAGSFromStarting(t *testing.T) {
 	t.Parallel()
 
-	issuer := newIssuer(t)
 	for name, test := range map[string]struct {
-		change func(*config.Config) error
+		change func(*fixture) error
 		want   string
 	}{
-		"an invalid config": {func(c *config.Config) error { c.Lanes = nil; return nil }, "lanes must name"},
-		"a state folder that others can write": {func(c *config.Config) error {
-			return errors.Join(os.Mkdir(c.State.Dir, 0o700), os.Chmod(c.State.Dir, 0o777))
-		}, "state.dir"},
-		"a state folder that others can make first": {func(c *config.Config) error {
-			open := filepath.Join(filepath.Dir(c.State.Dir), "open")
-			c.State.Dir = filepath.Join(open, "state")
-			return errors.Join(os.Mkdir(open, 0o700), os.Chmod(open, 0o777|os.ModeSticky))
-		}, "before MAGS starts"},
-		"a key folder that others can write": {func(c *config.Config) error { return os.Chmod(c.VendorKeys.Dir, 0o777) }, "vendor_keys.dir"},
+		"an invalid config": {func(f *fixture) error { f.Scopes = nil; return nil }, "scopes must name"},
+		"a model API that it does not know": {func(f *fixture) error {
+			f.Scopes[1].ModelAPIs = []config.ModelAPIConfig{{API: "other", KeyName: "agent-runs", Models: []string{"m"}}}
+			return nil
+		}, `scopes[1].model_apis[0].api "other" is not known: use one of ["anthropic-messages"]`},
+		"a model without a price": {func(f *fixture) error {
+			f.Scopes[1].ModelAPIs = []config.ModelAPIConfig{{API: "anthropic-messages", KeyName: "agent-runs", Models: []string{"claude-sonnet-5-5", "claude-other"}}}
+			return nil
+		}, `scopes[1].model_apis[0].models: model "claude-other" is not in the price table`},
+		"no folder for ledgers":                      {func(f *fixture) error { return os.Remove(f.State.Dir) }, "state.dir"},
+		"a folder for ledgers that others can write": {func(f *fixture) error { return os.Chmod(f.State.Dir, 0o777) }, "state.dir"},
+		"a folder with the login's key that others can write": {func(f *fixture) error {
+			return os.Chmod(filepath.Dir(f.SecretStore.ClientKeyFile), 0o777)
+		}, "secret_store."},
+		"a folder with a certificate that others can write": {func(f *fixture) error {
+			open := filepath.Join(filepath.Dir(f.State.Dir), "open")
+			f.RunLookup.ClientKeyFile = filepath.Join(open, "client.key")
+			return errors.Join(os.Mkdir(open, 0o700), os.WriteFile(f.RunLookup.ClientKeyFile, nil, 0o600), os.Chmod(open, 0o777))
+		}, "run_lookup.client_key_file"},
+		"no certificate for its questions": {func(f *fixture) error {
+			return os.WriteFile(f.RunLookup.ClientCertFile, nil, 0o600)
+		}, "load run_lookup.client_cert_file and client_key_file: "},
+		"no certificate for the secret store": {func(f *fixture) error {
+			return os.WriteFile(f.SecretStore.ClientCertFile, nil, 0o600)
+		}, "secret_store.client_cert_file"},
+		"a secret store that does not answer": {func(f *fixture) error { f.keys.SetAvailable(false); return nil }, "read the vendor keys: "},
+		"a key that is not there": {func(f *fixture) error {
+			f.Scopes[1].ModelAPIs = []config.ModelAPIConfig{{API: "anthropic-messages", KeyName: "missing", Models: []string{"claude-sonnet-5-5"}}}
+			return nil
+		}, `"missing"`},
+		"a key that is none": {func(f *fixture) error { f.keys.PutSecret("agent-runs", "x"); return nil }, `the secret "agent-runs" is no key for anthropic-messages`},
 	} {
-		cfg := testConfig(t, issuer)
-		if err := test.change(&cfg); err != nil {
+		f := newFixture(t)
+		if err := test.change(f); err != nil {
 			t.Fatal(err)
 		}
-		if app, err := newApp(cfg, nil, now); err == nil {
+		if app, err := f.build(); err == nil {
 			app.store.Close()
 			t.Errorf("%s: it starts", name)
 		} else if !strings.Contains(err.Error(), test.want) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	cfg := testConfig(t, issuer)
-	first, err := newApp(cfg, nil, now)
+	f := newFixture(t)
+	first, err := f.build()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer first.store.Close()
-	if second, err := newApp(cfg, nil, now); err == nil || !strings.Contains(err.Error(), "another process uses this folder") {
+	if second, err := f.build(); err == nil || !strings.Contains(err.Error(), "another process uses this folder") {
 		t.Errorf("a second MAGS on one folder: %v, %v", second, err)
 	}
 	first.listen = listenHere
@@ -553,9 +692,9 @@ func TestWhatKeepsMAGSFromStarting(t *testing.T) {
 		change func() error
 		want   string
 	}{
-		{func() error { return os.WriteFile(cfg.TLS.ClientCAFile, []byte("x"), 0o600) }, "append client ca file: "},
-		{func() error { return os.Remove(cfg.TLS.ClientCAFile) }, "read client ca file: "},
-		{func() error { return os.Remove(cfg.TLS.CertFile) }, "load tls key pair: "},
+		{func() error { return os.WriteFile(f.TLS.ClientCAFile, []byte("x"), 0o600) }, "append client ca file: "},
+		{func() error { return os.Remove(f.TLS.ClientCAFile) }, "read client ca file: "},
+		{func() error { return os.Remove(f.TLS.CertFile) }, "load tls key pair: "},
 	} {
 		if err := test.change(); err != nil {
 			t.Fatal(err)
@@ -566,13 +705,37 @@ func TestWhatKeepsMAGSFromStarting(t *testing.T) {
 	}
 }
 
+// A price that ends while MAGS is stopped keeps it from starting, so that the
+// owner learns of it before a run does.
+func TestTheEndOfThePricesKeepsMAGSFromStarting(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	if app, err := New(f.Config, func() time.Time { return now().AddDate(10, 0, 0) }); err == nil || !strings.Contains(err.Error(), "use a MAGS with a newer price table") {
+		t.Errorf("%v, %v", app, err)
+	}
+}
+
 // New uses the vendor client of production. Everything else is newApp.
 func TestNewUsesTheRealVendor(t *testing.T) {
 	t.Parallel()
 
-	app, err := New(testConfig(t, newIssuer(t)))
+	app, err := New(newFixture(t).Config, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	app.store.Close()
+}
+
+// The model APIs of production are each known once.
+func TestTheModelAPIs(t *testing.T) {
+	t.Parallel()
+
+	names := map[string]modelapi.API{}
+	for _, api := range modelAPIs {
+		names[api.Name()] = api
+	}
+	if len(names) != len(modelAPIs) || names["anthropic-messages"] == nil {
+		t.Errorf("model APIs %v", names)
+	}
 }

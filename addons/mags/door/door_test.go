@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -22,12 +23,15 @@ import (
 	"testing"
 	"time"
 
-	"execution-substrate/es/contract"
+	"execution-substrate/addons/mags/activeruns"
+	"execution-substrate/addons/mags/anthropicmessages"
 	"execution-substrate/addons/mags/modelapi"
+	"execution-substrate/addons/mags/runlookup"
 	"execution-substrate/addons/mags/spend"
 	"execution-substrate/addons/mags/vendorclient"
 	"execution-substrate/addons/mags/vendorclient/standin"
 	"execution-substrate/addons/mags/vendorkeys"
+	"execution-substrate/internal/secretstore/secretstoretest"
 )
 
 const (
@@ -49,17 +53,71 @@ const (
 	charged = "0.000400000"
 )
 
-// fixture is a door on a port of this host, with a stand-in as the vendor and
-// the allowance of one run.
+// scopeOfTests is what the runs of the tests may do.
+func scopeOfTests() Scope {
+	return Scope{
+		Name:         "agents",
+		ModelAPIs:    []Access{{API: anthropicmessages.API{}, KeyName: "dev", Models: []string{model, "claude-haiku-5-5"}}},
+		MaxRunSpend:  5_000_000_000,
+		MaxAnswerAge: 5 * time.Minute,
+	}
+}
+
+// platform stands for the platform that runs the agents. It says the same about
+// every identity that it knows.
+type platform struct {
+	mu      sync.Mutex
+	runs    map[string]runlookup.Answer // by identity
+	err     error                       // instead of an answer
+	changed chan struct{}
+	asked   int
+}
+
+func (p *platform) set(change func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	change()
+	close(p.changed)
+	p.changed = make(chan struct{})
+}
+
+func (p *platform) Ask(ctx context.Context, identity string, wait time.Duration) (runlookup.Answer, error) {
+	end := time.After(wait)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.asked++
+	for {
+		answer, err, changed := p.runs[identity], p.err, p.changed
+		if err != nil || !answer.Active || wait == 0 {
+			return answer, err
+		}
+		p.mu.Unlock()
+		select {
+		case <-changed:
+		case <-end:
+			wait = 0
+		case <-ctx.Done():
+		}
+		p.mu.Lock()
+		if ctx.Err() != nil {
+			return runlookup.Answer{}, ctx.Err()
+		}
+	}
+}
+
+// fixture is a door on a port of this host, with stand-ins for the vendor, for
+// the secret store and for the platform, which has one run.
 type fixture struct {
-	t       *testing.T
-	folder  string
-	doors   *Doors
-	door    *Door
-	keys    *vendorkeys.Store
-	store   *spend.Store
-	address string
-	token   string
+	t        *testing.T
+	folder   string
+	scope    Scope
+	doors    *Doors
+	door     *Door
+	keys     *secretstoretest.Memory
+	platform *platform
+	parts    Parts
+	address  string
+	identity string
 
 	mu     sync.Mutex
 	clock  func() time.Time
@@ -76,13 +134,18 @@ func now() time.Time {
 
 var started = time.Now()
 
-func settings(cap string) []byte {
-	return []byte(`{"model_apis":[{"api":"anthropic-messages","key_name":"dev","models":["` + model + `","claude-haiku-5-5"]}],"max_run_spend_usd":"` + cap + `"}`)
-}
-
-func newFixture(t *testing.T, change ...func(*contract.Allowance)) *fixture {
+func newFixture(t *testing.T, change ...func(*fixture)) *fixture {
 	t.Helper()
-	f := &fixture{t: t, folder: t.TempDir(), clock: now, vendor: streams(startEvent + deltaEvent + stopEvent)}
+	f := &fixture{
+		t: t, folder: t.TempDir(), scope: scopeOfTests(), clock: now, vendor: streams(startEvent + deltaEvent + stopEvent),
+		identity: "signed.identity.of-the-tests", keys: secretstoretest.NewMemory(),
+		platform: &platform{runs: map[string]runlookup.Answer{}, changed: make(chan struct{})},
+	}
+	f.keys.PutSecret("dev", vendorKey)
+	f.platform.runs[f.identity] = runlookup.Answer{Active: true, RunID: runID, Scope: "agents", ExpiresAt: now().Add(time.Hour)}
+	for _, change := range change {
+		change(f)
+	}
 	service := standin.Start(t, standin.Host, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		f.mu.Lock()
@@ -92,30 +155,17 @@ func newFixture(t *testing.T, change ...func(*contract.Allowance)) *fixture {
 		f.mu.Unlock()
 		handler(w, r)
 	}))
-	store, err := spend.Open(filepath.Join(f.folder, "state"), 1<<40, f.time)
+	store, err := spend.Open(f.folder, 1<<40, f.time)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.store = store
-	f.keys = vendorkeys.New(filepath.Join(f.folder, "keys"))
-	if _, err := f.keys.Import(modelapi.AnthropicMessages, "dev", strings.NewReader(vendorKey)); err != nil {
-		t.Fatal(err)
+	var uses []vendorkeys.Use
+	for _, access := range f.scope.ModelAPIs {
+		uses = append(uses, vendorkeys.Use{API: access.API, Name: access.KeyName})
 	}
-	token, err := contract.NewRunToken(runID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.token = token
-	allowance := contract.Allowance{
-		Schema: contract.AllowanceSchema, Run: contract.Run{ID: runID, TokenDigest: contract.RunTokenDigest(token)}, Lane: "agents",
-		DoorSettings: settings("5.00"), EndsAt: contract.FormatTime(now().Add(time.Hour)),
-	}
-	for _, change := range change {
-		change(&allowance)
-	}
-	if _, err := store.Put(allowance, func() error { return nil }); err != nil {
-		t.Fatal(err)
-	}
+	runs := activeruns.New(f.platform, f.time)
+	t.Cleanup(runs.Close)
+	f.parts = Parts{Runs: runs, Store: store, Keys: vendorkeys.New(f.keys, uses), Now: f.time}
 	f.use(service.Client())
 	return f
 }
@@ -141,8 +191,9 @@ func (f *fixture) settleSlowly() {
 // use starts the door with a client.
 func (f *fixture) use(client *vendorclient.Client) {
 	f.t.Helper()
-	f.doors = New(f.store, f.keys, client, f.time)
-	f.door = f.doors.Lane("agents")
+	f.parts.Vendor = client
+	f.doors = New(f.parts)
+	f.door = f.doors.Door(f.scope)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		f.t.Fatal(err)
@@ -180,7 +231,7 @@ func (f *fixture) request(body io.Reader) *http.Request {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	r.Header.Set("X-Api-Key", f.token)
+	r.Header.Set("X-Api-Key", f.identity)
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Anthropic-Version", "2023-06-01")
 	return r
@@ -217,7 +268,7 @@ func (f *fixture) refuses(name string, r *http.Request, status int, kind, code s
 	if err := json.Unmarshal([]byte(body), &answer); err != nil || got != status || answer.Type != "error" || answer.Error.Type != kind || !strings.HasPrefix(answer.Error.Message, code+": ") {
 		f.t.Errorf("%s: %d %s; want %d, %s, %s", name, got, body, status, kind, code)
 	}
-	if strings.Contains(answer.Error.Message, "\n") || strings.Contains(body, vendorKey) || strings.Contains(body, f.token) {
+	if strings.Contains(answer.Error.Message, "\n") || strings.Contains(body, vendorKey) || strings.Contains(body, f.identity) {
 		f.t.Errorf("%s: %s", name, body)
 	}
 	if after := len(f.requests()); after != before {
@@ -241,19 +292,24 @@ type record struct {
 		Model     string
 		RequestID string `json:"request_id"`
 	}
-	Tokens        *modelapi.TokenCounts
-	ChargedUSD    string `json:"charged_usd"`
-	EndsAllowance string `json:"ends_allowance"`
+	Tokens     *modelapi.TokenCounts
+	ChargedUSD string `json:"charged_usd"`
+	EndsBudget string `json:"ends_budget"`
 }
+
+func (f *fixture) ledgerPath() string { return filepath.Join(f.folder, runID+".jsonl") }
 
 func (f *fixture) ledger() []record {
 	f.t.Helper()
-	content, err := os.ReadFile(filepath.Join(f.folder, "state", "runs", runID, "ledger.jsonl"))
+	content, err := os.ReadFile(f.ledgerPath())
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	if strings.Contains(string(content), vendorKey) || strings.Contains(string(content), f.token) || strings.Contains(string(content), "Hello") {
-		f.t.Errorf("the ledger holds a key, a token or a body: %s", content)
+	if strings.Contains(string(content), vendorKey) || strings.Contains(string(content), f.identity) || strings.Contains(string(content), "Hello") {
+		f.t.Errorf("the ledger holds a key, an identity or a body: %s", content)
 	}
 	var records []record
 	for _, line := range strings.Split(strings.TrimSpace(string(content)), "\n")[1:] {
@@ -289,7 +345,7 @@ func TestARequestGoesThrough(t *testing.T) {
 	const text = startEvent + deltaEvent + stopEvent
 	r := f.request(strings.NewReader(smallBody))
 	r.Header.Del("X-Api-Key")
-	r.Header.Set("Authorization", "Bearer "+f.token)
+	r.Header.Set("Authorization", "Bearer "+f.identity)
 	r.Header.Set("Accept-Encoding", "gzip")
 	r.Header.Set("X-App", "cli")
 	status, header, body, err := f.do(r)
@@ -331,7 +387,7 @@ func TestARequestGoesThrough(t *testing.T) {
 	}
 	got := records[1]
 	if got.Event != "ended" || got.Request != 1 || got.Status != 200 || got.Refusal != "" || got.ResponseBytes != int64(len(text)) || got.Vendor.Model != model ||
-		got.Vendor.RequestID != "req_1" || got.ChargedUSD != charged || got.EndsAllowance != "" || got.Tokens == nil || *got.Tokens != (modelapi.TokenCounts{Input: 100, Output: 20}) {
+		got.Vendor.RequestID != "req_1" || got.ChargedUSD != charged || got.EndsBudget != "" || got.Tokens == nil || *got.Tokens != (modelapi.TokenCounts{Input: 100, Output: 20}) {
 		t.Errorf("second line %+v", got)
 	}
 }
@@ -435,7 +491,7 @@ func TestAModelWithoutACurrentPrice(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
-	f.doors.now = func() time.Time { return now().AddDate(10, 0, 0) }
+	f.doors.Now = func() time.Time { return now().AddDate(10, 0, 0) }
 	f.refuses("an old price", f.request(strings.NewReader(smallBody)), 403, "permission_error", modelNotAllowed)
 	if got := f.last(1); got.Event != "refused" || got.Model != model {
 		t.Errorf("ledger line %+v", got)
@@ -455,43 +511,104 @@ func TestAnAnswerMaySayThatItIsNotCompressed(t *testing.T) {
 	}
 }
 
-func TestARunTokenThatIsRefusedLeavesACount(t *testing.T) {
+func TestARunIdentityThatIsRefusedLeavesACount(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
-	other, err := contract.NewRunToken(runID)
-	if err != nil {
-		t.Fatal(err)
-	}
 	for name, change := range map[string]func(http.Header){
 		"none":         func(h http.Header) { h.Del("X-Api-Key") },
-		"another":      func(h http.Header) { h.Set("X-Api-Key", other) },
-		"twice":        func(h http.Header) { h.Add("X-Api-Key", f.token) },
-		"in two forms": func(h http.Header) { h.Set("Authorization", "Bearer "+f.token) },
+		"twice":        func(h http.Header) { h.Add("X-Api-Key", f.identity) },
+		"in two forms": func(h http.Header) { h.Set("Authorization", "Bearer "+f.identity) },
+		"too long":     func(h http.Header) { h.Set("X-Api-Key", strings.Repeat("a", runlookup.MaxIdentityBytes+1)) },
+		"no identity":  func(h http.Header) { h.Set("X-Api-Key", "{}") },
 	} {
 		r := f.request(strings.NewReader(smallBody))
 		change(r.Header)
-		f.refuses(name, r, 403, "permission_error", runTokenRefused)
+		f.refuses(name, r, 403, "permission_error", runIdentityRefused)
 	}
-	if got := f.door.RefusedTokens(); got != 4 {
-		t.Errorf("%d refused tokens", got)
+	if f.platform.asked != 0 {
+		t.Errorf("the platform was asked %d times about nothing", f.platform.asked)
 	}
-	if records := f.ledger(); len(records) != 0 {
-		t.Errorf("ledger %+v", records)
+	r := f.request(strings.NewReader(smallBody))
+	r.Header.Set("X-Api-Key", "another.identity")
+	f.refuses("another", r, 403, "permission_error", runIdentityRefused)
+	if got := f.door.RefusedRunIdentities(); got != 6 {
+		t.Errorf("%d refused identities", got)
+	}
+	if _, err := os.Stat(f.ledgerPath()); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a ledger for nobody: %v", err)
 	}
 }
 
-func TestAnotherLaneRefusesTheToken(t *testing.T) {
+func TestAnotherScopeRefusesTheRun(t *testing.T) {
 	t.Parallel()
 
-	f := newFixture(t, func(a *contract.Allowance) { a.Lane = "research" })
-	f.refuses("a token of another lane", f.request(strings.NewReader(smallBody)), 403, "permission_error", runTokenRefused)
+	f := newFixture(t, func(f *fixture) { f.scope.Name = "research" })
+	f.refuses("a run of another scope", f.request(strings.NewReader(smallBody)), 403, "permission_error", runIdentityRefused)
+	if got := f.door.RefusedRunIdentities(); got != 1 || f.ledger() != nil {
+		t.Errorf("%d refused identities, ledger %+v", got, f.ledger())
+	}
+}
+
+// Without an answer about it, a run goes on only when it was active before.
+func TestWithoutAnAnswerAboutARun(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.platform.set(func() { f.platform.err = errors.New("nobody answers") })
+	f.refuses("nobody answers", f.request(strings.NewReader(smallBody)), 503, "api_error", runLookupUnavailable)
+	if got := f.door.RefusedRunIdentities(); got != 1 || f.ledger() != nil {
+		t.Errorf("%d refused identities, ledger %+v", got, f.ledger())
+	}
+	f.platform.set(func() { f.platform.err = nil })
+	time.Sleep(1100 * time.Millisecond)
+	for name := range map[string]bool{"with an answer": true, "without one after it": true} {
+		if status, _, body, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
+			t.Errorf("%s: %d %s, %v", name, status, body, err)
+		}
+		f.platform.set(func() { f.platform.err = errors.New("nobody answers") })
+	}
+}
+
+func TestTooManyQuestions(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	for i := range 3 {
+		r := f.request(strings.NewReader(smallBody))
+		r.Header.Set("X-Api-Key", fmt.Sprintf("identity.%d", i))
+		if i < 2 {
+			f.refuses("an unknown identity", r, 403, "permission_error", runIdentityRefused)
+		} else {
+			f.refuses("one more", r, 429, "rate_limit_error", tooManyRequests)
+		}
+	}
+	if got := f.door.RefusedRunIdentities(); got != 3 {
+		t.Errorf("%d refused identities", got)
+	}
+}
+
+// A run has one budget, however many identities it shows.
+func TestTwoIdentitiesOfOneRunShareItsBudget(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, func(f *fixture) {
+		f.scope.MaxRunSpend = 30_000_000
+		f.platform.runs["second.identity"] = f.platform.runs[f.identity]
+	})
+	f.answerWith(streams(startEvent))
+	if _, _, _, err := f.do(f.request(strings.NewReader(smallBody))); err != nil {
+		t.Fatal(err)
+	}
+	f.last(1)
+	f.identity = "second.identity"
+	f.refuses("the second identity", f.request(strings.NewReader(smallBody)), 403, "permission_error", spendLimitReached)
 }
 
 func TestTheCapRefusesARequest(t *testing.T) {
 	t.Parallel()
 
-	f := newFixture(t, func(a *contract.Allowance) { a.DoorSettings = settings("0.03") })
+	f := newFixture(t, func(f *fixture) { f.scope.MaxRunSpend = 30_000_000 })
 	// The first is charged in full, and what is left does not hold a second.
 	f.answerWith(streams(startEvent))
 	if _, _, _, err := f.do(f.request(strings.NewReader(smallBody))); err != nil {
@@ -509,55 +626,252 @@ func TestTheCapRefusesARequest(t *testing.T) {
 	}
 }
 
-func TestAnAllowanceThatHasEnded(t *testing.T) {
-	t.Parallel()
-
-	f := newFixture(t, func(a *contract.Allowance) { a.EndsAt = contract.FormatTime(now().Add(-time.Second)) })
-	f.refuses("after the end", f.request(strings.NewReader(smallBody)), 403, "permission_error", runTokenRefused)
-}
-
-func TestARequestIsCutOffAtTheEndOfItsAllowance(t *testing.T) {
-	t.Parallel()
-
-	f := newFixture(t, func(a *contract.Allowance) { a.EndsAt = contract.FormatTime(now().Add(3 * time.Second)) })
-	f.answerWith(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, startEvent)
-		_ = http.NewResponseController(w).Flush()
-		<-r.Context().Done()
-	})
-	start := time.Now()
-	_, _, body, err := f.do(f.request(strings.NewReader(smallBody)))
-	if err == nil || body != startEvent {
-		t.Errorf("%q, %v", body, err)
-	}
-	if took := time.Since(start); took > 20*time.Second {
-		t.Errorf("the request took %v", took)
-	}
-	if got := f.last(1); got.ChargedUSD != reserved || got.Status != 200 {
-		t.Errorf("ledger line %+v", got)
+// ends makes the run of the tests end after a while.
+func ends(after time.Duration) func(*fixture) {
+	return func(f *fixture) {
+		run := f.platform.runs[f.identity]
+		run.ExpiresAt = now().Add(after)
+		f.platform.runs[f.identity] = run
 	}
 }
 
-func TestAKeyThatIsGone(t *testing.T) {
+func TestARunThatHasEnded(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, ends(-time.Second))
+	f.refuses("after the end", f.request(strings.NewReader(smallBody)), 403, "permission_error", runIdentityRefused)
+}
+
+// While MAGS works for a run, the run can be stopped, its end can come, and the
+// time without an answer about it can pass. In each case MAGS cuts the work off,
+// although the connection of the run stays open and the vendor goes on.
+func TestARunThatMayNotGoOnIsCutOff(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		fixture func(*fixture)
+		cut     func(*fixture)
+	}{
+		"it is stopped": {func(*fixture) {}, func(f *fixture) {
+			f.platform.set(func() { delete(f.platform.runs, f.identity) })
+		}},
+		"its end comes": {ends(3 * time.Second), func(*fixture) {}},
+		"nobody answers": {func(f *fixture) { f.scope.MaxAnswerAge = 2 * time.Second }, func(f *fixture) {
+			f.platform.set(func() { f.platform.err = errors.New("nobody answers") })
+		}},
+	} {
+		for part, first := range map[string]string{"before the answer": "", "in the middle of it": startEvent} {
+			t.Run(name+", "+part, func(t *testing.T) {
+				t.Parallel()
+
+				f := newFixture(t, test.fixture)
+				arrived, gone := make(chan struct{}), make(chan struct{})
+				f.answerWith(func(w http.ResponseWriter, r *http.Request) {
+					if first != "" {
+						_, _ = io.WriteString(w, first)
+						_ = http.NewResponseController(w).Flush()
+					}
+					close(arrived)
+					<-r.Context().Done()
+					close(gone)
+				})
+				go func() {
+					<-arrived
+					// The question that stays open begins a second after the first.
+					time.Sleep(1200 * time.Millisecond)
+					test.cut(f)
+				}()
+				start := time.Now()
+				_, _, body, err := f.do(f.request(strings.NewReader(smallBody)))
+				if err == nil || body != first {
+					t.Errorf("%q, %v", body, err)
+				}
+				<-gone
+				if took := time.Since(start); took > 20*time.Second {
+					t.Errorf("the request took %v", took)
+				}
+				if got := f.last(1); got.ChargedUSD != reserved || got.Refusal != "" || (first == "") != (got.Status == 0) {
+					t.Errorf("ledger line %+v", got)
+				}
+				if got := f.door.RefusedRunIdentities(); got != 0 {
+					t.Errorf("%d refused identities", got)
+				}
+			})
+		}
+	}
+}
+
+// A run that does not read its answer is cut off as soon as every other.
+func TestARunThatDoesNotReadIsCutOffToo(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
-	if err := os.Remove(filepath.Join(f.folder, "keys", modelapi.AnthropicMessages, "dev")); err != nil {
+	gone := make(chan struct{})
+	f.answerWith(func(w http.ResponseWriter, _ *http.Request) {
+		defer close(gone)
+		for {
+			if _, err := io.WriteString(w, strings.Repeat(": ping\n\n", 1000)); err != nil {
+				return
+			}
+		}
+	})
+	connection, err := net.Dial("tcp", f.address)
+	if err != nil {
 		t.Fatal(err)
 	}
-	f.refuses("no key", f.request(strings.NewReader(smallBody)), 403, "permission_error", vendorKeyUnavailable)
-	if got := f.last(1); got.Event != "refused" || got.Refusal != vendorKeyUnavailable {
+	defer connection.Close()
+	if err := f.request(strings.NewReader(smallBody)).Write(connection); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	select {
+	case <-gone:
+		t.Fatal("the answer ended by itself")
+	default:
+	}
+	f.platform.set(func() { delete(f.platform.runs, f.identity) })
+	select {
+	case <-gone:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the answer goes on")
+	}
+	if got := f.last(1); got.ChargedUSD != reserved {
 		t.Errorf("ledger line %+v", got)
 	}
+}
+
+// A run that is cut off before its reservation is refused, also when MAGS still
+// waits for its body. It leaves no line, because nothing went out.
+func TestARunIsCutOffBeforeItsReservation(t *testing.T) {
+	t.Parallel()
+
+	stop := func(f *fixture) { f.platform.set(func() { delete(f.platform.runs, f.identity) }) }
+	check := func(t *testing.T, f *fixture, answer *http.Response) {
+		t.Helper()
+		defer answer.Body.Close()
+		body, _ := io.ReadAll(answer.Body)
+		if answer.StatusCode != 403 || !strings.Contains(string(body), runIdentityRefused+": ") {
+			t.Errorf("%d %s", answer.StatusCode, body)
+		}
+		if got := f.door.RefusedRunIdentities(); got != 1 || len(f.ledger()) != 0 || len(f.requests()) != 0 {
+			t.Errorf("%d refused identities, ledger %+v, %d requests to the vendor", got, f.ledger(), len(f.requests()))
+		}
+	}
+	t.Run("while it sends its body", func(t *testing.T) {
+		t.Parallel()
+
+		f := newFixture(t)
+		connection, err := net.Dial("tcp", f.address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer connection.Close()
+		start := time.Now()
+		fmt.Fprintf(connection, "POST /v1/messages?beta=true HTTP/1.1\r\nHost: x\r\nX-Api-Key: %s\r\nContent-Type: application/json\r\nAnthropic-Version: 2023-06-01\r\nContent-Length: %d\r\n\r\n%s", f.identity, len(smallBody), smallBody[:10])
+		time.Sleep(1500 * time.Millisecond)
+		stop(f)
+		answer, err := http.ReadResponse(bufio.NewReader(connection), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(start); took > 20*time.Second {
+			t.Errorf("the refusal took %v", took)
+		}
+		check(t, f, answer)
+	})
+	t.Run("while it waits for its check", func(t *testing.T) {
+		t.Parallel()
+
+		f := newFixture(t)
+		for range cap(f.doors.checks) {
+			f.doors.checks <- struct{}{}
+		}
+		time.AfterFunc(1500*time.Millisecond, func() { stop(f) })
+		answer, err := http.DefaultTransport.RoundTrip(f.request(strings.NewReader(smallBody)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, f, answer)
+	})
+}
+
+// A panic in the check of one body must not take its place from the others.
+func TestACheckThatPanicsKeepsNoPlace(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, func(f *fixture) { f.scope.ModelAPIs[0].API = &panicking{} })
+	for range 2 * maxChecks {
+		if _, _, _, err := f.do(f.request(strings.NewReader(smallBody))); err == nil {
+			t.Fatal("no panic")
+		}
+	}
+	if got := len(f.doors.checks); got != 0 {
+		t.Errorf("%d places are taken", got)
+	}
+}
+
+type panicking struct{ anthropicmessages.API }
+
+func (*panicking) Check(*http.Request, []byte) (modelapi.Request, error) { panic(http.ErrAbortHandler) }
+
+// The owner replaces a key that may have leaked. The next request goes out with
+// the new one, without a restart and while other requests are under way.
+func TestAReplacedKeyServesTheNextRequest(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	arrived, end := make(chan struct{}), make(chan struct{})
+	f.answerWith(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") == vendorKey {
+			close(arrived)
+			<-end
+		}
+		streams(startEvent+deltaEvent+stopEvent)(w, r)
+	})
+	var wait sync.WaitGroup
+	ask := func() {
+		if status, _, body, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
+			t.Errorf("%d %s, %v", status, body, err)
+		}
+	}
+	wait.Go(ask)
+	<-arrived
 	const second = vendorKey + "-2"
-	if _, err := f.keys.Import(modelapi.AnthropicMessages, "dev", strings.NewReader(second)); err != nil {
-		t.Fatal(err)
+	f.keys.PutSecret("dev", second)
+	ask()
+	close(end)
+	wait.Wait()
+	if got := f.requests(); len(got) != 2 || got[1].Header.Get("X-Api-Key") != second {
+		t.Errorf("the vendor got the key %q", got[len(got)-1].Header.Get("X-Api-Key"))
 	}
-	if status, _, _, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
-		t.Fatalf("%d, %v", status, err)
+}
+
+func TestWithoutTheSecretStore(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.keys.SetAvailable(false)
+	f.refuses("no key yet", f.request(strings.NewReader(smallBody)), 503, "api_error", vendorKeyUnavailable)
+	if got := f.last(1); got.Event != "refused" || got.Refusal != vendorKeyUnavailable || got.Status != 503 {
+		t.Errorf("ledger line %+v", got)
 	}
-	if got := f.requests()[0].Header.Get("X-Api-Key"); got != second {
-		t.Errorf("the vendor got the key %q", got)
+	f.keys.SetAvailable(true)
+	for number := range 2 {
+		if status, _, body, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
+			t.Errorf("request %d: %d %s, %v", number, status, body, err)
+		}
+		f.keys.SetAvailable(false)
+	}
+}
+
+func TestAKeyThatMAGSCannotUse(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.keys.PutSecret("dev", "sk-ant-oat01-a-login-of-the-tests")
+	f.refuses("a login", f.request(strings.NewReader(smallBody)), 403, "permission_error", vendorKeyUnavailable)
+	if got := f.last(1); got.Event != "refused" || got.Refusal != vendorKeyUnavailable || got.Status != 403 {
+		t.Errorf("ledger line %+v", got)
 	}
 }
 
@@ -565,8 +879,7 @@ func TestADamagedLedger(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
-	path := filepath.Join(f.folder, "state", "runs", runID, "ledger.jsonl")
-	if err := os.WriteFile(path, []byte("x\n"), 0o600); err != nil {
+	if err := os.WriteFile(f.ledgerPath(), []byte("x\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	f.refuses("a damaged ledger", f.request(strings.NewReader(smallBody)), 403, "permission_error", spendRecordUnavailable)
@@ -577,7 +890,7 @@ func TestALedgerThatCannotBeWritten(t *testing.T) {
 
 	f := newFixture(t)
 	// The ledger is read into a new file, whose place is taken.
-	path := filepath.Join(f.folder, "state", "runs", runID, "ledger.jsonl.new")
+	path := f.ledgerPath() + ".new"
 	if err := os.MkdirAll(filepath.Join(path, "x"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -703,7 +1016,7 @@ func TestAnswersThatAreChargedInFull(t *testing.T) {
 				t.Errorf("header %v", header)
 			}
 			got := f.last(1)
-			if got.ChargedUSD != reserved || got.Status != test.status || got.Refusal != test.refusal || got.EndsAllowance != test.ends {
+			if got.ChargedUSD != reserved || got.Status != test.status || got.Refusal != test.refusal || got.EndsBudget != test.ends {
 				t.Errorf("ledger line %+v", got)
 			}
 			// Counts that are not the last ones do not explain a charge.
@@ -722,13 +1035,13 @@ func TestAnswersThatAreChargedInFull(t *testing.T) {
 				t.Errorf("%d requests went to the vendor", len(f.requests()))
 			}
 			if test.ends != "" {
-				f.refuses("the next request", f.request(strings.NewReader(smallBody)), 403, "permission_error", runTokenRefused)
+				f.refuses("the next request", f.request(strings.NewReader(smallBody)), 403, "permission_error", spendLimitReached)
 			}
 		})
 	}
 }
 
-func TestAChargeAboveTheReservationEndsTheAllowance(t *testing.T) {
+func TestAChargeAboveTheReservationEndsTheBudget(t *testing.T) {
 	t.Parallel()
 
 	for start, ends := range map[string]string{
@@ -740,10 +1053,10 @@ func TestAChargeAboveTheReservationEndsTheAllowance(t *testing.T) {
 		if status, _, _, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
 			t.Fatalf("%d, %v", status, err)
 		}
-		if got := f.last(1); got.ChargedUSD != "0.200200000" || got.EndsAllowance != ends {
+		if got := f.last(1); got.ChargedUSD != "0.200200000" || got.EndsBudget != ends {
 			t.Errorf("ledger line %+v, want the end %q", got, ends)
 		}
-		f.refuses("the next request", f.request(strings.NewReader(smallBody)), 403, "permission_error", runTokenRefused)
+		f.refuses("the next request", f.request(strings.NewReader(smallBody)), 403, "permission_error", spendLimitReached)
 	}
 }
 
@@ -805,14 +1118,14 @@ func TestCountsAboveTheReservationStandWithoutTheEnd(t *testing.T) {
 				_, _, _, _ = f.do(f.request(strings.NewReader(smallBody)))
 			}
 			got := f.last(1)
-			if got.ChargedUSD != test.charged || got.EndsAllowance != test.ends || (got.Tokens != nil) != (test.ends != "") {
+			if got.ChargedUSD != test.charged || got.EndsBudget != test.ends || (got.Tokens != nil) != (test.ends != "") {
 				t.Fatalf("ledger line %+v", got)
 			}
 			if test.ends != "" {
 				if got.Tokens.Input != 1_000_000 {
 					t.Errorf("tokens %+v in the ledger", got.Tokens)
 				}
-				f.refuses("the next request", f.request(strings.NewReader(smallBody)), 403, "permission_error", runTokenRefused)
+				f.refuses("the next request", f.request(strings.NewReader(smallBody)), 403, "permission_error", spendLimitReached)
 			}
 		})
 	}
@@ -828,21 +1141,21 @@ func TestAChargeOfTheWholeReservationEndsNothing(t *testing.T) {
 		if status, _, _, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
 			t.Fatalf("%d, %v", status, err)
 		}
-		if got := f.last(number + 1); got.ChargedUSD != reserved || got.Tokens == nil || got.EndsAllowance != "" {
+		if got := f.last(number + 1); got.ChargedUSD != reserved || got.Tokens == nil || got.EndsBudget != "" {
 			t.Errorf("ledger line %+v", got)
 		}
 	}
 }
 
-// An allowance can end between the start of a request and its reservation.
-func TestAnotherRequestEndsTheAllowanceFirst(t *testing.T) {
+// A budget can end between the start of a request and its reservation.
+func TestAnotherRequestEndsTheBudgetFirst(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
 	f.answerWith(streams(startEvent + strings.Replace(deltaEvent, "20", "20000", 1) + stopEvent))
 	var began atomic.Bool
 	// The door asks for the time when it looks up the price.
-	f.doors.now = func() time.Time {
+	f.doors.Now = func() time.Time {
 		if began.CompareAndSwap(false, true) {
 			if status, _, _, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
 				t.Errorf("the other request: %d, %v", status, err)
@@ -851,11 +1164,11 @@ func TestAnotherRequestEndsTheAllowanceFirst(t *testing.T) {
 		return now()
 	}
 	status, _, body, err := f.do(f.request(strings.NewReader(smallBody)))
-	if err != nil || status != 403 || !strings.Contains(body, runTokenRefused+": no allowance in force ") {
+	if err != nil || status != 403 || !strings.Contains(body, spendLimitReached+": the budget of this run has ended") {
 		t.Errorf("%d %s, %v", status, body, err)
 	}
-	if records := f.ledger(); f.door.RefusedTokens() != 1 || len(f.requests()) != 1 || len(records) != 2 {
-		t.Errorf("%d refused tokens, %d requests to the vendor, ledger %+v", f.door.RefusedTokens(), len(f.requests()), records)
+	if records := f.ledger(); f.door.RefusedRunIdentities() != 0 || len(f.requests()) != 1 || len(records) != 3 || records[2].Refusal != spendLimitReached {
+		t.Errorf("%d refused identities, %d requests to the vendor, ledger %+v", f.door.RefusedRunIdentities(), len(f.requests()), records)
 	}
 }
 
@@ -942,7 +1255,7 @@ func TestABodyThatComesTooSlowly(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer connection.Close()
-	fmt.Fprintf(connection, "POST /v1/messages?beta=true HTTP/1.1\r\nHost: x\r\nX-Api-Key: %s\r\nContent-Type: application/json\r\nAnthropic-Version: 2023-06-01\r\nContent-Length: %d\r\n\r\n%s", f.token, len(smallBody), smallBody[:10])
+	fmt.Fprintf(connection, "POST /v1/messages?beta=true HTTP/1.1\r\nHost: x\r\nX-Api-Key: %s\r\nContent-Type: application/json\r\nAnthropic-Version: 2023-06-01\r\nContent-Length: %d\r\n\r\n%s", f.identity, len(smallBody), smallBody[:10])
 	answer, err := http.ReadResponse(bufio.NewReader(connection), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1073,11 +1386,11 @@ func TestAConnectionServesRequestsOneAfterAnother(t *testing.T) {
 func TestDefaultLimits(t *testing.T) {
 	t.Parallel()
 
-	doors := New(nil, nil, nil, now)
+	doors := New(Parts{})
 	if doors.limits != (limits{body: time.Minute, request: time.Hour, write: 5 * time.Minute}) || maxBodyBytes != 8<<20 || cap(doors.checks) != 4 {
 		t.Errorf("%+v, %d bytes, %d checks", doors.limits, maxBodyBytes, cap(doors.checks))
 	}
-	server := NewServer(doors.Lane("agents"))
+	server := NewServer(doors.Door(Scope{}))
 	if server.ReadHeaderTimeout != 10*time.Second || server.IdleTimeout != 2*time.Minute || server.MaxHeaderBytes+4096 != 32<<10 || server.ReadTimeout != 0 || server.WriteTimeout != 0 {
 		t.Errorf("server %+v", server)
 	}
@@ -1119,8 +1432,8 @@ func TestOptionsAreRefusedLikeEverythingElse(t *testing.T) {
 		t.Fatal(err)
 	}
 	answer.Body.Close()
-	if answer.StatusCode != 403 || f.door.RefusedTokens() != 1 {
-		t.Errorf("status %d, %d refused tokens", answer.StatusCode, f.door.RefusedTokens())
+	if answer.StatusCode != 403 || f.door.RefusedRunIdentities() != 1 {
+		t.Errorf("status %d, %d refused identities", answer.StatusCode, f.door.RefusedRunIdentities())
 	}
 }
 
@@ -1210,8 +1523,8 @@ func TestAnOldVersionOfHTTP(t *testing.T) {
 	if body, err := io.ReadAll(answer.Body); answer.StatusCode != 505 || string(body) != "use HTTP/1.1\n" {
 		t.Errorf("%d %q, %v", answer.StatusCode, body, err)
 	}
-	if len(f.requests()) != 0 || len(f.ledger()) != 0 || f.door.RefusedTokens() != 0 {
-		t.Errorf("%d requests to the vendor, ledger %+v, %d refused tokens", len(f.requests()), f.ledger(), f.door.RefusedTokens())
+	if len(f.requests()) != 0 || len(f.ledger()) != 0 || f.door.RefusedRunIdentities() != 0 {
+		t.Errorf("%d requests to the vendor, ledger %+v, %d refused identities", len(f.requests()), f.ledger(), f.door.RefusedRunIdentities())
 	}
 }
 
@@ -1228,21 +1541,23 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 		want []string // how each line of MAGS starts, in order
 	}{
 		{"a ledger that cannot be written", func(f *fixture) {
-			if err := os.MkdirAll(filepath.Join(f.folder, "state", "runs", runID, "ledger.jsonl.new", "x"), 0o700); err != nil {
+			if err := os.MkdirAll(filepath.Join(f.ledgerPath()+".new", "x"), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			hello(f)
-		}, []string{"write the ledger of " + runID + ": "}},
+		}, []string{"begin the ledger of " + runID + ": "}},
 		{"no current price", func(f *fixture) {
-			f.doors.now = func() time.Time { return now().AddDate(10, 0, 0) }
+			f.doors.Now = func() time.Time { return now().AddDate(10, 0, 0) }
 			hello(f)
 		}, []string{"the price of model \"" + model + "\" was valid until "}},
 		{"no key", func(f *fixture) {
-			if err := os.Remove(filepath.Join(f.folder, "keys", modelapi.AnthropicMessages, "dev")); err != nil {
-				t.Fatal(err)
-			}
+			f.keys.PutSecret("dev", "")
 			hello(f)
-		}, []string{"the vendor key anthropic-messages/dev is unavailable: "}},
+		}, []string{`the vendor key "dev" cannot be used: `}},
+		{"no secret store", func(f *fixture) {
+			f.keys.SetAvailable(false)
+			hello(f)
+		}, []string{`the vendor key "dev" cannot be read now: `}},
 		{"no answer", func(f *fixture) {
 			f.answerWith(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
 			hello(f)
@@ -1262,7 +1577,7 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 		{"an unknown price", func(f *fixture) {
 			f.answerWith(streams(strings.Replace(startEvent, model, "claude-opus-5-6", 1) + deltaEvent + stopEvent))
 			hello(f)
-		}, []string{"the allowance of " + runID + " ends: unknown price: model"}},
+		}, []string{"the budget of " + runID + " ends: unknown price: model"}},
 		{"a request that goes well", hello, nil},
 	} {
 		f := newFixture(t)
@@ -1270,8 +1585,8 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 		f.doors.Close()
 		text := logged.String()
 		logged.Reset()
-		if strings.Contains(text, vendorKey) || strings.Contains(text, f.token) || strings.Contains(text, "Hello") {
-			t.Errorf("%s: the log holds a key, a token or a body: %s", test.name, text)
+		if strings.Contains(text, vendorKey) || strings.Contains(text, f.identity) || strings.Contains(text, "Hello") {
+			t.Errorf("%s: the log holds a key, an identity or a body: %s", test.name, text)
 		}
 		var got []string
 		for line := range strings.Lines(text) {
@@ -1339,7 +1654,7 @@ func TestADoorNeedsDeadlines(t *testing.T) {
 func TestAnyErrorOfTheRecordIsTemporaryUnlessItSaysSo(t *testing.T) {
 	t.Parallel()
 
-	if got := new(Doors).Lane("agents").refusedByStore(errors.New("x"), 0); got.status != 503 || !got.noLine {
+	if got := new(Doors).Door(Scope{}).refusedByStore(errors.New("x"), 0); got.status != 503 || !got.noLine {
 		t.Errorf("%+v", got)
 	}
 }

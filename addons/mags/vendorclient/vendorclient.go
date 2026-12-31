@@ -1,7 +1,7 @@
 // Package vendorclient sends requests to a model vendor: each one once, over a
 // connection of its own whose certificate it has checked, and nowhere else
-// (.docs/system_overview/egress_lanes.md, section 8, "The connection to the
-// vendor").
+// (.docs/system_overview/model_access_governance.md, section 5, "The connection
+// to the vendor").
 package vendorclient
 
 import (
@@ -47,7 +47,7 @@ func New() (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load the certificate issuers of the system: %w", err)
 	}
-	return newClient(issuers, (&net.Dialer{}).DialContext), nil
+	return newClient(issuers, (&net.Dialer{Timeout: connectTimeout}).DialContext), nil
 }
 
 // Dial opens a network connection.
@@ -62,22 +62,28 @@ func NewStandIn(issuers *x509.CertPool, dial Dial) *Client {
 func newClient(issuers *x509.CertPool, dial Dial) *Client {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
-	return &Client{
-		// The transport is used without an http.Client, which would follow
-		// redirects and take the vendor key along. Without kept connections
-		// it has no reason to send a request a second time.
-		transport: &http.Transport{
-			Proxy:                  nil,
-			DialContext:            dial,
-			TLSClientConfig:        &tls.Config{RootCAs: issuers, MinVersion: tls.VersionTLS12},
-			DisableKeepAlives:      true,
-			ResponseHeaderTimeout:  firstAnswerTimeout,
-			MaxResponseHeaderBytes: maxAnswerHeaderBytes,
-			Protocols:              protocols,
+	c := &Client{connect: connectTimeout, silence: silenceTimeout}
+	// The transport is used without an http.Client, which would follow
+	// redirects and take the vendor key along. Without kept connections it
+	// has no reason to send a request a second time.
+	c.transport = &http.Transport{
+		Proxy: nil,
+		// net/http goes on making a connection after its request has given it
+		// up. So the end of the request does not end these two steps, and
+		// each has a limit of its own.
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			ctx, cancel := context.WithTimeout(ctx, c.connect)
+			defer cancel()
+			return dial(ctx, network, address)
 		},
-		connect: connectTimeout,
-		silence: silenceTimeout,
+		TLSHandshakeTimeout:    connectTimeout,
+		TLSClientConfig:        &tls.Config{RootCAs: issuers, MinVersion: tls.VersionTLS12},
+		DisableKeepAlives:      true,
+		ResponseHeaderTimeout:  firstAnswerTimeout,
+		MaxResponseHeaderBytes: maxAnswerHeaderBytes,
+		Protocols:              protocols,
 	}
+	return c
 }
 
 // NotSentError says that no part of a request reached the vendor.

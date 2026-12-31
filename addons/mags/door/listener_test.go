@@ -14,64 +14,64 @@ type address string
 func (address) Network() string  { return "tcp" }
 func (a address) String() string { return string(a) }
 
-func TestWhichConnectionsALaneTakes(t *testing.T) {
+func TestWhichConnectionsAScopeTakes(t *testing.T) {
 	t.Parallel()
 
 	newListener := func(clients string) *limitedListener {
 		return Limit(nil, netip.MustParsePrefix(clients)).(*limitedListener)
 	}
-	lane := newListener("10.0.0.0/24")
+	scope := newListener("10.0.0.0/24")
 	for remote, want := range map[address]bool{
 		"10.0.0.1:1": true, "10.0.0.255:1": true, "[::ffff:10.0.0.2]:1": true,
 		"10.0.1.1:1": false, "127.0.0.1:1": false, "[::1]:1": false, "10.0.0.1": false, "": false, "@": false,
 	} {
-		if _, ok := lane.admit(remote); ok != want {
+		if _, ok := scope.admit(remote); ok != want {
 			t.Errorf("%q: %v", remote, ok)
 		}
 	}
 	if _, ok := newListener("fd00::/64").admit(address("[fd00::1]:1")); !ok {
-		t.Error("an IPv6 lane refuses its client")
+		t.Error("an IPv6 scope refuses its client")
 	}
 
-	lane = newListener("10.0.0.0/24")
+	scope = newListener("10.0.0.0/24")
 	first := netip.MustParseAddr("10.0.0.1")
 	for range maxConnectionsPerClient {
-		if _, ok := lane.admit(address("10.0.0.1:1")); !ok {
+		if _, ok := scope.admit(address("10.0.0.1:1")); !ok {
 			t.Fatal("a connection under the limit of its address is refused")
 		}
 	}
-	if _, ok := lane.admit(address("10.0.0.1:1")); ok {
+	if _, ok := scope.admit(address("10.0.0.1:1")); ok {
 		t.Error("one connection more than the limit of its address")
 	}
-	for client := 2; lane.total < maxConnections; client++ {
+	for client := 2; scope.total < maxConnections; client++ {
 		for range maxConnectionsPerClient {
-			if _, ok := lane.admit(&net.TCPAddr{IP: net.IPv4(10, 0, 0, byte(client)), Port: 1}); !ok {
-				t.Fatal("a connection under the limit of the lane is refused")
+			if _, ok := scope.admit(&net.TCPAddr{IP: net.IPv4(10, 0, 0, byte(client)), Port: 1}); !ok {
+				t.Fatal("a connection under the limit of the scope is refused")
 			}
 		}
 	}
-	if _, ok := lane.admit(address("10.0.0.99:1")); ok {
-		t.Error("one connection more than the limit of the lane")
+	if _, ok := scope.admit(address("10.0.0.99:1")); ok {
+		t.Error("one connection more than the limit of the scope")
 	}
-	lane.release(first)
-	if _, ok := lane.admit(address("10.0.0.99:1")); !ok {
+	scope.release(first)
+	if _, ok := scope.admit(address("10.0.0.99:1")); !ok {
 		t.Error("no room after a connection has closed")
 	}
 	for range maxConnectionsPerClient - 1 {
-		lane.release(first)
+		scope.release(first)
 	}
-	if _, ok := lane.open[first]; ok {
+	if _, ok := scope.open[first]; ok {
 		t.Error("an address without connections stays in memory")
 	}
 	// The connections that stay open still count.
 	for range maxConnectionsPerClient {
-		lane.release(netip.MustParseAddr("10.0.0.2"))
-		if _, ok := lane.admit(address("10.0.0.2:1")); !ok {
+		scope.release(netip.MustParseAddr("10.0.0.2"))
+		if _, ok := scope.admit(address("10.0.0.2:1")); !ok {
 			t.Fatal("no room for an address after one of its connections has closed")
 		}
 	}
-	lane.release(netip.MustParseAddr("10.0.0.99"))
-	if _, ok := lane.admit(address("10.0.0.2:1")); ok {
+	scope.release(netip.MustParseAddr("10.0.0.99"))
+	if _, ok := scope.admit(address("10.0.0.2:1")); ok {
 		t.Error("one connection more than the limit of an address that had closed one")
 	}
 	if maxConnections != 64 || maxConnectionsPerClient != 16 {
@@ -127,7 +127,7 @@ func TestAConnectionThatIsNotTakenIsClosed(t *testing.T) {
 	}
 }
 
-// strangers is a listener with one connection, from outside the lane.
+// strangers is a listener with one connection, from outside the scope.
 type strangers struct {
 	net.Listener
 	accepted, closed bool

@@ -6,14 +6,26 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"time"
 
-	"execution-substrate/es/contract"
 	"execution-substrate/addons/mags/modelapi"
 	"execution-substrate/addons/mags/money"
 )
 
-// LedgerSchema is the format of a ledger.
-var LedgerSchema = contract.Schema{Name: "execution-substrate.model-spend-ledger", Version: "v1"}
+// schema names the format of a file
+// (.docs/system_overview/naming.md, section 5).
+type schema struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+// ledgerSchema is the format of a ledger.
+var ledgerSchema = schema{Name: "model-access-governance.spend-ledger", Version: "v1"}
+
+// timeLayout is the form of every time in a ledger.
+const timeLayout = "2006-01-02T15:04:05Z"
+
+func formatTime(t time.Time) string { return t.UTC().Format(timeLayout) }
 
 const (
 	// MaxLineBytes is the most that one line of a ledger takes, its newline
@@ -29,9 +41,11 @@ const (
 
 // header is the first line of a ledger.
 type header struct {
-	Schema contract.Schema `json:"schema"`
-	Run    headerRun       `json:"run"`
-	Lane   string          `json:"lane"`
+	Schema schema    `json:"schema"`
+	Run    headerRun `json:"run"`
+	Scope  string    `json:"scope"`
+	// ExpiresAt is the time by which the run has ended at the latest.
+	ExpiresAt string `json:"expires_at"`
 }
 
 type headerRun struct {
@@ -65,8 +79,8 @@ type line struct {
 	Vendor        *vendorAnswer         `json:"vendor,omitempty"`
 	Tokens        *modelapi.TokenCounts `json:"tokens,omitempty"`
 	ChargedUSD    *money.Amount         `json:"charged_usd,omitempty"`
-	// EndsAllowance says why this request ended the run's allowance.
-	EndsAllowance string `json:"ends_allowance,omitempty"`
+	// EndsBudget says why this request ended the run's budget.
+	EndsBudget string `json:"ends_budget,omitempty"`
 }
 
 // vendorAnswer is what the vendor's answer says about itself.
@@ -108,7 +122,7 @@ type account struct {
 	requests int                  // the number of the last request
 	spent    money.Amount         // the charges of ended requests
 	open     map[int]money.Amount // the reservations of requests without an end
-	ended    bool                 // a request ended the allowance
+	ended    bool                 // a request ended the budget
 }
 
 func (a *account) committed() money.Amount {
@@ -145,16 +159,31 @@ func (a *account) apply(l line) error {
 		}
 		delete(a.open, l.Request)
 		a.spent += *l.ChargedUSD
-		a.ended = a.ended || l.EndsAllowance != ""
+		a.ended = a.ended || l.EndsBudget != ""
 		return nil
 	default:
 		return fmt.Errorf("event %q is unknown", l.Event)
 	}
 }
 
+// readHeader reads the first line of a ledger.
+func readHeader(text []byte) (first header, expiresAt time.Time, err error) {
+	if err := decodeLine(text, &first); err != nil {
+		return header{}, time.Time{}, fmt.Errorf("line 1: %w", err)
+	}
+	if first.Schema != ledgerSchema {
+		return header{}, time.Time{}, fmt.Errorf("line 1: the format %s/%s is unknown", first.Schema.Name, first.Schema.Version)
+	}
+	expiresAt, err = time.Parse(timeLayout, first.ExpiresAt)
+	if err != nil || formatTime(expiresAt) != first.ExpiresAt {
+		return header{}, time.Time{}, errors.New("line 1: expires_at is no time in UTC and whole seconds")
+	}
+	return first, expiresAt, nil
+}
+
 // readLedger adds up a ledger. It returns the bytes that count: all of them
 // but a last line that a crash cut off, which is the only damage it accepts.
-func readLedger(content []byte, runID, lane string) (*account, []byte, error) {
+func readLedger(content []byte, runID, scope string) (*account, []byte, error) {
 	whole := content[:bytes.LastIndexByte(content, '\n')+1]
 	result := &account{open: map[int]money.Amount{}}
 	if len(content)-len(whole) >= MaxLineBytes {
@@ -167,15 +196,12 @@ func readLedger(content []byte, runID, lane string) (*account, []byte, error) {
 		rest = rest[end:]
 		number++
 		if number == 1 {
-			var first header
-			if err := decodeLine(text, &first); err != nil {
-				return nil, nil, fmt.Errorf("line 1: %w", err)
+			first, _, err := readHeader(text)
+			if err != nil {
+				return nil, nil, err
 			}
-			if first.Schema != LedgerSchema {
-				return nil, nil, fmt.Errorf("line 1: the format %s/%s is unknown", first.Schema.Name, first.Schema.Version)
-			}
-			if first.Run.ID != runID || first.Lane != lane {
-				return nil, nil, errors.New("line 1: it belongs to another run or lane")
+			if first.Run.ID != runID || first.Scope != scope {
+				return nil, nil, errors.New("line 1: it belongs to another run or scope")
 			}
 			continue
 		}

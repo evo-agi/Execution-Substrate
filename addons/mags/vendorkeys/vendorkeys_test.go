@@ -1,196 +1,254 @@
 package vendorkeys
 
 import (
+	"bytes"
+	"context"
 	"errors"
-	"io"
+	"fmt"
+	"log"
 	"os"
-	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
-	"testing/iotest"
+	"testing/synctest"
+	"time"
 
-	"execution-substrate/internal/testroot"
-	"execution-substrate/addons/mags/modelapi"
+	"execution-substrate/addons/mags/anthropicmessages"
+	"execution-substrate/internal/secretstore"
+	"execution-substrate/internal/secretstore/secretstoretest"
 )
 
-// testKey has the form of a key and is none.
-const testKey = "sk-ant-api00-stand-in-key-for-tests"
+const (
+	first  = "sk-ant-api00-first-key-of-the-tests"
+	second = "sk-ant-api00-second-key-of-the-tests"
+)
 
-const api = modelapi.AnthropicMessages
+var use = Use{API: anthropicmessages.API{}, Name: "agent-runs"}
 
-func TestAnImportedKeyServesTheNextRead(t *testing.T) {
+func fixture() (*secretstoretest.Memory, *Keys) {
+	store := secretstoretest.NewMemory()
+	store.PutSecret(use.Name, first)
+	return store, New(store, []Use{use})
+}
+
+func reads(t *testing.T, keys *Keys, why, want string) {
+	t.Helper()
+	if key, err := keys.Read(t.Context(), use); err != nil || key != want {
+		t.Errorf("%s: %q, %v", why, key, err)
+	}
+}
+
+func TestAReplacedKeyServesTheNextRead(t *testing.T) {
 	t.Parallel()
 
-	folder := filepath.Join(t.TempDir(), "keys")
-	store := New(folder)
-	if _, err := store.Read(api, "dev"); !Missing(err) {
-		t.Fatalf("a key before its import: %v", err)
+	store, keys := fixture()
+	reads(t, keys, "at first", first)
+	store.PutSecret(use.Name, second)
+	reads(t, keys, "after the owner has replaced it", second)
+}
+
+func TestTheLastKeyServesWhileTheStoreIsAway(t *testing.T) {
+	t.Parallel()
+
+	store, keys := fixture()
+	store.SetAvailable(false)
+	if key, err := keys.Read(t.Context(), use); key != "" || !errors.Is(err, secretstore.ErrUnavailable) {
+		t.Errorf("before the first read: %q, %v", key, err)
 	}
-	fingerprint, err := store.Import(api, "dev", strings.NewReader(testKey+"\n"))
-	if err != nil {
-		t.Fatal(err)
+	if keys.Ready(t.Context()) {
+		t.Error("ready without a key")
 	}
-	if fingerprint != Fingerprint([]byte(testKey)) || len(fingerprint) != len("sha256:")+16 {
-		t.Errorf("fingerprint %q", fingerprint)
-	}
-	if got, err := store.Read(api, "dev"); err != nil || got != testKey {
-		t.Fatalf("Read = %q, %v", got, err)
-	}
-	if _, err := store.Import(api, "dev", strings.NewReader(testKey+"-2")); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := store.Read(api, "dev"); err != nil || got != testKey+"-2" {
-		t.Fatalf("Read after a second import = %q, %v", got, err)
-	}
-	if got, err := store.Read(api, "other"); !Missing(err) || got != "" {
-		t.Fatalf("a key of another name: %q, %v", got, err)
-	}
-	for path, mode := range map[string]os.FileMode{
-		folder: os.ModeDir | 0o700, filepath.Join(folder, api): os.ModeDir | 0o700, filepath.Join(folder, api, "dev"): 0o600,
+	store.SetAvailable(true)
+	reads(t, keys, "at first", first)
+	store.PutSecret(use.Name, second)
+	store.SetAvailable(false)
+	reads(t, keys, "while the store is away", first)
+	store.SetAvailable(true)
+	reads(t, keys, "after that", second)
+}
+
+// refusing is a store that does not let MAGS read.
+type refusing struct{ secretstore.Store }
+
+func (refusing) Read(context.Context, string) (string, error) {
+	return "", fmt.Errorf("%w: no", secretstore.ErrRefused)
+}
+
+// What the store says is final: MAGS does not go on with a key that is gone,
+// also when the store is away after that.
+func TestAKeyThatIsGoneIsDropped(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(store *secretstoretest.Memory, keys *Keys){
+		"removed": func(_ *secretstoretest.Memory, keys *Keys) { keys.store = secretstoretest.NewMemory() },
+		"refused": func(_ *secretstoretest.Memory, keys *Keys) { keys.store = refusing{} },
+		"not a key": func(store *secretstoretest.Memory, _ *Keys) {
+			store.PutSecret(use.Name, "sk-ant-oat01-a-login-of-the-tests")
+		},
+		"empty":       func(store *secretstoretest.Memory, _ *Keys) { store.PutSecret(use.Name, "") },
+		"with a line": func(store *secretstoretest.Memory, _ *Keys) { store.PutSecret(use.Name, first+"\n") },
 	} {
-		if info, err := os.Lstat(path); err != nil || info.Mode() != mode {
-			t.Errorf("%s: %v, %v", path, info, err)
+		store, keys := fixture()
+		reads(t, keys, name+", at first", first)
+		change(store, keys)
+		key, err := keys.Read(t.Context(), use)
+		if err == nil || key != "" || errors.Is(err, secretstore.ErrUnavailable) {
+			t.Errorf("%s: %q, %v", name, key, err)
+		} else if strings.Contains(err.Error(), "of-the-tests") {
+			t.Errorf("%s: the error shows the key: %v", name, err)
+		}
+		store.SetAvailable(false)
+		keys.store = store
+		if key, err := keys.Read(t.Context(), use); key != "" || !errors.Is(err, secretstore.ErrUnavailable) {
+			t.Errorf("%s, and then the store is away: %q, %v", name, key, err)
 		}
 	}
 }
 
-func TestWhatIsNotAKeyIsNotImported(t *testing.T) {
+func TestACallerThatGivesUpChangesNothing(t *testing.T) {
 	t.Parallel()
 
-	for name, input := range map[string]string{
-		"nothing":                 "",
-		"a line break":            "\n",
-		"a subscription token":    "sk-ant-oat01-stand-in-token-for-tests",
-		"an administration key":   "sk-ant-admin01-stand-in-key-for-tests",
-		"another vendor's key":    "sk-stand-in-key-for-tests-of-another-vendor",
-		"a short key":             "sk-ant-api00-short",
-		"two lines":               testKey + "\n" + testKey + "\n",
-		"two line breaks":         testKey + "\n\n",
-		"a carriage return":       testKey + "\r\n",
-		"a space before":          " " + testKey,
-		"a space after":           testKey + " ",
-		"a header after":          testKey + "\r\nX-Other: 1",
-		"quotes":                  `"` + testKey + `"`,
-		"a key without an end":    "sk-ant-api" + strings.Repeat("a", 257),
-		"a very long line of key": "sk-ant-api" + strings.Repeat("a", 1<<20),
-	} {
-		store := New(filepath.Join(t.TempDir(), "keys"))
-		fingerprint, err := store.Import(api, "dev", strings.NewReader(input))
-		if err == nil || fingerprint != "" {
-			t.Errorf("%s: imported as %q, %v", name, fingerprint, err)
-			continue
-		}
-		if strings.Contains(err.Error(), "stand-in") {
-			t.Errorf("%s: the error shows the input: %v", name, err)
-		}
-		if _, err := store.Read(api, "dev"); !Missing(err) {
-			t.Errorf("%s: left a file: %v", name, err)
-		}
+	store, keys := fixture()
+	reads(t, keys, "at first", first)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if key, err := keys.Read(ctx, use); key != "" || !errors.Is(err, context.Canceled) {
+		t.Errorf("%q, %v", key, err)
 	}
+	store.SetAvailable(false)
+	reads(t, keys, "after that, while the store is away", first)
 }
 
-func TestAnImportThatFails(t *testing.T) {
+// slow is a store whose answers a test holds back.
+type slow struct {
+	secretstore.Store
+	begun   chan struct{}
+	release chan struct{}
+}
+
+func (s *slow) Read(ctx context.Context, name string) (string, error) {
+	key, err := s.Store.Read(ctx, name)
+	s.begun <- struct{}{}
+	<-s.release
+	return key, err
+}
+
+// An answer to an earlier read that comes after that to a later one does not
+// bring the old key back.
+func TestALateAnswerDoesNotBringAKeyBack(t *testing.T) {
 	t.Parallel()
 
-	folder := filepath.Join(t.TempDir(), "keys")
-	store := New(folder)
-	broken := io.MultiReader(strings.NewReader(testKey), iotest.ErrReader(io.ErrUnexpectedEOF))
-	if fingerprint, err := store.Import(api, "dev", broken); !errors.Is(err, io.ErrUnexpectedEOF) || fingerprint != "" {
-		t.Errorf("an input that breaks off: %q, %v", fingerprint, err)
-	}
-	if _, err := store.Read(api, "dev"); !Missing(err) {
-		t.Errorf("it left a file: %v", err)
-	}
-	if err := os.WriteFile(folder, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if fingerprint, err := store.Import(api, "dev", strings.NewReader(testKey)); err == nil || fingerprint != "" {
-		t.Errorf("a file in place of the folder: %q, %v", fingerprint, err)
-	}
-	if err := errors.Join(os.Remove(folder), os.MkdirAll(filepath.Join(folder, api, "dev", "x"), 0o700)); err != nil {
-		t.Fatal(err)
-	}
-	if fingerprint, err := store.Import(api, "dev", strings.NewReader(testKey)); err == nil || fingerprint != "" {
-		t.Errorf("a folder in place of the key: %q, %v", fingerprint, err)
-	}
+	store, keys := fixture()
+	held := &slow{Store: store, begun: make(chan struct{}), release: make(chan struct{})}
+	keys.store = held
+	var wait sync.WaitGroup
+	wait.Go(func() { reads(t, keys, "the earlier read", first) })
+	<-held.begun
+	keys.store = store
+	store.PutSecret(use.Name, second)
+	reads(t, keys, "the later read", second)
+	close(held.release)
+	wait.Wait()
+	store.SetAvailable(false)
+	reads(t, keys, "while the store is away", second)
 }
 
-func TestNamesNeverLeaveTheFolder(t *testing.T) {
+func TestReadAllNeedsEveryKey(t *testing.T) {
 	t.Parallel()
 
-	store := New(filepath.Join(t.TempDir(), "keys"))
-	for _, place := range []struct{ api, name string }{{"other", "dev"}, {"..", "dev"}, {"", "dev"}, {api, "../dev"}, {api, ""}, {api, ".."}, {api, "dev.new"}, {api, "Dev"}} {
-		if fingerprint, err := store.Import(place.api, place.name, strings.NewReader(testKey)); err == nil || fingerprint != "" {
-			t.Errorf("%q/%q: imported as %q, %v", place.api, place.name, fingerprint, err)
+	store := secretstoretest.NewMemory()
+	other := Use{API: use.API, Name: "research"}
+	keys := New(store, []Use{use, other})
+	for _, test := range []struct{ name, want string }{{use.Name, `"agent-runs"`}, {other.Name, `"research"`}} {
+		if err := keys.ReadAll(t.Context()); !errors.Is(err, secretstore.ErrNotFound) || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("without %s: %v", test.name, err)
 		}
-		if key, err := store.Read(place.api, place.name); err == nil || Missing(err) || key != "" {
-			t.Errorf("%q/%q: %q, %v", place.api, place.name, key, err)
+		if keys.Ready(t.Context()) {
+			t.Errorf("ready without %s", test.name)
 		}
+		store.PutSecret(test.name, first)
+		keys.checked = time.Time{}
+	}
+	if err := keys.ReadAll(t.Context()); err != nil {
+		t.Error(err)
+	}
+	if !keys.Ready(t.Context()) {
+		t.Error("not ready with every key")
 	}
 }
 
-func TestAKeyFileThatOthersCouldHaveIsNotUsed(t *testing.T) {
+// counting counts the reads of a store.
+type counting struct {
+	secretstore.Store
+	mu    sync.Mutex
+	reads int
+}
+
+func (c *counting) Read(ctx context.Context, name string) (string, error) {
+	c.mu.Lock()
+	c.reads++
+	c.mu.Unlock()
+	return c.Store.Read(ctx, name)
+}
+
+func TestReadyAsksTheStoreOnceInTenSeconds(t *testing.T) {
 	t.Parallel()
 
-	const mode, text = "must be a regular file", "does not hold a key"
-	for name, test := range map[string]struct {
-		change func(path string) error
-		want   string
-	}{
-		"readable by the group":  {func(path string) error { return os.Chmod(path, 0o640) }, mode},
-		"readable by others":     {func(path string) error { return os.Chmod(path, 0o604) }, mode},
-		"writable by the group":  {func(path string) error { return os.Chmod(path, 0o620) }, mode},
-		"with a right of others": {func(path string) error { return os.Chmod(path, 0o601) }, mode},
-		"a link": {func(path string) error {
-			return errors.Join(os.Rename(path, path+"x"), os.Symlink(path+"x", path))
-		}, "dev"},
-		"a folder":     {func(path string) error { return errors.Join(os.Remove(path), os.Mkdir(path, 0o700)) }, mode},
-		"empty":        {func(path string) error { return os.WriteFile(path, nil, 0o600) }, text},
-		"another text": {func(path string) error { return os.WriteFile(path, []byte("private text"), 0o600) }, text},
-		"a line break": {func(path string) error { return os.WriteFile(path, []byte(testKey+"\n"), 0o600) }, text},
-	} {
-		folder := filepath.Join(t.TempDir(), "keys")
-		store := New(folder)
-		if _, err := store.Import(api, "dev", strings.NewReader(testKey)); err != nil {
-			t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		store := secretstoretest.NewMemory()
+		store.PutSecret(use.Name, first)
+		counted := &counting{Store: store}
+		keys := New(counted, []Use{use})
+		is := func(ready bool, reads int) {
+			t.Helper()
+			var wait sync.WaitGroup
+			for range 5 {
+				wait.Go(func() { keys.Ready(t.Context()) })
+			}
+			wait.Wait()
+			if got := keys.Ready(t.Context()); got != ready || counted.reads != reads {
+				t.Errorf("ready is %v after %d reads, want %v after %d", got, counted.reads, ready, reads)
+			}
 		}
-		if err := test.change(filepath.Join(folder, api, "dev")); err != nil {
-			t.Fatal(err)
-		}
-		if got, err := store.Read(api, "dev"); err == nil || got != "" || !strings.Contains(err.Error(), test.want) {
-			t.Errorf("%s: read %q, %v", name, got, err)
-		} else if strings.Contains(err.Error(), "stand-in") || strings.Contains(err.Error(), "private") {
-			t.Errorf("%s: the error shows the content: %v", name, err)
-		}
-	}
+		is(true, 1)
+		counted.Store = secretstoretest.NewMemory()
+		time.Sleep(10*time.Second - time.Nanosecond)
+		is(true, 1)
+		time.Sleep(time.Nanosecond)
+		is(false, 2)
+		counted.Store = store
+		is(false, 2)
+		// What a request finds out counts at once.
+		reads(t, keys, "a request", first)
+		is(true, 3)
+		time.Sleep(10 * time.Second)
+		store.SetAvailable(false)
+		is(true, 4)
+	})
 }
 
-func TestAKeyOfAnotherAccountIsNotUsed(t *testing.T) {
-	// Only root can give a file away.
-	if !testroot.ContinueAsRoot(t) {
-		return
-	}
+// Without t.Parallel, no other test writes to the log.
+func TestWhatOnlyTheLogSays(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
 
-	folder := filepath.Join(t.TempDir(), "keys")
-	store := New(folder)
-	if _, err := store.Import(api, "dev", strings.NewReader(testKey)); err != nil {
-		t.Fatal(err)
+	store, keys := fixture()
+	reads(t, keys, "at first", first)
+	for range 2 {
+		store.SetAvailable(false)
+		reads(t, keys, "away", first)
+		reads(t, keys, "away", first)
+		store.SetAvailable(true)
+		reads(t, keys, "back", first)
 	}
-	if err := os.Chown(filepath.Join(folder, api, "dev"), 12345, -1); err != nil {
-		t.Fatal(err)
+	if got := strings.Count(logged.String(), `mags: the vendor key "agent-runs" is the one that the secret store gave out last: `); got != 2 || strings.Count(logged.String(), "\n") != 2 {
+		t.Errorf("the log says %s", logged.String())
 	}
-	if _, err := store.Read(api, "dev"); err == nil {
-		t.Error("a key file of another account is used")
-	}
-	for _, path := range []string{filepath.Join(folder, api), folder} {
-		if err := os.Chown(path, 12345, -1); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := store.Import(api, "dev", strings.NewReader(testKey)); err == nil || !strings.Contains(err.Error(), "belongs to another account") {
-			t.Errorf("an import into %s of another account: %v", path, err)
-		}
-		if err := os.Chown(path, 0, -1); err != nil {
-			t.Fatal(err)
-		}
+	logged.Reset()
+	keys.store = secretstoretest.NewMemory()
+	keys.Ready(t.Context())
+	if !strings.HasPrefix(logged.String(), `2`) || !strings.Contains(logged.String(), `mags: the vendor key "agent-runs" cannot be used: `) || strings.Contains(logged.String(), first) {
+		t.Errorf("the log says %s", logged.String())
 	}
 }

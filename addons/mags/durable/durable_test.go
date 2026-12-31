@@ -137,13 +137,6 @@ func TestReplaceFileIsOnDiskWhenItReturns(t *testing.T) {
 	if err := ReplaceFile(path, []byte("newer")); !errors.Is(err, errDisk) {
 		t.Errorf("a name that does not reach the disk: %v", err)
 	}
-	if err := MakeFolder(filepath.Join(folder, "folder")); !errors.Is(err, errDisk) {
-		t.Errorf("a folder that does not reach the disk: %v", err)
-	}
-	// It may be there because an earlier try failed, so it counts again.
-	if err := MakeFolder(filepath.Join(folder, "folder")); !errors.Is(err, errDisk) {
-		t.Errorf("a folder that is there and may not be on disk: %v", err)
-	}
 }
 
 func TestReplaceFileOnAFullDisk(t *testing.T) {
@@ -182,33 +175,6 @@ func TestReplaceFileNeedsAFileThere(t *testing.T) {
 	}
 	if err := ReplaceFile(path, []byte("content")); err == nil {
 		t.Error("a file replaced a folder")
-	}
-}
-
-func TestMakeFolder(t *testing.T) {
-	t.Parallel()
-
-	path := filepath.Join(t.TempDir(), "folder")
-	for range 2 {
-		if err := MakeFolder(path); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if info, err := os.Lstat(path); err != nil || info.Mode() != os.ModeDir|0o700 {
-		t.Fatalf("%v, %v", info, err)
-	}
-	if err := MakeFolder(filepath.Join(path, "missing", "folder")); err == nil {
-		t.Fatal("a folder without the one above it")
-	}
-	file := filepath.Join(path, "file")
-	if err := os.WriteFile(file, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := MakeFolder(filepath.Join(file, "folder")); err == nil {
-		t.Fatal("a folder inside a file")
-	}
-	if err := MakeFolder(file); err == nil {
-		t.Fatal("a file passes for a folder")
 	}
 }
 

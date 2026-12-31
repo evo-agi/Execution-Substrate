@@ -1,38 +1,35 @@
-// Package spend holds the allowances of runs and enforces them: which run a
-// token belongs to, how many requests it may make, and how much it may spend.
-// Everything it decides on is in files of one folder
-// (.docs/system_overview/egress_lanes.md, sections 7, 9 and 10):
+// Package spend holds the budgets of runs and enforces them: how many requests a
+// run may make, and how much it may spend. Everything it decides on is in files
+// of one folder
+// (.docs/system_overview/model_access_governance.md, sections 6 and 7):
 //
-//	<folder>/lock                    held while MAGS runs
-//	<folder>/runs/<run ID>/allowance.json
-//	<folder>/runs/<run ID>/ledger.jsonl
+//	<folder>/lock             held while MAGS runs
+//	<folder>/<run ID>.jsonl   the ledger of a run
 package spend
 
 import (
-	"bytes"
-	"crypto/subtle"
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
-	"execution-substrate/es/contract"
 	"execution-substrate/addons/mags/durable"
-	"execution-substrate/addons/mags/modelaccess"
+	"execution-substrate/addons/mags/money"
+	"execution-substrate/addons/mags/runlookup"
 )
 
 const (
-	allowanceFile = "allowance.json"
-	ledgerFile    = "ledger.jsonl"
-	// folderBytes is what a run's folder counts for besides its ledger: its
-	// allowance, and the blocks that small files and folders round up to.
-	folderBytes = contract.MaxAllowanceBytes + 16<<10
+	// ledgerSuffix ends the name of a ledger's file.
+	ledgerSuffix = ".jsonl"
+	// blockBytes is what the size of a file can round up to on a disk.
+	blockBytes = 4 << 10
 )
 
 // MaxConcurrentRequests is how many requests of one run MAGS handles at the
@@ -40,24 +37,24 @@ const (
 const MaxConcurrentRequests = 8
 
 var (
-	// ErrRunToken refuses a run token. It does not say why, because the one
-	// who sent it may not be the run.
-	ErrRunToken = errors.New("no allowance in force for this run token")
+	// ErrExpired refuses a request of a run whose end has come.
+	ErrExpired = errors.New("the run has ended")
 	// ErrTooManyRequests refuses a request while the run has
 	// MaxConcurrentRequests others.
 	ErrTooManyRequests = errors.New("too many requests at the same time")
+	// ErrBudgetEnded refuses every further request of a run.
+	ErrBudgetEnded = errors.New("the budget of the run has ended")
 	// ErrSpendLimit refuses a reservation that does not fit under the cap.
 	ErrSpendLimit = errors.New("the reservation does not fit under the cap")
-	// ErrDiffers refuses a second allowance for a run that has another one.
-	ErrDiffers = errors.New("the run has another allowance")
-	// ErrFull refuses an allowance whose ledger might not fit.
-	ErrFull = errors.New("the ledgers together would pass their limit")
 )
 
-// RecordError says that MAGS cannot read or write the record of a run.
+// errFull says that a new ledger might not fit.
+var errFull = errors.New("the ledgers could pass state.max_bytes: remove those of ended runs from state.dir, or raise the limit")
+
+// RecordError says that MAGS cannot read, begin or write the record of a run.
 type RecordError struct {
 	// Permanent says that trying again does not help: the record is damaged,
-	// or in a format that MAGS does not know.
+	// in a format that MAGS does not know, or of another scope.
 	Permanent bool
 	err       error
 }
@@ -65,7 +62,14 @@ type RecordError struct {
 func (e *RecordError) Error() string { return e.err.Error() }
 func (e *RecordError) Unwrap() error { return e.err }
 
-// Store is the folder of all allowances and ledgers.
+// Run is a run that may use MAGS, as the platform names it.
+type Run struct {
+	ID        string
+	Scope     string
+	ExpiresAt time.Time
+}
+
+// Store is the folder of all ledgers.
 type Store struct {
 	folder   string
 	maxBytes int64
@@ -75,21 +79,26 @@ type Store struct {
 
 	mu   sync.Mutex
 	runs map[string]*run // the runs that have made a request
+
+	// room is held from the look at what all ledgers take to the begin of a
+	// new one. It is locked after the mu of a run, and never before.
+	room sync.Mutex
 }
 
-// Open makes the folder's parts that are missing and locks it. maxBytes is
-// the most that all allowances and ledgers together may come to take.
+// Open locks the folder. maxBytes is the most that all ledgers together may
+// come to take. Open never makes the folder: without it, the ledgers of runs in
+// progress may be gone, and each of them would get its cap once more.
 func Open(folder string, maxBytes int64, now func() time.Time) (*Store, error) {
-	if err := durable.MakeFolder(folder); err != nil {
+	if info, err := os.Stat(folder); errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("%s is missing: make it before the first start, or bring it back with its ledgers", folder)
+	} else if err != nil {
 		return nil, err
+	} else if !info.IsDir() {
+		return nil, fmt.Errorf("%s is not a folder", folder)
 	}
 	lock, err := durable.LockFolder(folder)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", folder, err)
-	}
-	if err := durable.MakeFolder(filepath.Join(folder, "runs")); err != nil {
-		lock.Close()
-		return nil, err
 	}
 	return &Store{folder: folder, maxBytes: maxBytes, now: now, lock: lock, sync: (*os.File).Sync, runs: map[string]*run{}}, nil
 }
@@ -107,108 +116,42 @@ func (s *Store) Close() error {
 	return s.lock.Close()
 }
 
-func (s *Store) runFolder(runID string) string { return filepath.Join(s.folder, "runs", runID) }
-
-// Lookup returns the stored bytes of a run's allowance, or nil.
-func (s *Store) Lookup(runID string) ([]byte, error) {
-	if !contract.ValidRunID(runID) {
-		return nil, nil
-	}
-	encoded, err := readFile(filepath.Join(s.runFolder(runID), allowanceFile), contract.MaxAllowanceBytes)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	return encoded, err
+func (s *Store) ledgerPath(runID string) string {
+	return filepath.Join(s.folder, runID+ledgerSuffix)
 }
 
-// Put stores an allowance and starts the run's ledger. A run has one
-// allowance for good: Put reports false when the same one is already there,
-// and ErrDiffers when another one is. A new one is stored only when check
-// returns no error.
-func (s *Store) Put(allowance contract.Allowance, check func() error) (created bool, err error) {
-	encoded, err := allowance.Encode()
-	if err != nil {
-		return false, err
+// Begin counts a request for its run, whose budget is most. The first request
+// of a run begins its ledger. With ErrTooManyRequests and ErrBudgetEnded it can
+// also return the request, which its caller then refuses. Any other error comes
+// without one. Every request it returns must be closed.
+func (s *Store) Begin(of Run, most money.Amount) (*Request, error) {
+	if !runlookup.ValidName(of.ID) {
+		return nil, fmt.Errorf("%q cannot be the name of a ledger", of.ID)
 	}
+	r, err := s.find(of)
+	if err != nil {
+		return nil, err
+	}
+	return r.begin(most)
+}
+
+// find returns the run, in memory from here on.
+func (s *Store) find(of Run) (*run, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	stored, err := s.Lookup(allowance.Run.ID)
-	if err != nil {
-		return false, err
+	if !s.now().Before(of.ExpiresAt) {
+		return nil, ErrExpired
 	}
-	if stored != nil {
-		if !bytes.Equal(stored, encoded) {
-			return false, ErrDiffers
-		}
-		return false, nil
+	r := s.runs[of.ID]
+	if r == nil {
+		s.forgetEnded()
+		r = &run{store: s, Run: of}
+		s.runs[of.ID] = r
 	}
-	if err := check(); err != nil {
-		return false, err
+	if r.Scope != of.Scope {
+		return nil, &RecordError{Permanent: true, err: fmt.Errorf("the ledger of %s is of scope %s, and not of %s", of.ID, r.Scope, of.Scope)}
 	}
-	s.forgetEnded()
-	used, err := s.usedBytes()
-	if err != nil {
-		return false, err
-	}
-	if used+folderBytes+MaxLedgerBytes > s.maxBytes {
-		return false, ErrFull
-	}
-	first, err := encodeLine(header{Schema: LedgerSchema, Run: headerRun{ID: allowance.Run.ID}, Lane: allowance.Lane})
-	if err != nil {
-		return false, err
-	}
-	folder := s.runFolder(allowance.Run.ID)
-	if err := durable.MakeFolder(folder); err != nil {
-		return false, err
-	}
-	// The ledger comes first: an allowance in force always has one, so a
-	// missing ledger is damage and never a fresh budget.
-	if err := durable.ReplaceFile(filepath.Join(folder, ledgerFile), first); err != nil {
-		return false, err
-	}
-	if err := durable.ReplaceFile(filepath.Join(folder, allowanceFile), encoded); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-// usedBytes is what the stored runs may come to take.
-func (s *Store) usedBytes() (int64, error) {
-	folders, err := os.ReadDir(filepath.Join(s.folder, "runs"))
-	if err != nil {
-		return 0, err
-	}
-	var used int64
-	for _, folder := range folders {
-		if contract.ValidRunID(folder.Name()) {
-			used += folderBytes + s.ledgerRoom(folder.Name())
-		}
-	}
-	return used, nil
-}
-
-// ledgerRoom is what the ledger of a run may come to take: its size once the
-// allowance has ended, and the longest there can be when it has not or when
-// MAGS cannot tell.
-func (s *Store) ledgerRoom(runID string) int64 {
-	encoded, err := s.Lookup(runID)
-	if err != nil {
-		return MaxLedgerBytes
-	}
-	// A crash can leave a ledger without its allowance.
-	if encoded != nil {
-		if _, endsAt, err := contract.DecodeAllowance(encoded); err != nil || s.now().Before(endsAt) {
-			return MaxLedgerBytes
-		}
-	}
-	info, err := os.Lstat(filepath.Join(s.runFolder(runID), ledgerFile))
-	if errors.Is(err, fs.ErrNotExist) {
-		return 0
-	}
-	if err != nil {
-		return MaxLedgerBytes
-	}
-	return info.Size()
+	return r, nil
 }
 
 // forgetEnded drops ended runs from memory once their ledgers are whole. Their
@@ -216,8 +159,11 @@ func (s *Store) ledgerRoom(runID string) int64 {
 func (s *Store) forgetEnded() {
 	now := s.now()
 	for id, r := range s.runs {
-		r.mu.Lock()
-		if !now.Before(r.endsAt) && r.active == 0 && r.settle() {
+		// A run that is busy with its ledger must not hold up the others.
+		if !r.mu.TryLock() {
+			continue
+		}
+		if !now.Before(r.ExpiresAt) && r.active == 0 && r.settle() {
 			r.forgotten = true
 			r.closeLedger()
 			delete(s.runs, id)
@@ -226,73 +172,70 @@ func (s *Store) forgetEnded() {
 	}
 }
 
-// Begin takes the token of a request and counts the request for its run. It
-// returns ErrRunToken when no allowance is in force for the token on this
-// lane, and a *RecordError when the run's record cannot be read. With
-// ErrTooManyRequests it also returns the request, which its caller then
-// refuses. Every request it returns must be closed.
-func (s *Store) Begin(token, lane string) (*Request, error) {
-	runID, ok := contract.RunIDOfToken(token)
-	if !ok {
-		return nil, ErrRunToken
-	}
-	r, err := s.find(runID)
+// beginLedger puts the first line of a new ledger on disk, if the longest
+// ledger there can be still fits.
+func (s *Store) beginLedger(of Run) error {
+	first, err := encodeLine(header{Schema: ledgerSchema, Run: headerRun{ID: of.ID}, Scope: of.Scope, ExpiresAt: formatTime(of.ExpiresAt)})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if r == nil ||
-		subtle.ConstantTimeCompare([]byte(contract.RunTokenDigest(token)), []byte(r.allowance.Run.TokenDigest)) != 1 ||
-		r.allowance.Lane != lane {
-		return nil, ErrRunToken
+	s.room.Lock()
+	defer s.room.Unlock()
+	used, err := s.usedBytes()
+	if err != nil {
+		return err
 	}
-	return r.begin()
+	if used+MaxLedgerBytes+blockBytes > s.maxBytes {
+		return errFull
+	}
+	return durable.ReplaceFile(s.ledgerPath(of.ID), first)
 }
 
-// find returns the run with an allowance whose end has not come, or nil. An
-// ended run stays out of memory, so its token is refused without a look at its
-// ledger, however often it comes back.
-func (s *Store) find(runID string) (*run, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r := s.runs[runID]
-	if r == nil {
-		encoded, err := s.Lookup(runID)
-		if err != nil && !errors.Is(err, errForeignFile) {
-			return nil, &RecordError{err: fmt.Errorf("read the allowance of %s: %w", runID, err)}
-		}
-		if err == nil && encoded == nil {
-			return nil, nil
-		}
-		r = &run{store: s, folder: s.runFolder(runID)}
-		if err == nil {
-			r.allowance, r.endsAt, err = contract.DecodeAllowance(encoded)
-		}
-		if err == nil && r.allowance.Run.ID != runID {
-			err = errors.New("it is for another run")
-		}
-		if err == nil {
-			r.access, err = modelaccess.Parse(r.allowance.DoorSettings)
+// usedBytes is what the files of the folder may come to take.
+func (s *Store) usedBytes() (int64, error) {
+	files, err := os.ReadDir(s.folder)
+	if err != nil {
+		return 0, err
+	}
+	var used int64
+	for _, file := range files {
+		info, err := file.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // The owner has just removed it.
 		}
 		if err != nil {
-			r.unreadable = &RecordError{Permanent: true, err: fmt.Errorf("the allowance of %s is damaged: %w", runID, err)}
-			log.Printf("mags: %v", r.unreadable)
+			return 0, err
 		}
+		size := info.Size()
+		if strings.HasSuffix(file.Name(), ledgerSuffix) && !s.hasEnded(file.Name()) {
+			size = max(size, MaxLedgerBytes)
+		}
+		used += size + blockBytes
 	}
-	if r.unreadable == nil && !s.now().Before(r.endsAt) {
-		return nil, nil
+	return used, nil
+}
+
+// hasEnded reports whether a ledger says that the end of its run has come, so
+// that it grows no more. It is false when MAGS cannot tell.
+func (s *Store) hasEnded(name string) bool {
+	file, err := openFile(filepath.Join(s.folder, name))
+	if err != nil {
+		return false
 	}
-	s.runs[runID] = r
-	if r.unreadable != nil {
-		return nil, r.unreadable
+	defer file.Close()
+	line, err := bufio.NewReaderSize(file, MaxLineBytes).ReadSlice('\n')
+	if err != nil {
+		return false
 	}
-	return r, nil
+	_, expiresAt, err := readHeader(line)
+	return err == nil && !s.now().Before(expiresAt)
 }
 
 // errForeignFile says that a file is not one that MAGS wrote.
 var errForeignFile = errors.New("it is not a file that MAGS writes")
 
-// readFile reads a regular file of at most limit bytes. It follows no link.
-func readFile(path string, limit int64) ([]byte, error) {
+// openFile opens a regular file for reading. It follows no link.
+func openFile(path string) (*os.File, error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, syscall.ELOOP) {
 		return nil, fmt.Errorf("%w: it is a link", errForeignFile)
@@ -300,14 +243,24 @@ func readFile(path string, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
 	info, err := file.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("%w: it is not a regular file", errForeignFile)
+	}
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
+// readFile reads a regular file of at most limit bytes.
+func readFile(path string, limit int64) ([]byte, error) {
+	file, err := openFile(path)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: it is not a regular file", errForeignFile)
-	}
+	defer file.Close()
 	return readAll(file, limit)
 }
 

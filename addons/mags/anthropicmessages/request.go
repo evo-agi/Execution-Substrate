@@ -1,7 +1,8 @@
 // Package anthropicmessages is what MAGS knows about the model API
 // anthropic-messages: its closed list of requests and answer headers, where
-// the vendor is, how the vendor counts tokens in an answer, and the form of an
-// error (.docs/system_overview/egress_lanes.md, sections 8 to 10).
+// the vendor is, what its models cost, how it counts tokens in an answer, and
+// the form of a key and of an error
+// (.docs/system_overview/model_access_governance.md, sections 5 to 8).
 package anthropicmessages
 
 import (
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/textproto"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -16,14 +18,22 @@ import (
 	"execution-substrate/addons/mags/modelapi"
 )
 
+// API implements modelapi.API.
+type API struct{}
+
+var _ modelapi.API = API{}
+
+// Name implements modelapi.API.
+func (API) Name() string { return "anthropic-messages" }
+
 const (
-	// Path is the one path of the closed list.
-	Path = "/v1/messages"
+	// path is the one path of the closed list.
+	path = "/v1/messages"
 	// target is the whole request target of the closed list. It is compared
 	// before anything decodes it, so there is one spelling of it.
-	target = Path + "?beta=true"
-	// VendorURL is where MAGS sends every request. Nothing changes it.
-	VendorURL = "https://api.anthropic.com" + target
+	target = path + "?beta=true"
+	// vendorURL is where MAGS sends every request. Nothing changes it.
+	vendorURL = "https://api.anthropic.com" + target
 	// version is the format version that this list was written for.
 	version = "2023-06-01"
 )
@@ -38,7 +48,7 @@ var (
 		Required: []string{"type"},
 	}
 	outputConfig = closedlist.Object{
-		Fields: map[string]closedlist.Shape{"effort": closedlist.OneOf{"medium"}},
+		Fields: map[string]closedlist.Shape{"effort": closedlist.OneOf{"low", "medium", "high", "xhigh", "max"}},
 	}
 	contentBlock = closedlist.Tagged{
 		Fields: map[string]closedlist.Shape{
@@ -46,6 +56,7 @@ var (
 			"text":          closedlist.Text{},
 			"thinking":      closedlist.Text{},
 			"signature":     closedlist.Text{},
+			"data":          closedlist.Text{},
 			"id":            closedlist.Text{},
 			"name":          closedlist.Text{},
 			"input":         closedlist.Free{},
@@ -54,10 +65,12 @@ var (
 			"content":       closedlist.Text{},
 		},
 		Types: map[string]closedlist.Variant{
-			"text":        {Required: []string{"text"}, Optional: []string{"cache_control"}},
-			"thinking":    {Required: []string{"thinking", "signature"}, Optional: []string{"cache_control"}},
-			"tool_use":    {Required: []string{"id", "name", "input"}, Optional: []string{"cache_control"}},
-			"tool_result": {Required: []string{"tool_use_id"}, Optional: []string{"content", "is_error", "cache_control"}},
+			"text": {Required: []string{"text"}, Optional: []string{"cache_control"}},
+			// The vendor takes no cache_control on what it wrote while thinking.
+			"thinking":          {Required: []string{"thinking", "signature"}},
+			"redacted_thinking": {Required: []string{"data"}},
+			"tool_use":          {Required: []string{"id", "name", "input"}, Optional: []string{"cache_control"}},
+			"tool_result":       {Required: []string{"tool_use_id"}, Optional: []string{"content", "is_error", "cache_control"}},
 		},
 	}
 	systemBlock = closedlist.Tagged{
@@ -149,29 +162,30 @@ var passedHeaders = map[string]func(string) error{
 	"anthropic-version": only(version),
 	"anthropic-beta":    onlyBetaValues,
 	"anthropic-dangerous-direct-browser-access": anyValue,
-	"x-app":                       anyValue,
-	"x-claude-code-session-id":    anyValue,
-	"x-stainless-arch":            anyValue,
-	"x-stainless-lang":            anyValue,
-	"x-stainless-os":              anyValue,
-	"x-stainless-package-version": anyValue,
-	"x-stainless-retry-count":     anyValue,
-	"x-stainless-runtime":         anyValue,
-	"x-stainless-runtime-version": anyValue,
-	"x-stainless-timeout":         anyValue,
+	"x-app":                         anyValue,
+	"x-claude-code-session-id":      anyValue,
+	"x-claude-code-agent-id":        anyValue,
+	"x-claude-code-parent-agent-id": anyValue,
+	"x-stainless-arch":              anyValue,
+	"x-stainless-lang":              anyValue,
+	"x-stainless-os":                anyValue,
+	"x-stainless-package-version":   anyValue,
+	"x-stainless-retry-count":       anyValue,
+	"x-stainless-runtime":           anyValue,
+	"x-stainless-runtime-version":   anyValue,
+	"x-stainless-timeout":           anyValue,
 }
 
 // droppedHeaders are accepted and not passed on: those that carry the run
-// token, and those about the connection itself.
+// identity, and those about the connection itself.
 var droppedHeaders = []string{"x-api-key", "authorization", "accept-encoding", "connection", "content-length"}
 
 // answerHeaders are the headers of the vendor's answer that go back to the
 // run.
 var answerHeaders = []string{"content-type", "request-id", "retry-after", "x-should-retry"}
 
-// RunToken returns the token of a request. The vendor accepts a key in two
-// headers, and the token must be in exactly one of them, once.
-func RunToken(header http.Header) (string, bool) {
+// Identity implements modelapi.API. The vendor accepts a key in two headers.
+func (API) Identity(header http.Header) (string, bool) {
 	keys, bearers := header.Values("x-api-key"), header.Values("authorization")
 	switch {
 	case len(keys) == 1 && len(bearers) == 0:
@@ -183,35 +197,22 @@ func RunToken(header http.Header) (string, bool) {
 	}
 }
 
-// OnList reports whether the closed list holds the method and the target.
-func OnList(r *http.Request) error {
+// OnList implements modelapi.API.
+func (API) OnList(r *http.Request) (string, error) {
 	if r.Method != http.MethodPost || r.RequestURI != target {
-		return fmt.Errorf("the only request on the closed list is POST %s", target)
+		return "", fmt.Errorf("the only request on the closed list is POST %s", target)
 	}
-	return nil
+	return path, nil
 }
 
-// Request is a request that the closed list holds.
-type Request struct {
-	Model string
-	// MaxOutputTokens is the request's own limit, or 0 when it has none.
-	MaxOutputTokens int64
-	Tools           bool
-	// TextBytes bounds the tokens of what the run sent.
-	TextBytes int64
-	// Header is what goes on to the vendor, without the vendor key.
-	Header http.Header
-}
-
-// Check holds the headers and the body of a request to the closed list. An
-// error says in one line what the list does not hold.
-func Check(r *http.Request, content []byte) (Request, error) {
+// Check implements modelapi.API.
+func (API) Check(r *http.Request, content []byte) (modelapi.Request, error) {
 	facts, err := closedlist.Check(content, body)
 	if err != nil {
-		return Request{}, err
+		return modelapi.Request{}, err
 	}
 	if len(r.Trailer) > 0 {
-		return Request{}, errors.New("a request with trailers is not on the closed list")
+		return modelapi.Request{}, errors.New("a request with trailers is not on the closed list")
 	}
 	passed := http.Header{}
 	for name, values := range r.Header {
@@ -221,38 +222,51 @@ func Check(r *http.Request, content []byte) (Request, error) {
 		}
 		check, listed := passedHeaders[lower]
 		if !listed {
-			return Request{}, fmt.Errorf("the header %.64q is not on the closed list", lower)
+			return modelapi.Request{}, fmt.Errorf("the header %.64q is not on the closed list", lower)
 		}
 		if len(values) != 1 {
-			return Request{}, fmt.Errorf("the header %s must be there once", lower)
+			return modelapi.Request{}, fmt.Errorf("the header %s must be there once", lower)
 		}
 		if err := check(values[0]); err != nil {
-			return Request{}, fmt.Errorf("the header %s %w", lower, err)
+			return modelapi.Request{}, fmt.Errorf("the header %s %w", lower, err)
 		}
 		passed[textproto.CanonicalMIMEHeaderKey(lower)] = values
 	}
 	for _, name := range []string{"content-type", "anthropic-version"} {
 		if passed.Get(name) == "" {
-			return Request{}, fmt.Errorf("the header %s is missing", name)
+			return modelapi.Request{}, fmt.Errorf("the header %s is missing", name)
 		}
 	}
-	return Request{
+	return modelapi.Request{
 		Model:           facts.Texts["model"],
 		MaxOutputTokens: facts.Counts["max_tokens"],
 		Tools:           slices.Contains(facts.Fields, "tools"),
 		TextBytes:       facts.TextBytes,
+		URL:             vendorURL,
 		Header:          passed,
 	}, nil
 }
 
-// WithVendorKey adds the vendor key to the headers of a request.
-func WithVendorKey(header http.Header, key string) http.Header {
-	header.Set("x-api-key", key)
-	return header
+// keyFormat is what a key for the vendor's API looks like. The tokens of a
+// subscription login start differently, and MAGS does not take them.
+var keyFormat = regexp.MustCompile(`\Ask-ant-api[A-Za-z0-9_-]{16,256}\z`)
+
+// CheckKey implements modelapi.API.
+func (API) CheckKey(key string) error {
+	if !keyFormat.MatchString(key) {
+		return errors.New("it is not an API key of Anthropic: store the key itself, which starts with sk-ant-api")
+	}
+	return nil
 }
 
-// AnswerHeader is the part of the vendor's headers that goes back to the run.
-func AnswerHeader(vendor http.Header) http.Header {
+// SetKey implements modelapi.API.
+func (API) SetKey(header http.Header, key string) { header.Set("x-api-key", key) }
+
+// RequestID implements modelapi.API.
+func (API) RequestID(vendor http.Header) string { return vendor.Get("request-id") }
+
+// AnswerHeader implements modelapi.API.
+func (API) AnswerHeader(vendor http.Header) http.Header {
 	passed := http.Header{}
 	for _, name := range answerHeaders {
 		if value := vendor.Get(name); value != "" {
@@ -261,6 +275,3 @@ func AnswerHeader(vendor http.Header) http.Header {
 	}
 	return passed
 }
-
-// API is the name of this model API.
-const API = modelapi.AnthropicMessages

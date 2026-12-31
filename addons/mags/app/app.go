@@ -10,26 +10,37 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"execution-substrate/addons/mags/activeruns"
+	"execution-substrate/addons/mags/anthropicmessages"
 	"execution-substrate/addons/mags/api"
 	"execution-substrate/addons/mags/config"
 	"execution-substrate/addons/mags/door"
+	"execution-substrate/addons/mags/modelapi"
+	"execution-substrate/addons/mags/money"
+	"execution-substrate/addons/mags/runlookup"
 	"execution-substrate/addons/mags/spend"
 	"execution-substrate/addons/mags/vendorclient"
 	"execution-substrate/addons/mags/vendorkeys"
 )
 
-// App is MAGS: one server for ES, and one for each lane.
+// modelAPIs are the model APIs that MAGS knows.
+var modelAPIs = []modelapi.API{anthropicmessages.API{}}
+
+// App is MAGS: one server that says whether it is ready, and one for each
+// scope.
 type App struct {
 	cfg     config.Config
 	store   *spend.Store
+	runs    *activeruns.Runs
 	doors   *door.Doors
 	control *http.Server
-	lanes   []*http.Server // in the order of cfg.Lanes
+	scopes  []*http.Server // in the order of cfg.Scopes
 	started atomic.Bool
 	listen  func(network, address string) (net.Listener, error)
 }
@@ -37,41 +48,70 @@ type App struct {
 // Addresses are where a started App listens.
 type Addresses struct {
 	Control string
-	Lanes   []string // in the order of the config
+	Scopes  []string // in the order of the config
 }
 
-func New(cfg config.Config) (*App, error) {
+// outside is what MAGS takes from outside its own code and config.
+type outside struct {
+	vendor    *vendorclient.Client
+	modelAPIs []modelapi.API
+	now       func() time.Time
+}
+
+// New reads everything that cfg names, the vendor keys included. An error says
+// what MAGS cannot start with. now is time.Now but in a test, because the prices
+// of the models end on a day.
+func New(cfg config.Config, now func() time.Time) (*App, error) {
 	client, err := vendorclient.New()
 	if err != nil {
 		return nil, err
 	}
-	return newApp(cfg, client, time.Now)
+	return newApp(cfg, outside{vendor: client, modelAPIs: modelAPIs, now: now})
 }
 
-func newApp(cfg config.Config, client *vendorclient.Client, now func() time.Time) (*App, error) {
+func newApp(cfg config.Config, from outside) (*App, error) {
 	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	scopes, err := scopesOf(cfg, from.modelAPIs, from.now())
+	if err != nil {
 		return nil, err
 	}
 	// Before the first of them is opened (internal/pathtrust).
 	if err := config.Service.Check(cfg.TrustedPaths()...); err != nil {
 		return nil, err
 	}
-	store, err := spend.Open(cfg.State.Dir, cfg.State.MaxBytes, now)
+	lookup, err := runlookup.New(api.ServiceName, runlookup.Settings{
+		URL: cfg.RunLookup.URL, ServerName: cfg.RunLookup.ServerName,
+		ClientCertFile: cfg.RunLookup.ClientCertFile, ClientKeyFile: cfg.RunLookup.ClientKeyFile, RootCAFile: cfg.RunLookup.RootCAFile,
+		Timeout: cfg.RunLookup.Timeout(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	keys, err := readKeys(cfg, scopes)
+	if err != nil {
+		return nil, err
+	}
+	store, err := spend.Open(cfg.State.Dir, cfg.State.MaxBytes, from.now)
 	if err != nil {
 		return nil, fmt.Errorf("open state.dir: %w", err)
 	}
-	keys := vendorkeys.New(cfg.VendorKeys.Dir)
-	app := &App{cfg: cfg, listen: net.Listen, store: store, doors: door.New(store, keys, client, now)}
-	var lanes []api.Lane
-	for _, lane := range cfg.Lanes {
-		laneDoor := app.doors.Lane(lane.Name)
-		server := door.NewServer(laneDoor)
-		server.ErrorLog = log.New(os.Stderr, "mags-lane-"+lane.Name+": ", log.LstdFlags)
-		app.lanes = append(app.lanes, server)
-		lanes = append(lanes, api.Lane{Name: lane.Name, RefusedTokens: laneDoor.RefusedTokens})
+	runs := activeruns.New(lookup, from.now)
+	app := &App{
+		cfg: cfg, listen: net.Listen, store: store, runs: runs,
+		doors: door.New(door.Parts{Runs: runs, Store: store, Keys: keys, Vendor: from.vendor, Now: from.now}),
+	}
+	var health []api.Scope
+	for _, scope := range scopes {
+		scopeDoor := app.doors.Door(scope)
+		server := door.NewServer(scopeDoor)
+		server.ErrorLog = log.New(os.Stderr, "mags-scope-"+scope.Name+": ", log.LstdFlags)
+		app.scopes = append(app.scopes, server)
+		health = append(health, api.Scope{Name: scope.Name, RefusedRunIdentities: scopeDoor.RefusedRunIdentities})
 	}
 	app.control = &http.Server{
-		Handler:      api.NewServer(store, keys, lanes, now, cfg.Security.BootstrapIssuerCommonName, app.started.Load).Handler(),
+		Handler:      api.NewServer(health, keys.Ready, app.started.Load).Handler(),
 		ReadTimeout:  cfg.ReadTimeout(),
 		WriteTimeout: cfg.WriteTimeout(),
 		ErrorLog:     log.New(os.Stderr, "mags-http: ", log.LstdFlags),
@@ -79,7 +119,62 @@ func newApp(cfg config.Config, client *vendorclient.Client, now func() time.Time
 	return app, nil
 }
 
-// Start listens for ES and for every lane, or for nobody.
+// scopesOf brings the scopes of the config together with the model APIs that
+// MAGS knows. A model without a price at now is refused here, and not only when
+// a run asks for it.
+func scopesOf(cfg config.Config, known []modelapi.API, now time.Time) ([]door.Scope, error) {
+	var names []string
+	for _, api := range known {
+		names = append(names, api.Name())
+	}
+	var scopes []door.Scope
+	for i, from := range cfg.Scopes {
+		at := fmt.Sprintf("scopes[%d]", i)
+		most, err := money.ParseSpendCap(from.MaxRunSpendUSD)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", at, err)
+		}
+		scope := door.Scope{Name: from.Name, MaxRunSpend: most, MaxAnswerAge: from.MaxAnswerAge()}
+		for j, access := range from.ModelAPIs {
+			at := fmt.Sprintf("%s.model_apis[%d]", at, j)
+			which := slices.Index(names, access.API)
+			if which < 0 {
+				return nil, fmt.Errorf("%s.api %q is not known: use one of %q", at, access.API, names)
+			}
+			for _, model := range access.Models {
+				if _, err := known[which].PriceOf(model, now); err != nil {
+					return nil, fmt.Errorf("%s.models: %w", at, err)
+				}
+			}
+			scope.ModelAPIs = append(scope.ModelAPIs, door.Access{API: known[which], KeyName: access.KeyName, Models: access.Models})
+		}
+		scopes = append(scopes, scope)
+	}
+	return scopes, nil
+}
+
+// readKeys opens the secret store and reads the vendor key of every scope.
+func readKeys(cfg config.Config, scopes []door.Scope) (*vendorkeys.Keys, error) {
+	secrets, err := cfg.SecretStore.Open(api.ServiceName)
+	if err != nil {
+		return nil, err
+	}
+	var uses []vendorkeys.Use
+	for _, scope := range scopes {
+		for _, access := range scope.ModelAPIs {
+			if use := (vendorkeys.Use{API: access.API, Name: access.KeyName}); !slices.Contains(uses, use) {
+				uses = append(uses, use)
+			}
+		}
+	}
+	keys := vendorkeys.New(secrets, uses)
+	if err := keys.ReadAll(context.Background()); err != nil {
+		return nil, fmt.Errorf("read the vendor keys: %w", err)
+	}
+	return keys, nil
+}
+
+// Start listens at every address of the config, or at none.
 func (a *App) Start() (addresses Addresses, err error) {
 	tlsConfig, err := a.loadTLSConfig()
 	if err != nil {
@@ -107,18 +202,18 @@ func (a *App) Start() (addresses Addresses, err error) {
 	}
 	addresses.Control = control.Addr().String()
 	var doors []net.Listener
-	for _, lane := range a.cfg.Lanes {
-		clients, _ := lane.Clients() // newApp has validated it. An invalid one holds no address.
-		listener, err := listen("lane "+lane.Name, lane.BindAddress, lane.Port)
+	for _, scope := range a.cfg.Scopes {
+		clients, _ := scope.Clients() // newApp has validated it. An invalid one holds no address.
+		listener, err := listen("scope "+scope.Name, scope.BindAddress, scope.Port)
 		if err != nil {
 			return Addresses{}, err
 		}
-		addresses.Lanes = append(addresses.Lanes, listener.Addr().String())
+		addresses.Scopes = append(addresses.Scopes, listener.Addr().String())
 		doors = append(doors, door.Limit(listener, clients))
 	}
 	go serve(a.control, tls.NewListener(control, tlsConfig))
 	for i, listener := range doors {
-		go serve(a.lanes[i], listener)
+		go serve(a.scopes[i], listener)
 	}
 	a.started.Store(true)
 	return addresses, nil
@@ -134,7 +229,7 @@ func serve(server *http.Server, listener net.Listener) {
 // off. It returns after all of them are settled in their ledgers.
 func (a *App) Shutdown(ctx context.Context) error {
 	a.started.Store(false)
-	servers := append([]*http.Server{a.control}, a.lanes...)
+	servers := append([]*http.Server{a.control}, a.scopes...)
 	errs := make([]error, len(servers)+1)
 	var wait sync.WaitGroup
 	for i, server := range servers {
@@ -148,6 +243,7 @@ func (a *App) Shutdown(ctx context.Context) error {
 	}
 	wait.Wait()
 	a.doors.Close()
+	a.runs.Close()
 	errs[len(servers)] = a.store.Close()
 	return errors.Join(errs...)
 }
