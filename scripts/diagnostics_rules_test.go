@@ -461,7 +461,7 @@ func TestDiagnosticsRulesCategoryBundlesHoldTheirOwnComponents(t *testing.T) {
 				"note=ES workload grant rules live in ES configuration at admission_policy.workload_grants; only the operator can add one.",
 				"note=The owner policy is in ES's installation database, and only its owner can sign a new revision; with ES stopped, es policy show prints the one ES decides by.",
 			},
-			logs:  []string{"es"},
+			logs: []string{"es"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
