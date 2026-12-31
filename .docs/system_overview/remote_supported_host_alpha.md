@@ -10141,8 +10141,8 @@ mounted there belongs to another account. So the account that runs the script
 must be able to enter the folder. One that cannot be entered does not pass:
 repair or end what mounts a file system there, and run the script again. Keep a
 payload and a backup in a folder in which no other account can write, and which
-lies below no folder in which one can. Only a payload's folder may lie in a
-sticky folder of root's, such as `/tmp`.
+lies below no folder in which one can. Of these two, only a payload's folder may
+lie in a sticky folder of root's, such as `/tmp`.
 
 The list names the main folders of each tool, not every folder that it looks at
 twice.

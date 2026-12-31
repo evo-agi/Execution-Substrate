@@ -303,6 +303,15 @@ os.stat, os.lstat = go_in, look
 			t.Errorf("%s: %q, want %q", inside, got, want)
 		}
 	}
+	// Where the layout has a file, a folder is wrong, whether it can be entered or not.
+	for inside, want := range map[string]string{"gone": "", "ENOENT": "/way/auto is a folder; put the file itself there", "EACCES": "/way/auto is a folder; put the file itself there",
+		"dead": fmt.Sprintf("[Errno %d] Host is down: '/way/auto'", syscall.EHOSTDOWN)} {
+		var got string
+		upgradeProbe(t, hostUpdatesTool, probe, &got, nil, insideTree(t), inside, `said(lambda: m.entry_problem("/way/auto", "file")) or [m.entry_problem("/way/auto", "file") or ""]`)
+		if got != want {
+			t.Errorf("%s, in the place of a file: %q, want %q", inside, got, want)
+		}
+	}
 }
 
 // failingAt has the tool answer as on a host where whatever goes through folder
