@@ -605,7 +605,7 @@ Where ES stops and Nomad takes over:
   retention call follows for a caller that is not the run's submitter.
 - `observeRun` reads the job's allocations, with one request and after `fetchJob`, applies the explicit current projected-allocation policy (`projectAllocations`), and says whether the run is over and with which exit code ([contracts](contracts.md) section 12).
 - Once the job is `dead` and Nomad is done with every allocation (`nomadAllocation.done`), `observeRun` reads the run's `platform` folder (`readRunFolder`). It tries up to five times, because ES refuses its folders while the host's mounts change, and Docker changes them whenever a container starts or ends. The supervisor's `run-ended.json` (`es/internal/runend`) decides that the run is over, with which exit code, and which allocation did the work. Without it, Nomad must show how every allocation ended (`nomadTaskState.endSeen`), and a `run-started` file whose start Nomad does not show, or a folder that is gone, keeps the run from being over: ES answers `404 execution_not_found` when Nomad shows no allocation or only refused starts, and `running` otherwise.
-- The status path derives the public `lifecycle_projection` fact from implementation-private Nomad lifecycle observation inputs, without exposing Nomad job IDs, allocation IDs, or backend revision structure.
+- The status path derives the public `lifecycle_projection` fact from implementation-private Nomad lifecycle observation inputs, without exposing Nomad job IDs, allocation IDs, or backend revision structure. The revision is HMAC-SHA-256 over those inputs with a 32-byte key that the Service draws from `crypto/rand` at startup.
 - The lifecycle/result paths attach additive outcome-evidence descriptors for current response facts without exposing Nomad IDs, task IDs, host paths, result filesystem paths, or result payload contents.
 
 Status path:
@@ -646,7 +646,7 @@ Cancel path:
 - ES does not consult any ES-owned run store for lifecycle lookup.
 - `projectAllocations` is the only allocation-selection logic in the current implementation.
 - Post-submit lifecycle reads are read-through from Nomad rather than reconstructed from staging directories or ES memory. How a run ended is the one exception: the supervisor's end record in the run's staging folder goes before what Nomad says ([contracts](contracts.md) section 12).
-- The lifecycle projection revision is a same-run status read token only; callers may compare it for the same run, and no lifecycle write path accepts it as a precondition.
+- The lifecycle projection revision is a same-run status read token only; callers may compare it for the same run only when made by the same ES process, and no lifecycle write path accepts it as a precondition.
 - Outcome-evidence descriptors are response labels only; no lifecycle write path accepts them as preconditions and no descriptor is a scheduler identifier.
 - Status `authority_handoff` recovery is also read-through from the submitted runtime spec. It does not add ES run persistence, and it does not expose backend job/allocation IDs.
 

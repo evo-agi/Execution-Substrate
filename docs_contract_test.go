@@ -5205,7 +5205,7 @@ func TestPrimaryMilestoneRealignmentPreservesESOwnership(t *testing.T) {
 		}
 	}
 	assertContainsAll(t, "PLANS lifecycle projection invariant", plans,
-		"Callers may compare equality/change for the same run only.",
+		"Callers may compare equality/change for the same run only when made by the same ES process.",
 		"They must not parse or order it, infer scheduler or backend state from it",
 		"or treat it as a Nomad identifier or index.",
 	)
@@ -6476,7 +6476,7 @@ func TestLifecycleProjectionAuthorityLabelsAreDocumented(t *testing.T) {
 	)
 	assertContainsAll(t, "PLANS lifecycle projection authority labels", plans,
 		"Nomad remains authoritative for submitted execution lifecycle; ES must not invent a parallel lifecycle store or scheduler authority.",
-		"Callers may compare equality/change for the same run only.",
+		"Callers may compare equality/change for the same run only when made by the same ES process.",
 		"not a Control Plane workflow version or revision",
 		"not proof of freshness outside the documented same-run status read model",
 		"Orchestration, workflow state, review, checkpoint, finalization, intervention, and operator-facing control semantics belong to a consumer, not to ES, and no consumer defines ES core contracts.",

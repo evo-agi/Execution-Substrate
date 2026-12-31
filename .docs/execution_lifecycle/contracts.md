@@ -2003,6 +2003,7 @@ unchanged.
   accepted; limit plus one, fixed-length truncation or surplus, malformed or
   trailing JSON, and missing EvalID fail with the fixed submission message.
   Non-success response bodies are not read or exposed.
+- ES registers a job only when no job with that ID exists (`EnforceIndex=true`, `JobModifyIndex=0`), and answers Nomad's refusal like every other failed registration, without a word about the other job, which it neither stops nor removes.
 - It uses the explicit payload reference carried by the ARS discovery record and cross-checks that reference against aggregate evidence rather than treating `artifact_digest` as the payload locator.
 - ES submits only to a Nomad that enforces access control (ACLs). After the
   execution plan is resolved and before a run is assigned or anything is
@@ -2155,8 +2156,8 @@ Successful response is `200` JSON with these current fields:
 - Status is a Nomad-backed projection.
 - `lifecycle_projection.source` is `nomad` in the current contract because Nomad is the submitted-execution lifecycle authority.
 - No alternate successful `lifecycle_projection.source` value is currently documented. Any future projection source must be recorded in `PLANS.md` and this lifecycle contract before it appears in public status JSON.
-- `lifecycle_projection.revision` is an opaque same-run read-coordination token produced by ES from implementation-private lifecycle observation inputs while serving the status request.
-- Callers may compare `lifecycle_projection.revision` values for the same `run_id` to detect that ES observed a different lifecycle projection.
+- `lifecycle_projection.revision` is an opaque same-run read-coordination token produced by ES from implementation-private lifecycle observation inputs while serving the status request. It is HMAC-SHA-256 over those inputs with 32 random bytes that each ES process draws from `crypto/rand` at start and keeps only in memory; the key is never stored, logged or shown.
+- Callers may compare `lifecycle_projection.revision` values for the same `run_id` only when the same ES process gave both: equal revisions say that ES observed the same lifecycle projection, and a changed revision says that ES observed a different lifecycle projection. After a restart of ES the revision of an unchanged run is another value, so a changed revision says to look again, not that something happened.
 - Callers must not parse or order `lifecycle_projection.revision`, infer scheduler or backend state from it, treat it as a Nomad job/allocation identifier or index, or use it as a write precondition for `logs`, `result`, or `cancel`.
 - `lifecycle_projection` remains a Nomad-backed projection with `source=nomad`
   and an opaque read-coordination revision; it is not a Nomad scheduler id, ES

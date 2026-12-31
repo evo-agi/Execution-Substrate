@@ -829,7 +829,7 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
 - Maintenance Agent summaries remain scheduler/notifier/local-evidence outputs
   only and do not define ES route semantics.
 - Nomad remains authoritative for submitted execution lifecycle; ES exposes a bounded projection and must not synthesize a parallel lifecycle authority.
-- ES status exposes a bounded `lifecycle_projection` read-coordination fact derived from Nomad observation. Its `revision` is an opaque same-run read-coordination token for status reads; callers may compare equality/change for the same run only. It is not parseable or orderable scheduler state, a scheduler ID, a write precondition, or an ES-owned lifecycle record. It is not a Control Plane workflow version or revision, result-reference id, or Nomad allocation id, and not proof of global freshness outside the documented same-run status read model.
+- ES status exposes a bounded `lifecycle_projection` read-coordination fact derived from Nomad observation. Its `revision` is an opaque same-run read-coordination token for status reads; callers may compare equality/change for the same run only when made by the same ES process. It is not parseable or orderable scheduler state, a scheduler ID, a write precondition, or an ES-owned lifecycle record. It is not a Control Plane workflow version or revision, result-reference id, or Nomad allocation id, and not proof of global freshness outside the documented same-run status read model.
 - `lifecycle_projection` remains a Nomad-backed projection with `source=nomad`
   and an opaque read-coordination revision; it is not a Nomad scheduler id, ES
   lifecycle store, or write guard.
@@ -1164,7 +1164,7 @@ Current successful response shapes:
   - ES resolves status, logs, result readiness when no retained bundle exists, and cancel through Nomad
   - ES answers status, logs, result and cancel only for the run's submitter, the caller that submitted it; any other caller gets the `execution_not_found` answer of a run that does not exist. The submitter is recorded in the Nomad job's meta and in the retained-result record, not in an ES run store (`.docs/execution_lifecycle/contracts.md` section 4, run submitter)
   - ES derives the minimal public lifecycle `status` value from Nomad-backed state as `submitted`, `running`, or `terminal`
-  - ES includes `lifecycle_projection.source = "nomad"` and an opaque `lifecycle_projection.revision` in status responses so consumers can compare status observations without inferring Nomad IDs or ES-owned run persistence
+  - ES includes `lifecycle_projection.source = "nomad"` and an opaque `lifecycle_projection.revision` in status responses so consumers can compare status observations made by the same ES process without inferring Nomad IDs or ES-owned run persistence
   - ES includes additive `outcome_evidence` on status and cancel JSON responses and successful logs/result headers to label the bounded observation or retained output source without exposing scheduler IDs, staging paths, or payload contents
   - ES may include `authority_handoff` in status from submitted runtime handoff metadata/environment, but that fact remains read-only runtime handoff evidence and is not lifecycle state
   - logs are stdout-only for task `task`

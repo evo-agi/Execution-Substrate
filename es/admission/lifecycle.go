@@ -2,6 +2,7 @@ package admission
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -164,7 +165,7 @@ func (s *Service) Status(ctx context.Context, runID string) (ExecutionStatusResu
 		Success:             true,
 		RunID:               locator.RunID,
 		Status:              executionLifecycleStatusSubmitted,
-		LifecycleProjection: lifecycleProjectionFromNomad(job.ModifyIndex),
+		LifecycleProjection: s.lifecycleProjectionFromNomad(job.ModifyIndex),
 	}
 	if authorityHandoff, ok := authorityHandoffFromNomadJob(job); ok {
 		result.AuthorityHandoff = authorityHandoff
@@ -188,7 +189,7 @@ func (s *Service) Status(ctx context.Context, runID string) (ExecutionStatusResu
 	if !run.over {
 		result.Status = executionLifecycleStatusRunning
 	}
-	result.LifecycleProjection = lifecycleProjectionFromNomad(job.ModifyIndex, allocation.modifiedAt)
+	result.LifecycleProjection = s.lifecycleProjectionFromNomad(job.ModifyIndex, allocation.modifiedAt)
 
 	observation := outcomeObservationNomadProjectedAllocation
 	if _, ok := allocation.TaskStates[nomadTaskName]; ok {
@@ -494,17 +495,22 @@ func (c *nomadClient) fetchProjectedAllocation(ctx context.Context, jobID string
 	return currentLifecycleProjectionPolicy{}.projectAllocations(payload), nil
 }
 
-func lifecycleProjectionFromNomad(indices ...uint64) LifecycleProjection {
-	hasher := sha256.New()
-	_, _ = hasher.Write([]byte("nomad-lifecycle-projection/v1\n"))
+// lifecycleProjectionFromNomad derives a projection revision as HMAC-SHA-256
+// over the implementation-private observation inputs, keyed with key.
+func lifecycleProjectionFromNomad(key [32]byte, indices ...uint64) LifecycleProjection {
+	mac := hmac.New(sha256.New, key[:])
+	_, _ = mac.Write([]byte("nomad-lifecycle-projection/v1\n"))
 	for _, index := range indices {
-		_, _ = fmt.Fprintf(hasher, "%d\n", index)
+		_, _ = fmt.Fprintf(mac, "%d\n", index)
 	}
-	sum := hasher.Sum(nil)
 	return LifecycleProjection{
 		Source:   lifecycleProjectionSourceNomad,
-		Revision: hex.EncodeToString(sum),
+		Revision: hex.EncodeToString(mac.Sum(nil)),
 	}
+}
+
+func (s *Service) lifecycleProjectionFromNomad(indices ...uint64) LifecycleProjection {
+	return lifecycleProjectionFromNomad(s.lifecycleRevisionKey, indices...)
 }
 
 // taskLog is what Nomad holds of a task's stdout, or its first
