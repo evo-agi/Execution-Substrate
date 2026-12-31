@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -18,6 +19,7 @@ import (
 
 	"execution-substrate/es/admission"
 	"execution-substrate/es/api"
+	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/internal/runidentity"
 	"execution-substrate/internal/callerauth"
@@ -362,12 +364,12 @@ func TestAWaitingAddonIsToldWhenNomadOrESStops(t *testing.T) {
 		time.Sleep(time.Second)
 		return answer
 	}
-	expect := func(what string, got lookupTestAnswer, at time.Time) {
+	expect := func(what string, got lookupTestAnswer, late time.Duration) {
 		t.Helper()
-		if late := got.at.Sub(at); !strings.HasPrefix(got.text, "503 ") || !strings.HasSuffix(got.text, lookupTestUnavailable) || late > time.Second {
+		if !strings.HasPrefix(got.text, "503 ") || !strings.HasSuffix(got.text, lookupTestUnavailable) || late > time.Second {
 			t.Errorf("%s: %s after %v, want 503 within a second", what, got.text, late)
 		} else {
-			t.Logf("%s: answered %v after it", what, late.Round(time.Millisecond))
+			t.Logf("%s: answered after %v", what, late.Round(time.Millisecond))
 		}
 	}
 
@@ -379,7 +381,25 @@ func TestAWaitingAddonIsToldWhenNomadOrESStops(t *testing.T) {
 	if took := time.Since(at); took > 2*time.Second {
 		t.Errorf("ES took %v to stop while a question waited", took)
 	}
-	expect("ES stops", <-answer, at)
+	got := <-answer
+	expect("ES stops", got, got.at.Sub(at))
+
+	// The same for ES as its own program starts it. Nobody may ask it over HTTP
+	// while it has no setting for add-ons.
+	held := make(chan string, 1)
+	go func() {
+		answer, err := esapp.AdmissionService(stack.es).LookupRun(context.Background(), "mags", run.identity, 15*time.Second)
+		held <- fmt.Sprint(answer.Active, " ", err)
+	}()
+	time.Sleep(time.Second)
+	at = time.Now()
+	if err := stack.es.Shutdown(t.Context()); err != nil {
+		t.Errorf("ES's own program stops: %v", err)
+	}
+	stack.esRunning = false
+	if text := <-held; !strings.Contains(text, "no longer says") || time.Since(at) > time.Second {
+		t.Errorf("ES's own program stops: %s after %v", text, time.Since(at))
+	}
 
 	second := startLookupTestES(t, stack, cfg)
 	answer = waiting(second)
@@ -387,7 +407,9 @@ func TestAWaitingAddonIsToldWhenNomadOrESStops(t *testing.T) {
 	if err := stack.nomad.cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
-	expect("Nomad dies", <-answer, at)
-	expect("asked while Nomad is away", second.ask(second.client, run.identity, "15"), time.Now().Add(-500*time.Millisecond))
+	got = <-answer
+	expect("Nomad dies", got, got.at.Sub(at))
+	got = second.ask(second.client, run.identity, "15")
+	expect("asked while Nomad is away", got, got.after)
 	_ = exec.Command("docker", "rm", "-f", "task-"+run.allocationID).Run()
 }

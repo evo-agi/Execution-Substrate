@@ -131,6 +131,7 @@ func TestOnlyAQuestionOfTheContractsFormIsAsked(t *testing.T) {
 		{"the name in capitals", "", formType, "Token=" + secret, nil},
 		{"a semicolon", "", formType, "token=" + secret + ";wait=1", nil},
 		{"a broken escape", "", formType, "token=" + secret + "%zz", nil},
+		{"a good token beside a part that cannot be read", "", formType, "token=" + secret + "&wait%zz=1", nil},
 		{"a wait of nothing", "", formType, "token=" + secret + "&wait=", nil},
 		{"a wait of 0", "", formType, "token=" + secret + "&wait=0", nil},
 		{"a wait of 16", "", formType, "token=" + secret + "&wait=16", nil},
