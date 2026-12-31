@@ -1076,7 +1076,9 @@ func TestTwoLedgersCannotTakeTheSameRoom(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
-	f.store.maxBytes = 4<<10 + 4*(MaxLedgerBytes+4<<10)
+	// Room for four, and a megabyte: MAGS writes a ledger anew before it goes
+	// on, so for a moment some of them are there twice.
+	f.store.maxBytes = 1<<20 + 4*(MaxLedgerBytes+4<<10)
 	var begun, full atomic.Int32
 	var wait sync.WaitGroup
 	for number := range 20 {
