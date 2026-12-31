@@ -58,6 +58,8 @@ type lookupNomad struct {
 	// open counts the connections to it, and mostOpen the most at a time.
 	protocol       string
 	open, mostOpen int
+	// elsewhere is where its redirects lead.
+	elsewhere string
 }
 
 func newLookupNomad() *lookupNomad {
@@ -65,7 +67,7 @@ func newLookupNomad() *lookupNomad {
 		protocol: "h2", index: 40, changed: make(chan struct{}), fail: map[string]int{}, hang: map[string]bool{}, asked: map[string]int{},
 		job: map[string]any{
 			"ID": "exec-" + lookupRunID, "Status": "running", "Stop": false, "ModifyIndex": 31,
-			"Meta":       map[string]string{"run_id": lookupRunID, runSubmitterMetaKey: "spiffe://execution.internal/operator/local", runAddonMetaKey: "mags", runAddonScopeMetaKey: "anthropic-coding"},
+			"Meta":       map[string]string{"run_id": lookupRunID, runSubmitterMetaKey: "spiffe://execution.internal/operator/local", "execution_substrate.addon": "mags", "execution_substrate.addon_scope": "anthropic-coding"},
 			"TaskGroups": []map[string]any{{"Name": "execution", "MaxRunDuration": int64(time.Hour)}},
 		},
 		allocation: map[string]any{
@@ -131,6 +133,9 @@ func (n *lookupNomad) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if status := n.fail[path]; status != 0 {
+		if n.elsewhere != "" {
+			w.Header().Set("Location", n.elsewhere)
+		}
 		http.Error(w, "stand-in", status)
 		return
 	}
@@ -250,6 +255,7 @@ func TestAnActiveRunGetsItsFactsAndEveryOtherOneIsNotActive(t *testing.T) {
 		{name: "its task has ended", change: allocation("TaskStates", map[string]any{"task": map[string]any{"State": "dead"}})},
 		{name: "its time is over", change: started(time.Hour, time.Hour)},
 		{name: "it has no time limit", change: job("TaskGroups", []map[string]any{{"Name": "execution"}})},
+		{name: "it has no time limit, and Nomad's clock is ahead", change: started(-time.Hour, 0)},
 		{name: "a negative time limit", change: job("TaskGroups", []map[string]any{{"MaxRunDuration": -1}})},
 		{name: "it says nothing about its limit", change: job("TaskGroups", nil)},
 		{name: "a job of two groups", change: job("TaskGroups", []map[string]any{{"MaxRunDuration": int64(time.Hour)}, {"MaxRunDuration": int64(time.Minute)}})},
@@ -399,14 +405,14 @@ func TestAHeldAnswerEndsWithTheRunsOwnTime(t *testing.T) {
 func TestAHeldAnswerIsNoGuessWhenNomadFallsSilent(t *testing.T) {
 	t.Parallel()
 	nomad := newLookupNomad()
-	answer := hold(t.Context(), lookupService(t, nomad, 1), lookupIdentity(t, nil), 2*time.Second)
+	answer := hold(t.Context(), lookupService(t, nomad, 2), lookupIdentity(t, nil), 2*time.Second)
 	waitForTheWatch(t, nomad)
 	nomad.mu.Lock()
 	nomad.hang["/v1/job/exec-"+lookupRunID] = true
 	nomad.mu.Unlock()
-	got := within(t, "Nomad is silent", answer, 5*time.Second)
-	if got.err == nil || got.err.Code != codeExecutionRuntimeUnavailable || got.run.Active || got.after < 2*time.Second || got.after > 4*time.Second {
-		t.Errorf("%+v, %v after %v; want no answer after about 3 s", got.run, got.err, got.after)
+	got := within(t, "Nomad is silent", answer, 6*time.Second)
+	if got.err == nil || got.err.Code != codeExecutionRuntimeUnavailable || got.run.Active || got.after < 4*time.Second || got.after > 5*time.Second {
+		t.Errorf("%+v, %v after %v; want no answer after the wait of 2 s and the time limit of 2 s", got.run, got.err, got.after)
 	}
 }
 
@@ -440,6 +446,25 @@ func TestNoAnswerFromNomadIsNoAnswerAboutTheRun(t *testing.T) {
 		t.Errorf("without a Nomad: %v", err)
 	}
 	new(Service).StopRunLookups()
+}
+
+// A redirect could lead ES's Nomad token to anybody.
+func TestALookupFollowsNoRedirect(t *testing.T) {
+	t.Parallel()
+	followed := make(chan string, 10)
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { followed <- r.URL.Path }))
+	t.Cleanup(elsewhere.Close)
+	job := "/v1/job/exec-" + lookupRunID
+	for _, path := range []string{"/.well-known/jwks.json", job, job + "/allocations"} {
+		nomad := newLookupNomad()
+		nomad.fail[path], nomad.elsewhere = http.StatusTemporaryRedirect, elsewhere.URL+"/followed"
+		if got, err := lookupService(t, nomad, 2).LookupRun(t.Context(), "mags", lookupIdentity(t, nil), 0); err == nil || err.Code != codeExecutionRuntimeUnavailable {
+			t.Errorf("%s: %+v, %v; want no answer", path, got, err)
+		}
+	}
+	if len(followed) > 0 {
+		t.Errorf("ES followed a redirect to %s", <-followed)
+	}
 }
 
 // A made-up identity is refused before Nomad is asked about any run.
@@ -488,8 +513,10 @@ func TestManyQuestionsAreOneQuestionToNomadOnFewConnections(t *testing.T) {
 			}
 			nomad.mu.Lock()
 			defer nomad.mu.Unlock()
-			if nomad.mostOpen > lookupConnections {
-				t.Errorf("ES had %d connections to Nomad, want at most %d", nomad.mostOpen, lookupConnections)
+			// A connection that ES has closed counts here until the stand-in
+			// notices, and ES may have opened the next one by then.
+			if nomad.mostOpen > 2*lookupConnections {
+				t.Errorf("ES had %d connections to Nomad, want about %d at most", nomad.mostOpen, lookupConnections)
 			}
 			if keys := nomad.asked["/.well-known/jwks.json"]; keys > 3 {
 				t.Errorf("ES asked for the keys %d times", keys)
