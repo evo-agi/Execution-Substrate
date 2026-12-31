@@ -34,7 +34,7 @@ import (
 )
 
 const spireAgentGuardDriver = `import base64, contextlib, dataclasses, errno, fcntl, grp, hashlib
-import importlib.util, io, json, os, pwd, shutil, socket, stat, sys, time
+import importlib.util, io, json, os, pwd, shutil, socket, stat, sys, time, types
 spec = importlib.util.spec_from_file_location("ra_spire_agent_guard", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = mod
@@ -412,10 +412,29 @@ try:
             os.makedirs(valid)
             os.chmod(valid, 0o750)
             runner = mod.Runner(L, mod.Report("status", False))
-            lines = mod.tmpfiles_lines(runner, [valid])
             stat_result = os.stat(valid)
+
+            def lookup_user(uid):
+                if uid != stat_result.st_uid:
+                    raise KeyError(uid)
+                return types.SimpleNamespace(pw_name="spire_user")
+
+            def lookup_group(gid):
+                if gid != stat_result.st_gid:
+                    raise KeyError(gid)
+                return types.SimpleNamespace(gr_name="spire_group")
+
+            real_getpwuid = mod.pwd.getpwuid
+            real_getgrgid = mod.grp.getgrgid
+            mod.pwd.getpwuid = lookup_user
+            mod.grp.getgrgid = lookup_group
+            try:
+                lines = mod.tmpfiles_lines(runner, [valid])
+            finally:
+                mod.pwd.getpwuid = real_getpwuid
+                mod.grp.getgrgid = real_getgrgid
             ok = len(lines) == 1
-            ok = ok and lines[0][0] == "d %s 0750 %s %s -" % (valid, user, group)
+            ok = ok and lines[0][0] == "d %s 0750 spire_user spire_group -" % valid
             ok = ok and lines[0][2] == 0o750
             ok = ok and (lines[0][3], lines[0][4]) == (stat_result.st_uid, stat_result.st_gid)
             return ok, lines
