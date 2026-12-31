@@ -1170,12 +1170,12 @@ stop_started_vault() {
   # Another Ctrl-C must not end the stop, nor a message that nobody can read.
   trap '' HUP INT QUIT TERM PIPE
   trap - EXIT
-  # Taken before anything is said: in the bash of macOS, a message that nobody
-  # could read comes out again in the next $(...).
   local unit left old_data="${RAFT_BACKUP_PATH:+; the old data is in ${RAFT_BACKUP_PATH}}"
   unit="$(unit_name)"
-  # sudo may ask for a password now, so say first what it is for.
-  warn "Stopping ${unit} again: it may not be initialized, and then anyone who reaches it can initialize it" || true
+  # sudo may ask for a password now, so say first what it is for. In a shell of
+  # its own: in the bash of macOS, a message that nobody could read comes out
+  # again in the next $(...).
+  (warn "Stopping ${unit} again: it may not be initialized, and then anyone who reaches it can initialize it") >&2 || true
   left="$(sudo sh -c "${VAULT_STOP}" sh "${unit}" "${VAULT_CONTROL_GROUPS}")" && [[ "${left}" != *again* ]] || die "${unit} may still run${old_data}; stop it with: sudo systemctl stop ${unit}"
   # Nothing is left for the guard.
   sudo systemctl stop "${VAULT_GUARD}" 2>/dev/null || true
