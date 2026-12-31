@@ -429,10 +429,11 @@ type Error struct {
 	record string
 }
 
-// quotingRequestError is a 400 whose message has quoted, a text of the request,
-// between before and after. Every message that holds such a text is made here.
-func quotingRequestError(code, before, quoted, after string) *Error {
-	return &Error{Status: http.StatusBadRequest, Code: code, Message: before + quoted + after, record: before + after}
+// quotingRequestError is a refusal whose message has quoted, text from outside
+// ES, between before and after. Every message that holds such a text is made
+// here.
+func quotingRequestError(status int, code, before, quoted, after string) *Error {
+	return &Error{Status: status, Code: code, Message: before + quoted + after, record: before + after}
 }
 
 func (e *Error) Error() string {
@@ -1517,16 +1518,16 @@ func validateInvocationAgainstManifest(invocation ArtifactInvocation, manifest M
 			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "invocation.env " + nomadEvaluatedText}
 		}
 		if !isPortableEnvironmentKey(key) {
-			return quotingRequestError(codeInvalidRequest, "environment key must be ASCII letters, digits and underscores, not starting with a digit", fmt.Sprintf(": %q", key), "")
+			return quotingRequestError(http.StatusBadRequest, codeInvalidRequest, "environment key must be ASCII letters, digits and underscores, not starting with a digit", fmt.Sprintf(": %q", key), "")
 		}
 		if isReservedRuntimeEnvKey(key) {
-			return quotingRequestError(codeInvalidRequest, "environment key is reserved for runtime identity or control-plane use", ": "+key, "")
+			return quotingRequestError(http.StatusBadRequest, codeInvalidRequest, "environment key is reserved for runtime identity or control-plane use", ": "+key, "")
 		}
 		if _, ok := allowedEnv[key]; !ok {
-			return quotingRequestError(codeInvalidRequest, "environment key is not allowed by the runtime interface", ": "+key, "")
+			return quotingRequestError(http.StatusBadRequest, codeInvalidRequest, "environment key is not allowed by the runtime interface", ": "+key, "")
 		}
 		if len(key)+len("=")+len(value) > maxProcessStringBytes {
-			return quotingRequestError(codeInvalidRequest, "environment entry", " "+key, fmt.Sprintf(" is longer than %d bytes, which Linux cannot start a program with: put the value in a mount", maxProcessStringBytes))
+			return quotingRequestError(http.StatusBadRequest, codeInvalidRequest, "environment entry", " "+key, fmt.Sprintf(" is longer than %d bytes, which Linux cannot start a program with: put the value in a mount", maxProcessStringBytes))
 		}
 	}
 	if err := validateRuntimeMounts(invocation.Mounts); err != nil {
@@ -1535,7 +1536,7 @@ func validateInvocationAgainstManifest(invocation ArtifactInvocation, manifest M
 	allowedMountTargets := declaredStringSet(manifest.RuntimeInterface.MountTargets)
 	for _, mount := range invocation.Mounts {
 		if _, ok := allowedMountTargets[mount.TargetPath]; !ok {
-			return quotingRequestError(codeInvalidRequest, "mount target_path is not declared by the runtime interface", ": "+mount.TargetPath, "")
+			return quotingRequestError(http.StatusBadRequest, codeInvalidRequest, "mount target_path is not declared by the runtime interface", ": "+mount.TargetPath, "")
 		}
 	}
 	return nil

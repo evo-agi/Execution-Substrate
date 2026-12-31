@@ -346,7 +346,7 @@ per-mount compressed transport and extracted regular-file bodies to 8 MiB,
 with 32 MiB aggregate limits for each; complete decompressed tar streams to
 16 MiB per mount and 64 MiB aggregate, including headers and trailing bytes;
 all mounts together to 4,096 files and folders, and each path in a mount
-archive to 64 names of at most 255 bytes;
+archive to 64 names of at most 255 bytes, or 4,095 bytes with its mount target;
 runtime support to one stable no-follow regular file of at most 32 MiB;
 normalized Vault and selected system CA inputs to 256 KiB each, with a combined
 bundle limit of 524,289 bytes. These are per-submission limits, not a global
@@ -765,8 +765,9 @@ following bounded slice rules without beginning the later semantic-plan repair:
 - All mounts of a request together hold at most 4,096 files and folders,
   counting folders that only a path names, and an entry that names a folder
   again once more. A path in a mount archive has at most 64 names of at most
-  255 bytes. A change to this work keeps staging and handoff validation linear
-  in the files and folders, and bounds any new cost that grows with depth.
+  255 bytes, or 4,095 bytes with its mount target. A change to this work keeps
+  staging and handoff validation linear in the files and folders, and bounds
+  any new cost that grows with depth.
 - A mount target is at most 512 bytes long, in names of at most 255 bytes.
   One `argv` element, and one environment key with its equals sign and value,
   is at most 131,071 bytes, the most Linux starts a program with.

@@ -101,7 +101,7 @@ func TestRuntimeMountExtractionSucceedsWithOwnerOnlyMountStageRoot(t *testing.T)
 		runtimeMountArchiveEntry{name: "config", typeflag: tar.TypeDir, mode: 0o755},
 		runtimeMountArchiveEntry{name: "config/app.conf", body: []byte("mode=owner-only\n"), typeflag: tar.TypeReg, mode: 0o640},
 	)
-	archive, extractedBytes, err := validateRuntimeMountArchive(archiveBytes, maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
+	archive, extractedBytes, err := validateRuntimeMountArchive(archiveBytes, "/execution/mounts/a", maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
 	if err != nil {
 		t.Fatalf("validate runtime mount archive: %v", err)
 	}

@@ -105,6 +105,7 @@ func reliableBindingAttachMount(t *testing.T, resolved *resolvedExecution, archi
 	t.Helper()
 	parsed, _, _, err := validateRuntimeMountArchiveWithinBudgets(
 		archiveBytes,
+		target,
 		maxRuntimeMountBytes,
 		maxRuntimeMountTotalBytes,
 		maxRuntimeMountStreamBytes,

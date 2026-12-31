@@ -534,7 +534,7 @@ object or scheduler handoff.
   - read-only
   - absolute cleaned target paths
   - target paths under `/execution/mounts`
-  - each target path at most 512 bytes long, and each name in it at most 255 bytes, the longest name Linux creates. The whole path is held far below the 4,095 bytes Linux takes, because Docker creates the target below the container's root folder on the host, whose own path counts too, and the workload opens files below the target. The record of admission decisions names target paths too (section 5C).
+  - each target path at most 512 bytes long, and each name in it at most 255 bytes, the longest name Linux creates. The target is held far below the 4,095 bytes Linux takes, because Docker creates the target below the container's root folder on the host, whose own path counts too, and the workload opens files below the target. A mount target, a slash and the cleaned path of an archive entry are together at most 4,095 bytes, so the workload can open each mounted file by its absolute path. The record of admission decisions names target paths too (section 5C).
   - no overlap between mount targets
   - each target path one the artifact declares in its signed `mount_targets` list, compared byte for byte with the declared entries after surrounding white space is trimmed from them. An artifact that declares no mount target admits no caller mount, and a declared target that breaks the rules above can never be used. A declared target admits a mount of any artifact that passes evidence and runtime-trust checks, whoever published it: the declaration says where the artifact reads caller-supplied files, not whose files it trusts.
 - A request whose `invocation.artifact_digest` or `invocation.derivation_spec_digest` is not a labeled SHA-256 digest in that exact form is refused with `400 invalid_request` in `validatePrepareRequest`, before ES asks EGS or ARS, reads any evidence, stages anything or contacts Nomad. A request whose mount `source.artifact_digest` is not a labeled SHA-256 digest in that exact form is refused with `400 invalid_request` in `validateInvocationAgainstManifest`, after ES verifies the artifact evidence and before it reads the payload or any mount artifact, stages anything or contacts Nomad. A request that breaks a rule on environment keys or mount targets is refused with `400 invalid_request`, except overlapping mount targets, which keep `409 mount_conflict`. ES refuses it after it verifies the artifact evidence and before it reads the payload or any mount artifact, stages anything or contacts Nomad. ES checks environment keys in byte order of the key and reports the first that fails.
@@ -1632,7 +1632,7 @@ requirements for current Submit:
 | complete decompressed mount stream | 16 MiB per mount; 64 MiB aggregate | bytes between gzip and tar, including metadata, headers, padding, bodies, end records, and trailing bytes |
 | extracted regular-file bodies | 8 MiB per mount; 32 MiB aggregate | declared and consumed regular body bytes before allocation |
 | files and folders of all mounts | 4,096 aggregate | each archive entry, and each folder that only an entry's path names, as its header is read; an entry that names a folder again counts once more |
-| one path in a mount archive | 64 names; 255 bytes per name | the entry's cleaned name, before anything is recorded for it |
+| one path in a mount archive | 64 names; 255 bytes per name; with its mount target 4,095 bytes together | the entry's cleaned name with its mount target, before anything is recorded for it |
 | runtime-support binary | 32 MiB | stable no-follow regular-file capture |
 | normalized Vault CA; selected system CA | 256 KiB each | normalized captured bytes |
 | combined workload trust bundle | 524,289 bytes | two bounded inputs plus at most one separator |
@@ -1658,10 +1658,11 @@ slower disk takes longer, and when a Submit runs out of time there ("Error
 contract" below), ES refuses it and starts no run. A larger tree is mounted as
 one archive file inside the mount, which the workload unpacks. The 64-name
 limit bounds the folders that staging and the handoff revalidation hold open at
-once. A name over 255 bytes cannot be created on Linux at all. ES refuses an
-archive over one of these limits with `409 mount_artifact_invalid`, at the
-first entry that breaks it, before it claims a run root. The message names the
-limit and what to change.
+once. A name over 255 bytes cannot be created on Linux at all. A path over
+4,095 bytes together with its mount target cannot be opened by its absolute
+path on Linux. ES refuses an archive over one of these limits with `409
+mount_artifact_invalid`, at the first entry that breaks it, before it claims a
+run root. The message names the limit and what to change.
 
 Zero remaining aggregate regular-body budget still permits directories and empty
 regular files when compressed and whole-stream budgets remain available; any positive
@@ -1734,7 +1735,8 @@ for a stable no-follow runtime-support file; 256 KiB each for normalized Vault
 and system CA input; 524,289 bytes for the combined bundle. Limits are checked
 before unsafe allocation or accumulation. All mounts of one submission together
 hold at most 4,096 files and folders, and a path in a mount archive at most 64
-names of at most 255 bytes. No global concurrency/capacity budget is selected.
+names of at most 255 bytes, or 4,095 bytes with its mount target. No global
+concurrency/capacity budget is selected.
 Oversize material, unstable files,
 invalid roots, unavailable filesystem capabilities, malformed archives and
 unsafe links now reject. Startup fails when configured Submit cannot prove a
