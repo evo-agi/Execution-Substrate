@@ -442,6 +442,8 @@ def entry_problem(path, *kinds, mounts=()):
         if gone(path) if st else isinstance(exc, (FileNotFoundError, NotADirectoryError)):
             return None
         if "folder" not in kinds:
+            if st:  # a folder in a file's place is wrong, whether it can be entered or not
+                return f"{name} is a folder; put the {' or '.join(kinds)} itself there"
             raise  # nobody enters a file: the system's error says what is wrong with it
         return f"{name} {SHUT}"
     try:

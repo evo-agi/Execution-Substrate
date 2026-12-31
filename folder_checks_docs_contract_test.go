@@ -14,7 +14,7 @@ func TestDocsSayHowTheScriptsJudgeAFolder(t *testing.T) {
 		"So the account that runs the script must be able to enter the folder.",
 		"One that cannot be entered does not pass: repair or end what mounts a file system there, and run the script again.",
 		"Keep a payload and a backup in a folder in which no other account can write, and which lies below no folder in which one can.",
-		"Only a payload's folder may lie in a sticky folder of root's, such as `/tmp`.",
+		"Of these two, only a payload's folder may lie in a sticky folder of root's, such as `/tmp`.",
 		"The list names the main folders of each tool, not every folder that it looks at twice.",
 		"- The `build` of the ES upgrade, of the service upgrade and of the ES binary deployment: the folders below `/` that lead to Go, to `GOROOT`, to `git`, to `/usr/bin` and `/bin`, to the temporary folder, to the checkout's `.git` and to the payload folder, and every folder in `GOROOT` and in that `.git`.",
 		"- The ES upgrade: its payload folder, `/var/backups/execution-substrate-es-upgrade` and the backup that a rollback restores.",
