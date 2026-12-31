@@ -545,11 +545,11 @@ only while nobody else can use those keys.
 
 `Bounded slice rule`
 
-`ags check -config <ags.json>` and `egs check -config <egs.json>` say whether
-AGS or EGS can start with a configuration. The command does what a start does
-until it would listen, with the same code: it reads the file, looks at every
-path that the service trusts, loads the TLS files, logs in to the secret store
-and has the store sign once. Then it ends.
+`ags diagnose -config <ags.json>` and `egs diagnose -config <egs.json>` say
+whether AGS or EGS can start with a configuration. The command does what a
+start does until it would listen, with the same code: it reads the file, looks
+at every path that the service trusts, loads the TLS files, logs in to the
+secret store and has the store sign once. Then it ends.
 
 - Exit status 0, and one line on stdout: the service can start. 1: it cannot,
   and the last line on stderr is the one that a start writes. 2: the arguments
@@ -559,7 +559,7 @@ and has the store sign once. Then it ends.
 - The answer holds for the user, the folders and the network that the command
   runs with, and for that moment. A store that is sealed later stops the next
   start all the same.
-- `check` stands before the options. An older build that doesn't have the
+- `diagnose` stands before the options. An older build that doesn't have the
   command then ends with `-config is required`, and does not start. Behind the
   options the word is refused.
 

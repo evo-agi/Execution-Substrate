@@ -24,15 +24,15 @@ func run() int {
 	// no -config and ends, where after the options it would be passed over
 	// and that build would start.
 	args := os.Args[1:]
-	check := len(args) > 0 && args[0] == "check"
-	if check {
+	diagnose := len(args) > 0 && args[0] == "diagnose"
+	if diagnose {
 		args = args[1:]
 	}
 	// It exits by itself on an option that it does not know.
 	_ = flag.CommandLine.Parse(args)
 
 	if flag.NArg() != 0 {
-		fmt.Fprintf(os.Stderr, "unexpected argument %q; usage: egs [check] -config <egs.json>\n", flag.Arg(0))
+		fmt.Fprintf(os.Stderr, "unexpected argument %q; usage: egs [diagnose] -config <egs.json>\n", flag.Arg(0))
 		return 2
 	}
 	if *configPath == "" {
@@ -61,8 +61,8 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if check {
-		if err := service.Check(ctx); err != nil {
+	if diagnose {
+		if err := service.Diagnose(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "start app: %v\n", err)
 			return 1
 		}
