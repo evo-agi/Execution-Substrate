@@ -1346,27 +1346,37 @@ remote_alpha_ars_hardening_refuse_bound_units() {
 # A unit that needs ARS can end when ARS does. When systemd starts it again at
 # once, it starts ARS with it, and that cancels the stop of ARS.
 remote_alpha_ars_hardening_refuse_restarting_units() {
-  local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" needing="" name="" shown="" delay="" quick="" command="systemctl stop"
+  local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" needing="" name="" shown="" quick="" command="systemctl stop"
+  local not_again=$'\n(ActiveState=(inactive|failed)|Restart=no)\n'
+  # Less than a second.
+  local soon=$'\nRestartUSec=(0|[0-9.]+[mu]s)\n'
+  local LC_ALL=C
 
   # Without --full, systemctl cuts a long name.
   if ! needing="$(systemctl list-dependencies --reverse --all --plain --full "${unit}")"; then
     echo "cannot ask systemd which units need ${unit}; ${unit} was not restarted" >&2
     return 1
   fi
-  # The first line is ARS itself.
-  while read -r name; do
+  # Bash alone reads the answers: a tail or a grep that cannot run would look
+  # like an answer without such a unit. The first line is ARS itself.
+  needing="${needing}"$'\n'
+  needing="${needing#*$'\n'}"
+  while [[ -n "${needing}" ]]; do
+    name="${needing%%$'\n'*}"
+    name="${name##* }"
+    needing="${needing#*$'\n'}"
     if ! shown="$(systemctl show "${name}" -p ActiveState -p Restart -p RestartUSec)"; then
       echo "cannot ask systemd when it restarts ${name}; ${unit} was not restarted" >&2
       return 1
     fi
-    if grep -Eqx 'ActiveState=(inactive|failed)|Restart=no' <<<"${shown}"; then
+    shown=$'\n'"${shown}"$'\n'
+    if [[ "${shown}" =~ ${not_again} ]]; then
       continue
     fi
-    # Less than a second.
-    delay="$(grep -Ex 'RestartUSec=(0|[0-9.]+[mu]s)' <<<"${shown}")" || continue
-    quick="${quick} ${name} (RestartSec=${delay#*=})"
+    [[ "${shown}" =~ ${soon} ]] || continue
+    quick="${quick} ${name} (RestartSec=${BASH_REMATCH[1]})"
     command="${command} $(printf '%q' "${name}")"
-  done < <(tail -n +2 <<<"${needing}")
+  done
   [[ -n "${quick}" ]] || return 0
   echo "systemd restarts these units at once when they end, and starts ${unit} with them:${quick}; stop them with: ${command}; run this tool again; then start them and what stopped with them; ${unit} was not restarted" >&2
   return 1
@@ -1375,12 +1385,13 @@ remote_alpha_ars_hardening_refuse_restarting_units() {
 # ARS writes files as its old account until it ends, so its state changes
 # hands while it is stopped. A plain stop would stop every unit that needs ARS;
 # this one leaves them to the restart, which restarts them. A signal must not
-# end this helper meanwhile, since it would leave ARS stopped.
+# end this helper meanwhile, since it would leave ARS stopped; it gets a PIPE
+# when it says something and nobody reads its output any more.
 remote_alpha_ars_hardening_restart_with_own_state() {
   local runtime_meta_path=$1
   local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" status=0
 
-  trap '' HUP INT TERM
+  trap '' HUP INT TERM PIPE
   if ! systemctl stop --job-mode=ignore-dependencies "${unit}"; then
     echo "cannot stop ${unit}; if a unit that needs it started it again, stop that unit and run this tool again" >&2
     status=1
@@ -1389,7 +1400,7 @@ remote_alpha_ars_hardening_restart_with_own_state() {
   # systemd refuses a start soon after a few others. This forgets the others.
   systemctl reset-failed "${unit}" || true
   systemctl restart "${unit}" || status=1
-  trap - HUP INT TERM
+  trap - HUP INT TERM PIPE
   return "${status}"
 }
 

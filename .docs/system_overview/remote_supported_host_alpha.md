@@ -5704,17 +5704,28 @@ exit status other than 0, does not restart the service, and writes no summary.
 What the earlier steps changed stays changed. Every step can be repeated, so
 remove the cause and run the helper again.
 
+Not every command before the restart is such a step. When a helper cannot look
+for an environment variable that it refuses, it goes on as if the variable were
+not set, and uses its own value. When the ES preparation cannot look up the user
+`es`, it takes the user for missing and goes on: the summary and the backup then
+say `user_exists` `false` and `status` `missing`, although the user may exist. A
+failure that changes nothing, such as a temporary file that cannot be removed,
+does not stop a helper either.
+
 The ARS helper stops ARS for a moment while ARS's state changes hands. A step
 that fails in that time does not keep ARS stopped: the helper starts it again,
 goes on to the checks, and fails at the end. ARS stays stopped only when that
-start fails.
+start fails, or when the helper is killed in that time (SIGKILL).
 
 A restart or a check that fails does not end the run: the other checks follow,
-the summary says what they found, and the helper ends with status 1. A helper
-that cannot finish its checks or cannot save its summary fails too, so go by the
-exit status. There is no summary then, unless a disk error or a kill hits the
-helper while it saves: that can leave a whole summary or, from the AGS, ARS and
-EGS helpers, a part of one, which is no valid JSON.
+the summary says what they found, and the helper ends with status 1. Only the
+helper's output, and not the summary, names a wrong umask of ARS or EGS. The
+same is true when AGS, ARS or EGS runs well after a stop, a restart or a change
+of ARS's state that failed. The summary then says that the run failed, and no
+more. A helper that cannot finish its checks or cannot save its summary fails
+too, so go by the exit status. There is no summary then, unless a disk error or
+a kill hits the helper while it saves: that can leave a whole summary or, from
+the AGS, ARS and EGS helpers, a part of one, which is no valid JSON.
 
 An apply of the ES preparation removes the summary of an earlier run when it
 starts, so that none is left behind when it stops later. The summary stays when
@@ -5746,9 +5757,15 @@ themselves what the earlier steps have set:
   `ownership_model.live_service_posture`. It is empty when it cannot be read, and
   another account than the right one is a failed check.
 - `result.ok` is `true`, and `result.status` is not `fail`, only when every
-  check passed, the restart of the service included. A helper whose `result.ok`
-  is `false` exits with status 1, and the exit status does not come from the
-  saved file. The ES preparation names each failed check in `plan.blockers`.
+  check passed, the restart of the service included. Two checks are an
+  exception, because they do not notice when they cannot look:
+  `passwordless_sudo_for_ds` is `false` also when `sudo` itself fails, and
+  `ds_not_in_docker_group` is `true` also when the search through the groups of
+  `ds` fails. A helper whose `result.ok` is `false` exits with status 1, and the
+  exit status does not come from the saved file. The ES preparation names each
+  failed check in `plan.blockers`. What the two checks of `ds` find does not
+  change `result.ok` there: it is a warning in `plan.warnings`, and
+  `result.status` is then `warn` instead of `pass`.
 - A temporary folder that the helper cannot remove at its end gets a warning
   with its path, and changes neither `result` nor the exit status.
 

@@ -1056,6 +1056,16 @@ func TestRemoteAlphaARSHardeningRefusesWhileAUnitWouldStartARS(t *testing.T) {
 			h.requireRefusal(t, before, output, err, tc.want)
 		})
 	}
+	// A look that a broken program can blind would find nothing and go on.
+	for _, broken := range []string{"tail", "grep"} {
+		t.Run(broken+" cannot run", func(t *testing.T) {
+			h := newServiceDropinHost(t, helper)
+			writeExecutable(t, h.bin, broken, "#!/bin/sh\nexit 127\n")
+			before := folderTree(t, filepath.Dir(h.folder))
+			output, err := h.main(t, "SERVICE_DROPIN_TEST_NEEDING=a-active.service no 100ms\nb-active.service always 100ms")
+			h.requireRefusal(t, before, output, err, serviceRestartingRefusal("ars", [][2]string{{"b-active.service", "100ms"}}, strings.TrimSpace))
+		})
+	}
 }
 
 // Only ARS keeps files. It writes them as its old account until it ends, so
@@ -1091,7 +1101,7 @@ func TestRemoteAlphaARSStateChangesHandsWhileARSIsStopped(t *testing.T) {
 	// the helper stays for the restart. After that, a signal ends it. The signal
 	// comes when the shell waits for its command: bash 5.2 hangs on a SIGINT that
 	// comes in the instant in which it starts to wait.
-	for _, signal := range []string{"HUP", "INT", "TERM"} {
+	for _, signal := range []string{"HUP", "INT", "TERM", "PIPE"} {
 		t.Run("a signal while ARS is stopped, "+signal, func(t *testing.T) {
 			h := newServiceDropinHost(t, helper)
 			real := filepath.Join(h.bin, "systemctl-stand-in")
