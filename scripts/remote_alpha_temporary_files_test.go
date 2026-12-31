@@ -204,8 +204,12 @@ var esServiceTLSRenewScopes = []struct {
 	openssl, installs int
 	restarts          string
 }{
-	{"artifact-registry", setupRemoteAlphaESServiceTLSFixture, 9, 7, 12, "restart ars.service\nrestart ags.service\nrestart es.service\n"},
-	{"execution-governance", setupRemoteAlphaESGovernanceTLSFixture, 6, 5, 8, "restart egs.service\nrestart es.service\nis-active --quiet es.service\n"},
+	{"artifact-registry", setupRemoteAlphaESServiceTLSFixture, 9, 7, 12,
+		"reset-failed ars.service\nrestart ars.service\nreset-failed ags.service\nrestart ags.service\n" +
+			"reset-failed es.service\nrestart es.service\n"},
+	{"execution-governance", setupRemoteAlphaESGovernanceTLSFixture, 6, 5, 8,
+		"reset-failed egs.service\nrestart egs.service\nreset-failed es.service\nrestart es.service\n" +
+			"is-active --quiet es.service\n"},
 }
 
 // esServiceTLSRenewRun is a run of the renewal with stand-ins for the
@@ -345,7 +349,27 @@ exec %[1]q "$@"
 `, python, badDisk))
 	syncLog := filepath.Join(fixture.root, "sync.log")
 	writeExecutable(t, bin, "sync", fmt.Sprintf("#!/bin/sh\necho \"$* $(find \"$3\" -type f | wc -l)\" >>%q\n[ \"$TEST_FAILING_COMMAND\" != sync ]\n", syncLog))
-	writeExecutable(t, bin, "systemctl", fmt.Sprintf("#!/bin/sh\necho \"$*\" >>%q\n", fixture.systemLog))
+	writeExecutable(t, bin, "systemctl", fmt.Sprintf(`#!/bin/sh
+echo "$*" >>%q
+state=%q
+mkdir -p "$state"
+if [ "$1" = "reset-failed" ]; then
+  rm -f "$state/$2.starts"
+  exit 0
+fi
+if [ "$1" = "restart" ] || [ "$1" = "start" ]; then
+  count=0
+  if [ -f "$state/$2.starts" ]; then
+    count=$(cat "$state/$2.starts")
+  fi
+  if [ "$count" -ge 5 ]; then
+    echo "Job for $2 failed because start of the service was attempted too often." >&2
+    exit 1
+  fi
+  echo $((count + 1)) > "$state/$2.starts"
+fi
+exit 0
+`, fixture.systemLog, filepath.Join(bin, "systemctl-state")))
 	writeExecutable(t, bin, "curl", "#!/bin/sh\necho '{}'\n")
 
 	command := exec.Command("/bin/bash", "-c", `set -euo pipefail

@@ -152,6 +152,9 @@ try:
             for name in os.listdir(root):
                 if name.startswith("agent-data.failed-") or name.startswith("agent-data.recover-"):
                     shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+            for name in os.listdir(root):
+                if name.startswith("starts-") or name.startswith("reset-failed-fails-"):
+                    erase(os.path.join(root, name))
             conf_dir = os.path.dirname(L.agent_config)
             for name in os.listdir(conf_dir):
                 if ".bak-" in name:
@@ -1409,6 +1412,55 @@ try:
             active = mod.unit_active(runner, L.agent_unit)
             return active is False, {"active": active}
 
+        # Rule: unit_action forgets earlier starts before it starts a unit.
+        def rule_unit_action_resets_start_limit_before_start():
+            reset_world()
+            unit = L.agent_unit
+            put(os.path.join(root, "starts-" + unit), "5")
+            runner = mod.Runner(L, mod.Report("x", False))
+            runner.unit_action("start", unit)
+            calls = [json.loads(line) for line in open(os.path.join(root, "systemd.json.log"))]
+            ok = calls[-2:] == [["reset-failed", unit], ["start", unit]]
+            return ok, calls
+
+        # Rule: unit_action forgets earlier starts before it restarts a unit.
+        def rule_unit_action_resets_start_limit_before_restart():
+            reset_world()
+            unit = L.agent_unit
+            put(os.path.join(root, "starts-" + unit), "5")
+            runner = mod.Runner(L, mod.Report("x", False))
+            runner.unit_action("restart", unit)
+            calls = [json.loads(line) for line in open(os.path.join(root, "systemd.json.log"))]
+            ok = calls[-2:] == [["reset-failed", unit], ["restart", unit]]
+            return ok, calls
+
+        # Rule: unit_action ignores a failing reset-failed and prints nothing.
+        def rule_unit_action_ignores_reset_failed_failure():
+            reset_world()
+            unit = L.agent_unit
+            put(os.path.join(root, "reset-failed-fails-" + unit), "")
+            runner = mod.Runner(L, mod.Report("x", False))
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                runner.unit_action("start", unit)
+            out = out_buf.getvalue()
+            err = err_buf.getvalue()
+            ok = "reset-failed sentinel" not in out and "reset-failed sentinel" not in err
+            return ok, {"out": out, "err": err}
+
+        # Rule: unit_action does not reset-failed before it stops a unit.
+        def rule_unit_action_does_not_reset_failed_before_stop():
+            reset_world()
+            unit = L.agent_unit
+            log_path = os.path.join(root, "systemd.json.log")
+            before = len(open(log_path).read().splitlines()) if os.path.exists(log_path) else 0
+            runner = mod.Runner(L, mod.Report("x", False))
+            runner.unit_action("stop", unit)
+            calls = [json.loads(line) for line in open(log_path)]
+            new = calls[before:]
+            return new == [["stop", unit]], new
+
         rules = [
             ("wait_for_timeout_returns_falsy", rule_wait_for_timeout_returns_falsy),
             ("tmpfiles_rules_cover_only_directory_rules_with_specifiers", rule_tmpfiles_coverage),
@@ -1542,6 +1594,14 @@ try:
              rule_spire_view_main_rejects_an_unknown_op),
             ("unit_active_requires_an_active_state",
              rule_unit_active_requires_an_active_state),
+            ("unit_action_resets_start_limit_before_start",
+             rule_unit_action_resets_start_limit_before_start),
+            ("unit_action_resets_start_limit_before_restart",
+             rule_unit_action_resets_start_limit_before_restart),
+            ("unit_action_ignores_reset_failed_failure",
+             rule_unit_action_ignores_reset_failed_failure),
+            ("unit_action_does_not_reset_failed_before_stop",
+             rule_unit_action_does_not_reset_failed_before_stop),
         ]
 
         for name, rule in rules:
@@ -1672,8 +1732,27 @@ if len(args) == 3 and args[1] == "--now" and args[0] in ("enable", "disable"):
     u["UnitFileState"], u["ActiveState"] = ("enabled", "active") if args[0] == "enable" else ("disabled", "inactive")
     json.dump(st, open(STATE, "w"))
     sys.exit(0)
+if len(args) == 2 and args[0] == "reset-failed":
+    unit = args[1]
+    root = os.path.dirname(STATE)
+    if os.path.exists(os.path.join(root, "reset-failed-fails-" + unit)):
+        sys.stdout.write("reset-failed sentinel: Unit " + unit + " not loaded.\n")
+        sys.stderr.write("reset-failed sentinel: Unit " + unit + " not loaded.\n")
+        sys.exit(1)
+    starts = os.path.join(root, "starts-" + unit)
+    if os.path.exists(starts):
+        os.unlink(starts)
+    sys.exit(0)
 if len(args) == 2 and args[0] in ("start", "stop", "restart"):
-    u = units.setdefault(args[1], {})
+    unit = args[1]
+    if args[0] in ("start", "restart"):
+        starts = os.path.join(os.path.dirname(STATE), "starts-" + unit)
+        count = int(open(starts).read()) if os.path.exists(starts) else 0
+        if count >= 5:
+            sys.stderr.write("Job for " + unit + " failed because start was attempted too often.\n")
+            sys.exit(1)
+        open(starts, "w").write(str(count + 1))
+    u = units.setdefault(unit, {})
     u["ActiveState"] = "inactive" if args[0] == "stop" else "active"
     json.dump(st, open(STATE, "w"))
     sys.exit(0)

@@ -14,7 +14,8 @@ import (
 	"execution-substrate/internal/testutil"
 )
 
-const esBinaryRunsAnotherBinary = "es.service still runs another binary than the payload's es: restart es.service, then run apply again"
+const esBinaryRunsAnotherBinary = "es.service still runs another binary than the payload's es: " +
+	"run `systemctl reset-failed es.service`, then `systemctl restart es.service`, then run apply again"
 
 // putESBinaryDeploymentPayloadInPlace leaves the host as an earlier apply
 // does: both binaries are the payload's already.
@@ -55,7 +56,7 @@ func esBinaryDeploymentBlockers(t *testing.T, summary map[string]any) []string {
 // apply that put the binaries there may have ended before ES ran them.
 func TestRemoteAlphaESBinaryDeploymentApplyWithTheBinariesInPlaceJudgesTheRunningES(t *testing.T) {
 	t.Parallel()
-	inPlaceCalls := []string{"systemctl show", esBinaryDeploymentHealthCall, esBinaryDeploymentContractCall, "systemctl show"}
+	inPlaceCalls := []string{"systemctl show es.service", esBinaryDeploymentHealthCall, esBinaryDeploymentContractCall, "systemctl show es.service"}
 	for _, tc := range []struct {
 		name     string
 		prepare  func(t *testing.T, f esBinaryDeploymentFixture) []string
@@ -167,7 +168,7 @@ func TestRemoteAlphaESBinaryDeploymentApplyWithTheBinariesInPlaceIsABlockerWhenE
 		blockers[1] != "contract: contract probe skipped because ES did not answer /health as ready" {
 		t.Fatalf("blockers = %q", blockers)
 	}
-	if slices.Contains(run.calls, "systemctl restart") {
+	if slices.Contains(run.calls, "systemctl restart es.service") {
 		t.Fatalf("apply restarted ES: %q", run.calls)
 	}
 }

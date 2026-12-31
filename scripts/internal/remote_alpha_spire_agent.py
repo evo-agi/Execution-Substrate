@@ -624,6 +624,11 @@ class Runner:
         return values
 
     def unit_action(self, action: str, unit: str, timeout: float | None = None) -> None:
+        if action in ("start", "restart"):
+            # systemd refuses to start a unit that started too often in a
+            # short time; forget its earlier starts first. A unit it has not
+            # loaded refuses this, which is ignored.
+            self.run([self.L.systemctl_bin, "reset-failed", unit], timeout=timeout or 120, check=False)
         self.run([self.L.systemctl_bin, action, unit], timeout=timeout or 120)
 
     # SPIRE server, always as the spire account over the admin socket

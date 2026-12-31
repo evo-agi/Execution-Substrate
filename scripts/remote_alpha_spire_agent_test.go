@@ -340,6 +340,9 @@ sys.exit(mod.main(sys.argv[3:], mod.Layout(**overrides)))
 // what it loaded. Such a unit reports its file as FragmentPath, the .conf
 // files in <unit file>.d as DropInPaths, and NeedDaemonReload=yes while its
 // file or drop-ins differ from what the last daemon-reload loaded.
+// Starts of a unit are counted in <unit>.starts and the sixth fails until
+// reset-failed clears the count; <unit>.reset-failed-fails makes reset-failed
+// fail with a sentinel.
 const spireAgentHelperFakeSystemctl = `import json, os, signal, stat, subprocess, sys, time
 STATE = %q
 cfg = json.load(open(os.path.join(STATE, "units.json")))
@@ -482,6 +485,30 @@ if len(args) == 3 and args[0] in ("enable", "disable") and args[1] == "--now":
 cmd, unit = args[0], args[1]
 if unit not in cfg:
     sys.exit(5)
+starts_file = os.path.join(STATE, unit + ".starts")
+def read_starts():
+    if not os.path.exists(starts_file):
+        return 0
+    return int(open(starts_file).read())
+def write_starts(value):
+    new = starts_file + ".new"
+    with open(new, "w") as fh:
+        fh.write(str(value))
+    os.replace(new, starts_file)
+if cmd == "reset-failed":
+    if os.path.exists(os.path.join(STATE, unit + ".reset-failed-fails")):
+        sys.stdout.write("reset-failed sentinel: Unit " + unit + " not loaded.\n")
+        sys.stderr.write("reset-failed sentinel: Unit " + unit + " not loaded.\n")
+        sys.exit(1)
+    if os.path.exists(starts_file):
+        os.unlink(starts_file)
+    sys.exit(0)
+if cmd in ("start", "restart"):
+    count = read_starts()
+    if count >= 5:
+        sys.stderr.write("Job for " + unit + " failed because start was attempted too often.\n")
+        sys.exit(1)
+    write_starts(count + 1)
 if cmd == "show":
     props = sys.argv[3].split("=", 1)[1].split(",")
     pid = pid_of(unit)
@@ -1681,8 +1708,11 @@ func TestRemoteAlphaSPIREAgentPinAgainstRealSPIRE(t *testing.T) {
 	agentPid, esPid = b.pid("spire-agent.service"), b.pid("es.service")
 	time.Sleep(1100 * time.Millisecond)
 
+	beforeCalls := len(b.systemctlCalls())
+	b.setStartCount("spire-agent.service", 5)
 	pinned := b.helper("pin", "--apply")
 	pinned.expect(t, 0, "ok")
+	b.requireResetFailedDirectlyBefore(beforeCalls, "restart", "spire-agent.service")
 	if pinned.report["message"] != "pinned; the agent restarted with its original identity; the bundle refresh timer is installed" {
 		t.Fatalf("pin --apply message:\n%s", pinned)
 	}
@@ -2175,6 +2205,43 @@ func (b *spireAgentHelperBox) commandLog() string {
 	return string(data) + string(ctl)
 }
 
+func (b *spireAgentHelperBox) setStartCount(unit string, count int) {
+	b.t.Helper()
+	b.write(filepath.Join(b.stateDir, unit+".starts"), fmt.Sprintf("%d\n", count), 0o644)
+}
+
+func (b *spireAgentHelperBox) systemctlCalls() [][]string {
+	b.t.Helper()
+	data, err := os.ReadFile(filepath.Join(b.stateDir, "systemctl.log"))
+	if err != nil && !os.IsNotExist(err) {
+		b.t.Fatal(err)
+	}
+	var calls [][]string
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		var argv []string
+		if err := json.Unmarshal([]byte(line), &argv); err != nil {
+			b.t.Fatal(err)
+		}
+		calls = append(calls, argv)
+	}
+	return calls
+}
+
+func (b *spireAgentHelperBox) requireResetFailedDirectlyBefore(from int, action, unit string) {
+	b.t.Helper()
+	calls := b.systemctlCalls()
+	for i := from; i+1 < len(calls); i++ {
+		if len(calls[i]) == 2 && calls[i][0] == "reset-failed" && calls[i][1] == unit &&
+			len(calls[i+1]) == 2 && calls[i+1][0] == action && calls[i+1][1] == unit {
+			return
+		}
+	}
+	b.t.Fatalf("%s %s was not directly preceded by reset-failed for %s in %v", action, unit, unit, calls[from:])
+}
+
 func TestRemoteAlphaSPIREAgentRecoverAgainstRealSPIRE(t *testing.T) {
 	t.Parallel()
 	// 15 s: each expiry below waits out one SVID lifetime.
@@ -2397,11 +2464,16 @@ func TestRemoteAlphaSPIREAgentRecoverAgainstRealSPIRE(t *testing.T) {
 	}
 	time.Sleep(1100 * time.Millisecond)
 
+	beforeCalls := len(b.systemctlCalls())
+	b.setStartCount("spire-agent.service", 5)
+	b.setStartCount("es.service", 5)
 	entriesBefore := len(b.entries())
 	watch := startSPIREAgentHelperProcWatch()
 	recovered := b.helper("recover", "--apply")
 	seen := watch.finish()
 	recovered.expect(t, 0, "ok")
+	b.requireResetFailedDirectlyBefore(beforeCalls, "start", "spire-agent.service")
+	b.requireResetFailedDirectlyBefore(beforeCalls, "start", "es.service")
 
 	newID, notAfter := b.localAgentID(b.dataDir)
 	if newID == "" || newID == oldID || time.Until(notAfter) <= 0 {

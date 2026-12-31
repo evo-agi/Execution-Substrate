@@ -255,9 +255,13 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 		`proc = run(["systemctl", "is-active", *SERVICES])`,
 		`return dict(zip(SERVICES, states)), f"systemctl is-active answered for {len(states)} of {len(SERVICES)} services: {why}"`,
 		`proc = run(["systemctl", "show", "es.service", "-p", "User", "-p", "ExecStart"])`,
+		`run(["systemctl", "reset-failed", "nomad"], timeout=120, check=False)`,
 		`run(["systemctl", "start", "nomad"], timeout=120, check=True)`,
+		`run(["systemctl", "reset-failed", "nomad"], timeout=120, check=False)`,
 		`run(["systemctl", "start", "nomad"], timeout=120, check=True)`,
+		`run(["systemctl", "reset-failed", "es"], timeout=120, check=False)`,
 		`run(["systemctl", "start", "es"], timeout=120, check=True)`,
+		`run(["systemctl", "reset-failed", "es"], timeout=120, check=False)`,
 		`run(["systemctl", "start", "es"], timeout=120, check=True)`,
 	}
 	var systemctlLines []string

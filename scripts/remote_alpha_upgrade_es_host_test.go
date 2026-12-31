@@ -164,6 +164,9 @@ const boxESCommit = "16cbf739eea8c6a673aef8048aefb69cebd5121b"
 // Nomad agent on the host's nomad.hcl, with the overrides the test wrote
 // (data directory, free ports, the TLS files under the test host root), and
 // curl hands every request to that Nomad to the real curl.
+// A unit's starts are counted in starts-<unit>; the sixth start fails until
+// reset-failed comes for it. The marker reset-failed-fails makes reset-failed
+// fail once per call with a sentinel on both output streams.
 const fakeSystemctl = `#!/usr/bin/env bash
 set -u
 s="$FAKE_STATE"
@@ -177,6 +180,13 @@ case "$1" in
         if real_nomad_running; then echo active; else echo inactive; fi
       elif [[ -e "$s/inactive-$u" ]]; then echo inactive; else echo active; fi
     done ;;
+  reset-failed)
+    if [[ -e "$s/reset-failed-fails" ]]; then
+      echo "Failed to reset failed state of unit $2.service: Unit $2.service not loaded." >&2
+      echo "Failed to reset failed state of unit $2.service: Unit $2.service not loaded."
+      exit 1
+    fi
+    rm -f "$s/starts-$2" ;;
   show)
     printf 'User=%s\n' "$(cat "$s/es-user" 2>/dev/null || echo es)"
     printf 'ExecStart={ path=/usr/local/lib/execution-substrate/bin/es ; argv[]=%s ; ignore_errors=no }\n' \
@@ -198,6 +208,13 @@ case "$1" in
     fi
     touch "$s/inactive-$2" ;;
   start)
+    count=0
+    if [[ -e "$s/starts-$2" ]]; then count="$(cat "$s/starts-$2")"; fi
+    if (( count >= 5 )); then
+      echo "Job for $2.service failed because start of the service was attempted too often." >&2
+      exit 1
+    fi
+    echo $((count + 1)) > "$s/starts-$2"
     if [[ -e "$s/fail-start-$2-once" ]]; then rm -f "$s/fail-start-$2-once"; echo "Job for $2.service failed" >&2; exit 1; fi
     if [[ "$2" == nomad ]]; then
       hcl="$FAKE_HOST_ROOT/etc/nomad.d/nomad.hcl"
@@ -738,6 +755,20 @@ func (h *upgradeHost) clearCalls() {
 	if err := os.WriteFile(filepath.Join(h.state, "calls.log"), nil, 0o644); err != nil {
 		h.t.Fatal(err)
 	}
+}
+
+// serviceCalls is every systemctl call that changes a unit's state or start
+// count, in order.
+func (h *upgradeHost) serviceCalls() []string {
+	h.t.Helper()
+	var out []string
+	for _, call := range h.calls("systemctl") {
+		if strings.HasPrefix(call, "systemctl start ") || strings.HasPrefix(call, "systemctl stop ") ||
+			strings.HasPrefix(call, "systemctl reset-failed ") {
+			out = append(out, call)
+		}
+	}
+	return out
 }
 
 // snapshot maps every path under the host root to its type, mode, owner
@@ -1473,7 +1504,9 @@ func TestRemoteAlphaUpgradeESApply(t *testing.T) {
 	// The order: ES stops; the TLS material is issued and the new nomad.hcl
 	// validated before Nomad stops; Nomad starts on HTTPS; its ACLs are
 	// provisioned and placement checked; ES starts and is verified.
-	if got, want := strings.Join(h.calls("systemctl st"), " | "), "systemctl stop es | systemctl stop nomad | systemctl start nomad | systemctl start es"; got != want {
+	want := "systemctl stop es | systemctl stop nomad | systemctl reset-failed nomad | " +
+		"systemctl start nomad | systemctl reset-failed es | systemctl start es"
+	if got := strings.Join(h.serviceCalls(), " | "); got != want {
 		t.Fatalf("service calls %q, want %q", got, want)
 	}
 	acl := " ES_USER=es OBSERVER_USER=root NOMAD_USER=root NOMAD_ADDR=https://127.0.0.1:4646 NOMAD_CACERT=/etc/nomad.d/tls/ca.pem"
@@ -1481,8 +1514,10 @@ func TestRemoteAlphaUpgradeESApply(t *testing.T) {
 		t.Fatalf("ACL setup calls %q\nwant %q", got, want)
 	}
 	log := mustRead(t, filepath.Join(h.state, "calls.log"))
-	order := []string{"nomad config validate", "systemctl stop nomad", "systemctl start nomad", "curl https://127.0.0.1:4646/v1/status/leader",
-		"acl-setup provision", "systemctl start es", "tls-identity check https://127.0.0.1:4646", "curl https://127.0.0.1:4646/v1/jobs",
+	order := []string{"nomad config validate", "systemctl stop nomad", "systemctl reset-failed nomad",
+		"systemctl start nomad", "curl https://127.0.0.1:4646/v1/status/leader",
+		"acl-setup provision", "systemctl reset-failed es", "systemctl start es",
+		"tls-identity check https://127.0.0.1:4646", "curl https://127.0.0.1:4646/v1/jobs",
 		"curl https://127.0.0.1:4646/v1/acl/policy/anonymous", "acl-setup check"}
 	at := 0
 	for _, step := range order {
@@ -1636,7 +1671,7 @@ func TestRemoteAlphaUpgradeESApply(t *testing.T) {
 	if h.marked("tls") || !h.marked("locked") || h.marked("inactive-es") || h.marked("inactive-nomad") {
 		t.Fatalf("after the rollback: tls %v, locked %v, es down %v, nomad down %v", h.marked("tls"), h.marked("locked"), h.marked("inactive-es"), h.marked("inactive-nomad"))
 	}
-	if got, want := strings.Join(h.calls("systemctl st"), " | "), "systemctl stop es | systemctl stop nomad | systemctl start nomad | systemctl start es"; got != want {
+	if got := strings.Join(h.serviceCalls(), " | "); got != want {
 		t.Fatalf("rollback service calls %q, want %q", got, want)
 	}
 	if len(h.calls("curl http://127.0.0.1:4646/v1/status/leader")) == 0 {
@@ -1646,6 +1681,73 @@ func TestRemoteAlphaUpgradeESApply(t *testing.T) {
 	// After the rollback the host checks clean again.
 	if report, stderr, code := h.check(); code != 0 || report["shape"] != "locked-http" {
 		t.Fatalf("check after rollback exited %d: %s %v", code, stderr, report["blockers"])
+	}
+}
+
+// A unit that systemd counts at its start limit starts again when the upgrade
+// forgets its earlier starts first.
+func TestRemoteAlphaUpgradeESStartsAfterUsedUpStartLimit(t *testing.T) {
+	t.Parallel()
+	helper := buildESConfigCheck(t)
+	const wantCalls = "systemctl stop es | systemctl stop nomad | systemctl reset-failed nomad | " +
+		"systemctl start nomad | systemctl reset-failed es | systemctl start es"
+	t.Run("apply", func(t *testing.T) {
+		t.Parallel()
+		h := newUpgradeHost(t, helper)
+		h.mark("starts-nomad", "5")
+		h.mark("starts-es", "5")
+		stdout, stderr, code := h.apply()
+		if code != 0 {
+			t.Fatalf("apply exited %d\nstdout %s\nstderr %s", code, stdout, stderr)
+		}
+		if got := strings.Join(h.serviceCalls(), " | "); got != wantCalls {
+			t.Fatalf("apply service calls %q, want %q", got, wantCalls)
+		}
+	})
+	t.Run("rollback", func(t *testing.T) {
+		t.Parallel()
+		h := newUpgradeHost(t, helper)
+		before := h.snapshot()
+		if _, stderr, code := h.apply(); code != 0 {
+			t.Fatalf("apply exited %d: %s", code, stderr)
+		}
+		backupDir, _ := readSummary(t, h)
+		h.mark("starts-nomad", "5")
+		h.mark("starts-es", "5")
+		h.clearCalls()
+		stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
+		if code != 0 {
+			t.Fatalf("rollback exited %d\nstdout %s\nstderr %s", code, stdout, stderr)
+		}
+		if got := strings.Join(h.serviceCalls(), " | "); got != wantCalls {
+			t.Fatalf("rollback service calls %q, want %q", got, wantCalls)
+		}
+		assertRestored(t, before, h.snapshot())
+	})
+}
+
+// A reset-failed that fails, as on a unit systemd has not loaded, is ignored
+// and its output is not printed.
+func TestRemoteAlphaUpgradeESIgnoresResetFailedFailure(t *testing.T) {
+	t.Parallel()
+	const sentinel = "Failed to reset failed state"
+	h := newUpgradeHost(t, buildESConfigCheck(t))
+	h.mark("reset-failed-fails", "")
+	stdout, stderr, code := h.apply()
+	if code != 0 {
+		t.Fatalf("apply exited %d\nstdout %s\nstderr %s", code, stdout, stderr)
+	}
+	if strings.Contains(stdout+stderr, sentinel) {
+		t.Fatalf("apply printed reset-failed's own error:\nstdout %s\nstderr %s", stdout, stderr)
+	}
+	backupDir, _ := readSummary(t, h)
+	h.clearCalls()
+	stdout, stderr, code = h.run("rollback", "--backup-dir", backupDir)
+	if code != 0 {
+		t.Fatalf("rollback exited %d\nstdout %s\nstderr %s", code, stdout, stderr)
+	}
+	if strings.Contains(stdout+stderr, sentinel) {
+		t.Fatalf("rollback printed reset-failed's own error:\nstdout %s\nstderr %s", stdout, stderr)
 	}
 }
 
@@ -1691,8 +1793,10 @@ func TestRemoteAlphaUpgradeESApplyRollsBackOnFailure(t *testing.T) {
 			if removed := fmt.Sprint(summary["rollback"].(map[string]any)["removed"]); removed != "[/etc/nomad.d/tls]" {
 				t.Fatalf("the rollback removed %s", removed)
 			}
-			calls := h.calls("systemctl st")
-			if len(calls) < 2 || calls[len(calls)-2] != "systemctl start nomad" || calls[len(calls)-1] != "systemctl start es" {
+			calls := h.serviceCalls()
+			wantTail := "systemctl reset-failed nomad | systemctl start nomad | " +
+				"systemctl reset-failed es | systemctl start es"
+			if len(calls) < 4 || strings.Join(calls[len(calls)-4:], " | ") != wantTail {
 				t.Fatalf("the rollback did not end by starting Nomad and ES: %v", calls)
 			}
 		})

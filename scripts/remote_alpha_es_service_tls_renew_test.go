@@ -1,6 +1,7 @@
 package scripts_test
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -19,22 +20,23 @@ import (
 )
 
 type remoteAlphaESServiceTLSFixture struct {
-	root       string
-	localBin   string
-	summary    string
-	backupRoot string
-	sentinel   string
-	installLog string
-	systemLog  string
-	curlLog    string
-	arsTLSDir  string
-	agsTLSDir  string
-	esTLSDir   string
-	egsTLSDir  string
-	arsConfig  string
-	agsConfig  string
-	esConfig   string
-	egsConfig  string
+	root           string
+	localBin       string
+	summary        string
+	backupRoot     string
+	sentinel       string
+	installLog     string
+	systemLog      string
+	systemctlState string
+	curlLog        string
+	arsTLSDir      string
+	agsTLSDir      string
+	esTLSDir       string
+	egsTLSDir      string
+	arsConfig      string
+	agsConfig      string
+	esConfig       string
+	egsConfig      string
 }
 
 func remoteAlphaESServiceTLSRenewScriptPath() string {
@@ -53,22 +55,23 @@ func setupRemoteAlphaESServiceTLSFixture(t *testing.T, expired bool) *remoteAlph
 
 	root := t.TempDir()
 	fixture := &remoteAlphaESServiceTLSFixture{
-		root:       root,
-		localBin:   filepath.Join(root, "bin"),
-		summary:    filepath.Join(root, "summary", "es-service-tls-renew-summary.json"),
-		backupRoot: filepath.Join(root, "backup"),
-		sentinel:   filepath.Join(root, "backup-sentinel.txt"),
-		installLog: filepath.Join(root, "install.log"),
-		systemLog:  filepath.Join(root, "systemctl.log"),
-		curlLog:    filepath.Join(root, "curl.log"),
-		arsTLSDir:  filepath.Join(root, "etc", "execution-substrate", "ars-tls"),
-		agsTLSDir:  filepath.Join(root, "etc", "execution-substrate", "tls"),
-		esTLSDir:   filepath.Join(root, "etc", "execution-substrate", "es-tls"),
-		egsTLSDir:  filepath.Join(root, "etc", "execution-substrate", "egs-tls"),
-		arsConfig:  filepath.Join(root, "etc", "execution-substrate", "ars.json"),
-		agsConfig:  filepath.Join(root, "etc", "execution-substrate", "ags.json"),
-		esConfig:   filepath.Join(root, "etc", "execution-substrate", "es.json"),
-		egsConfig:  filepath.Join(root, "etc", "execution-substrate", "egs.json"),
+		root:           root,
+		localBin:       filepath.Join(root, "bin"),
+		summary:        filepath.Join(root, "summary", "es-service-tls-renew-summary.json"),
+		backupRoot:     filepath.Join(root, "backup"),
+		sentinel:       filepath.Join(root, "backup-sentinel.txt"),
+		installLog:     filepath.Join(root, "install.log"),
+		systemLog:      filepath.Join(root, "systemctl.log"),
+		systemctlState: filepath.Join(root, "systemctl-state"),
+		curlLog:        filepath.Join(root, "curl.log"),
+		arsTLSDir:      filepath.Join(root, "etc", "execution-substrate", "ars-tls"),
+		agsTLSDir:      filepath.Join(root, "etc", "execution-substrate", "tls"),
+		esTLSDir:       filepath.Join(root, "etc", "execution-substrate", "es-tls"),
+		egsTLSDir:      filepath.Join(root, "etc", "execution-substrate", "egs-tls"),
+		arsConfig:      filepath.Join(root, "etc", "execution-substrate", "ars.json"),
+		agsConfig:      filepath.Join(root, "etc", "execution-substrate", "ags.json"),
+		esConfig:       filepath.Join(root, "etc", "execution-substrate", "es.json"),
+		egsConfig:      filepath.Join(root, "etc", "execution-substrate", "egs.json"),
 	}
 	for _, dir := range []string{fixture.localBin, fixture.arsTLSDir, fixture.agsTLSDir, fixture.esTLSDir, fixture.egsTLSDir, filepath.Dir(fixture.arsConfig), filepath.Dir(fixture.summary), fixture.backupRoot} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -128,22 +131,23 @@ func setupRemoteAlphaESGovernanceTLSFixture(t *testing.T, expired bool) *remoteA
 
 	root := t.TempDir()
 	fixture := &remoteAlphaESServiceTLSFixture{
-		root:       root,
-		localBin:   filepath.Join(root, "bin"),
-		summary:    filepath.Join(root, "summary", "es-governance-tls-renew-summary.json"),
-		backupRoot: filepath.Join(root, "backup"),
-		sentinel:   filepath.Join(root, "backup-sentinel.txt"),
-		installLog: filepath.Join(root, "install.log"),
-		systemLog:  filepath.Join(root, "systemctl.log"),
-		curlLog:    filepath.Join(root, "curl.log"),
-		arsTLSDir:  filepath.Join(root, "etc", "execution-substrate", "ars-tls"),
-		agsTLSDir:  filepath.Join(root, "etc", "execution-substrate", "tls"),
-		esTLSDir:   filepath.Join(root, "etc", "execution-substrate", "es-tls"),
-		egsTLSDir:  filepath.Join(root, "etc", "execution-substrate", "egs-tls"),
-		arsConfig:  filepath.Join(root, "etc", "execution-substrate", "ars.json"),
-		agsConfig:  filepath.Join(root, "etc", "execution-substrate", "ags.json"),
-		esConfig:   filepath.Join(root, "etc", "execution-substrate", "es.json"),
-		egsConfig:  filepath.Join(root, "etc", "execution-substrate", "egs.json"),
+		root:           root,
+		localBin:       filepath.Join(root, "bin"),
+		summary:        filepath.Join(root, "summary", "es-governance-tls-renew-summary.json"),
+		backupRoot:     filepath.Join(root, "backup"),
+		sentinel:       filepath.Join(root, "backup-sentinel.txt"),
+		installLog:     filepath.Join(root, "install.log"),
+		systemLog:      filepath.Join(root, "systemctl.log"),
+		systemctlState: filepath.Join(root, "systemctl-state"),
+		curlLog:        filepath.Join(root, "curl.log"),
+		arsTLSDir:      filepath.Join(root, "etc", "execution-substrate", "ars-tls"),
+		agsTLSDir:      filepath.Join(root, "etc", "execution-substrate", "tls"),
+		esTLSDir:       filepath.Join(root, "etc", "execution-substrate", "es-tls"),
+		egsTLSDir:      filepath.Join(root, "etc", "execution-substrate", "egs-tls"),
+		arsConfig:      filepath.Join(root, "etc", "execution-substrate", "ars.json"),
+		agsConfig:      filepath.Join(root, "etc", "execution-substrate", "ags.json"),
+		esConfig:       filepath.Join(root, "etc", "execution-substrate", "es.json"),
+		egsConfig:      filepath.Join(root, "etc", "execution-substrate", "egs.json"),
 	}
 	for _, dir := range []string{fixture.localBin, fixture.arsTLSDir, fixture.agsTLSDir, fixture.esTLSDir, fixture.egsTLSDir, filepath.Dir(fixture.arsConfig), filepath.Dir(fixture.summary), fixture.backupRoot} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -567,7 +571,9 @@ func assertRemoteAlphaNoPrivateKeyBelow(t *testing.T, root string) {
 }
 
 func remoteAlphaESArtifactSystemctlCalls() []string {
-	return []string{"restart ars.service", "restart ags.service", "restart es.service"}
+	return []string{"reset-failed ars.service", "restart ars.service",
+		"reset-failed ags.service", "restart ags.service",
+		"reset-failed es.service", "restart es.service"}
 }
 
 func remoteAlphaESArtifactCurlCalls(f *remoteAlphaESServiceTLSFixture) []string {
@@ -585,7 +591,9 @@ func remoteAlphaESArtifactCurlCalls(f *remoteAlphaESServiceTLSFixture) []string 
 }
 
 func remoteAlphaESGovernanceSystemctlCalls() []string {
-	return []string{"restart egs.service", "restart es.service", "is-active --quiet es.service"}
+	return []string{"reset-failed egs.service", "restart egs.service",
+		"reset-failed es.service", "restart es.service",
+		"is-active --quiet es.service"}
 }
 
 func remoteAlphaESGovernanceCurlCalls(f *remoteAlphaESServiceTLSFixture) []string {
@@ -969,6 +977,28 @@ install)
   ;;
 systemctl)
   echo "$*" >> %s
+  state=%s
+  mkdir -p "$state"
+  if [ "$1" = "reset-failed" ]; then
+    if [ "${FAKE_SYSTEMCTL_RESET_FAILS_UNIT:-}" = "$2" ]; then
+      echo "reset-failed sentinel: Unit $2 not loaded." >&2
+      echo "reset-failed sentinel: Unit $2 not loaded."
+      exit 1
+    fi
+    rm -f "$state/$2.starts"
+    exit 0
+  fi
+  if [ "$1" = "restart" ] || [ "$1" = "start" ]; then
+    count=0
+    if [ -f "$state/$2.starts" ]; then
+      count=$(cat "$state/$2.starts")
+    fi
+    if [ "$count" -ge 5 ]; then
+      echo "Job for $2 failed because start of the service was attempted too often." >&2
+      exit 1
+    fi
+    echo $((count + 1)) > "$state/$2.starts"
+  fi
   if [ -n "${FAKE_SYSTEMCTL_ES_INACTIVE:-}" ] && [ "$1" = "is-active" ]; then
     exit 3
   fi
@@ -990,7 +1020,7 @@ curl)
   printf '{}'
   ;;
 esac
-`, realMktemp, realMktemp, f.installLog, f.installLog, f.systemLog, f.curlLog)
+`, realMktemp, realMktemp, f.installLog, f.installLog, f.systemLog, f.systemctlState, f.curlLog)
 	writeExecutable(t, f.localBin, "standin", script)
 	for _, name := range []string{"install", "systemctl", "curl", "mktemp"} {
 		if err := os.Symlink("standin", filepath.Join(f.localBin, name)); err != nil {
@@ -1093,7 +1123,10 @@ func TestRemoteAlphaESServiceTLSRenewInternalRenewsArtifactRegistry(t *testing.T
 	assertFileContainsNoSecrets(t, f.summary)
 	summary := readJSONMap(t, f.summary)
 	assertContainsAll(t, "artifact summary", mustRead(t, f.summary), `"ok": true`, `"execute_renew": true`, `"status": "created"`,
-		`"private_key_material_in_summary": false`, `"service_restarts":`, `"mtls_probes":`)
+		`"private_key_material_in_summary": false`, `"service_restarts":`, `"mtls_probes":`,
+		`Restore the backed-up files to their original absolute paths, restore owner/group/mode policy, then run`,
+		`systemctl reset-failed <service>`, `systemctl restart <service>`,
+		`for each service named by the active scope's exact_affected_service_set.`)
 	backupDir := strings.TrimSpace(mustRead(t, f.sentinel))
 	assertJSONPathEquals(t, summary, "backup.path", backupDir)
 	for _, dir := range []string{backupDir, filepath.Join(backupDir, "material")} {
@@ -1170,6 +1203,95 @@ func TestRemoteAlphaESServiceTLSRenewInternalGovernanceRenewal(t *testing.T) {
 				t.Fatalf("%s: exit %d\n%s", row.name, code, output)
 			}
 			assertRemoteAlphaESRenewTopologyRefused(t, gov, 1, row.want)
+		})
+	}
+}
+
+func TestRemoteAlphaESServiceTLSRenewRestartsAfterFiveStarts(t *testing.T) {
+	t.Parallel()
+	rows := []struct {
+		name, scope string
+		setup       func(*testing.T, bool) *remoteAlphaESServiceTLSFixture
+		services    []string
+		calls       func() []string
+	}{
+		{"artifact-registry", "artifact-registry", setupRemoteAlphaESServiceTLSFixture,
+			[]string{"ars.service", "ags.service", "es.service"}, remoteAlphaESArtifactSystemctlCalls},
+		{"execution-governance", "execution-governance", setupRemoteAlphaESGovernanceTLSFixture,
+			[]string{"egs.service", "es.service"}, remoteAlphaESGovernanceSystemctlCalls},
+	}
+	for _, row := range rows {
+		row := row
+		t.Run(row.name, func(t *testing.T) {
+			t.Parallel()
+			f := row.setup(t, true)
+			writeRemoteAlphaESRenewStandin(t, f)
+			tmpRoot := filepath.Join(f.root, "tmp")
+			if err := os.MkdirAll(tmpRoot, 0o755); err != nil {
+				t.Fatalf("mkdir tmpRoot: %v", err)
+			}
+			if err := os.Chmod(tmpRoot, 0o755); err != nil {
+				t.Fatalf("chmod tmpRoot: %v", err)
+			}
+			for _, service := range row.services {
+				writeFile(t, filepath.Join(f.systemctlState, service+".starts"), []byte("5\n"), 0o644)
+			}
+			env := remoteAlphaEnvWithout(f.helperEnv("REMOTE_ALPHA_TEST_TMP_ROOT="+tmpRoot), "PATH")
+			env = append(env, "PATH="+f.localBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			output, code := runRemoteAlphaESServiceTLSRenewInternal(t, env,
+				"--scope", row.scope, "--execute-renew", "--summary-path", f.summary)
+			if code != 0 {
+				t.Fatalf("%s renewal after five starts: exit %d\n%s", row.name, code, output)
+			}
+			summary := readJSONMap(t, f.summary)
+			assertJSONPathEquals(t, summary, "result.status", "pass")
+			assertRemoteAlphaLinesExactly(t, row.name+" systemctl calls", f.systemLog, row.calls())
+		})
+	}
+}
+
+func TestRemoteAlphaESServiceTLSRenewRestartFunctionsIgnoreResetFailedFailure(t *testing.T) {
+	t.Parallel()
+	rows := []struct {
+		name, function, first string
+		calls                 func() []string
+	}{
+		{"artifact-registry", "remote_alpha_es_service_tls_renew_restart_services", "ars.service",
+			remoteAlphaESArtifactSystemctlCalls},
+		{"execution-governance", "remote_alpha_es_governance_tls_renew_restart_services", "egs.service",
+			remoteAlphaESGovernanceSystemctlCalls},
+	}
+	for _, row := range rows {
+		row := row
+		t.Run(row.name, func(t *testing.T) {
+			t.Parallel()
+			f := setupRemoteAlphaESServiceTLSFixture(t, true)
+			writeRemoteAlphaESRenewStandin(t, f)
+			metaPath := filepath.Join(f.root, "restarts.json")
+			script := filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_es_service_tls_renew.sh")
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "/bin/bash", "-c", `set -euo pipefail
+source "$1"
+shift
+"$1" "$2"
+`, "tls-restart-test", script, row.function, metaPath)
+			cmd.Dir = executionSubstrateRepoRoot
+			env := remoteAlphaEnvWithout(f.helperEnv("FAKE_SYSTEMCTL_RESET_FAILS_UNIT="+row.first,
+				"REMOTE_ALPHA_TEST_TMP_ROOT="+f.root), "PATH")
+			env = append(env, "PATH="+f.localBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			cmd.Env = env
+			output, err := cmd.CombinedOutput()
+			if ctx.Err() != nil {
+				t.Fatalf("%s restart function timed out: %v", row.name, ctx.Err())
+			}
+			if err != nil {
+				t.Fatalf("%s restart function failed after reset-failed failed: %v\n%s", row.name, err, output)
+			}
+			if strings.Contains(string(output), "reset-failed sentinel") {
+				t.Fatalf("%s restart function printed reset-failed's error:\n%s", row.name, output)
+			}
+			assertRemoteAlphaLinesExactly(t, row.name+" systemctl calls", f.systemLog, row.calls())
 		})
 	}
 }
