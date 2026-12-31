@@ -952,6 +952,7 @@ Current runtime-profile annotation:
   - omitted or empty: the default, `static-script/default`
   - `agent/v1`: opt in to the agent runtime profile
   - any other value: refused as `unsupported_runtime_profile`
+- a key other than `execution_substrate.runtime_profile` that becomes it after ASCII letters A to Z are folded to lower case, spaces and tabs are removed and each `-` is replaced by `_`: refused as `400 unsupported_runtime_profile` before any run ID exists, whatever its value and even when the right key is present, with the first such key in sorted order and the right key in the message
 
 Current lifecycle lookup policy:
 

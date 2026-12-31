@@ -13,7 +13,8 @@ import (
 // or setup path changes them here and in the document together.
 var retirementSentences = map[string][]string{
 	".docs/execution_lifecycle/contracts.md": {
-		"A request leaves `execution_substrate.runtime_profile` out, or empty, to run on `static-script/default`, or names `agent/v1` where the owner has enabled it.",
+		"A request leaves `execution_substrate.runtime_profile` out, or empty, and has no lookalike annotation key, " +
+			"to run on `static-script/default`, or names `agent/v1` where the owner has enabled it.",
 		"| Unsupported, disabled, or invalid runtime profile selection | `400` | `unsupported_runtime_profile` |",
 		"| Unsupported, disabled, or invalid runtime profile selection | `400` | `unsupported_runtime_profile` |",
 		"| Unsupported, disabled, or invalid runtime profile selection | `:prepare`, `:submit` | `400` | JSON | `unsupported_runtime_profile` |",
