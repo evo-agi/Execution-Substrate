@@ -8,24 +8,42 @@ lifecycle contracts](contracts.md), which change with the code.
 
 ## 1. Status
 
-Nothing on this page is implemented. ES keeps no record of a run today, and
-the lifecycle contracts describe what it does instead. Each change of section
-11 moves its part of this page, and of the lifecycle contracts, to current
-behavior.
+Steps 1 and 2 of section 11 are implemented, and nothing after them. For each
+run that it admits on a `:submit`, ES stores the opening and the handoff
+(section 5), and the record decides who may ask about the run or cancel it
+(section 7). The stop, the final report, the kept output, the pass of section 6,
+the notice and trimming are not implemented. Each change of section 11 moves its
+part of this page, and of the lifecycle contracts, to current behavior. Until
+then:
+
+- What the submitter is told about a run comes from the runtime and from the
+  retained result, as [the lifecycle contracts](contracts.md) say, also once the
+  run has ended.
+- A run that was never taken answers its submitter as a run that does not exist,
+  and ES asks the runtime nothing about it.
+- ES takes one thing as proof that a run was never taken: that it did not try to
+  send Nomad the job. When it tried and Nomad did not confirm the job, a refusal
+  by Nomad included, the handoff stays not confirmed.
+- A handoff that is not confirmed when the submit ends, also because ES could not
+  store it, becomes confirmed only when the submitter asks about the run and
+  Nomad shows its job.
+- No keyed submit is in use, so nothing on this page that speaks of one is.
+- No record is closed, trimmed or deleted. The database keeps one for each run.
 
 ## 2. The gaps it closes
 
-Today ES reads a run's Nomad job each time a caller asks about the run. That
-leaves three gaps:
+ES reads a run's Nomad job each time the submitter asks about the run. Without
+the run record that leaves three gaps, of which step 2 of section 11 closed the
+second:
 
 - What Nomad removes is gone. Once Nomad has collected the finished job,
   `status`, `logs` and `cancel` answer `execution_not_found`, as if the run
   had never existed. Nomad can remove the logs even sooner. ES keeps the
   result only when the submitter happened to ask for the status, the logs or
   the result between the end of the run and that moment.
-- Only a run with a Nomad job has a submitter. ES reads who may ask about a
-  run from the job, so it could not tell for a runtime that has no place for
-  that name.
+- Only a run with a Nomad job had a submitter. ES read who may ask about a run
+  from the job, so it could not tell for a runtime that has no place for that
+  name.
 - A status is Nomad's answer and nothing else. With a second runtime, ES has
   to know which runtime holds a run, and an answer has to mean the same
   whichever that is.
@@ -223,13 +241,17 @@ after the handoff refuses nothing: ES logs it and tries again on its next pass.
 ## 7. Who may ask, and what ES answers
 
 - The record decides who may ask. `status`, `logs`, `result` and `cancel`
-  answer only the submitter that it names. Any other caller gets exactly the
-  answer for a run that does not exist, before ES asks the runtime or reads any
-  output.
+  answer only the submitter that it names, whatever the runtime's own copy of
+  the run or the record of the kept result says. Any other caller gets exactly
+  the answer for a run that does not exist, and ES comes to it by the same
+  steps: when the request is for the result, it checks the folder of the kept
+  results, and then it asks the runtime for the run. So the two answers are the
+  same also while the runtime does not answer. For that caller ES reads no
+  output and stops nothing.
 - A run without a record is one that an older ES submitted, one whose record the
   owner trimmed, or one whose record was lost with the database. ES then decides
-  as today, by the submitter in the runtime's own copy of the run and in the
-  record of the kept result. ES therefore goes on writing the submitter in both,
+  by the submitter in the runtime's own copy of the run and in the record of the
+  kept result. ES therefore goes on writing the submitter in both,
   where the runtime has a place for it. For a runtime that has none, such a run
   is not found.
 - `status` comes from the runtime until the record has a final report, and from
@@ -381,8 +403,8 @@ For Nomad this means:
 
 Each step is one change with its own tests:
 
-1. The record of admission decisions, which this record names.
-2. The opening and the handoff. Access is decided by the record.
+1. The record of admission decisions, which this record names. Implemented.
+2. The opening and the handoff. Access is decided by the record. Implemented.
 3. The supervisor's list of the result files.
 4. The pass, the final report, the interface of the store for content, the kept
    result and the notice. `status` answers from a final report.
@@ -390,10 +412,9 @@ Each step is one change with its own tests:
    its time. They come together, so that ES never keeps a log without an end.
 6. A second runtime, on the interface between ES and a runtime.
 
-The schema of the installation database goes up by one format in step 2, and
+Step 2 brought the installation database to format 3, with the table `es_run`.
 `run_record_docs_contract_test.go` fails when a table that it does not know joins
-that schema, so the code cannot land while this page still says that nothing is
-implemented.
+that schema, and then asks for section 1 to be brought up to date.
 
 ## 12. Open questions for the owner
 
@@ -405,5 +426,7 @@ implemented.
   and values of the record and of the answers in section 7, the setting for how
   long output is kept, the place of the notices, and the commands that read and
   trim the record. This page describes them in words and fixes none. They are
-  agreed before the code is written ([naming
-  rules](../system_overview/naming.md), section 1).
+  agreed before the step that shows them ([naming
+  rules](../system_overview/naming.md), section 1). Step 2 shows callers one new
+  message, for a record that ES cannot read, and shows the owner log lines that
+  begin with `es run record:`.

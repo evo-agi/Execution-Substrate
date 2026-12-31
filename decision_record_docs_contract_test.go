@@ -215,6 +215,7 @@ var decisionRecordProcedures = []string{
 	"- `GET /health` says that ES is not ready, with `\"decision_record\": \"unavailable\"`, once ES knows that the record takes no entry from any caller, and ES then logs the cause on a line that starts with `es health: the record of admission decisions takes no entry`. " +
 		"ES learns that the disk is full only from an entry that it cannot store, and it can say that it is ready while it still refuses every request (`.docs/execution_lifecycle/contracts.md`, section 5C). " +
 		"So look for the `503` and its line in the log too.",
+	"- The run records are one row for each run that ES admitted, written with the entry of its admit. `es state decisions` does not print them, `es state trim-decisions` leaves them, and no command trims them yet.",
 	"- The database has a format, 3 since it holds the run records. " +
 		"The first ES or `es state` command that reads the record and opens a database of format 1 or 2 brings it to format 3, " +
 		"and keeps the installation, the floor and any entries of the record of admission decisions. " +
@@ -279,7 +280,7 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 	)
 	assertContainsAll(t, "lock inventory", compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")),
 		"| Lock | `es/controlstate:sqliteStore.mu:sync.Mutex` | The one connection to the installation database, which holds the database's lock for as long as it is open, its closed state, `decisionFailure error`, why the record of admission decisions did not take an entry, which stops further entries after one of unknown outcome, and `entriesOf map[string]int64`, how many entries of that record each caller has | `sqliteStore.Close`; "+
-			"`sqliteStore.AppendDecision`, which writes `decisionFailure` and `entriesOf`; `sqliteStore.CheckDecisionRecord`, which writes `decisionFailure`; `sqliteStore.TrimDecisions` and `sqliteStore.verify`, which write `entriesOf` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.ConfirmFloor`, `sqliteStore.AppendDecision`, `sqliteStore.CheckDecisionRecord`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.upgrade`, `sqliteStore.verify` | One open installation database, one ES process |",
+			"`sqliteStore.AppendDecision` and `sqliteStore.AdmitRun`, which write `decisionFailure` and `entriesOf`; `sqliteStore.CheckDecisionRecord`, which writes `decisionFailure`; `sqliteStore.TrimDecisions` and `sqliteStore.verify`, which write `entriesOf` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.ConfirmFloor`, `sqliteStore.AppendDecision`, `sqliteStore.AdmitRun`, `sqliteStore.SetHandoff`, `sqliteStore.Run`, `sqliteStore.CheckDecisionRecord`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.upgrade`, `sqliteStore.verify` | One open installation database, one ES process |",
 	)
 	assertContainsAll(t, "map beside a lock", compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")),
 		"It also finds one map, `sqliteStore.entriesOf`: how many entries each caller has in the record of admission decisions. "+
