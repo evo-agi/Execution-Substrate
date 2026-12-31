@@ -39,14 +39,18 @@ type platform struct {
 	noWait   bool // it does not know wait
 	changed  chan struct{}
 	asked    []time.Duration // the wait of each question
+	about    map[string]int  // the number of questions about each identity
 	at       []time.Time
 	underWay int
+	// waiting is how many questions with a wait are open, and most how many
+	// there have been at once.
+	waiting, most int
 }
 
 // begin returns a platform with one run, of the scope coding, for an hour.
 func begin(t *testing.T) (*platform, *Runs) {
 	t.Helper()
-	p := &platform{runs: map[string]runlookup.Answer{}, changed: make(chan struct{})}
+	p := &platform{runs: map[string]runlookup.Answer{}, changed: make(chan struct{}), about: map[string]int{}}
 	p.start(identity, "run-1", coding.Name, time.Hour)
 	runs := New(p, time.Now)
 	t.Cleanup(runs.Close)
@@ -90,8 +94,14 @@ func (p *platform) Ask(ctx context.Context, identity string, wait time.Duration)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.asked, p.at = append(p.asked, wait), append(p.at, time.Now())
+	p.about[identity]++
 	p.underWay++
 	defer func() { p.underWay-- }()
+	if wait > 0 {
+		p.waiting++
+		p.most = max(p.most, p.waiting)
+		defer func() { p.waiting-- }()
+	}
 	if p.noWait {
 		wait = 0
 	}
@@ -368,7 +378,55 @@ func TestNobodyIsAskedForNothing(t *testing.T) {
 		if got, open := p.questions(), p.open(); got != asked || open != 0 {
 			t.Errorf("%d more questions, and %d are open", got-asked, open)
 		}
+		runs.mu.Lock()
+		defer runs.mu.Unlock()
+		for _, e := range runs.entries {
+			if e.watched {
+				t.Error("a run without a use is still watched")
+			}
+		}
 	})
+}
+
+func TestNobodyAsksForARunThatWasCutOff(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
+		p, runs := begin(t)
+		use := serves(t, runs, coding)
+		defer use.End()
+		time.Sleep(time.Minute)
+		p.stop(identity)
+		cut(t, use, "stopped", ErrRefused)
+		asked := p.questions()
+		time.Sleep(10 * time.Minute)
+		if got := p.questions(); got != asked {
+			t.Errorf("%d more questions", got-asked)
+		}
+	})
+}
+
+// A question with a wait can be slow, while a new request gets a quick answer.
+func TestOneQuestionWaitsAtATime(t *testing.T) {
+	for _, during := range []bool{true, false} {
+		t.Run(fmt.Sprintf("with a request in progress %v", during), func(t *testing.T) {
+			inBubble(t, func(t *testing.T) {
+				p, runs := begin(t)
+				p.slow(10 * time.Second)
+				use := serves(t, runs, coding)
+				time.Sleep(2 * time.Second)
+				p.slow(0)
+				if !during {
+					use.End()
+				}
+				time.Sleep(freshFor)
+				defer serves(t, runs, coding).End()
+				time.Sleep(time.Minute)
+				use.End()
+				if p.set(func() {}); p.most != 1 {
+					t.Errorf("%d questions waited at once", p.most)
+				}
+			})
+		})
+	}
 }
 
 // Requests of one run that come together wait for one answer.
@@ -509,6 +567,23 @@ func TestASlowAnswerCutsOffInTime(t *testing.T) {
 		// its own.
 		refuses(t, runs, identity, coding, ErrRefused)
 		cut(t, use, "after the answer to another question", ErrRefused)
+	})
+}
+
+// The question that is open when the owner's time ends need not come back.
+func TestTheOwnersTimeEndsWithoutAnotherAnswer(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
+		p, runs := begin(t)
+		use := serves(t, runs, coding)
+		defer use.End()
+		time.Sleep(10 * time.Second)
+		p.away()
+		time.Sleep(10 * time.Second)
+		p.slow(time.Hour)
+		time.Sleep(coding.MaxAnswerAge - 20*time.Second - time.Millisecond)
+		alive(t, use, "before the end of the owner's time")
+		time.Sleep(time.Millisecond)
+		cut(t, use, "at the end of the owner's time", ErrNoAnswer)
 	})
 }
 
@@ -662,6 +737,41 @@ func TestANewEndCounts(t *testing.T) {
 	})
 }
 
+// An identity that is forgotten too soon would be asked about twice.
+func TestNothingIsForgottenTooSoon(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
+		p, runs := begin(t)
+		about := func(identity string) (n int) {
+			p.set(func() { n = p.about[identity] })
+			return n
+		}
+		// first is asked about, and the sweep after that comes in a second.
+		refuses(t, runs, "first", coding, ErrRefused)
+		time.Sleep(600 * time.Millisecond)
+		refuses(t, runs, "second", coding, ErrRefused)
+		time.Sleep(600 * time.Millisecond)
+		refuses(t, runs, "third", coding, ErrRefused)
+		refuses(t, runs, "second", coding, ErrRefused)
+		if n := about("second"); n != 1 {
+			t.Errorf("%d questions about one identity within a second", n)
+		}
+
+		// A question that takes long is under way.
+		time.Sleep(2 * time.Second)
+		p.slow(10 * time.Second)
+		var wait sync.WaitGroup
+		wait.Go(func() { refuses(t, runs, "slow", coding, ErrRefused) })
+		time.Sleep(3 * time.Second)
+		wait.Go(func() { refuses(t, runs, "another", coding, ErrRefused) })
+		synctest.Wait()
+		wait.Go(func() { refuses(t, runs, "slow", coding, ErrRefused) })
+		wait.Wait()
+		if n := about("slow"); n != 1 {
+			t.Errorf("%d questions about one identity under way", n)
+		}
+	})
+}
+
 func TestTheMemoryDoesNotGrow(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
 		p, runs := begin(t)
@@ -713,25 +823,56 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 	log.SetOutput(&logged)
 	defer log.SetOutput(os.Stderr)
 
+	const unknown = "no answer about a run that MAGS does not know: nobody answers\n"
 	synctest.Test(t, func(t *testing.T) {
 		p, runs := begin(t)
-		use := serves(t, runs, coding)
+		says := func(when string, want ...string) {
+			t.Helper()
+			synctest.Wait()
+			var lines []string
+			for line := range strings.Lines(logged.String()) {
+				_, line, _ = strings.Cut(line, " mags: ")
+				lines = append(lines, line)
+			}
+			if !slices.Equal(lines, want) {
+				t.Errorf("%s, the log says %q, want %q", when, lines, want)
+			}
+			logged.Reset()
+		}
 		p.away()
-		time.Sleep(2500 * time.Millisecond) // with a question each second
-		use.End()
-		time.Sleep(2 * time.Second)
-		for range 20 {
-			refuses(t, runs, "another.identity", coding, ErrNoAnswer)
-			time.Sleep(101 * time.Millisecond)
+		refuses(t, runs, "first.identity", coding, ErrNoAnswer)
+		refuses(t, runs, "second.identity", coding, ErrNoAnswer)
+		says("after two questions at the same time", unknown)
+		time.Sleep(time.Second + time.Millisecond)
+		refuses(t, runs, "first.identity", coding, ErrNoAnswer)
+		says("a second later", unknown)
+
+		p.back()
+		use := serves(t, runs, coding)
+		time.Sleep(1500 * time.Millisecond)
+		says("with answers")
+		p.away()
+		says("without an answer about a run in progress", "no answer about run-1: nobody answers\n")
+		p.back()
+		p.start(identity, "run-2", coding.Name, time.Hour)
+		time.Sleep(runlookup.MaxWait + 1500*time.Millisecond)
+		says("with another run", "the identity of run-1 stands for run-2 of scope coding now, so MAGS refuses it\n")
+		cut(t, use, "with another run", ErrRefused)
+
+		p.start("third.identity", "run-3", coding.Name, time.Hour)
+		if _, err := runs.Begin(t.Context(), "third.identity", coding, address); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(1500 * time.Millisecond)
+		p.slow(time.Minute)
+		var wait sync.WaitGroup
+		wait.Go(func() { refuses(t, runs, "fourth.identity", coding, ErrNoAnswer) })
+		synctest.Wait()
+		if p.open() != 2 {
+			t.Fatalf("%d questions are open", p.open())
 		}
 		runs.Close()
+		wait.Wait()
+		says("after the end of MAGS")
 	})
-	var lines []string
-	for line := range strings.Lines(logged.String()) {
-		_, line, _ = strings.Cut(line, " mags: ")
-		lines = append(lines, line)
-	}
-	if want := []string{"no answer about run-1: nobody answers\n", "no answer about a run that MAGS does not know: nobody answers\n"}; len(lines) > 7 || !slices.Equal(slices.Compact(lines), want) {
-		t.Errorf("the log says %s", logged.String())
-	}
 }

@@ -19,9 +19,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,7 +31,9 @@ import (
 	"testing"
 	"time"
 
+	"execution-substrate/addons/mags/activeruns"
 	"execution-substrate/addons/mags/config"
+	"execution-substrate/addons/mags/door"
 	"execution-substrate/addons/mags/modelapi"
 	"execution-substrate/addons/mags/spend"
 	"execution-substrate/addons/mags/vendorclient"
@@ -462,6 +466,10 @@ func TestShutdownLetsARequestEnd(t *testing.T) {
 	if text := f.ledger(t); !strings.Contains(text, `"charged_usd":"0.000400000"`) {
 		t.Errorf("ledger %s", text)
 	}
+	// Nobody is asked about a run any more.
+	if _, err := app.runs.Begin(t.Context(), "another.identity", activeruns.Scope{Name: "agents"}, netip.Addr{}); err != activeruns.ErrNoAnswer {
+		t.Errorf("after the end: %v", err)
+	}
 }
 
 func TestShutdownCutsOffARequestThatDoesNotEnd(t *testing.T) {
@@ -582,6 +590,24 @@ func TestStartListensForEveryoneOrNobody(t *testing.T) {
 	fails("listen for http: ", 0)
 	app.cfg.HTTP.Port, app.cfg.Scopes[1].Port = anyPort, port
 	fails("listen for scope elsewhere: ", 2)
+}
+
+func TestTheScopesFollowTheConfig(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	age := 7
+	f.Scopes[1].MaxAnswerAgeSeconds, f.Scopes[1].MaxRunSpendUSD = &age, "0.25"
+	f.Scopes[1].ModelAPIs = []config.ModelAPIConfig{{API: "anthropic-messages", KeyName: "research", Models: []string{"claude-sonnet-5-5", "claude-haiku-5-5"}}}
+	got, err := scopesOf(f.Config, modelAPIs, now())
+	api := modelAPIs[0]
+	want := []door.Scope{
+		{Name: "agents", MaxRunSpend: 5_000_000_000, MaxAnswerAge: 5 * time.Minute, ModelAPIs: []door.Access{{API: api, KeyName: "agent-runs", Models: []string{"claude-sonnet-5-5"}}}},
+		{Name: "elsewhere", MaxRunSpend: 250_000_000, MaxAnswerAge: 7 * time.Second, ModelAPIs: []door.Access{{API: api, KeyName: "research", Models: []string{"claude-sonnet-5-5", "claude-haiku-5-5"}}}},
+	}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("%+v, %v", got, err)
+	}
 }
 
 func TestTheServersFollowTheConfig(t *testing.T) {

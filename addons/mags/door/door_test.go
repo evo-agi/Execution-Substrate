@@ -31,6 +31,7 @@ import (
 	"execution-substrate/addons/mags/vendorclient"
 	"execution-substrate/addons/mags/vendorclient/standin"
 	"execution-substrate/addons/mags/vendorkeys"
+	"execution-substrate/internal/secretstore"
 	"execution-substrate/internal/secretstore/secretstoretest"
 )
 
@@ -71,6 +72,8 @@ type platform struct {
 	err     error                       // instead of an answer
 	changed chan struct{}
 	asked   int
+	latency time.Duration // of an answer that is not held back
+	noWait  bool          // holds back no answer
 }
 
 func (p *platform) set(change func()) {
@@ -86,6 +89,14 @@ func (p *platform) Ask(ctx context.Context, identity string, wait time.Duration)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.asked++
+	if p.noWait {
+		wait = 0
+	}
+	if latency := p.latency; wait == 0 {
+		p.mu.Unlock()
+		time.Sleep(latency)
+		p.mu.Lock()
+	}
 	for {
 		answer, err, changed := p.runs[identity], p.err, p.changed
 		if err != nil || !answer.Active || wait == 0 {
@@ -311,8 +322,12 @@ func (f *fixture) ledger() []record {
 	if strings.Contains(string(content), vendorKey) || strings.Contains(string(content), f.identity) || strings.Contains(string(content), "Hello") {
 		f.t.Errorf("the ledger holds a key, an identity or a body: %s", content)
 	}
+	lines := strings.Split(strings.TrimSpace(string(content)), "\n")
+	if !strings.Contains(lines[0], `"scope":"agents"`) {
+		f.t.Errorf("the ledger begins with %s", lines[0])
+	}
 	var records []record
-	for _, line := range strings.Split(strings.TrimSpace(string(content)), "\n")[1:] {
+	for _, line := range lines[1:] {
 		var next record
 		if err := json.Unmarshal([]byte(line), &next); err != nil {
 			f.t.Fatal(err)
@@ -651,14 +666,15 @@ func TestARunThatMayNotGoOnIsCutOff(t *testing.T) {
 	for name, test := range map[string]struct {
 		fixture func(*fixture)
 		cut     func(*fixture)
+		atLeast time.Duration
 	}{
 		"it is stopped": {func(*fixture) {}, func(f *fixture) {
 			f.platform.set(func() { delete(f.platform.runs, f.identity) })
-		}},
-		"its end comes": {ends(3 * time.Second), func(*fixture) {}},
+		}, 0},
+		"its end comes": {ends(3 * time.Second), func(*fixture) {}, 0},
 		"nobody answers": {func(f *fixture) { f.scope.MaxAnswerAge = 2 * time.Second }, func(f *fixture) {
 			f.platform.set(func() { f.platform.err = errors.New("nobody answers") })
-		}},
+		}, 2 * time.Second},
 	} {
 		for part, first := range map[string]string{"before the answer": "", "in the middle of it": startEvent} {
 			t.Run(name+", "+part, func(t *testing.T) {
@@ -687,7 +703,7 @@ func TestARunThatMayNotGoOnIsCutOff(t *testing.T) {
 					t.Errorf("%q, %v", body, err)
 				}
 				<-gone
-				if took := time.Since(start); took > 20*time.Second {
+				if took := time.Since(start); took < test.atLeast || took > 20*time.Second {
 					t.Errorf("the request took %v", took)
 				}
 				if got := f.last(1); got.ChargedUSD != reserved || got.Refusal != "" || (first == "") != (got.Status == 0) {
@@ -1229,6 +1245,26 @@ func TestARunThatHangsUpPaysInFull(t *testing.T) {
 	}
 }
 
+// Without a body, MAGS learns of it while it still finds out about the run.
+func TestARunThatHangsUpIsNotRefused(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.platform.set(func() { f.platform.latency = time.Second })
+	connection, err := net.Dial("tcp", f.address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintf(connection, "GET / HTTP/1.1\r\nHost: x\r\nX-Api-Key: %s\r\n\r\n", f.identity)
+	time.Sleep(300 * time.Millisecond)
+	connection.Close()
+	time.Sleep(300 * time.Millisecond)
+	f.doors.Close()
+	if got := f.door.RefusedRunIdentities(); got != 0 {
+		t.Errorf("%d refused identities", got)
+	}
+}
+
 func TestABodyOverItsLimit(t *testing.T) {
 	t.Parallel()
 
@@ -1269,6 +1305,40 @@ func TestABodyThatComesTooSlowly(t *testing.T) {
 	}
 }
 
+// The time until the platform answers is not taken from the run's.
+func TestTheQuestionTakesNoTimeFromTheBody(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.doors.limits.body = 2 * time.Second
+	f.platform.set(func() { f.platform.latency = 1500 * time.Millisecond })
+	body, late := io.Pipe()
+	go func() {
+		time.Sleep(2500 * time.Millisecond)
+		_, _ = io.WriteString(late, smallBody)
+		late.Close()
+	}()
+	if status, _, _, err := f.do(f.request(body)); err != nil || status != 200 {
+		t.Fatalf("%d, %v", status, err)
+	}
+}
+
+func TestNobodyAsksAboutARunWithoutARequest(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.platform.set(func() { f.platform.noWait = true })
+	if status, _, _, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
+		t.Fatalf("%d, %v", status, err)
+	}
+	time.Sleep(2500 * time.Millisecond)
+	f.platform.set(func() {
+		if f.platform.asked != 1 {
+			t.Errorf("%d questions about a run with one short request", f.platform.asked)
+		}
+	})
+}
+
 // The time for the body does not cut a request that takes longer than that.
 func TestAnAnswerMayTakeLongerThanTheBody(t *testing.T) {
 	t.Parallel()
@@ -1302,6 +1372,25 @@ func TestARequestThatWaitsTooLongForItsCheck(t *testing.T) {
 	<-f.doors.checks
 	if status, _, _, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
 		t.Errorf("with a place for its check: %d, %v", status, err)
+	}
+}
+
+// silent is a secret store that gives no answer.
+type silent struct{ secretstore.Store }
+
+func (silent) Read(ctx context.Context, _ string) (string, error) {
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+func TestARequestThatWaitsTooLongForItsKey(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.doors.limits.request = 300 * time.Millisecond
+	f.doors.Keys = vendorkeys.New(silent{}, []vendorkeys.Use{{API: anthropicmessages.API{}, Name: "dev"}})
+	if status, _, body, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 408 || body != "the request took too long\n" {
+		t.Errorf("%d %s, %v", status, body, err)
 	}
 }
 
@@ -1639,6 +1728,23 @@ func TestEveryPieceGetsItsOwnTime(t *testing.T) {
 	}
 }
 
+// A write that begins just after the cut must not get new time.
+func TestNoPieceGetsTimeAfterTheCut(t *testing.T) {
+	t.Parallel()
+
+	noted := &deadlines{ResponseWriter: httptest.NewRecorder()}
+	ctx, cut := context.WithCancel(t.Context())
+	w, stop := answerWriter{ResponseWriter: noted, control: http.NewResponseController(noted), limit: time.Hour}.endWith(ctx)
+	stop()
+	cut()
+	if _, err := w.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if last := noted.set[len(noted.set)-1]; last.After(time.Now()) {
+		t.Errorf("the write has until %v", last)
+	}
+}
+
 func TestADoorNeedsDeadlines(t *testing.T) {
 	t.Parallel()
 
@@ -1649,6 +1755,16 @@ func TestADoorNeedsDeadlines(t *testing.T) {
 		}
 	}()
 	f.door.ServeHTTP(httptest.NewRecorder(), f.request(strings.NewReader(smallBody)))
+}
+
+// The end of a run can come between its check and its reservation.
+func TestTheStoreSaysThatTheRunHasEnded(t *testing.T) {
+	t.Parallel()
+
+	door := new(Doors).Door(Scope{})
+	if got := door.refusedByStore(spend.ErrExpired, 0); got.status != 403 || got.code != runIdentityRefused || !got.noLine || door.RefusedRunIdentities() != 1 {
+		t.Errorf("%+v, and %d refused identities", got, door.RefusedRunIdentities())
+	}
 }
 
 func TestAnyErrorOfTheRecordIsTemporaryUnlessItSaysSo(t *testing.T) {

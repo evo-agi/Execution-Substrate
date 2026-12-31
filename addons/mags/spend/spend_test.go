@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -520,6 +521,7 @@ func TestADamagedLedgerRefusesItsRun(t *testing.T) {
 		"another run":               strings.Replace(whole, runID, "run-ffffffffffffffff", 1),
 		"another scope":             strings.Replace(whole, `"scope":"agents"`, `"scope":"other"`, 1),
 		"an end that is no time":    strings.Replace(whole, `"expires_at":"2026-12-23T13:00:00Z"`, `"expires_at":"2026-12-23 13:00"`, 1),
+		"an end with a fraction":    strings.Replace(whole, `"expires_at":"2026-12-23T13:00:00Z"`, `"expires_at":"2026-12-23T13:00:00.5Z"`, 1),
 		"a missing line":            lines[0] + lines[2] + lines[3],
 		"a line twice":              whole + lines[3],
 		"an end twice":              lines[0] + lines[1] + lines[2] + lines[2],
@@ -1114,9 +1116,14 @@ func TestTheRoomOfOneFile(t *testing.T) {
 			f.clock.add(time.Hour)
 			return os.WriteFile(f.path(), []byte(f.ledger()+strings.Repeat("x", 5000)), 0o600)
 		}, block + 5000 + int64(len(`{"schema":{"name":"model-access-governance.spend-ledger","version":"v1"},"run":{"id":"run-0123456789abcdef"},"scope":"agents","expires_at":"2026-12-23T13:00:00Z"}`+"\n"))},
-		"removed":          {func(f *fixture) error { return os.Remove(f.path()) }, 0},
-		"damaged":          {func(f *fixture) error { f.clock.add(time.Hour); return os.WriteFile(f.path(), []byte("x\n"), 0o600) }, longest},
-		"empty":            {func(f *fixture) error { f.clock.add(time.Hour); return os.WriteFile(f.path(), nil, 0o600) }, longest},
+		"removed": {func(f *fixture) error { return os.Remove(f.path()) }, 0},
+		"damaged": {func(f *fixture) error { f.clock.add(time.Hour); return os.WriteFile(f.path(), []byte("x\n"), 0o600) }, longest},
+		"empty":   {func(f *fixture) error { f.clock.add(time.Hour); return os.WriteFile(f.path(), nil, 0o600) }, longest},
+		"a link to one that has ended": {func(f *fixture) error {
+			f.clock.add(time.Hour)
+			elsewhere := filepath.Join(t.TempDir(), "ledger")
+			return errors.Join(os.Rename(f.path(), elsewhere), os.Symlink(elsewhere, f.path()))
+		}, longest},
 		"longer than ever": {func(f *fixture) error { return os.Truncate(f.path(), MaxLedgerBytes+9) }, longest + 9},
 		"what a crash left": {func(f *fixture) error {
 			return errors.Join(os.Remove(f.path()), os.WriteFile(f.path()+".new", make([]byte, 7000), 0o600))
@@ -1129,6 +1136,20 @@ func TestTheRoomOfOneFile(t *testing.T) {
 		if got, err := f.store.usedBytes(); err != nil || got != block+test.want {
 			t.Errorf("%s: %d bytes, %v, want %d", name, got, err, block+test.want)
 		}
+	}
+}
+
+// A folder that MAGS cannot look at does not count as an empty one.
+func TestNoLedgerBeginsWithoutALookAtTheRoom(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.store.folder = filepath.Join(f.folder, "missing")
+	if used, err := f.store.usedBytes(); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("%d bytes, %v", used, err)
+	}
+	if err := f.store.beginLedger(f.run); !errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), "open ") {
+		t.Errorf("a ledger begins: %v", err)
 	}
 }
 
@@ -1215,8 +1236,13 @@ func TestAFolderThatCannotBeUsed(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for path, want := range map[string]string{missing: " is missing: make it before the first start, or bring it back with its ledgers", file: " is not a folder"} {
-		if store, err := Open(path, room, time.Now); store != nil || err == nil || err.Error() != path+want {
+	below := filepath.Join(file, "x")
+	for path, want := range map[string]string{
+		missing: missing + " is missing: make it before the first start, or bring it back with its ledgers",
+		file:    file + " is not a folder",
+		below:   "stat " + below + ": not a directory",
+	} {
+		if store, err := Open(path, room, time.Now); store != nil || err == nil || err.Error() != want {
 			t.Errorf("%v, %v", store, err)
 		}
 	}

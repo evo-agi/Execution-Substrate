@@ -124,7 +124,10 @@ func TestASecondModelAPI(t *testing.T) {
 		}
 		streams(startEvent+deltaEvent+stopEvent)(w, r)
 	})
-	status, header, body, err := f.do(f.madeUpRequest(madeUpBody))
+	request := f.madeUpRequest(madeUpBody)
+	// The closed lists say which API a request is for, not the header.
+	request.Header.Set("X-Api-Key", f.identity)
+	status, header, body, err := f.do(request)
 	if err != nil || status != 200 || body != "in 3 out 4." || header.Get("Made-Up-Answer") != "a7" {
 		t.Fatalf("%d %v %s, %v", status, header, body, err)
 	}
@@ -196,4 +199,8 @@ func TestRefusalsOfASecondModelAPI(t *testing.T) {
 	r.Header.Del("Made-Up-Key")
 	r.URL.Path = "/other"
 	f.refuses("nothing that names an API", r, 403, "permission_error", runIdentityRefused)
+	r = f.request(strings.NewReader(smallBody))
+	r.Header.Del("X-Api-Key")
+	r.Header.Set("Made-Up-Key", f.identity)
+	f.refuses("a request to the first API with the header of the second", r, 403, "permission_error", runIdentityRefused)
 }

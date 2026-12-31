@@ -89,7 +89,7 @@ func (k *Keys) Read(ctx context.Context, use Use) (string, error) {
 	defer k.mu.Unlock()
 	last := k.last[use.Name]
 	switch {
-	case errors.Is(err, context.Canceled):
+	case err != nil && ctx.Err() != nil:
 		// The caller gave up. That says nothing about the store.
 		return "", err
 	case errors.Is(err, secretstore.ErrUnavailable):
@@ -115,7 +115,7 @@ func (k *Keys) Read(ctx context.Context, use Use) (string, error) {
 func (k *Keys) Ready(ctx context.Context) bool {
 	k.mu.Lock()
 	now := time.Now()
-	due := k.checked.IsZero() || now.Sub(k.checked) >= checkInterval
+	due := now.Sub(k.checked) >= checkInterval
 	if due {
 		k.checked = now
 	}

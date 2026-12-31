@@ -317,8 +317,8 @@ func (r *Runs) watch(e *entry, identity string) {
 			r.mu.Unlock()
 			return
 		}
-		if from := e.asked.Add(pause); len(e.uses) > 0 && !pending {
-			if now.Before(from) {
+		if !pending {
+			if from := e.asked.Add(pause); now.Before(from) {
 				next = min(next, from.Sub(now))
 			} else {
 				pending, e.asked = true, now
@@ -370,10 +370,8 @@ func (r *Runs) sweep(now time.Time) {
 	}
 	r.nextSweep = now.Add(pause)
 	for name, e := range r.entries {
-		if e.question != nil || e.watched || len(e.uses) > 0 || now.Sub(e.asked) < pause {
-			continue
-		}
-		if !e.known() || !now.Before(e.run.ExpiresAt) {
+		// An identity that no run is known for has the end of no run.
+		if ended := !now.Before(e.run.ExpiresAt); ended && e.question == nil && now.Sub(e.asked) >= pause {
 			delete(r.entries, name)
 		}
 	}

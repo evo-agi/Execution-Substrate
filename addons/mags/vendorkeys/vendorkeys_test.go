@@ -110,10 +110,14 @@ func TestACallerThatGivesUpChangesNothing(t *testing.T) {
 
 	store, keys := fixture()
 	reads(t, keys, "at first", first)
-	ctx, cancel := context.WithCancel(t.Context())
+	gone, cancel := context.WithCancel(t.Context())
 	cancel()
-	if key, err := keys.Read(ctx, use); key != "" || !errors.Is(err, context.Canceled) {
-		t.Errorf("%q, %v", key, err)
+	late, cancel := context.WithDeadline(t.Context(), time.Now())
+	defer cancel()
+	for _, ctx := range []context.Context{gone, late} {
+		if key, err := keys.Read(ctx, use); key != "" || !errors.Is(err, ctx.Err()) {
+			t.Errorf("%v: %q, %v", ctx.Err(), key, err)
+		}
 	}
 	store.SetAvailable(false)
 	reads(t, keys, "after that, while the store is away", first)
@@ -235,6 +239,7 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 
 	store, keys := fixture()
 	reads(t, keys, "at first", first)
+	keys.Ready(t.Context())
 	for range 2 {
 		store.SetAvailable(false)
 		reads(t, keys, "away", first)
@@ -246,8 +251,7 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 		t.Errorf("the log says %s", logged.String())
 	}
 	logged.Reset()
-	keys.store = secretstoretest.NewMemory()
-	keys.Ready(t.Context())
+	New(secretstoretest.NewMemory(), []Use{use}).Ready(t.Context())
 	if !strings.HasPrefix(logged.String(), `2`) || !strings.Contains(logged.String(), `mags: the vendor key "agent-runs" cannot be used: `) || strings.Contains(logged.String(), first) {
 		t.Errorf("the log says %s", logged.String())
 	}

@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"execution-substrate/internal/observability"
 	"execution-substrate/internal/secretstore/secretstoretest"
 )
 
@@ -72,6 +73,12 @@ func TestTheQuestion(t *testing.T) {
 		text := r.Method + " " + r.RequestURI + " " + r.Header.Get("Content-Type") + " " + string(body)
 		if r.Header["Idempotency-Key"] != nil {
 			text += " with an Idempotency-Key"
+		}
+		if r.Header["Accept-Encoding"] != nil {
+			text += " with an Accept-Encoding"
+		}
+		if r.Header.Get(observability.TraceParentHeader) == "" {
+			text += " with nothing that joins the two logs"
 		}
 		question.Store(&text)
 		_, _ = io.WriteString(w, active)
@@ -143,7 +150,7 @@ func TestOnlyA200IsAnAnswer(t *testing.T) {
 		case "redirect":
 			http.Redirect(w, r, "/v1/other", http.StatusTemporaryRedirect)
 		case "long":
-			_, _ = io.WriteString(w, active+strings.Repeat(" ", maxAnswerBytes))
+			_, _ = io.WriteString(w, active+strings.Repeat(" ", 65537-len(active)))
 		case "cut":
 			w.Header().Set("Content-Length", "1000")
 			_, _ = io.WriteString(w, active)
@@ -174,6 +181,15 @@ func TestOnlyA200IsAnAnswer(t *testing.T) {
 		if got := asked.Load() - before; got != 1 {
 			t.Errorf("%s: asked %d times", token, got)
 		}
+	}
+}
+
+func TestTheLongestAnswer(t *testing.T) {
+	t.Parallel()
+
+	_, settings := platform(t, says(active+strings.Repeat(" ", 65536-len(active))))
+	if answer, err := client(t, settings).Ask(t.Context(), "token", 0); err != nil || !answer.Active {
+		t.Errorf("%+v, %v", answer, err)
 	}
 }
 
@@ -349,8 +365,8 @@ func TestCheckIdentity(t *testing.T) {
 	for identity, right := range map[string]bool{
 		"eyJhbGciOiJSUzI1NiJ9.eyJhIjoxfQ.c2ln_-": true,
 		"a+b/c~d==":                              true,
-		strings.Repeat("a", MaxIdentityBytes):    true,
-		strings.Repeat("a", MaxIdentityBytes+1):  false,
+		strings.Repeat("a", 16384):               true,
+		strings.Repeat("a", 16385):               false,
 		"":                                       false,
 		"=":                                      false,
 		"a=b":                                    false,
