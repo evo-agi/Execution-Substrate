@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -1911,6 +1912,24 @@ func TestOperationalTurnRules(t *testing.T) {
 			t.Fatalf("missing operational state was created: %v", statErr)
 		}
 	})
+	t.Run("missing state refuses before opening SQLite", func(t *testing.T) {
+		root := fixtureReplayRoot(t)
+		path := filepath.Join(root, claimDatabaseName)
+		ended, cancel := context.WithCancel(ctx)
+		cancel()
+		store, err := openProvisionedOperationalSQLite(ended, path)
+		t.Logf("missing operational database error: %v", err)
+		if store != nil {
+			_ = store.close()
+			t.Fatal("missing operational database opened")
+		}
+		if !errors.Is(err, errClaimStoreUnavailable) {
+			t.Fatalf("missing operational database error = %v", err)
+		}
+		if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("missing operational database was created: %v", statErr)
+		}
+	})
 	t.Run("fixture budget gates custody qualification", func(t *testing.T) {
 		f := newUncommissionedOperationalStoreFixture(t, fixtureReplayRoot(t))
 		journal := f.path + "-journal"
@@ -2245,6 +2264,58 @@ func TestSQLiteOperationalOpeningAndAllocationRules(t *testing.T) {
 			t.Fatalf("allocation leaked connection: open=%d idle=%d", stats.OpenConnections, stats.Idle)
 		}
 	})
+	t.Run("provisioned opener sets read-write mode", func(t *testing.T) {
+		path := sqliteTestPath(t, "state", "provisioned-mode.sqlite3")
+		seeded := mustOpenSQLiteClaimStore(t, path)
+		if err := seeded.close(); err != nil {
+			t.Fatalf("close seeded store: %v", err)
+		}
+		store, err := openProvisionedOperationalSQLite(ctx, path)
+		if err != nil {
+			t.Fatalf("open provisioned store: %v", err)
+		}
+		defer store.close()
+		parsed, err := url.Parse(store.dsn)
+		if err != nil {
+			t.Fatalf("parse provisioned store address: %v", err)
+		}
+		mode := parsed.Query().Get("mode")
+		t.Logf("provisioned store mode: %q", mode)
+		if mode != "rw" {
+			t.Fatalf("provisioned store mode = %q, want %q", mode, "rw")
+		}
+	})
+}
+
+func TestSQLiteErrorClassification(t *testing.T) {
+	if got := mapSQLiteError(nil); got != nil {
+		t.Fatalf("mapSQLiteError(nil) = %v", got)
+	}
+	if got := mapSQLiteError(sql.ErrNoRows); !errors.Is(got, errClaimStoreNotFound) {
+		t.Fatalf("mapSQLiteError(sql.ErrNoRows) = %v, want not found", got)
+	}
+	rows := []struct {
+		name string
+		text string
+		want error
+	}{
+		{"busy", "database is locked", errClaimStoreBusy},
+		{"corrupt", "file is not a database", errClaimStoreCorrupt},
+		{"constraint", "CHECK constraint failed: value", errClaimStoreCorrupt},
+		{"unavailable permission", "permission denied", errClaimStoreUnavailable},
+		{"unavailable open", "unable to open database file", errClaimStoreUnavailable},
+		{"unavailable io", "disk I/O error", errClaimStoreUnavailable},
+		{"internal", "unexpected storage response", errClaimStoreInternal},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			got := mapSQLiteError(errors.New(row.text))
+			t.Logf("mapSQLiteError(%q) = %v", row.text, got)
+			if !errors.Is(got, row.want) {
+				t.Fatalf("mapSQLiteError(%q) = %v, want %v", row.text, got, row.want)
+			}
+		})
+	}
 }
 
 func TestPrivateReplayKeyConstructorRules(t *testing.T) {
