@@ -16,10 +16,11 @@ import (
 const runSubmitterMetaKey = "execution_substrate.run_submitter"
 
 // runSubmitter is the caller a lifecycle request comes from, compared with
-// the submitter a run records. Its principal is the grant caller's canonical
-// SPIFFE ID: the caller the ES API authenticated on the request's
-// connection, or a private delivery's bound caller. The zero runSubmitter, a
-// request without a caller, submitted no run.
+// the submitter a run records when no run record decides (run_record_access.go).
+// Its principal is the grant caller's canonical SPIFFE ID: the caller the ES
+// API authenticated on the request's connection, or a private delivery's
+// bound caller. The zero runSubmitter, a request without a caller, submitted
+// no run.
 type runSubmitter struct {
 	principal string
 }
@@ -45,7 +46,8 @@ func (s runSubmitter) digest() [sha256.Size]byte {
 
 // runSubmitterError returns nil when the caller in ctx submitted job, and
 // otherwise executionNotFoundError: a caller that is not a run's submitter
-// gets exactly the answer for a run that does not exist.
+// gets exactly the answer for a run that does not exist. A run record that
+// names the caller decides first, and then this comparison does not run.
 func runSubmitterError(ctx context.Context, job nomadJobSummary) *Error {
 	if runSubmitterFrom(ctx).submitted(job) {
 		return nil

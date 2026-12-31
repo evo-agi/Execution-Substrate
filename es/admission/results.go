@@ -42,6 +42,10 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 	if err != nil {
 		return ExecutionResultBundle{}, err
 	}
+	access, err := s.accessRunRecord(ctx, locator)
+	if err != nil {
+		return ExecutionResultBundle{}, err
+	}
 
 	submitter := runSubmitterFrom(ctx)
 	bundle, retained, runPair, retainedErr := s.readRetainedResultPair(locator, submitter)
@@ -50,26 +54,35 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 	}
 	if retainedErr != nil && !runPair {
 		// The results root failed before ES opened this run's folder: every
-		// run_id gets this answer, so it tells no caller anything about this
-		// run, and a topology failure never falls through to Nomad.
+		// caller and run_id that reaches this read gets this answer, so it
+		// tells no caller anything about this run, and a topology failure is
+		// not replaced by a Nomad answer.
 		return ExecutionResultBundle{}, retainedErr
 	}
-	// No retained record shows that the caller submitted the run, so answer
-	// as for a run_id without a retained bundle until the live job shows it:
-	// a caller that is not the run's submitter gets exactly the answer for a
-	// run that does not exist (contracts section 4, run submitter). An
-	// invalid pair of this run is answered only to its submitter, after the
-	// job lookup and nothing else: ES neither retains nor repairs it.
+	// A run record that names the caller decided before the kept result was
+	// read (run_record_access.go), and then the job's submitter is not
+	// compared again. Without such a record, no retained record shows that
+	// the caller submitted the run, so answer as for a run_id without a
+	// retained bundle until the live job shows it: a caller that is not the
+	// run's submitter gets exactly the answer for a run that does not exist
+	// (contracts section 4, run submitter). An invalid pair of this run is
+	// answered only to its submitter, after the job lookup and nothing else:
+	// ES neither retains nor repairs it.
 	if err := s.lifecycleRuntimeUnavailableError(); err != nil {
 		return ExecutionResultBundle{}, err
 	}
 
-	job, err := s.nomadClient.fetchJob(ctx, locator.JobID())
-	if err != nil {
-		return ExecutionResultBundle{}, err
+	job, jobErr := access.job, access.jobErr
+	if !access.fetched {
+		job, jobErr = s.nomadClient.fetchJob(ctx, locator.JobID())
 	}
-	if err := runSubmitterError(ctx, job); err != nil {
-		return ExecutionResultBundle{}, err
+	if jobErr != nil {
+		return ExecutionResultBundle{}, jobErr
+	}
+	if !access.recorded {
+		if err := runSubmitterError(ctx, job); err != nil {
+			return ExecutionResultBundle{}, err
+		}
 	}
 	if retainedErr != nil {
 		return ExecutionResultBundle{}, retainedErr
@@ -207,8 +220,9 @@ func (s *Service) maybeRetainTerminalResult(locator executionLocator, submitter 
 }
 
 // retainTerminalResult retains the run's result for submitter, whom the
-// caller has already checked against the run's job (runSubmitterError): the
-// record it publishes binds the result to that submitter.
+// caller has already checked against the run's job (runSubmitterError) or the
+// run record (accessRunRecord): the record it publishes binds the result to
+// that submitter.
 func (s *Service) retainTerminalResult(locator executionLocator, submitter runSubmitter) (bool, error) {
 	return s.retainTerminalResultWithHooks(locator, submitter, retainedResultInstallHooks{})
 }
@@ -399,7 +413,8 @@ func (s *Service) readRetainedResultBundle(locator executionLocator, submitter r
 // readRetainedResultPair is readRetainedResultBundle that also reports
 // whether an error concerns the run's own pair (runPair true), found after
 // ES opened the run's folder, or the results root as a whole, found before
-// any of the run's own files, which every run_id gets alike.
+// any of the run's own files, which every caller and run_id that reaches this
+// read gets alike.
 func (s *Service) readRetainedResultPair(locator executionLocator, submitter runSubmitter) (bundle ExecutionResultBundle, ok bool, runPair bool, readErr *Error) {
 	if strings.TrimSpace(s.cfg.Execution.ResultsRootDir) == "" {
 		return ExecutionResultBundle{}, false, false, nil

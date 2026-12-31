@@ -2980,13 +2980,15 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 		{"Service", "decisions", map[string]int{service + "NewService|initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 2, "es/admission/decision_record.go:Service.checkDecisionRecord|read": 2}},
 		{"Service", "decisionConfig", map[string]int{service + "NewService|initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 1}},
 		{"Service", "decisionRelease", map[string]int{service + "NewService|assignment": 1, service + "NewService|zero-initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 1}},
-		// The port to the run records is set once, after the literal in
-		// NewService, and read once when a decision begins, so that the admit
-		// and the handoff of a :submit write to it without reading live Service
-		// state after the request is frozen.
+		// The port to the run records is set once by NewService from the
+		// installation database. A decision reads it once when it begins, so that
+		// the admit and the handoff of a :submit write to it without reading live
+		// Service state after the request is frozen. The lifecycle routes read it
+		// in their access check.
 		{"Service", "runs", map[string]int{
 			service + "NewService|assignment": 1, service + "NewService|zero-initializer": 1,
-			"es/admission/decision_record.go:Service.beginDecision|read": 1,
+			"es/admission/decision_record.go:Service.beginDecision|read":     1,
+			"es/admission/run_record_access.go:Service.accessRunRecord|read": 1,
 		}},
 		// What a confirmation, a commission and an advance ask, with which key
 		// each verifies the answer, and what commissioning reads its content
