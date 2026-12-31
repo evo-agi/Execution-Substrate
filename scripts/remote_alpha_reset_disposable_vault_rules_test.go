@@ -371,9 +371,10 @@ pgrep() {
     return 1
 }
 sudo() {
-    # The program that sets the guard and starts Vault has many lines.
+    # The program that sets the guard and starts Vault has many lines, and so has the
+    # one that stops Vault, which it gets after the clock.
     if [[ "$1" = "bash" ]]; then
-        printf 'sudo bash -c <program> %s\n' "${*:4}" >> "${RESET_RULES_CALLS:-/dev/null}"
+        printf 'sudo bash -c <program> %s\n' "${*:4:5}" >> "${RESET_RULES_CALLS:-/dev/null}"
         "$@"
         return $?
     fi

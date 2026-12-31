@@ -7460,14 +7460,16 @@ Required behavior for this helper:
   180 seconds and then stops Vault, and takes it back after the init. It is no
   timer, because systemd counts the time of one set with `--on-active` from zero
   again when it reloads. A restart of the service, as after an update of a
-  library, does not begin the 180 seconds again, and systemd starts it again when
-  it was killed. `systemctl isolate` leaves it alone. It asks again when the stop
-  fails, as it does while systemd re-executes itself, until systemd says that
-  Vault does not run. When the unit is gone at the end of the 180 seconds, it ends
-  too, and does not stop a Vault that is installed after them. One that is
-  installed under that name before their end is stopped. Each Vault unit has its
-  own service, for example `remote-alpha-vault-reset-guard-vault.service`. Without
-  it the helper does not start Vault
+  library, does not begin the 180 seconds again, and systemd starts it again
+  when it was killed. `systemctl isolate` leaves it alone. It asks again when
+  the stop fails, as it does while systemd re-executes itself, until systemd
+  says that Vault does not run. When a process of Vault is still there after
+  that, it suspends the process, which then answers nobody. When the unit is
+  gone at the end of the 180 seconds, it ends too, and does not stop a Vault
+  that is installed after them. One that is installed under that name before
+  their end is stopped. Each Vault unit has its own service, for example
+  `remote-alpha-vault-reset-guard-vault.service`. Without it the helper does not
+  start Vault
 - ask systemd for its own name of the Vault unit, before anything changes, and
   use only that name from then on, also for that service: an alias can be
   removed, or name another unit, in the 180 seconds. Refuse without an answer,
@@ -7479,10 +7481,11 @@ Required behavior for this helper:
   `sudo systemctl daemon-reload` before the helper. While the helper runs and in
   the 180 seconds do not rename or replace the unit's file, do not enable the
   unit, and give it no other name in another way. systemd may then lose Vault: it
-  says that Vault does not run, the service ends, and Vault stays open to anyone
-  who reaches it. Or a unit that has got the name is stopped in place of Vault. A
-  helper that still runs looks for the process before it says that Vault was
-  stopped, and otherwise says how to end it
+  says that Vault does not run, but the process runs on. The helper and that
+  service find the process in the control group of the unit (version 2 of the
+  control groups) and suspend it, and a helper that still runs says so. Another
+  unit that has got the name may be stopped too. A Vault that somebody starts
+  again after the stop is not stopped again
 - do the same when `--unseal-only` starts Vault, until Vault has said that it is
   initialized. Then take back that service also when an earlier run has left it
 - let one `--execute-reset` or `--unseal-only` at a time run on the host, and
@@ -7548,10 +7551,13 @@ remove an alias without stopping Vault. The stopped Vault starts again with the
 host when its service is enabled, and with another unit that wants it.
 
 When the unit was renamed, replaced or enabled before the 180 seconds were over,
-do not trust what systemd says. When `pgrep -a vault` still shows a
-`vault server`, end it with `sudo systemctl daemon-reexec` and then
-`sudo kill <process>`. Do not leave out the first command: a Vault that systemd
-255 had lost took systemd down with it.
+systemd may say that Vault does not run while its process is still there.
+`ps -o pid,stat,args -C vault` shows it, with a `T` when it is suspended. Do not
+kill it, and do not let it go on: systemd 255 can end with it. Run
+`sudo systemctl disable <unit>` and then restart the host, which ends the
+process in order. Without that command an enabled Vault starts again with the
+host, and is open to anyone who reaches it when it was not initialized. Then run
+the helper again, and enable the unit again when Vault is initialized.
 
 After an `--unseal-only` that ended early, systemd may stop Vault within 180
 seconds. Run `--unseal-only` again, which prevents that, unless it refuses the

@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -29,13 +31,15 @@ import (
 // as many looks after the unseal as it says get no answer, with ".mute" Vault
 // does not say whether it is initialized, with ".late" the guard's time
 // is over when Vault has started, with ".unloaded" systemd gives this load state
-// once Vault has stopped, with ".renamed" this name of the unit, and with
-// ".renamed-late" once the guard is there, with ".state" systemd says this about
-// the unit's state and job, with ".guard" an earlier run has left its
-// guard, with ".restarts" something is just restarting that guard, with
-// ".no-clock" the time cannot be read, with ".stops" Vault stops before the
-// helper knows whose Vault answers, and ".ends" says what goes wrong once the
-// guard is there (see vaultResetEnds).
+// once Vault has stopped, with ".renamed" this name of the unit, with
+// ".renamed-late" once the guard is there, and with ".named" once Vault was
+// started. With ".control-group" systemd gives this control group then, and with
+// ".left" the stop leaves these processes in the file that ".processes" names. With
+// ".state" systemd says this about the unit's state and job, with ".guard" an
+// earlier run has left its guard, with ".restarts" something is just restarting
+// that guard, with ".no-clock" the time cannot be read, with ".stops" Vault stops
+// before the helper knows whose Vault answers, and ".ends" says what goes wrong
+// once the guard is there (see vaultResetEnds).
 type vaultResetHost struct {
 	bin, config, raft, ca, calls, summary string
 	// lock is the folder that a run locks, groups the one with the control groups.
@@ -55,15 +59,16 @@ type vaultResetHost struct {
 const (
 	vaultResetStop       = "systemctl stop vault.service\n"
 	vaultResetGuardOff   = "systemctl stop remote-alpha-vault-reset-guard-vault.service\n"
-	vaultResetGuard      = "systemd-run --quiet --collect --property=Restart=on-failure --property=StartLimitIntervalSec=0 --property=RestartForceExitStatus=SIGHUP SIGINT SIGPIPE SIGTERM --property=IgnoreOnIsolate=yes --property=DefaultDependencies=no --unit=remote-alpha-vault-reset-guard-vault.service sh -c " + vaultResetGuardProgram + " sh 1180 vault.service clock\n"
+	vaultResetGuard      = "systemd-run --quiet --collect --property=Restart=on-failure --property=StartLimitIntervalSec=0 --property=RestartForceExitStatus=SIGHUP SIGINT SIGPIPE SIGTERM --property=IgnoreOnIsolate=yes --property=DefaultDependencies=no --unit=remote-alpha-vault-reset-guard-vault.service sh -c " + vaultResetGuardProgram + " sh 1180 vault.service clock VAULT_STOP GROUPS\n"
 	vaultResetGuardAndUp = vaultResetGuardOff + vaultResetGuard + "systemctl start vault.service\n"
 	vaultResetStart      = vaultResetGuardAndUp + "systemctl is-active --quiet remote-alpha-vault-reset-guard-vault.service\n"
 	vaultResetWhose      = "whose " + vaultResetAddr + " 4711\n"
 )
 
 // vaultResetGuardProgram is the program of the guard. Its arguments are the time
-// when it stops the unit, the unit and the clock.
-const vaultResetGuardProgram = `while IFS=. read -r now rest <"$3" && [ "$now" -lt "$1" ]; do sleep 1; done; until systemctl stop "$2" || [ "$(systemctl show --property=ActiveState,Job --value "$2")" = inactive ]; do sleep 1; done`
+// when it stops the unit, the unit, the clock, the program that stops the unit
+// (VAULT_STOP) and the folder with the control groups.
+const vaultResetGuardProgram = `while IFS=. read -r now rest <"$3" && [ "$now" -lt "$1" ]; do sleep 1; done; until sh -c "$4" sh "$2" "$5"; do sleep 1; done`
 
 // vaultResetEnds is a shell function for the stand-ins. "ends <step>" reads
 // the file .ends, "<step> failure" or "<step> <signal>": at that step the
@@ -173,8 +178,16 @@ ONE_SUDO=$$ SUDO_UID=1000 exec "$@"
 	// command that sets them, nor Ctrl-Z suspend it.
 	writeExecutable(t, h.bin, "systemd-run", "#!/bin/sh\n"+vaultResetEnds+`
 [ -n "${SUDO_UID-}" ] || { echo "systemd-run needs sudo"; exit 1; }
-echo "systemd-run $*" >>"$CALLS"
 printf '%s\0' "$@" >"$CALLS.guard-program"
+call=systemd-run
+for word in "$@"; do
+  case "$word" in
+    *'unit=$1 groups=$2'*) word=VAULT_STOP ;;
+    "$GROUPS_FOLDER") word=GROUPS ;;
+  esac
+  call="$call $word"
+done
+echo "$call" >>"$CALLS"
 [ ! -e "$CALLS.guard" ] || { echo "the guard is there already" >&2; exit 1; }
 waits "$PPID"
 for signal in HUP INT QUIT TERM; do kill -s "$signal" "$PPID" "$$"; done
@@ -212,10 +225,10 @@ case "$*" in
     elif [ -e "$CALLS.up" ] || [ "${ACTIVE_STATE-active}" = active ]; then state up
     else echo "$ACTIVE_STATE"; fi ;;
   # Once this run has started Vault, or without a name, systemd gives no answer, as
-  # while it re-executes itself: systemctl fails.
+  # while it re-executes itself: systemctl fails. Unless .named says it.
   *--property=Id*)
     [ -n "${UNIT_ID-vault}" ] || exit 1
-    [ ! -e "$CALLS.started" ] || exit 1
+    [ ! -e "$CALLS.started" ] || { cat "$CALLS.named" 2>/dev/null; exit; }
     : >"$CALLS.id"
     if [ -s "$CALLS.guard" ] && [ -e "$CALLS.renamed-late" ]; then cat "$CALLS.renamed-late"
     elif [ ! -e "$CALLS.up" ] && [ -e "$CALLS.renamed" ]; then cat "$CALLS.renamed"
@@ -223,6 +236,7 @@ case "$*" in
   # Once Vault has stopped, systemd may read the unit's file again.
   *--property=LoadState*) if [ -e "$CALLS.unloaded" ] && [ ! -e "$CALLS.up" ]; then cat "$CALLS.unloaded"; else echo "${LOAD_STATE-loaded}"; fi ;;
   *--property=MainPID*) echo 4711 ;;
+  *--property=ControlGroup*) cat "$CALLS.control-group" 2>/dev/null ;;
   # An enabled unit that has stopped keeps the name of its last start.
   *--property=InvocationID*) [ -n "${NO_INVOCATION-}" ] || echo "start$(cat "$CALLS.up" 2>/dev/null)" ;;
   show*) ;;
@@ -240,6 +254,7 @@ case "$*" in
       *) echo "no unit of that name" >&2; exit 5 ;;
     esac
     [ "$1" != start ] || [ "$(cat "$CALLS.guard")" = "$ONE_SUDO" ] || { echo "the guard and the start are not in one sudo" >&2; exit 1; }
+    [ "$1" != start ] || : >"$CALLS.started"
     # A guard that an earlier run has left is an empty file.
     if [ -s "$CALLS.guard" ]; then
       if [ "$1" = stop ] && [ ! -e "$CALLS.stopped" ]; then
@@ -251,7 +266,7 @@ case "$*" in
       [ "$1" != start ] || [ ! -e "$CALLS.ends" ] || sleep 0.3
       [ "$1" != start ] || [ ! -e "$CALLS.late" ] || rm "$CALLS.guard"
     fi
-    case "$1" in start) : >"$CALLS.up"; : >"$CALLS.started" ;; stop) rm -f "$CALLS.up" ;; esac ;;
+    case "$1" in start) : >"$CALLS.up" ;; stop) rm -f "$CALLS.up"; [ ! -e "$CALLS.left" ] || [ ! -e "$CALLS.started" ] || cp "$CALLS.left" "$(cat "$CALLS.processes")" ;; esac ;;
 esac
 `)
 	writeExecutable(t, h.bin, "vault", "#!/bin/sh\n"+vaultResetEnds+`
@@ -711,8 +726,15 @@ func TestRemoteAlphaResetDisposableVaultStopsANewVaultThatIsNotInitialized(t *te
 		// text, state goes into the file .state; see vaultResetHost.
 		ends, mark, text, atStop string
 		state                    *string
-		// group is a control group with these processes.
-		group, processes string
+		// group is a control group with this many processes. The stop leaves them
+		// there, or what left says: "none", or "another".
+		group     string
+		processes int
+		left      string
+		// named goes into the file .named, controlGroup into .control-group.
+		named, controlGroup string
+		// suspended says that these processes answer nobody afterwards.
+		suspended bool
 		// calls is what the run did, output the last thing that it said.
 		calls, output func(h vaultResetHost) string
 	}
@@ -741,23 +763,51 @@ func TestRemoteAlphaResetDisposableVaultStopsANewVaultThatIsNotInitialized(t *te
 			calls: func(h vaultResetHost) string { return started(h) + h.status() + vaultResetStop }, mark: ".down", output: mayRun})
 	}
 	// systemd can lose a Vault that runs, when the names of its unit are changed. The
-	// stop then ends well, or fails as for a unit that is gone.
+	// stop then ends well, or fails as for a unit that is gone, and the process runs on
+	// in the control group of the name that it was started under, or below that.
+	suspended := func(said string) func(h vaultResetHost) string {
+		return func(h vaultResetHost) string {
+			return why + said + "[ERROR] systemd did not stop process <processes> of vault.service, so it was suspended and answers nobody; the old data is in " + h.raft + ".remote-alpha-reset-backup-<time>; do not kill it; run this and then restart the host: sudo systemctl disable vault.service\n"
+		}
+	}
 	for name, tc := range map[string]struct{ ends, said string }{
 		"the stop ends well": {"start failure", ""},
 		"the stop fails":     {"start gone", "vault.service is not loaded\n"},
 	} {
-		for group, processes := range map[string]string{"system.slice/vault.service": "75", "a.slice/vault.service": "75 76", "a.slice/a-b.slice/vault.service": "75", "a.slice/a-b.slice/a-b-c.slice/vault.service": "75", "vault.service": "75"} {
-			rows = append(rows, row{name: "systemd has lost Vault in " + strings.ReplaceAll(group, "/", " ") + " and " + name, ends: tc.ends, group: group, processes: processes, calls: startFails,
-				output: func(h vaultResetHost) string {
-					return why + tc.said + "[ERROR] systemd says that vault.service does not run, but its process " + processes + " does; the old data is in " + h.raft + ".remote-alpha-reset-backup-<time>; end it with: sudo systemctl daemon-reexec && sudo kill " + processes + "\n"
-				}})
+		for group, processes := range map[string]int{
+			"system.slice/vault.service": 1, "a.slice/vault.service": 2, "a.slice/a-b.slice/vault.service": 1,
+			"a.slice/a-b.slice/a-b-c.slice/a-b-c-d.slice/a-b-c-d-e.slice/vault.service": 1, "vault.service": 1,
+			"system.slice/vault.service/main": 1, "system.slice/vault.service/a/b": 1,
+		} {
+			rows = append(rows, row{name: "systemd has lost Vault in " + strings.ReplaceAll(group, "/", " ") + " and " + name, ends: tc.ends,
+				group: group, processes: processes, suspended: true, calls: startFails, output: suspended(tc.said)})
 		}
 	}
-	// The groups of another unit, and those that an account or a container makes, say nothing.
-	for _, group := range []string{"system.slice/vault2.service", "system.slice/vault.service.d", "user.slice/user-1000.slice/user@1000.service/app.slice/vault.service", "system.slice/docker-1.scope/vault.service"} {
-		rows = append(rows, row{name: "a process in " + strings.ReplaceAll(group, "/", " "), ends: "start failure", group: group, processes: "75", calls: startFails, output: stopped})
+	// systemd still knows the group when Vault was started under another name.
+	for _, group := range []string{"system.slice/hashicorp-vault.service", "a.slice/hashicorp-vault.service/main", "system.slice/vault.service"} {
+		rows = append(rows, row{name: "systemd knows the group " + strings.ReplaceAll(group, "/", " "), ends: "start failure", group: group, processes: 1, suspended: true,
+			named: "vault.service", controlGroup: "/" + strings.TrimSuffix(group, "/main"), calls: startFails, output: suspended("")})
 	}
-	rows = append(rows, row{name: "an empty control group", ends: "start failure", group: "system.slice/vault.service", calls: startFails, output: stopped})
+	// The groups of another unit, and those that an account or a container makes, say
+	// nothing. Another unit may have got the name, or systemd give no group, or the first.
+	for _, group := range []string{"system.slice/vault2.service", "system.slice/vault.service.d", "user.slice/user-1000.slice/user@1000.service/app.slice/vault.service", "system.slice/docker-1.scope/vault.service"} {
+		rows = append(rows, row{name: "a process in " + strings.ReplaceAll(group, "/", " "), ends: "start failure", group: group, processes: 1, calls: startFails, output: stopped})
+	}
+	for name, tc := range map[string]struct{ named, controlGroup string }{
+		"another unit has the name": {"other.service", "/system.slice/other.service"},
+		"systemd gives no group":    {"vault.service", ""},
+		"the group is the first":    {"vault.service", "/"},
+	} {
+		rows = append(rows, row{name: name, ends: "start failure", group: "system.slice/other.service", processes: 1, named: tc.named, controlGroup: tc.controlGroup, calls: startFails, output: stopped})
+	}
+	rows = append(rows,
+		row{name: "an empty control group", ends: "start failure", group: "system.slice/vault.service", calls: startFails, output: stopped},
+		row{name: "the stop ends the process", ends: "start failure", group: "system.slice/vault.service", processes: 1, left: "none", calls: startFails, output: stopped},
+		// The guard stays then.
+		row{name: "Vault is started again after the stop", ends: "start failure", group: "system.slice/vault.service", processes: 1, left: "another",
+			calls: func(h vaultResetHost) string { return moved(h) + vaultResetGuardAndUp + vaultResetStop }, output: mayRun},
+		row{name: "start takes too long for a helper that was killed and systemd has lost Vault", mark: ".late", ends: "start KILL", group: "system.slice/vault.service", processes: 1, suspended: true,
+			calls: func(h vaultResetHost) string { return started(h) + vaultResetStop }, output: func(vaultResetHost) string { return "no such guard\n" + tooLong }})
 	// The name can become an alias while sudo waits for the password of the start.
 	for id, said := range map[string]string{"hashicorp-vault.service": "vault.service is now another name of hashicorp-vault.service", "": "systemd does not answer about vault.service"} {
 		rows = append(rows, row{name: "at the start " + said, mark: ".renamed-late", text: id, calls: func(h vaultResetHost) string { return moved(h) + vaultResetGuardOff + vaultResetGuard + stop },
@@ -798,13 +848,20 @@ func TestRemoteAlphaResetDisposableVaultStopsANewVaultThatIsNotInitialized(t *te
 			if tc.state != nil {
 				h.mark(t, ".state", *tc.state)
 			}
+			if tc.named != "" {
+				h.mark(t, ".named", tc.named+"\n")
+				h.mark(t, ".control-group", tc.controlGroup+"\n")
+			}
+			processes := waitingProcesses(t, tc.processes)
 			if tc.group != "" {
-				folder := filepath.Join(h.groups, tc.group)
-				if err := os.MkdirAll(folder, 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(folder, "cgroup.procs"), []byte(strings.ReplaceAll(tc.processes+"\n", " ", "\n")), 0o600); err != nil {
-					t.Fatal(err)
+				file := controlGroup(t, h.groups, tc.group, processes)
+				h.mark(t, ".processes", file)
+				switch tc.left {
+				case "none":
+					h.mark(t, ".left", "")
+				case "another":
+					processes = append(processes, waitingProcesses(t, 1)...)
+					h.mark(t, ".left", processes[1]+"\n")
 				}
 			}
 			h.mark(t, ".ends", tc.ends)
@@ -813,11 +870,93 @@ func TestRemoteAlphaResetDisposableVaultStopsANewVaultThatIsNotInitialized(t *te
 			if want := tc.calls(h); ok || h.oneLook(calls) != want {
 				t.Fatalf("got ok=%v and the commands\n%s\nwant\n%s\n%s", ok, calls, want, output)
 			}
-			if want := tc.output(h); !strings.HasSuffix(backupTime.ReplaceAllString(output, "${1}<time>;"), want) {
+			if want := strings.ReplaceAll(tc.output(h), "<processes>", strings.Join(processes, " ")); !strings.HasSuffix(backupTime.ReplaceAllString(output, "${1}<time>;"), want) {
 				t.Fatalf("got\n%s\nwant %q at the end", output, want)
+			}
+			for _, process := range processes {
+				if got := isSuspended(t, process, tc.suspended); got != tc.suspended {
+					t.Fatalf("process %s is suspended: %v, want %v\n%s", process, got, tc.suspended, output)
+				}
 			}
 		})
 	}
+}
+
+// waitingProcesses starts this many processes, which end with the test, and gives
+// their numbers in order.
+func waitingProcesses(t *testing.T, count int) []string {
+	t.Helper()
+	var numbers []int
+	for range count {
+		cmd := exec.Command("cat")
+		cmd.Dir = t.TempDir()
+		if _, err := cmd.StdinPipe(); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		})
+		numbers = append(numbers, cmd.Process.Pid)
+	}
+	slices.Sort(numbers)
+	var processes []string
+	for _, number := range numbers {
+		processes = append(processes, strconv.Itoa(number))
+	}
+	return processes
+}
+
+// controlGroup makes a control group with these processes below the folder groups,
+// and gives the file that lists them. The groups above it have no process.
+func controlGroup(t *testing.T, groups, name string, processes []string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(groups, name), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for above := filepath.Dir(name); above != "."; above = filepath.Dir(above) {
+		if err := os.WriteFile(filepath.Join(groups, above, "cgroup.procs"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := filepath.Join(groups, name, "cgroup.procs")
+	if err := os.WriteFile(list, []byte(strings.Join(processes, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return list
+}
+
+// isSuspended says whether the process is suspended. When it should be, it gets a
+// moment for that.
+func isSuspended(t *testing.T, process string, want bool) bool {
+	t.Helper()
+	dir := t.TempDir()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		cmd := exec.Command("ps", "-o", "stat=", "-p", process)
+		cmd.Dir = dir
+		state, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("process %s has ended: %v", process, err)
+		}
+		if got := strings.HasPrefix(strings.TrimSpace(string(state)), "T"); got || !want || time.Now().After(deadline) {
+			return got
+		}
+	}
+}
+
+// vaultStopProgram gives the program that stops Vault, as it is in the helper.
+func vaultStopProgram(t *testing.T) string {
+	t.Helper()
+	cmd := exec.Command("/bin/bash", "-c", `source "$1"; printf %s "$VAULT_STOP"`, "bash", filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_reset_disposable_vault.sh"))
+	cmd.Dir = t.TempDir()
+	program, err := cmd.Output()
+	if err != nil || len(program) == 0 {
+		t.Fatalf("no program: %v", err)
+	}
+	return string(program)
 }
 
 // Once Vault is initialized, the helper takes the guard back, also one that an
@@ -935,6 +1074,7 @@ func TestRemoteAlphaResetDisposableVaultGuardStopsVaultAtItsTime(t *testing.T) {
 		// still waits for something, and nothing, as while it re-executes itself.
 		removed, runs, starts, silent = "inactive\n", "active\n", "inactive\n123\n", ""
 	)
+	// With the failures "killed" the first stop ends the program that asked for it.
 	for _, tc := range []struct{ name, clock, failures, state, want string }{
 		{"set", "1000.99 5000.00", "0", runs, wait + wait + wait + stop},
 		{"restarted", "1002.00 5000.00", "0", runs, wait + stop},
@@ -949,6 +1089,7 @@ func TestRemoteAlphaResetDisposableVaultGuardStopsVaultAtItsTime(t *testing.T) {
 		{"a stop fails while Vault is started again after a crash", "1003.00 5000.00", "1", "activating\n", stop + wait + stop},
 		{"the unit was removed", "1003.00 5000.00", "1000", removed, stop},
 		{"the unit was removed before its time", "1001.00 5000.00", "1000", removed, wait + wait + stop},
+		{"the program that stops is killed", "1003.00 5000.00", "killed", runs, stop + wait + stop},
 	} {
 		t.Run(strings.ReplaceAll(tc.name, " ", "_"), func(t *testing.T) {
 			t.Parallel()
@@ -966,18 +1107,28 @@ echo "sleep $*" >>said
 				t.Fatal(err)
 			}
 			writeExecutable(t, bin, "systemctl", `#!/bin/sh
-[ "$*" != "show --property=ActiveState,Job --value vault.service" ] || { cat state; exit; }
+case "$*" in
+  "show vault.service --property=ActiveState,Job --value") cat state; exit ;;
+  show*) exit ;;
+esac
 echo "$*" >>said
-[ "$(grep -c stop said)" -gt `+tc.failures+` ]
+[ `+tc.failures+` = killed ] || { [ "$(grep -c stop said)" -gt `+tc.failures+` ]; exit; }
+[ "$(grep -c stop said)" != 1 ] || kill -s KILL "$PPID"
 `)
+			// Whatever systemd says, it may have lost Vault, and a process is left.
+			processes := waitingProcesses(t, 1)
+			controlGroup(t, filepath.Join(dir, "groups"), "system.slice/vault.service", processes)
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, "/bin/sh", "-c", vaultResetGuardProgram, "sh", "1003", "vault.service", "clock")
+			cmd := exec.CommandContext(ctx, "/bin/sh", "-c", vaultResetGuardProgram, "sh", "1003", "vault.service", "clock", vaultStopProgram(t), "groups")
 			cmd.Dir = dir
 			cmd.Env = []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH")}
 			output, err := cmd.CombinedOutput()
 			if got, _ := os.ReadFile(filepath.Join(dir, "said")); err != nil || string(got) != tc.want {
 				t.Fatalf("got %q (%v, %s), want %q", got, err, output, tc.want)
+			}
+			if !isSuspended(t, processes[0], true) {
+				t.Fatalf("a Vault that systemd has lost still runs when the guard has ended\n%s", output)
 			}
 		})
 	}
@@ -1211,6 +1362,10 @@ func TestRemoteAlphaResetDisposableVaultGuardStopsTheUnitBehindAnAlias(t *testin
 				for strings.HasPrefix(guard[0], "-") {
 					signals = signals || guard[0] == "--property=RestartForceExitStatus=SIGHUP SIGINT SIGPIPE SIGTERM"
 					guard = guard[1:]
+				}
+				// systemd would put a setting of its own there.
+				if strings.Contains(string(data), "${") {
+					t.Fatalf("systemd would change the guard's program:\n%s", data)
 				}
 				if !signals {
 					t.Fatalf("the guard's settings do not name the signals as one:\n%q", data)
@@ -1657,10 +1812,10 @@ func TestRemoteAlphaResetDisposableVaultDocsNameTheCertificateRule(t *testing.T)
 		"when Vault runs, ask it for its status before the confirmation of `--execute-reset`, and refuse when no answer comes with that address and CA file, or when another Vault than this host's gives it.",
 		"When another Vault still answers there once the service has stopped, move nothing and leave the service stopped",
 		"Ask the operator to be ready for the new key and token before the stop, and ask nothing between the start and the init, because anyone who reaches a Vault that is not initialized can initialize it. Only `sudo` may still ask for a password there, on a host where it does so every time",
-		"stop the new Vault again when the reset ends before that init has succeeded, whatever ends it. A helper that was killed or suspended cannot do that, nor one that lost its connection where `sudo` needs a password. So before the start, in the same `sudo`, the helper gives systemd a small service that waits 180 seconds and then stops Vault, and takes it back after the init. It is no timer, because systemd counts the time of one set with `--on-active` from zero again when it reloads. A restart of the service, as after an update of a library, does not begin the 180 seconds again, and systemd starts it again when it was killed. `systemctl isolate` leaves it alone. It asks again when the stop fails, as it does while systemd re-executes itself, until systemd says that Vault does not run. When the unit is gone at the end of the 180 seconds, it ends too, and does not stop a Vault that is installed after them. One that is installed under that name before their end is stopped. Each Vault unit has its own service, for example `remote-alpha-vault-reset-guard-vault.service`. Without it the helper does not start Vault",
+		"stop the new Vault again when the reset ends before that init has succeeded, whatever ends it. A helper that was killed or suspended cannot do that, nor one that lost its connection where `sudo` needs a password. So before the start, in the same `sudo`, the helper gives systemd a small service that waits 180 seconds and then stops Vault, and takes it back after the init. It is no timer, because systemd counts the time of one set with `--on-active` from zero again when it reloads. A restart of the service, as after an update of a library, does not begin the 180 seconds again, and systemd starts it again when it was killed. `systemctl isolate` leaves it alone. It asks again when the stop fails, as it does while systemd re-executes itself, until systemd says that Vault does not run. When a process of Vault is still there after that, it suspends the process, which then answers nobody. When the unit is gone at the end of the 180 seconds, it ends too, and does not stop a Vault that is installed after them. One that is installed under that name before their end is stopped. Each Vault unit has its own service, for example `remote-alpha-vault-reset-guard-vault.service`. Without it the helper does not start Vault",
 		"ask systemd for its own name of the Vault unit, before anything changes, and use only that name from then on, also for that service: an alias can be removed, or name another unit, in the 180 seconds. Refuse without an answer, when given a pattern in place of a name, and unless systemd has loaded the unit: its name may be mistyped, or it is masked or has a broken file. Ask again right before the data is moved and right before Vault is started, and go no further when that name has become an alias",
-		"find Vault by that name only. So when a unit file has changed, run `sudo systemctl daemon-reload` before the helper. While the helper runs and in the 180 seconds do not rename or replace the unit's file, do not enable the unit, and give it no other name in another way. systemd may then lose Vault: it says that Vault does not run, the service ends, and Vault stays open to anyone who reaches it. Or a unit that has got the name is stopped in place of Vault. A helper that still runs looks for the process before it says that Vault was stopped, and otherwise says how to end it",
-		"When the unit was renamed, replaced or enabled before the 180 seconds were over, do not trust what systemd says. When `pgrep -a vault` still shows a `vault server`, end it with `sudo systemctl daemon-reexec` and then `sudo kill <process>`. Do not leave out the first command: a Vault that systemd 255 had lost took systemd down with it.",
+		"find Vault by that name only. So when a unit file has changed, run `sudo systemctl daemon-reload` before the helper. While the helper runs and in the 180 seconds do not rename or replace the unit's file, do not enable the unit, and give it no other name in another way. systemd may then lose Vault: it says that Vault does not run, but the process runs on. The helper and that service find the process in the control group of the unit (version 2 of the control groups) and suspend it, and a helper that still runs says so. Another unit that has got the name may be stopped too. A Vault that somebody starts again after the stop is not stopped again",
+		"When the unit was renamed, replaced or enabled before the 180 seconds were over, systemd may say that Vault does not run while its process is still there. `ps -o pid,stat,args -C vault` shows it, with a `T` when it is suspended. Do not kill it, and do not let it go on: systemd 255 can end with it. Run `sudo systemctl disable <unit>` and then restart the host, which ends the process in order. Without that command an enabled Vault starts again with the host, and is open to anyone who reaches it when it was not initialized. Then run the helper again, and enable the unit again when Vault is initialized.",
 		"stop the Vault systemd service before moving storage, and then move nothing unless systemd still has the unit loaded. While Vault runs, systemd may not have noticed that the unit's file was removed, masked or broken, and could not start Vault again",
 		"do the same when `--unseal-only` starts Vault, until Vault has said that it is initialized. Then take back that service also when an earlier run has left it",
 		"let one `--execute-reset` or `--unseal-only` at a time run on the host, and refuse while another one has not ended, also when that one waits for the operator, is suspended or has lost its connection: it could stop Vault later, or take back what stops the new Vault of the other. A run locks the folder `/run/systemd/system` from its beginning to its end. Every account on the host can lock it and so keep the helper out; `sudo fuser -v /run/systemd/system` shows the process",

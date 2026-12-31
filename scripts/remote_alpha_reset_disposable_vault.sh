@@ -34,6 +34,43 @@ VAULT_GUARD=""
 # Where the kernel shows the control groups, in which systemd keeps the processes
 # of each unit.
 VAULT_CONTROL_GROUPS=/sys/fs/cgroup
+# A program that root runs to stop Vault: in start_vault, in its guard and in
+# stop_started_vault. Its arguments are the unit and the folder of the control
+# groups. When the names of the unit are changed while Vault runs, systemd can lose
+# Vault: it says that the unit has stopped, but the process runs on. That process
+# must not end, because systemd (255.4) can end with it. So it is suspended, and
+# then it answers nobody. To freeze its control group would not last: systemd thaws
+# the group at the next start of the unit.
+# A process stays in the group with the name that systemd started it under. That
+# group is in a slice, which may be in other slices, and may have groups of its own.
+# When the unit has another name by now, systemd may still know the group. Only what
+# was there before the stop is suspended, not a Vault that somebody has just started.
+# The program prints the processes that it has suspended, and "again" when Vault was
+# started again. It fails when the stop has failed. It has no ${...}, which systemd
+# would replace in the command of a service.
+VAULT_STOP='
+  unit=$1 groups=$2 group=
+  [ "$(systemctl show "$unit" --property=Id --value)" != "$unit" ] || group=$(systemctl show "$unit" --property=ControlGroup --value)
+  look() {
+    for slice in "$1"/*.slice; do [ ! -d "$slice" ] || look "$slice"; done
+    [ ! -d "$1/$unit" ] || find "$1/$unit" -name cgroup.procs -exec cat {} +
+  }
+  processes() {
+    {
+      look "$groups"
+      case "$group" in */*.service) find "$groups$group" -name cgroup.procs -exec cat {} + ;; esac
+    } 2>/dev/null | sort -un
+  }
+  before=" $(echo $(processes)) " left=
+  systemctl stop "$unit" || [ "$(systemctl show "$unit" --property=ActiveState,Job --value)" = inactive ] || exit 1
+  for process in $(processes); do
+    case "$before" in
+      *" $process "*) kill -STOP "$process" && left="$left $process" ;;
+      *) left="$left again" ;;
+    esac
+  done
+  echo $left
+'
 # What a run of this helper locks, so that there is one at a time on the host.
 # Every account can read it, and it is there wherever systemd runs.
 VAULT_RUN_LOCK=/run/systemd/system
@@ -1069,9 +1106,8 @@ PY
 # says that Vault does not run and has no job, such as a start that still waits.
 # Otherwise it would stop a Vault that is installed much later. systemd says the
 # same about an alias that was removed while Vault runs, so the guard gets
-# systemd's own name of the unit; see resolve_vault_unit. Whoever changes the names
-# of the unit while the guard waits can still make systemd lose Vault. The page
-# says what not to do in that time.
+# systemd's own name of the unit; see resolve_vault_unit. It also says so when it
+# has lost Vault; see VAULT_STOP.
 start_vault() {
   trap stop_started_vault EXIT HUP INT QUIT TERM
   info "Starting $(unit_name)"
@@ -1080,15 +1116,15 @@ start_vault() {
   # an earlier run may have left and this one. If its time is over all the same,
   # Vault is stopped here, whatever has become of the helper.
   sudo bash -c '
-    guard=$1 seconds=$2 unit=$3 clock=$4
+    guard=$1 seconds=$2 unit=$3 clock=$4 stop=$5 groups=$6
     trap "" HUP INT QUIT TERM TSTP
     systemctl stop "${guard}" 2>/dev/null
     IFS=. read -r now _ <"${clock}" || exit
     systemd-run --quiet --collect --property=Restart=on-failure --property=StartLimitIntervalSec=0 \
       --property="RestartForceExitStatus=SIGHUP SIGINT SIGPIPE SIGTERM" --property=IgnoreOnIsolate=yes \
       --property=DefaultDependencies=no --unit="${guard}" \
-      sh -c "while IFS=. read -r now rest <\"\$3\" && [ \"\$now\" -lt \"\$1\" ]; do sleep 1; done; until systemctl stop \"\$2\" || [ \"\$(systemctl show --property=ActiveState,Job --value \"\$2\")\" = inactive ]; do sleep 1; done" \
-      sh "$((now + seconds))" "${unit}" "${clock}" || exit
+      sh -c "while IFS=. read -r now rest <\"\$3\" && [ \"\$now\" -lt \"\$1\" ]; do sleep 1; done; until sh -c \"\$4\" sh \"\$2\" \"\$5\"; do sleep 1; done" \
+      sh "$((now + seconds))" "${unit}" "${clock}" "${stop}" "${groups}" || exit
     trap - HUP INT QUIT TERM
     # sudo may have waited long for the password, and the name changed meanwhile.
     id=$(systemctl show "${unit}" --property=Id --value)
@@ -1099,10 +1135,10 @@ start_vault() {
     esac
     systemctl start "${unit}" || exit
     systemctl is-active --quiet "${guard}" && exit
-    systemctl stop "${unit}"
+    sh -c "${stop}" sh "${unit}" "${groups}" >/dev/null
     echo "[ERROR] ${unit} took more than ${seconds} seconds to start" >&2
     exit 1
-  ' bash "${VAULT_GUARD}" "${VAULT_GUARD_SECONDS}" "$(unit_name)" "${VAULT_GUARD_CLOCK}"
+  ' bash "${VAULT_GUARD}" "${VAULT_GUARD_SECONDS}" "$(unit_name)" "${VAULT_GUARD_CLOCK}" "${VAULT_STOP}" "${VAULT_CONTROL_GROUPS}"
   wait_for_vault_status
 }
 
@@ -1127,16 +1163,6 @@ keep_vault() {
   fi
 }
 
-# Print the processes that still run in the control group of the Vault unit. They
-# stay in the group with the name that systemd started them under, also when it no
-# longer knows them. The group is in a slice, which may be in other slices.
-vault_unit_processes() {
-  local unit processes
-  unit="$(unit_name)"
-  processes="$(cat "${VAULT_CONTROL_GROUPS}"{,/*.slice,/*.slice/*.slice,/*.slice/*.slice/*.slice}/"${unit}"/cgroup.procs 2>/dev/null || true)"
-  printf '%s' "${processes//$'\n'/ }"
-}
-
 # The trap of start_vault for the end of this helper and for every signal that
 # ends it. The signals need it themselves: a signal that only ends the helper
 # can also end an EXIT trap that has just begun.
@@ -1146,18 +1172,14 @@ stop_started_vault() {
   trap - EXIT
   # Taken before anything is said: in the bash of macOS, a message that nobody
   # could read comes out again in the next $(...).
-  local unit processes old_data="${RAFT_BACKUP_PATH:+; the old data is in ${RAFT_BACKUP_PATH}}"
+  local unit left old_data="${RAFT_BACKUP_PATH:+; the old data is in ${RAFT_BACKUP_PATH}}"
   unit="$(unit_name)"
   # sudo may ask for a password now, so say first what it is for.
   warn "Stopping ${unit} again: it may not be initialized, and then anyone who reaches it can initialize it" || true
-  # The stop also fails when the unit has gone and Vault does not run; see start_vault.
-  sudo systemctl stop "${unit}" || [[ "$(systemctl_property ActiveState,Job)" == "inactive" ]] || die "${unit} may still run${old_data}; stop it with: sudo systemctl stop ${unit}"
-  # systemd has no more to stop, so the guard could not do more either.
+  left="$(sudo sh -c "${VAULT_STOP}" sh "${unit}" "${VAULT_CONTROL_GROUPS}")" && [[ "${left}" != *again* ]] || die "${unit} may still run${old_data}; stop it with: sudo systemctl stop ${unit}"
+  # Nothing is left for the guard.
   sudo systemctl stop "${VAULT_GUARD}" 2>/dev/null || true
-  # But systemd may have lost Vault, when the names of the unit were changed. Then
-  # the end of the process would end systemd too (255.4), unless it is executed again.
-  processes="$(vault_unit_processes)"
-  [[ -z "${processes}" ]] || die "systemd says that ${unit} does not run, but its process ${processes} does${old_data}; end it with: sudo systemctl daemon-reexec && sudo kill ${processes}"
+  [[ -z "${left}" ]] || die "systemd did not stop process ${left} of ${unit}, so it was suspended and answers nobody${old_data}; do not kill it; run this and then restart the host: sudo systemctl disable ${unit}"
   die "${unit} was stopped again${old_data:+${old_data}; run --execute-reset again}"
 }
 
