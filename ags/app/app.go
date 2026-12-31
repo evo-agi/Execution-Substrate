@@ -15,6 +15,7 @@ import (
 	"execution-substrate/ags/api"
 	"execution-substrate/ags/config"
 	"execution-substrate/ags/publish"
+	"execution-substrate/internal/observability"
 	"execution-substrate/internal/pathtrust"
 )
 
@@ -57,7 +58,7 @@ func New(cfg config.Config) (*App, error) {
 		Handler:      server.Handler(),
 		ReadTimeout:  cfg.ReadTimeout(),
 		WriteTimeout: cfg.WriteTimeout(),
-		ErrorLog:     log.New(os.Stderr, "ags-http: ", log.LstdFlags),
+		ErrorLog:     observability.NewServerErrorLog("ags-http: "),
 	}
 
 	return app, nil
