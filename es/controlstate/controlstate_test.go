@@ -417,7 +417,9 @@ func TestSettleRefusesAConnectionWithoutADurableSetting(t *testing.T) {
 	} {
 		t.Run(test.pragma, func(t *testing.T) {
 			ctx := context.Background()
-			uri, err := url.Parse(dsn(filepath.Join(newFolder(t), FileName)))
+			dir := newFolder(t)
+			initAt(t, dir, 0)
+			uri, err := url.Parse(dsn(filepath.Join(dir, FileName)))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -470,8 +472,16 @@ func TestASettleWhoseBeginFailsReportsTheDatabaseHeld(t *testing.T) {
 }
 
 func TestOpenRefusesAMissingDatabase(t *testing.T) {
-	if _, err := Open(context.Background(), newFolder(t)); !errors.Is(err, ErrNotFound) {
+	dir := newFolder(t)
+	if _, err := Open(context.Background(), dir); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("open of an empty folder: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("open of an empty folder left %d files in it", len(entries))
 	}
 }
 
@@ -1235,6 +1245,9 @@ func TestOpenSQLiteReportsAPathItCannotRead(t *testing.T) {
 	if store != nil || !errors.Is(err, ErrNotFound) {
 		t.Fatalf("openSQLite of a missing database: %v, %v", store, err)
 	}
+	if _, err := os.Lstat(missing); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("openSQLite of a missing database left %s: %v", missing, err)
+	}
 	missingParent := filepath.Join(t.TempDir(), "missing", FileName)
 	store, err = openSQLite(ctx, missingParent)
 	t.Logf("openSQLite in a missing folder: %v", err)
@@ -1340,8 +1353,9 @@ func TestCheckHelpersKeepTheirRefusals(t *testing.T) {
 // replacementCall is one write of the installation database whose refusal
 // after an exchange of the database path is tested.
 type replacementCall struct {
-	name    string
-	prepare func(t *testing.T, store Database) (write func(context.Context) error, verify func(t *testing.T, store Database))
+	name         string
+	prepare      func(t *testing.T, store Database) (write func(context.Context) error, verify func(t *testing.T, store Database))
+	afterRefusal func(t *testing.T, store Database)
 }
 
 func replacementRefusal(path string) string {
@@ -1368,6 +1382,7 @@ func readUsedFile(t *testing.T, file *os.File) []byte {
 // the old file, and putting the old path back lets the next write work again.
 func TestWritesRefuseWhenAnotherFileTakesTheDatabasePath(t *testing.T) {
 	ctx := context.Background()
+	const admitRunID = "run-0123456789abcdef"
 	calls := []replacementCall{
 		{
 			name: "RaiseFloor",
@@ -1439,6 +1454,51 @@ func TestWritesRefuseWhenAnotherFileTakesTheDatabasePath(t *testing.T) {
 					}
 				}
 				return write, verify
+			},
+		},
+		{
+			name: "AdmitRun",
+			prepare: func(t *testing.T, store Database) (func(context.Context) error, func(*testing.T, Database)) {
+				admit := admitted(admitRunID)
+				opening := runOpening(admit)
+				write := func(ctx context.Context) error {
+					_, _, err := store.AdmitRun(ctx, admit, opening)
+					return err
+				}
+				verify := func(t *testing.T, store Database) {
+					record := runRecordOf(t, store, opening.RunID)
+					if record.Handoff != HandoffNotConfirmed || record.Submitter != opening.Submitter {
+						t.Fatalf("after the restored admit the run record is %+v", record)
+					}
+				}
+				return write, verify
+			},
+			afterRefusal: func(t *testing.T, store Database) {
+				requireRunAbsent(t, store, admitRunID)
+			},
+		},
+		{
+			name: "SetHandoff",
+			prepare: func(t *testing.T, store Database) (func(context.Context) error, func(*testing.T, Database)) {
+				admit := admitted(admitRunID)
+				opening := runOpening(admit)
+				admitRunTo(t, store, admit, opening)
+				write := func(ctx context.Context) error {
+					return store.SetHandoff(ctx, opening.RunID, HandoffConfirmed)
+				}
+				verify := func(t *testing.T, store Database) {
+					record := runRecordOf(t, store, opening.RunID)
+					if record.Handoff != HandoffConfirmed || record.HandoffAt.IsZero() {
+						t.Fatalf("after the restored set handoff the run record is %+v", record)
+					}
+				}
+				return write, verify
+			},
+			afterRefusal: func(t *testing.T, store Database) {
+				record := runRecordOf(t, store, admitRunID)
+				if record.Handoff != HandoffNotConfirmed || !record.HandoffAt.IsZero() {
+					t.Fatalf("after the refused set handoff the run record is %+v", record)
+				}
 			},
 		},
 	}
@@ -1631,6 +1691,9 @@ func TestWritesRefuseWhenAnotherFileTakesTheDatabasePath(t *testing.T) {
 				want := replacementRefusal(changedPath)
 				if err == nil || !errors.Is(err, ErrUnsafe) || err.Error() != want {
 					t.Fatalf("%s after %s: %v, want %q", call.name, scenario, err, want)
+				}
+				if call.afterRefusal != nil {
+					call.afterRefusal(t, store)
 				}
 				checkErr := store.CheckDecisionRecord(ctx)
 				t.Logf("CheckDecisionRecord after %s: %v", scenario, checkErr)
@@ -2182,6 +2245,15 @@ func TestOpenRefusesWhenTheDatabaseChangesWhileItOpens(t *testing.T) {
 					if store != nil || !errors.Is(err, ErrUnsafe) || err.Error() != want {
 						t.Fatalf("%s after question %d: %v, want %q", mode, ask, err, want)
 					}
+					if mode == "file removed" {
+						entries, err := os.ReadDir(dir)
+						if err != nil {
+							t.Fatalf("%s after question %d: read the folder: %v", mode, ask, err)
+						}
+						if len(entries) != 0 {
+							t.Fatalf("%s after question %d left %d entries in the folder", mode, ask, len(entries))
+						}
+					}
 					refused++
 					continue
 				}
@@ -2199,6 +2271,150 @@ func TestOpenRefusesWhenTheDatabaseChangesWhileItOpens(t *testing.T) {
 				return
 			}
 		})
+	}
+}
+
+// TestOpenWithANewFileAtTheReusedInode removes the database file and makes a
+// new database file at its path, with another floor and mode 0600, at every
+// question Open asks, until the new file has the inode number of the one it
+// replaced, at most 1,000 tries. Open either refuses with the replaced-path
+// refusal, or opens, checks and locks the new file as its own and reads and
+// writes the new file's floor.
+func TestOpenWithANewFileAtTheReusedInode(t *testing.T) {
+	ctx := context.Background()
+	baseline := newFolder(t)
+	initAt(t, baseline, 0)
+	oldRaw, err := os.ReadFile(filepath.Join(baseline, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextBaseline := newFolder(t)
+	const newFloor int64 = 5
+	initAt(t, nextBaseline, newFloor)
+	newRaw, err := os.ReadFile(filepath.Join(nextBaseline, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused, reused := 0, 0
+	exchangedTotal := 0
+	for ask := int64(1); ; ask++ {
+		dir := newFolder(t)
+		dbPath := filepath.Join(dir, FileName)
+		if err := os.WriteFile(dbPath, oldRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dbPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wasExchanged, oldInode, reuse := false, uint64(0), false
+		var actErr error
+		act := func() {
+			wasExchanged = true
+			info, err := os.Lstat(dbPath)
+			if err != nil {
+				actErr = fmt.Errorf("stat the database: %w", err)
+				return
+			}
+			oldID, err := fileIdentityOfInfo(dbPath, info)
+			if err != nil {
+				actErr = err
+				return
+			}
+			oldInode = oldID.ino
+			for try := 0; try < 1000; try++ {
+				if err := os.Remove(dbPath); err != nil {
+					actErr = fmt.Errorf("remove try %d: %w", try, err)
+					return
+				}
+				if err := os.WriteFile(dbPath, newRaw, 0o600); err != nil {
+					actErr = fmt.Errorf("write try %d: %w", try, err)
+					return
+				}
+				if err := os.Chmod(dbPath, 0o600); err != nil {
+					actErr = fmt.Errorf("chmod try %d: %w", try, err)
+					return
+				}
+				info, err := os.Lstat(dbPath)
+				if err != nil {
+					actErr = fmt.Errorf("stat the new file try %d: %w", try, err)
+					return
+				}
+				id, err := fileIdentityOfInfo(dbPath, info)
+				if err != nil {
+					actErr = err
+					return
+				}
+				if id == oldID {
+					reuse = true
+					return
+				}
+			}
+		}
+		left := &atomic.Int64{}
+		left.Store(ask)
+		openCtx := questionAct{Context: context.Background(), left: left, act: act}
+		store, err := Open(openCtx, dir)
+		if actErr != nil {
+			if store != nil {
+				_ = store.Close()
+			}
+			t.Fatalf("question %d: %v", ask, actErr)
+		}
+		if !wasExchanged {
+			if err != nil {
+				t.Fatalf("open without an exchange after %d questions: %v", ask-1, err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if refused == 0 && reused == 0 {
+				t.Fatalf("no exchange at any of the %d questions", ask)
+			}
+			t.Logf("%d exchanges: %d refused, %d accepted with a reused inode", exchangedTotal, refused, reused)
+			return
+		}
+		exchangedTotal++
+		if err != nil {
+			t.Logf("after question %d: %v", ask, err)
+			want := replacementRefusal(dbPath)
+			if !errors.Is(err, ErrUnsafe) || err.Error() != want {
+				t.Fatalf("after question %d: %v, want %q", ask, err, want)
+			}
+			if reuse {
+				t.Logf("after question %d the new file reused inode %d and Open refused", ask, oldInode)
+			} else {
+				t.Logf("after question %d no new file got inode %d in 1,000 tries; checked only the refusal", ask, oldInode)
+			}
+			refused++
+			continue
+		}
+		if !reuse {
+			_ = store.Close()
+			t.Fatalf("after question %d: Open returned a store on a new file with another inode", ask)
+		}
+		got := floorOf(t, store)
+		if got.Value != newFloor || got.Revision != 1 {
+			_ = store.Close()
+			t.Fatalf("after question %d the store reads floor %+v, want value %d at revision 1", ask, got, newFloor)
+		}
+		raised, err := store.RaiseFloor(ctx, FloorTrustSequence, got.Revision, newFloor+1, digestOf(newFloor+1))
+		if err != nil {
+			_ = store.Close()
+			t.Fatalf("after question %d a write to the new file: %v", ask, err)
+		}
+		if raised.Value != newFloor+1 || raised.Revision != 2 {
+			_ = store.Close()
+			t.Fatalf("after question %d the write returned %+v", ask, raised)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		onDisk, _ := fileAlone(t, dir)
+		if onDisk.Value != newFloor+1 || onDisk.Revision != 2 {
+			t.Fatalf("after question %d the new file holds floor %+v, want value %d at revision 2", ask, onDisk, newFloor+1)
+		}
+		t.Logf("after question %d the new file reused inode %d and Open used it", ask, oldInode)
+		reused++
 	}
 }
 

@@ -599,6 +599,11 @@ func (s *sqliteStore) recheckOpened(path string, before pathIdentity) error {
 	return nil
 }
 
+// dsn names the SQLite database at path for the driver. mode=rw makes SQLite
+// open only a file that is there: SQLite would otherwise make a missing file,
+// and a new file at the path of one that was removed could receive the same
+// inode number, so the identity comparison would not see the exchange. Init
+// makes the database file itself before SQLite opens it.
 func dsn(path string) string {
 	uri := url.URL{Scheme: "file", Path: path}
 	query := uri.Query()
@@ -623,6 +628,7 @@ func dsn(path string) string {
 	query.Add("_pragma", "checkpoint_fullfsync(ON)")
 	query.Add("_pragma", "trusted_schema(OFF)")
 	query.Add("_pragma", "busy_timeout(0)")
+	query.Set("mode", "rw")
 	query.Set("_txlock", "immediate")
 	uri.RawQuery = query.Encode()
 	return uri.String()
@@ -1005,7 +1011,13 @@ func replacedError(path string) error {
 }
 
 // changedPath refuses when the folder or database file at path is not what
-// before noted, and returns nil when they are.
+// before noted, and returns nil when they are. The comparison rests on the
+// device, inode and kind: as long as the store has the file open, its inode
+// number cannot be given to another file. Before SQLite has opened it, the
+// file is not held open, so its inode number can be given to a new file at the
+// path; a file that is exchanged in that moment for one with the same number
+// is then the file that the store opens, checks and locks, as if it had been
+// exchanged before the start.
 func changedPath(dir, path string, before pathIdentity) error {
 	now, err := pathIdentityOf(path)
 	if err != nil {
