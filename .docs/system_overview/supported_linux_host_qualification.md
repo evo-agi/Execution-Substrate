@@ -46,7 +46,7 @@ A host is `supported` only when the normal operator/readiness path can honestly 
 - Docker healthy
 - pre-managed Nomad service already running at `NOMAD_ADDR`, serving HTTPS over TLS 1.3 with the certificate ES pins
 - `GET /v1/agent/self` reports `config.DevMode=false`
-- at least one ready Nomad node with positive natural `cpu.totalcompute`
+- exactly one ready Nomad node with positive natural `cpu.totalcompute`
 - healthy Docker driver on that ready node
 - a host-mode network on that ready node, which the loopback pin `client { network_interface = "lo" }` gives on Wi-Fi and on a cable alike
 - operator/readiness labels:
@@ -84,7 +84,7 @@ The current supported Linux host profile requires all of the following.
 - Linux host or Linux VM
 - systemd available
 - Docker daemon installed and healthy
-- packaged `nomad.service` available and running as the active Nomad endpoint
+- `nomad.service` available and running as the active Nomad endpoint, with the release and unit that `scripts/70_linux_setup.sh` installs ([Host Updates](remote_supported_host_alpha.md#host-updates))
 - Nomad running as a pre-managed non-`-dev` service before the normal full-profile bring-up path
 
 ### Nomad requirements
@@ -93,11 +93,11 @@ The current supported Linux host profile requires all of the following.
 - `GET /v1/agent/self` reports `config.DevMode=false`
 - access control (ACLs) enforced: `acl { enabled = true }`, bootstrapped, and no anonymous policy; ES's least-privilege token and the read-only observer token provisioned by `sudo scripts/nomad_acl_setup.sh` (see [configuration.md](configuration.md#nomad-access-control))
 - HTTPS only: a `tls` block serving HTTP and RPC over TLS 1.3 with server names verified, using the certificate `scripts/70_linux_setup.sh` issues in `/etc/nomad.d/tls`, whose key ES pins (see [configuration.md](configuration.md#nomad-https))
-- at least one ready client node
+- exactly one ready client node
 - that ready node exposes positive natural `cpu.totalcompute`
 - that ready node reports Docker driver `Healthy`, and no other driver: the client enables only Docker (`client.options["driver.allowlist"] = "docker"`)
 - that ready node has a host-mode network: the client pins `network_interface = "lo"`, so the host qualifies on Wi-Fi or a cable and assumes neither, and `sudo scripts/nomad_acl_setup.sh placement` passes after every Nomad start (ES's job shapes plan with ES's token; see [configuration.md](configuration.md#nomad-requirements))
-- an explicit `plugin "docker"` block: `allow_privileged = false`, `allow_caps` limited to `chown`, `dac_override`, `fowner`, `kill`, `setgid`, `setuid`, `setpcap` (what ES's runtime helper uses), `volumes { enabled = true }` for ES's bind mounts, and, when the current supported-local runtime-profile surface is enabled, `gc { image = false }` so local runtime-profile images survive completed allocations for repeated client runs
+- an explicit `plugin "docker"` block: `allow_privileged = false`, `allow_caps` limited to `chown`, `dac_override`, `fowner`, `kill`, `setgid`, `setuid`, `setpcap` (what ES's runtime helper uses), `volumes { enabled = true }` for ES's bind mounts, and `gc { image = false }` so local images survive completed allocations
 - `/etc/nomad.d` and `nomad.hcl` owned by root (`nomad.hcl` 0640) and the Nomad data directory owned by root with mode 0700
 - no `NOMAD_CLIENT_CPU_TOTAL_COMPUTE`
 - no `client.cpu_total_compute` override in the active Nomad service config
@@ -116,7 +116,7 @@ The supported host still has to satisfy the other active slice-0 runtime assumpt
 
 - Docker host networking can reach host loopback from the control-plane containers
 - Nomad Docker bind mounts are enabled
-- the supported-local single-node Nomad baseline disables Nomad Docker image cleanup for local runtime-profile image durability; external Docker image pruning remains outside the support claim and must be followed by a refresh before submit-readiness is claimed again
+- the supported-local single-node Nomad baseline disables Nomad Docker image cleanup so that local images last; external Docker image pruning remains outside the support claim
 - the configured ES runtime support binary and SPIRE socket paths are valid for the execution path
 - the normal governed operator flow can proceed through the existing runbooks
 
@@ -181,11 +181,10 @@ VM on that Mac is not the Mac VM. ES has no supported local host now. Its one
 supported host is the Remote Alpha host (Ubuntu 24.04,
 linux/amd64), whose acceptance is in
 [Remote Supported-Host Alpha](remote_supported_host_alpha.md), not in this
-spec. The supported-local setup and proof scripts,
-`scripts/72_supported_local_setup.sh` and `scripts/73_supported_local_proof.sh`,
-are still in the repository, and the proof script still drives that VM; no host
-is qualified to run them. The procedure in sections 6 to 8 stays here while
-they are.
+spec. The supported-local setup script, `scripts/72_supported_local_setup.sh`,
+is still in the repository, and CI runs it; no host is qualified to run it. The
+proof script that drove that VM is gone. The procedure in sections 6 to 8 stays
+here while the setup script is.
 
 Until then, the local reference profile on that Apple Silicon Mac was:
 
@@ -300,13 +299,14 @@ done
 rm -f -- "${nodes_file}" "${detail_file}"
 ```
 
-Pass only if at least one ready node reports:
+Pass only if there is exactly one ready node, and that node reports:
 
 - positive natural `cpu.totalcompute`
 - Docker driver `Healthy`
 
 Fail if:
 
+- more than one node is ready
 - all ready nodes report `cpu.totalcompute=0`
 - Docker driver is unhealthy
 
@@ -365,7 +365,6 @@ Pass only if the output includes:
 - `submit-ready-mode: natural`
 - `supported-environment: supported`
 - `nomad: drivers=docker docker_privileged=refused docker_caps=chown,dac_override,fowner,kill,setgid,setpcap,setuid tls=1.3 gossip=encrypted`
-- `runtime profile image durability: nomad docker plugin gc.image=false` when `control-plane-normal-shell/v1` is enabled
 - `submit-ready: true`
 
 If the output instead shows `managed-local`, `bounded-override`, or a failed submit-readiness result, the host is not supported.
@@ -373,8 +372,6 @@ If the output instead shows `managed-local`, `bounded-override`, or a failed sub
 Do not use `BRINGUP_PROFILE=full scripts/01_bringup.sh up` as the supported proof path. That path manages Nomad locally and remains `bounded-fallback` by definition.
 
 On the Mac VM (section 5), `scripts/72_supported_local_setup.sh setup` was the guest-side repo-owned replacement for the earlier out-of-repo experiment harnesses. It prepares the bounded supported-local proof environment, including the proof-scoped real SPIRE server/agent path and the proof-scoped real Vault dev/test target used by the higher-value runtime-identity credential-flow proof, but it still does not qualify the host by itself.
-
-Because Lima mounts the host repo tree read-only inside the `qemu` guest, the supported-local proof wrapper stages a fresh host-worktree snapshot into guest bootstrap scratch and executes the proof from that staged snapshot rather than from the mounted repo view. The canonical proof record still lives on the host under `.out/es-proof-<id>/`. Any guest `/tmp/es-proof-<id>` or `/tmp/es-proof-<id>.bootstrap` workspace used by the repo-owned supported-local wrapper is proof-owned transient scratch, not the canonical proof workspace: stale proof-owned guest scratch is cleaned before a new wrapper run and successful current-run guest scratch is removed after the host evidence copy.
 
 ## 7. Evidence Collection Checklist
 
@@ -417,19 +414,7 @@ The current primary proof path is documented in:
 
 - [.runbooks/system/Governed Execution ES System Bring-Up.md](../../.runbooks/system/Governed%20Execution%20ES%20System%20Bring-Up.md)
 
-On the Mac VM (section 5), the command path there was:
-
-```bash
-scripts/73_supported_local_proof.sh run
-```
-
-That order keeps host qualification and smoke execution separate:
-
-- `scripts/73_supported_local_proof.sh run` creates one canonical proof workspace under `.out/es-proof-<id>/` and records both qualification and execution evidence there
-- inside that wrapper, the `prepare-only` bring-up plus full-profile `check` still proves the supported host boundary before any workload proof is accepted
-- the later execute-loop runs use the bounded runtime-identity Vault-login workload and the bounded Control Plane normal-shell runtime-contract workload as the canonical higher-value governed execution proofs on that already-qualified host
-- the Control Plane normal-shell proof fetches the retained result bundle and validates the expected proof Codex stdout/stderr, final message, workspace diff, and workspace archive artifacts
-- the wrapper uses guest `/tmp/es-proof-<id>` plus `/tmp/es-proof-<id>.bootstrap` internally because the Lima-mounted repo tree is read-only inside the guest, but those scratch paths are proof-owned transient implementation detail rather than the canonical proof workspace
+That order keeps host qualification and smoke execution separate.
 
 The bounded useful credential flow runbook remains the higher-value proof on top of that qualified host, not a replacement for host qualification.
 

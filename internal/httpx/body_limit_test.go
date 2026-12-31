@@ -156,6 +156,10 @@ func TestBodyTooLargeIsOnlyTheLimitsRefusal(t *testing.T) {
 	if !BodyTooLarge(err) {
 		t.Fatalf("BodyTooLarge(%v) = false for http.MaxBytesReader's refusal", err)
 	}
+	wrapped := fmt.Errorf("reading body: %w", &http.MaxBytesError{Limit: 1})
+	if !BodyTooLarge(wrapped) {
+		t.Fatalf("BodyTooLarge(%v) = false for a wrapped refusal", wrapped)
+	}
 }
 
 // countingListener hands each connection it accepts to the test, which

@@ -6,17 +6,14 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,8 +25,8 @@ import (
 	egsconfig "execution-substrate/egs/config"
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
-	"execution-substrate/internal/knownkeys"
 	"execution-substrate/internal/testports"
+	"execution-substrate/internal/testutil"
 )
 
 const (
@@ -37,84 +34,7 @@ const (
 	rotateSigningKeysWrapper = "scripts/remote_alpha_rotate_signing_keys.sh"
 	rotationBackupRoot       = "var/backups/execution-substrate-signing-keys"
 	rotationIndex            = "var/lib/ars/index.json"
-	// The published example seeds, which the box runs on and no output may
-	// print.
-	agsExampleSeedHex = "1111111111111111111111111111111111111111111111111111111111111111"
-	egsExampleSeedHex = "3333333333333333333333333333333333333333333333333333333333333333"
 )
-
-// The rotation's fake openssl is this test binary run again: a bash script
-// at the path the rotation runs as openssl execs it with this variable set,
-// and init answers as openssl would for the two commands the rotation runs.
-const fakeOpenSSLEnv = "SIGNING_KEY_ROTATION_FAKE_OPENSSL"
-
-func init() {
-	if os.Getenv(fakeOpenSSLEnv) == "1" {
-		os.Exit(fakeOpenSSL(os.Args[1:]))
-	}
-}
-
-// fakeOpenSSL makes an Ed25519 key with crypto/rand, or from the seed in
-// FAKE_OPENSSL_SEED_HEX, and logs each call, without its key, to calls.log.
-// With openssl-bad-der in the state folder it answers genpkey with bytes
-// that are not an Ed25519 key, and with openssl-bad-pub-der it answers pkey
-// with bytes that are not an Ed25519 public key.
-func fakeOpenSSL(args []string) int {
-	state := os.Getenv("FAKE_STATE")
-	if log, err := os.OpenFile(filepath.Join(state, "calls.log"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600); err == nil {
-		fmt.Fprintf(log, "openssl %s\n", strings.Join(args, " "))
-		log.Close()
-	}
-	switch strings.Join(args, " ") {
-	case "genpkey -algorithm ED25519 -outform DER":
-		if _, err := os.Stat(filepath.Join(state, "openssl-bad-der")); err == nil {
-			os.Stdout.Write(make([]byte, 48))
-			return 0
-		}
-		var private ed25519.PrivateKey
-		if seed := os.Getenv("FAKE_OPENSSL_SEED_HEX"); seed != "" {
-			b, err := hex.DecodeString(seed)
-			if err != nil {
-				return 1
-			}
-			private = ed25519.NewKeyFromSeed(b)
-		} else {
-			_, generated, err := ed25519.GenerateKey(rand.Reader)
-			if err != nil {
-				return 1
-			}
-			private = generated
-		}
-		der, err := x509.MarshalPKCS8PrivateKey(private)
-		if err != nil {
-			return 1
-		}
-		os.Stdout.Write(der)
-		return 0
-	case "pkey -inform DER -pubout -outform DER":
-		in, err := io.ReadAll(os.Stdin)
-		if err != nil {
-			return 1
-		}
-		if _, err := os.Stat(filepath.Join(state, "openssl-bad-pub-der")); err == nil {
-			os.Stdout.Write(make([]byte, 44))
-			return 0
-		}
-		key, err := x509.ParsePKCS8PrivateKey(in)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "fake openssl: not a PKCS #8 key")
-			return 1
-		}
-		der, err := x509.MarshalPKIXPublicKey(key.(ed25519.PrivateKey).Public())
-		if err != nil {
-			return 1
-		}
-		os.Stdout.Write(der)
-		return 0
-	}
-	fmt.Fprintf(os.Stderr, "fake openssl: unexpected %v\n", args)
-	return 2
-}
 
 // The fake systemctl logs every call to calls.log and acts on marker files
 // in the state folder:
@@ -139,6 +59,8 @@ func fakeOpenSSL(args []string) int {
 //   - signal-<SIG>-at-<verb>-<unit>: after the job, send SIG to the rotation;
 //   - symlink-at-<verb>-<unit>: after the job, make the symbolic link named
 //     on the file's first line, pointing at its second;
+//   - start-limit-<unit>: starts of the unit fail until reset-failed, as
+//     after too many failed starts in a short time;
 //   - rm-healthcheck-at-es-start-<n>: the nth start of es removes
 //     healthcheck.env;
 //   - write-index-once-at-<verb>-<unit>: before the job, the index file gets
@@ -238,6 +160,7 @@ case "$1" in
     failed=
     if [[ -e "$s/fail-$1-$2-once" ]]; then rm -f "$s/fail-$1-$2-once"; failed=1; fi
     [[ -e "$s/fail-$1-$2-always" ]] && failed=1
+    [[ "$1" != stop && -e "$s/start-limit-$2" ]] && failed=1
     if [[ -n "$failed" ]]; then
       # As systemd leaves it: a stop that fails leaves the unit running, a
       # restart or start that fails leaves it stopped.
@@ -267,6 +190,10 @@ case "$1" in
       # ARS reads its index when it starts and keeps it in memory.
       if [[ "$2" == ars ]]; then cat "$root/var/lib/ars/index.json" > "$s/ars-loaded-index" 2>/dev/null || :; fi
     fi ;;
+  reset-failed)
+    # As systemd: a unit that did not fail is not loaded when it is stopped.
+    if [[ ! -e "$s/start-limit-$2" ]]; then echo "Unit $2.service not loaded." >&2; exit 1; fi
+    rm -f "$s/start-limit-$2" ;;
   *) echo "fake systemctl: unexpected $*" >&2; exit 2 ;;
 esac
 if [[ -e "$s/write-config-once-at-$1-${2:-}" ]]; then
@@ -289,6 +216,7 @@ done
 
 // The fake curl refuses to run unless -q comes first, logs the URL, and
 // answers 503 with unhealthy in the state folder, with
+// unhealthy-before-es-start before the first start of es, with
 // unhealthy-after-es-start-1 between the first and the second start of es,
 // and for as many requests after the first start of es as slow-es-polls
 // says; 200 otherwise, or on /health the status in health-code-<port>, or
@@ -318,7 +246,8 @@ answer() {
   exit 0
 }
 starts=$(( $(wc -l < "$s/es-starts" 2>/dev/null || echo 0) ))
-if [[ -e "$s/unhealthy" ]] || { [[ -e "$s/unhealthy-after-es-start-1" ]] && (( starts == 1 )); }; then
+if [[ -e "$s/unhealthy" ]] || { [[ -e "$s/unhealthy-after-es-start-1" ]] && (( starts == 1 )); } \
+  || { [[ -e "$s/unhealthy-before-es-start" ]] && (( starts == 0 )); }; then
   answer "" 503
 fi
 if [[ -e "$s/slow-es-polls" ]] && (( starts >= 1 )); then
@@ -353,10 +282,17 @@ var rotationConfigPaths = map[string]string{
 	"es":  "etc/execution-substrate/es.json",
 }
 
+// rotationStorePaths is what vault_setup.sh writes for the services that sign.
+var rotationStorePaths = map[string]string{
+	"ags": "etc/execution-substrate/secret-store/ags.json",
+	"egs": "etc/execution-substrate/secret-store/egs.json",
+}
+
 // newRotationHost is the box as the read-only check of 2026-11-27 found it:
 // AGS, EGS and ES on the keys of the example configurations, each config
 // root:<service> 0640 (under the test, the test user and its group stand in
-// for root and every service account), ARS's index with a few records in a
+// for root and every service account), a next key for AGS and one for EGS in
+// what vault_setup.sh wrote, ARS's index with a few records in a
 // folder ARS's account owns, and ARS and EGS accepting connections through
 // stand-in listeners the fake systemctl runs.
 func newRotationHost(t *testing.T) *rotationHost {
@@ -364,8 +300,8 @@ func newRotationHost(t *testing.T) *rotationHost {
 	base := t.TempDir()
 	h := &rotationHost{t: t, root: filepath.Join(base, "root"), bin: filepath.Join(base, "bin"), state: filepath.Join(base, "state"),
 		helper: repoPath(rotateSigningKeysPython)}
-	for _, dir := range []string{h.bin, h.state, filepath.Join(h.root, "etc/execution-substrate"), filepath.Join(h.root, "var/backups"),
-		filepath.Join(h.root, "var/lib/ars"), filepath.Join(h.root, "usr/bin"), filepath.Join(h.root, "run")} {
+	for _, dir := range []string{h.bin, h.state, filepath.Join(h.root, "etc/execution-substrate/secret-store"), filepath.Join(h.root, "var/backups"),
+		filepath.Join(h.root, "var/lib/ars"), filepath.Join(h.root, "run")} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -393,11 +329,15 @@ func newRotationHost(t *testing.T) *rotationHost {
 		"systemctl": fmt.Sprintf(rotationFakeSystemctl, h.state, h.root),
 		"curl":      fmt.Sprintf(rotationFakeCurl, h.state),
 	} {
-		if err := os.WriteFile(filepath.Join(h.bin, name), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		testutil.WriteExecutable(t, filepath.Join(h.bin, name), []byte(script), 0o755)
 	}
-	h.fakeOpenSSL("")
+	for role, rel := range rotationStorePaths {
+		doc := h.doc(role)
+		signer := doc["signer"].(map[string]any)
+		h.writeJSON(rel, map[string]any{"secret_store": doc["secret_store"],
+			"signing_keys": []any{map[string]any{"name": signer["key_name"], "public_key_hex": signer["public_key_hex"]}}}, 0o644)
+	}
+	h.makeNextKeys()
 	for _, pid := range []string{"4101", "4102", "4103", "4104"} {
 		if err := os.MkdirAll(filepath.Join(h.state, "proc", pid), 0o755); err != nil {
 			t.Fatal(err)
@@ -467,7 +407,7 @@ func (h *rotationHost) accepting(unit string) bool {
 
 func (h *rotationHost) waitAccepting(unit string, want bool) {
 	h.t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(60 * time.Second)
 	for h.accepting(unit) != want {
 		if time.Now().After(deadline) {
 			h.t.Fatalf("%s accepting connections: want %v", unit, want)
@@ -497,6 +437,7 @@ func listenWithoutReuse(t *testing.T, port int) (net.Listener, error) {
 // told to delay its listen binds its port at once, refuses connections while
 // it waits, and accepts them once the delay is over.
 func TestSigningKeyRotationDelayedStandInBindsItsPortBeforeWaiting(t *testing.T) {
+	// Not parallel: it times a 3-second listen delay and checks the stand-in is not accepting before it ends.
 	h := newRotationHost(t)
 	h.markWith("listen-delay-egs", "3")
 	restart := exec.Command(filepath.Join(h.bin, "systemctl"), "restart", "egs")
@@ -528,30 +469,12 @@ func TestSigningKeyRotationDelayedStandInBindsItsPortBeforeWaiting(t *testing.T)
 	h.waitAccepting("egs", true)
 }
 
-// fakeOpenSSL installs the fake openssl, making keys from seedHex when it
-// is not empty. It records the environment it was started with in
-// openssl-env.<pid>.
-func (h *rotationHost) fakeOpenSSL(seedHex string) {
-	h.t.Helper()
-	self, err := os.Executable()
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	script := fmt.Sprintf("#!/bin/bash\nenv > %q.$$\nexport %s=1 FAKE_STATE=%q FAKE_OPENSSL_SEED_HEX=%q\nexec %q \"$@\"\n",
-		filepath.Join(h.state, "openssl-env"), fakeOpenSSLEnv, h.state, seedHex, self)
-	if err := os.WriteFile(filepath.Join(h.root, "usr/bin/openssl"), []byte(script), 0o755); err != nil {
-		h.t.Fatal(err)
-	}
-}
-
 func (h *rotationHost) path(rel string) string { return filepath.Join(h.root, rel) }
 
 func (h *rotationHost) write(rel string, data []byte, mode os.FileMode) {
 	h.t.Helper()
 	path := h.path(rel)
-	if err := os.WriteFile(path, data, mode); err != nil {
-		h.t.Fatal(err)
-	}
+	testutil.WriteExecutable(h.t, path, data, mode)
 	if err := os.Chmod(path, mode); err != nil {
 		h.t.Fatal(err)
 	}
@@ -582,6 +505,45 @@ func (h *rotationHost) doc(name string) map[string]any {
 		h.t.Fatal(err)
 	}
 	return doc
+}
+
+// makeNextKeys gives each service that uses its newest key another one, as
+// `vault_setup.sh configure --new-signing-key` does.
+func (h *rotationHost) makeNextKeys() {
+	h.t.Helper()
+	for role := range rotationStorePaths {
+		h.editStore(role, func(d map[string]any) {
+			keys := d["signing_keys"].([]any)
+			if keys[len(keys)-1].(map[string]any)["name"] != h.doc(role)["signer"].(map[string]any)["key_name"] {
+				return
+			}
+			public, _, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			d["signing_keys"] = append(keys, map[string]any{"name": fmt.Sprintf("%s-signing-%d", role, len(keys)+1),
+				"public_key_hex": hex.EncodeToString(public)})
+		})
+	}
+}
+
+// storeDoc is what vault_setup.sh wrote for role.
+func (h *rotationHost) storeDoc(role string) map[string]any {
+	h.t.Helper()
+	var doc map[string]any
+	if err := json.Unmarshal(h.read(rotationStorePaths[role]), &doc); err != nil {
+		h.t.Fatal(err)
+	}
+	return doc
+}
+
+func (h *rotationHost) storeKeys(role string) []any { return h.storeDoc(role)["signing_keys"].([]any) }
+
+func (h *rotationHost) editStore(role string, change func(map[string]any)) {
+	h.t.Helper()
+	doc := h.storeDoc(role)
+	change(doc)
+	h.writeJSON(rotationStorePaths[role], doc, 0o644)
 }
 
 func (h *rotationHost) edit(name string, change func(map[string]any)) {
@@ -688,11 +650,12 @@ func (h *rotationHost) calls(prefix string) []string {
 	return out
 }
 
-// serviceCalls is every systemctl call other than the reads.
+// serviceCalls is every systemctl call that stops or starts a service.
 func (h *rotationHost) serviceCalls() []string {
 	var out []string
 	for _, call := range h.calls("systemctl") {
-		if !strings.HasPrefix(call, "systemctl is-active") && !strings.HasPrefix(call, "systemctl show") {
+		if !strings.HasPrefix(call, "systemctl is-active") && !strings.HasPrefix(call, "systemctl show") &&
+			!strings.HasPrefix(call, "systemctl reset-failed") {
 			out = append(out, call)
 		}
 	}
@@ -705,8 +668,7 @@ func (h *rotationHost) command(args ...string) *exec.Cmd {
 	cmd.Env = append(append(os.Environ(),
 		"SIGNING_KEY_ROTATION_TEST_SYSTEMCTL="+filepath.Join(h.bin, "systemctl"),
 		"SIGNING_KEY_ROTATION_TEST_CURL="+filepath.Join(h.bin, "curl"),
-		"SIGNING_KEY_ROTATION_TEST_OPENSSL="+h.path("usr/bin/openssl"),
-		"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=1",
+		"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=60",
 		"SIGNING_KEY_ROTATION_TEST_PROC="+filepath.Join(h.state, "proc"),
 	), h.env...)
 	return cmd
@@ -738,9 +700,10 @@ func (h *rotationHost) report(stdout, stderr string, code int) map[string]any {
 	return report
 }
 
-// apply runs apply and requires it to rotate.
+// apply runs apply and requires it to rotate, once each service has a next key.
 func (h *rotationHost) apply() map[string]any {
 	h.t.Helper()
+	h.makeNextKeys()
 	stdout, stderr, code := h.run("apply")
 	report := h.report(stdout, stderr, code)
 	if code != 0 || report["result"] != "rotated" {
@@ -749,9 +712,11 @@ func (h *rotationHost) apply() map[string]any {
 	return report
 }
 
-// requireReady runs check and requires it to find nothing to refuse.
+// requireReady runs check and requires it to find nothing to refuse, once
+// each service has a next key.
 func (h *rotationHost) requireReady() {
 	h.t.Helper()
+	h.makeNextKeys()
 	stdout, stderr, code := h.run("check")
 	if report := h.report(stdout, stderr, code); code != 0 || report["result"] != "ready" {
 		h.t.Fatalf("check exit %d problems %v\nstderr %s", code, report["problems"], stderr)
@@ -802,33 +767,25 @@ func fileModeOf(t *testing.T, path string) os.FileMode {
 	return info.Mode()
 }
 
-// rotatedSigner checks a rotated signer object: an Ed25519 seed and its
-// public key, the key ID scripts/internal/signingkeygen gives it, and not a
-// known key. It returns the seed in hex.
-func rotatedSigner(t *testing.T, role string, signer map[string]any) (seedHex string, public string, keyID string) {
-	t.Helper()
-	seedHex, _ = signer["private_key_hex"].(string)
-	public, _ = signer["public_key_hex"].(string)
-	keyID, _ = signer["key_id"].(string)
-	seed, err := hex.DecodeString(seedHex)
-	if err != nil || len(seed) != ed25519.SeedSize {
-		t.Fatalf("%s signer.private_key_hex is not a 32-byte seed", role)
+// rotatedSigner checks a rotated signer object: the newest key that the
+// secret store has for role, under the key ID made from its public half.
+func (h *rotationHost) rotatedSigner(role string) (public string, keyID string) {
+	h.t.Helper()
+	signer := h.doc(role)["signer"].(map[string]any)
+	keys := h.storeKeys(role)
+	newest := keys[len(keys)-1].(map[string]any)
+	public = newest["public_key_hex"].(string)
+	raw, err := hex.DecodeString(public)
+	if err != nil {
+		h.t.Fatal(err)
 	}
-	derived := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
-	if hex.EncodeToString(derived) != public {
-		t.Fatalf("%s signer.public_key_hex is not the public key of its seed", role)
+	sum := sha256.Sum256(raw)
+	keyID = role + "-" + hex.EncodeToString(sum[:8])
+	want := map[string]any{"algorithm": "ed25519", "key_id": keyID, "key_name": newest["name"], "public_key_hex": public}
+	if !reflect.DeepEqual(signer, want) {
+		h.t.Fatalf("%s.json signer is %v, want %v", role, signer, want)
 	}
-	sum := sha256.Sum256(derived)
-	if want := role + "-" + hex.EncodeToString(sum[:8]); keyID != want {
-		t.Fatalf("%s signer.key_id = %q, want %q (the key ID signingkeygen gives)", role, keyID, want)
-	}
-	if signer["algorithm"] != "ed25519" || len(signer) != 4 {
-		t.Fatalf("%s signer is not exactly the four fields signingkeygen writes: %v", role, keysOf(signer))
-	}
-	if err := knownkeys.CheckPrivate(role+" signer", seed); err != nil {
-		t.Fatal(err)
-	}
-	return seedHex, public, keyID
+	return public, keyID
 }
 
 func keysOf(doc map[string]any) []string {
@@ -866,6 +823,8 @@ const rotationOrder = "systemctl stop es | systemctl stop ags | systemctl stop a
 // it reports the published keys and every change apply would make, and
 // touches nothing.
 func TestSigningKeyRotationCheckChangesNothing(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	before := h.snapshot()
 	stdout, stderr, code := h.run("check")
@@ -876,14 +835,15 @@ func TestSigningKeyRotationCheckChangesNothing(t *testing.T) {
 	current := report["current"].(map[string]any)
 	for role, keyID := range map[string]string{"ags": "ags-key-1", "egs": "egs-key-1"} {
 		entry := current[role].(map[string]any)
-		if entry["key_id"] != keyID || entry["private_seed_is_one_byte_repeated"] != true {
+		if !reflect.DeepEqual(entry, h.doc(role)["signer"]) || entry["key_id"] != keyID {
 			t.Fatalf("check reports %s as %v", role, entry)
 		}
 	}
 	changes := fmt.Sprint(report["changes"])
-	for _, want := range []string{"ags.json signer", "egs.json signer", "instead of ags-key-1", "revoked_signers: add ags-key-1",
+	for _, want := range []string{"ags.json signer: the AGS key ags-signing-2 instead of ags-signing-1",
+		"egs.json signer: the EGS key egs-signing-2 instead of egs-signing-1", "instead of ags-key-1", "revoked_signers: add ags-key-1",
 		"update_revision: 1 to 2", "verification.trust_model", "verification.provenance", "verification.derivation_attestation",
-		"verification.workload_identity_binding", "workload_grants: the new AGS key ID in 2 rule(s)",
+		"verification.workload_identity_binding", "workload_grants: the new AGS key ID in 1 rule(s)",
 		"ARS index /var/lib/ars/index.json: its 3 record(s)", "empty index"} {
 		if !strings.Contains(changes, want) {
 			t.Fatalf("check's changes do not say %q: %s", want, changes)
@@ -895,7 +855,7 @@ func TestSigningKeyRotationCheckChangesNothing(t *testing.T) {
 	if !reflect.DeepEqual(h.snapshot(), before) || h.backupDirs() != nil {
 		t.Fatal("check changed a config or the index, or wrote a backup")
 	}
-	if calls := append(h.serviceCalls(), h.calls("openssl")...); len(calls) != 0 {
+	if calls := h.serviceCalls(); len(calls) != 0 {
 		t.Fatalf("check ran %q", calls)
 	}
 	for _, unit := range []string{"ars", "egs", "ags", "es"} {
@@ -904,20 +864,14 @@ func TestSigningKeyRotationCheckChangesNothing(t *testing.T) {
 			t.Fatalf("check did not ask how %s starts", unit)
 		}
 	}
-	for _, secret := range []string{agsExampleSeedHex, egsExampleSeedHex, "private_key_hex"} {
-		if strings.Contains(stdout+stderr, secret) {
-			t.Fatalf("check printed private key material (%s…)", secret[:8])
-		}
-	}
 }
 
 // TestSigningKeyRotationApplyRotatesAllThreeConfigs runs apply on the box as
 // it is, under umask 000, and checks every config it writes, ARS's index,
-// the order of the restarts, the backup, and that no output and no child's
-// environment holds a private key.
+// the order of the restarts, and the backup.
 func TestSigningKeyRotationApplyRotatesAllThreeConfigs(t *testing.T) {
+	// Not parallel: it changes the process-wide umask while apply runs.
 	h := newRotationHost(t)
-	h.env = append(h.env, "SIGNING_KEY_ROTATION_MARKER=reaches-a-child")
 	before := h.snapshot()
 	beforeDocs := map[string]map[string]any{"ags": h.doc("ags"), "egs": h.doc("egs"), "es": h.doc("es")}
 	// A backup root another run left open to reading: apply makes it 0700.
@@ -936,11 +890,8 @@ func TestSigningKeyRotationApplyRotatesAllThreeConfigs(t *testing.T) {
 	}
 
 	ags, egs, es := h.doc("ags"), h.doc("egs"), h.doc("es")
-	agsSeed, agsPublic, agsID := rotatedSigner(t, "ags", ags["signer"].(map[string]any))
-	egsSeed, egsPublic, egsID := rotatedSigner(t, "egs", egs["signer"].(map[string]any))
-	if agsPublic == egsPublic {
-		t.Fatal("AGS and EGS got the same key")
-	}
+	agsPublic, agsID := h.rotatedSigner("ags")
+	egsPublic, egsID := h.rotatedSigner("egs")
 	policy := egs["runtime_trust"].(map[string]any)["signer_policy"].(map[string]any)
 	if !reflect.DeepEqual(policy["allowed_signers"], []any{agsID}) || !reflect.DeepEqual(policy["revoked_signers"], []any{"ags-key-1"}) {
 		t.Fatalf("EGS signer policy after the rotation: %v", policy)
@@ -1065,33 +1016,9 @@ func TestSigningKeyRotationApplyRotatesAllThreeConfigs(t *testing.T) {
 			t.Fatalf("manifest entry %v does not record the config before and after", entry)
 		}
 	}
-	summary, err := os.ReadFile(filepath.Join(dirs[0], "summary.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	outputs := stdout + stderr + string(summary) + string(data)
-	for _, secret := range []string{agsSeed, egsSeed, agsExampleSeedHex, egsExampleSeedHex, "private_key_hex"} {
-		if strings.Contains(outputs, secret) {
-			t.Fatalf("apply printed or summarised private key material (%s…)", secret[:8])
-		}
-	}
 	newKeys := report["new"].(map[string]any)
 	if newKeys["ags"].(map[string]any)["key_id"] != agsID || newKeys["egs"].(map[string]any)["key_id"] != egsID {
 		t.Fatalf("report names new keys %v", newKeys)
-	}
-	if got := len(h.calls("openssl genpkey")); got != 2 {
-		t.Fatalf("apply made %d keys, want 2", got)
-	}
-	// openssl gets only PATH and LC_ALL from the rotation.
-	envs, _ := filepath.Glob(filepath.Join(h.state, "openssl-env.*"))
-	if len(envs) != 4 {
-		t.Fatalf("openssl ran %d times, want 4", len(envs))
-	}
-	for _, path := range envs {
-		env, _ := os.ReadFile(path)
-		if strings.Contains(string(env), "SIGNING_KEY_ROTATION") || !strings.Contains(string(env), "LC_ALL=C") {
-			t.Fatalf("openssl's environment is not the rotation's own:\n%s", env)
-		}
 	}
 	h.requireReady()
 }
@@ -1100,66 +1027,92 @@ func TestSigningKeyRotationApplyRotatesAllThreeConfigs(t *testing.T) {
 // written fail: apply puts every config and the index back, starts the
 // services on them, and exits 1 without calling the host unchanged.
 func TestSigningKeyRotationRollsBack(t *testing.T) {
-	for _, tc := range []struct{ name, marker, failure string }{
-		{"ES does not answer after the restart", "unhealthy-after-es-start-1", "do not all run and answer"},
-		{"ES answers /health with 200 but is not ready after the restart", "health-body-after-es-start-1-8445", "do not all run and answer"},
-		{"AGS does not start", "fail-restart-ags-once", "systemctl restart ags failed"},
-		{"EGS does not restart", "fail-restart-egs-once", "systemctl restart egs failed"},
-		{"ES does not start", "fail-restart-es-once", "systemctl restart es failed"},
-		{"ARS does not start", "fail-restart-ars-once", "systemctl restart ars failed"},
-		{"ARS does not stop", "fail-stop-ars-once", "systemctl stop ars failed"},
+	// Not parallel: three timeout cases give the services 1 second so the wait that must give up ends.
+	type rollBackCase struct {
+		name, marker, failure string
+		timing                bool
+	}
+	cases := []rollBackCase{
+		{"ES does not answer after the restart", "unhealthy-after-es-start-1", "do not all run and answer", true},
+		{"ES answers /health with 200 but is not ready after the restart", "health-body-after-es-start-1-8445", "do not all run and answer", true},
+		{"AGS does not start", "fail-restart-ags-once", "systemctl restart ags failed", false},
+		{"EGS does not restart", "fail-restart-egs-once", "systemctl restart egs failed", false},
+		{"ES does not start", "fail-restart-es-once", "systemctl restart es failed", false},
+		{"ARS does not start", "fail-restart-ars-once", "systemctl restart ars failed", false},
+		{"ARS does not stop", "fail-stop-ars-once", "systemctl stop ars failed", false},
 		// ARS must not be running while its index is replaced, so a stop
 		// that reports success but leaves it running stops the rotation
 		// before the index is touched.
-		{"ARS still runs after a stop that succeeded", "stop-leaves-running-ars-once", "ars is active after systemctl stop ars"},
-		{"EGS does not accept connections after its restart", "no-listen-once-egs", "EGS does not accept connections"},
-	} {
+		{"ARS still runs after a stop that succeeded", "stop-leaves-running-ars-once", "ars is active after systemctl stop ars", false},
+		{"EGS does not accept connections after its restart", "no-listen-once-egs", "EGS does not accept connections", true},
+	}
+	check := func(t *testing.T, tc rollBackCase) {
+		h := newRotationHost(t)
+		if tc.timing {
+			h.env = []string{"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=1"}
+		}
+		before := h.snapshot()
+		if strings.HasPrefix(tc.marker, "health-body") {
+			h.markWith(tc.marker, `{"status":"unhealthy","ready":false}`)
+		} else {
+			h.mark(tc.marker)
+		}
+		stdout, stderr, code := h.run("apply")
+		report := h.report(stdout, stderr, code)
+		if code != 1 || report["result"] != "rolled_back" {
+			t.Fatalf("apply exit %d result %v failure %v steps %v\nstderr %s", code, report["result"], report["failure"], report["rollback_steps"], stderr)
+		}
+		if strings.Contains(stderr, "refused") || !strings.Contains(stderr, "result rolled_back") {
+			t.Fatalf("apply's last line does not say it rolled back: %s", stderr)
+		}
+		if failure, _ := report["failure"].(string); !strings.Contains(failure, tc.failure) {
+			t.Fatalf("apply failed with %q, want it to name %q", failure, tc.failure)
+		}
+		if !sameAfterRollback(t, h.snapshot(), before) {
+			t.Fatal("the configs or the index are not the ones before the rotation after the rollback")
+		}
+		for name, rel := range map[string]string{"ags": rotationConfigPaths["ags"], "index": rotationIndex} {
+			want := os.FileMode(0o640)
+			if name == "index" {
+				want = 0o600
+			}
+			if mode := fileModeOf(t, h.path(rel)); mode.Perm() != want {
+				t.Fatalf("%s after the rollback: %v, want %v", name, mode, want)
+			}
+		}
+		calls := h.serviceCalls()
+		if got := strings.Join(calls[len(calls)-7:], " | "); got != rotationOrder {
+			t.Fatalf("the rollback ran %q, want %q", got, rotationOrder)
+		}
+		if !h.accepting("ars") || !h.accepting("egs") {
+			t.Fatal("ARS's or EGS's stand-in does not accept connections after the rollback")
+		}
+		dirs := h.backupDirs()
+		if len(dirs) != 1 {
+			t.Fatal("the rollback left no backup")
+		}
+		if _, err := os.Stat(filepath.Join(dirs[0], "summary.json")); err != nil {
+			t.Fatal("the rollback wrote no summary")
+		}
+		h.requireReady()
+	}
+	for _, tc := range cases {
+		if tc.timing {
+			continue
+		}
 		t.Run(tc.name, func(t *testing.T) {
-			h := newRotationHost(t)
-			before := h.snapshot()
-			if strings.HasPrefix(tc.marker, "health-body") {
-				h.markWith(tc.marker, `{"status":"unhealthy","ready":false}`)
-			} else {
-				h.mark(tc.marker)
-			}
-			stdout, stderr, code := h.run("apply")
-			report := h.report(stdout, stderr, code)
-			if code != 1 || report["result"] != "rolled_back" {
-				t.Fatalf("apply exit %d result %v failure %v steps %v\nstderr %s", code, report["result"], report["failure"], report["rollback_steps"], stderr)
-			}
-			if strings.Contains(stderr, "refused") || !strings.Contains(stderr, "result rolled_back") {
-				t.Fatalf("apply's last line does not say it rolled back: %s", stderr)
-			}
-			if failure, _ := report["failure"].(string); !strings.Contains(failure, tc.failure) {
-				t.Fatalf("apply failed with %q, want it to name %q", failure, tc.failure)
-			}
-			if !sameAfterRollback(t, h.snapshot(), before) {
-				t.Fatal("the configs or the index are not the ones before the rotation after the rollback")
-			}
-			for name, rel := range map[string]string{"ags": rotationConfigPaths["ags"], "index": rotationIndex} {
-				want := os.FileMode(0o640)
-				if name == "index" {
-					want = 0o600
-				}
-				if mode := fileModeOf(t, h.path(rel)); mode.Perm() != want {
-					t.Fatalf("%s after the rollback: %v, want %v", name, mode, want)
-				}
-			}
-			calls := h.serviceCalls()
-			if got := strings.Join(calls[len(calls)-7:], " | "); got != rotationOrder {
-				t.Fatalf("the rollback ran %q, want %q", got, rotationOrder)
-			}
-			if !h.accepting("ars") || !h.accepting("egs") {
-				t.Fatal("ARS's or EGS's stand-in does not accept connections after the rollback")
-			}
-			dirs := h.backupDirs()
-			if len(dirs) != 1 {
-				t.Fatal("the rollback left no backup")
-			}
-			if _, err := os.Stat(filepath.Join(dirs[0], "summary.json")); err != nil {
-				t.Fatal("the rollback wrote no summary")
-			}
-			h.requireReady()
+			t.Parallel()
+
+			check(t, tc)
+		})
+	}
+	for _, tc := range cases {
+		if !tc.timing {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			// Not parallel: this case gives the services 1 second so the wait that must give up ends.
+			check(t, tc)
 		})
 	}
 }
@@ -1170,6 +1123,8 @@ func TestSigningKeyRotationRollsBack(t *testing.T) {
 // finds es.json changed, writes nothing over it, and rolls back the two it
 // wrote, so the edit is kept and nothing else changes.
 func TestSigningKeyRotationRechecksEachConfigBeforeWritingIt(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	before := h.snapshot()
 	marker := filepath.Join(h.state, "paused")
@@ -1246,6 +1201,8 @@ func TestSigningKeyRotationRechecksEachConfigBeforeWritingIt(t *testing.T) {
 // TestSigningKeyRotationRollbackCommand puts a rotation's backup back with
 // the configs' owner and mode and the index, and records that it did.
 func TestSigningKeyRotationRollbackCommand(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	before := h.snapshot()
 	report := h.apply()
@@ -1284,48 +1241,183 @@ func TestSigningKeyRotationRollbackCommand(t *testing.T) {
 	}
 }
 
-// TestSigningKeyRotationBackupWithoutItsPrivateKeys: once the rotated host
-// has run its smoke test, the rotation section has the operator delete the
-// backup's copies of ags.json and egs.json, which hold the old private keys,
-// and keep its ars-index.json and es.json, which the Revoke runbook's step 7
-// reads to carry over the revocations of the records the rotation retired
-// (red-team D of PR #122). check then finds nothing to refuse, a second
-// rotation runs, and a rollback of that folder is refused with nothing
-// changed.
-func TestSigningKeyRotationBackupWithoutItsPrivateKeys(t *testing.T) {
-	h := newRotationHost(t)
-	backup := h.apply()["backup_dir"].(string)
-	for _, name := range []string{"ags.json", "egs.json"} {
-		data, err := os.ReadFile(filepath.Join(backup, name))
-		if err != nil || !strings.Contains(string(data), "private_key_hex") {
-			t.Fatalf("control: the backup's %s holds no private key: %v", name, err)
+// keysInConfigs makes the host one that was set up before the secret store:
+// AGS and EGS have their private keys in their configs, and the store has the
+// first key of each, which neither uses. It returns the private keys in hex.
+func (h *rotationHost) keysInConfigs() []string {
+	h.t.Helper()
+	var private []string
+	es := h.doc("es")
+	verification := es["verification"].(map[string]any)
+	for role, entries := range map[string][]string{
+		"ags": {"provenance", "derivation_attestation", "workload_identity_binding"},
+		"egs": {"trust_model"},
+	} {
+		h.editStore(role, func(d map[string]any) {
+			first := d["signing_keys"].([]any)[1].(map[string]any)
+			first["name"] = role + "-signing-1"
+			d["signing_keys"] = []any{first}
+		})
+		public, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			h.t.Fatal(err)
 		}
-		if err := os.Remove(filepath.Join(backup, name)); err != nil {
-			t.Fatal(err)
+		seed := hex.EncodeToString(key.Seed())
+		private = append(private, seed)
+		h.edit(role, func(d map[string]any) {
+			signer := d["signer"].(map[string]any)
+			delete(signer, "key_name")
+			signer["private_key_hex"], signer["public_key_hex"] = seed, hex.EncodeToString(public)
+			delete(d, "secret_store")
+		})
+		for _, entry := range entries {
+			verification[entry].(map[string]any)["public_key_hex"] = hex.EncodeToString(public)
 		}
 	}
-	for _, name := range []string{"es.json", "ars-index.json"} {
-		data, err := os.ReadFile(filepath.Join(backup, name))
-		if err != nil || strings.Contains(string(data), "private_key_hex") {
-			t.Fatalf("the backup's %s, which step 7 reads: %v, or it holds a private key", name, err)
+	h.writeJSON(rotationConfigPaths["es"], es, 0o640)
+	return private
+}
+
+// TestSigningKeyRotationMovesAHostToTheSecretStore: a host that has its
+// signing keys in ags.json and egs.json gets the ones of the store and the way
+// there, no output names a private key, and a rollback puts the files back.
+func TestSigningKeyRotationMovesAHostToTheSecretStore(t *testing.T) {
+	t.Parallel()
+
+	h := newRotationHost(t)
+	private := h.keysInConfigs()
+	before := h.snapshot()
+	checked, checkErr, code := h.run("check")
+	report := h.report(checked, checkErr, code)
+	if changes := fmt.Sprint(report["changes"]); code != 0 ||
+		!strings.Contains(changes, "ags.json signer: the AGS key ags-signing-1 instead of the one in the file, and the secret_store that has it") ||
+		!strings.Contains(changes, "egs.json signer: the EGS key egs-signing-1 instead of the one in the file, and the secret_store that has it") {
+		t.Fatalf("check exit %d changes %v problems %v\nstderr %s", code, report["changes"], report["problems"], checkErr)
+	}
+	stdout, stderr, code := h.run("apply")
+	report = h.report(stdout, stderr, code)
+	if code != 0 || report["result"] != "rotated" {
+		t.Fatalf("apply exit %d result %v failure %v problems %v\nstderr %s", code, report["result"], report["failure"], report["problems"], stderr)
+	}
+	for _, role := range []string{"ags", "egs"} {
+		h.rotatedSigner(role)
+		want := h.storeDoc(role)["secret_store"]
+		if got := h.doc(role)["secret_store"]; got == nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s.json secret_store is %v, want %v", role, got, want)
+		}
+	}
+	if _, err := agsconfig.Load(h.path(rotationConfigPaths["ags"])); err != nil {
+		t.Fatalf("AGS refuses ags.json: %v", err)
+	}
+	if _, err := egsconfig.Load(h.path(rotationConfigPaths["egs"])); err != nil {
+		t.Fatalf("EGS refuses egs.json: %v", err)
+	}
+	backup := report["backup_dir"].(string)
+	summary, err := os.ReadFile(filepath.Join(backup, "summary.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rolledBack, rollbackErr, code := h.run("rollback", "--backup-dir", backup)
+	if code != 0 || !sameAfterRollback(t, h.snapshot(), before) {
+		t.Fatalf("rollback exit %d, or the files are not the ones before the rotation\n%s", code, rollbackErr)
+	}
+	outputs := checked + checkErr + stdout + stderr + string(summary) + rolledBack + rollbackErr
+	for _, secret := range append(private, "private_key_hex") {
+		if strings.Contains(outputs, secret) {
+			t.Fatalf("an output holds private key material (%s…)", secret[:8])
 		}
 	}
 	h.requireReady()
-	before := h.snapshot()
-	// The refusal is the rotation tool's own, naming a copy that is gone,
-	// not a crash that also exits 1 (check 01 of PR #150, N2).
-	_, stderr, code := h.runChangingNothing("rollback", "--backup-dir", backup)
-	refused := false
-	for _, name := range []string{"ags.json", "egs.json"} {
-		refused = refused || stderr == "remote alpha signing key rotation refused: cannot open "+filepath.Join(backup, name)+": No such file or directory\n"
+}
+
+// TestSigningKeyRotationTakesWhatVaultSetupWrites: the rotation reads the file
+// that vault_setup.sh writes for AGS after it has made the next key.
+func TestSigningKeyRotationTakesWhatVaultSetupWrites(t *testing.T) {
+	t.Parallel()
+
+	h := newVaultHost(t)
+	h.init(t)
+	h.run(t, "configure --new-signing-key ags", [2]string{"paste): ", h.key + "\n"}).requireGood(t)
+	var written struct {
+		SecretStore map[string]any `json:"secret_store"`
+		SigningKeys []struct {
+			Name         string `json:"name"`
+			PublicKeyHex string `json:"public_key_hex"`
+		} `json:"signing_keys"`
 	}
-	if code != 1 || !refused {
-		t.Fatalf("rollback of a backup without its private keys exited %d with stderr %q, want 1 and one refused line naming its missing ags.json or egs.json", code, stderr)
+	if err := json.Unmarshal(h.read(t, "etc/secret-store/ags.json"), &written); err != nil {
+		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(h.snapshot(), before) {
-		t.Fatal("a refused rollback changed a file")
+	if len(written.SigningKeys) != 2 {
+		t.Fatalf("vault_setup.sh wrote %d signing keys, not 2", len(written.SigningKeys))
 	}
+	inUse, next := written.SigningKeys[0], written.SigningKeys[1]
+	config, err := json.Marshal(map[string]any{"secret_store": written.SecretStore, "signer": map[string]any{
+		"algorithm": "ed25519", "key_id": "ags-key-1", "key_name": inUse.Name, "public_key_hex": inUse.PublicKeyHex}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := exec.Command("python3", "-I", "-B", "-c", `
+import json, runpy, sys
+m = runpy.run_path(sys.argv[1])
+m["set_host_root"](sys.argv[2])
+print(json.dumps(m["new_signer"]("ags", "/etc/secret-store/ags.json", json.loads(sys.argv[3]), False)))
+`, repoPath(rotateSigningKeysPython), h.folder, string(config))
+	read.Dir = t.TempDir()
+	var stderr bytes.Buffer
+	read.Stderr = &stderr
+	out, err := read.Output()
+	if err != nil {
+		t.Fatalf("the rotation refuses what vault_setup.sh wrote: %v\n%s", err, stderr.String())
+	}
+	var got []any
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	public, err := hex.DecodeString(next.PublicKeyHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []any{map[string]any{"algorithm": "ed25519", "key_id": "ags-" + sha256Hex(public)[:16], "key_name": next.Name,
+		"public_key_hex": next.PublicKeyHex}, written.SecretStore, false}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("the rotation takes %v, want %v", got, want)
+	}
+}
+
+// TestBringUpRunbookPrintsWhatAGSAndEGSNeed: the block in step 1 of the
+// bring-up runbook prints the signer and secret_store that the rotation gives
+// a service for the same key.
+func TestBringUpRunbookPrintsWhatAGSAndEGSNeed(t *testing.T) {
+	t.Parallel()
+
+	runbook, err := os.ReadFile(repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const command = "for service in ags egs; do\n  python3 -I - \"$service\" \"$STORE_DIR/secret-store/$service.json\" <<'PY'\n"
+	_, program, ok := strings.Cut(string(runbook), command)
+	program, _, end := strings.Cut(program, "\nPY\ndone\n")
+	if !ok || !end {
+		t.Fatal("the runbook has no such block")
+	}
+	h := newRotationHost(t)
 	h.apply()
+	for role, rel := range rotationStorePaths {
+		run := exec.Command("python3", "-I", "-", role, h.path(rel))
+		run.Dir, run.Stdin = t.TempDir(), strings.NewReader(program)
+		out, err := run.CombinedOutput()
+		if err != nil {
+			t.Fatalf("the block for %s: %v\n%s", role, err, out)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(bytes.TrimPrefix(out, []byte(role+".json: ")), &got); err != nil {
+			t.Fatalf("the block prints for %s: %v\n%s", role, err, out)
+		}
+		if config := h.doc(role); !reflect.DeepEqual(got, map[string]any{"signer": config["signer"], "secret_store": config["secret_store"]}) {
+			t.Errorf("the block prints for %s\n%s\nand the rotation wrote signer %v and secret_store %v", role, out, config["signer"], config["secret_store"])
+		}
+	}
 }
 
 // TestSigningKeyRotationRollbackRefusesABackupThatIsNotTheLatest: a rollback
@@ -1338,6 +1430,8 @@ func TestSigningKeyRotationBackupWithoutItsPrivateKeys(t *testing.T) {
 // refusal (re-check 24: Opus O24-3, Sonnet's T09 and T13). Every config the
 // refusal is about is named (Sonnet re-check 27).
 func TestSigningKeyRotationRollbackRefusesABackupThatIsNotTheLatest(t *testing.T) {
+	t.Parallel()
+
 	const reasons = "a rollback puts a backup back only over the configs its rotation replaced or wrote, so this one is not put back: it is not the latest rotation's backup, or a config was changed after that rotation"
 	refused := func(stderr string, configs ...string) bool {
 		for _, config := range configs {
@@ -1419,8 +1513,10 @@ func TestSigningKeyRotationRollbackRefusesABackupThatIsNotTheLatest(t *testing.T
 // modes the rotation does not restore. Each refused rollback leaves every
 // file and folder under the host root, the backup included, as it was.
 func TestSigningKeyRotationRollbackRefusesABrokenBackup(t *testing.T) {
-	editManifest := func(name string, change func(m map[string]any)) func(*rotationHost, string) {
-		return func(h *rotationHost, backup string) {
+	t.Parallel()
+
+	editManifest := func(name string, change func(m map[string]any)) func(t *testing.T, h *rotationHost, backup string) {
+		return func(t *testing.T, h *rotationHost, backup string) {
 			path := filepath.Join(backup, name)
 			data, err := os.ReadFile(path)
 			if err != nil {
@@ -1440,7 +1536,7 @@ func TestSigningKeyRotationRollbackRefusesABrokenBackup(t *testing.T) {
 	entry := func(m map[string]any, i int) map[string]any { return m["files"].([]any)[i].(map[string]any) }
 	for _, tc := range []struct {
 		name   string
-		break_ func(*rotationHost, string)
+		break_ func(t *testing.T, h *rotationHost, backup string)
 		want   string
 	}{
 		{"files is not a list", editManifest("manifest.json", func(m map[string]any) { m["files"] = "x" }), "does not list the three configs"},
@@ -1454,24 +1550,24 @@ func TestSigningKeyRotationRollbackRefusesABrokenBackup(t *testing.T) {
 		}), "in order"},
 		{"an extra field", editManifest("manifest.json", func(m map[string]any) { m["extra"] = 1 }), "does not have exactly the fields"},
 		{"another schema", editManifest("manifest.json", func(m map[string]any) { m["schema"] = "x" }), "not one of this rotation"},
-		{"a copy changed after the manifest", func(h *rotationHost, backup string) {
+		{"a copy changed after the manifest", func(t *testing.T, h *rotationHost, backup string) {
 			if err := os.WriteFile(filepath.Join(backup, "es.json"), []byte("{}\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}, "does not match its manifest"},
-		{"the index copy changed", func(h *rotationHost, backup string) {
+		{"the index copy changed", func(t *testing.T, h *rotationHost, backup string) {
 			if err := os.WriteFile(filepath.Join(backup, "ars-index.json"), []byte("{}\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}, "index does not match its manifest"},
 		{"the index manifest names another file", editManifest("ars-index.manifest.json", func(m map[string]any) { m["path"] = "/etc/shadow" }), "names another index"},
 		{"the index manifest gives a mode others can write", editManifest("ars-index.manifest.json", func(m map[string]any) { m["mode"] = "0666" }), "owner or mode"},
-		{"the folder others can read", func(h *rotationHost, backup string) {
+		{"the folder others can read", func(t *testing.T, h *rotationHost, backup string) {
 			if err := os.Chmod(backup, 0o755); err != nil {
 				t.Fatal(err)
 			}
 		}, "0700 folder root owns"},
-		{"the manifest is a link", func(h *rotationHost, backup string) {
+		{"the manifest is a link", func(t *testing.T, h *rotationHost, backup string) {
 			path := filepath.Join(backup, "manifest.json")
 			if err := os.Rename(path, path+".real"); err != nil {
 				t.Fatal(err)
@@ -1482,9 +1578,11 @@ func TestSigningKeyRotationRollbackRefusesABrokenBackup(t *testing.T) {
 		}, "symbolic link"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			h := newRotationHost(t)
 			backup := h.apply()["backup_dir"].(string)
-			tc.break_(h, backup)
+			tc.break_(t, h, backup)
 			before := h.snapshot()
 			calls := len(h.serviceCalls())
 			stdout, stderr, code := h.runChangingNothing("rollback", "--backup-dir", backup)
@@ -1503,8 +1601,9 @@ func TestSigningKeyRotationRollbackRefusesABrokenBackup(t *testing.T) {
 // key: apply moves each to the new key and ES loads the rotated es.json; a
 // grant that names another key is refused.
 func TestSigningKeyRotationUpdatesWorkloadGrants(t *testing.T) {
+	t.Parallel()
+
 	grants := func(signers ...string) func(map[string]any) {
-		profiles := []string{"static-script/default", "control-plane-normal-shell/v1", "static-script/default"}
 		// A rule's publisher is not always its caller: the rotation must keep each as it is.
 		publishers := []string{"spiffe://execution.internal/operator/local", "spiffe://execution.internal/operator/publisher", "spiffe://execution.internal/operator/other-publisher"}
 		return func(doc map[string]any) {
@@ -1516,7 +1615,7 @@ func TestSigningKeyRotationUpdatesWorkloadGrants(t *testing.T) {
 					"caller_principal":    "spiffe://execution.internal/operator/local",
 					"signer_key_id":       signer,
 					"artifact_type":       "static-script",
-					"runtime_profile":     profiles[i],
+					"runtime_profile":     "static-script/default",
 					"egress_lane":         "unrestricted",
 				})
 			}
@@ -1533,6 +1632,10 @@ func TestSigningKeyRotationUpdatesWorkloadGrants(t *testing.T) {
 	}
 	h := newRotationHost(t)
 	h.edit("es", grants("ags-key-1", "ags-key-1"))
+	stdout, stderr, code := h.run("check")
+	if changes := fmt.Sprint(h.report(stdout, stderr, code)["changes"]); !strings.Contains(changes, "workload_grants: the new AGS key ID in 2 rule(s)") {
+		t.Fatalf("check does not say that it changes both rules: %s", changes)
+	}
 	beforeRules := h.doc("es")["admission_policy"].(map[string]any)["workload_grants"].(map[string]any)["rules"].([]any)
 	h.apply()
 	agsID := h.doc("ags")["signer"].(map[string]any)["key_id"]
@@ -1582,154 +1685,165 @@ func TestSigningKeyRotationUpdatesWorkloadGrants(t *testing.T) {
 // written for: each refuses, changes nothing, makes no backup and restarts
 // nothing.
 func TestSigningKeyRotationRefuses(t *testing.T) {
-	signer := `{"algorithm": "ed25519", "key_id": "shadow-ags", "private_key_hex": "` + strings.Repeat("ab", 32) +
-		`", "public_key_hex": "` + strings.Repeat("cd", 32) + `"}`
+	t.Parallel()
+
+	signer := `{"algorithm": "ed25519", "key_id": "shadow-ags", "key_name": "ags-signing-2", "public_key_hex": "` +
+		strings.Repeat("cd", 32) + `"}`
 	for _, tc := range []struct {
 		name      string
-		setup     func(*rotationHost)
+		setup     func(t *testing.T, h *rotationHost)
 		want      string
 		applyOnly bool
 		noReport  bool
 	}{
-		{"EGS's update_revision leaves no room for a rollback", func(h *rotationHost) {
+		{"EGS's update_revision leaves no room for a rollback", func(t *testing.T, h *rotationHost) {
 			h.edit("egs", func(d map[string]any) {
 				d["publication"].(map[string]any)["update_revision"] = egscontract.MaxTrustModelSequence - 1
 			})
 		}, "egs.json publication.update_revision is above 9007199254740989, so the rotation and a rollback of it have no higher value EGS signs", false, false},
-		{"ES trusts another provenance key", func(h *rotationHost) {
+		{"ES trusts another provenance key", func(t *testing.T, h *rotationHost) {
 			h.edit("es", func(d map[string]any) {
 				d["verification"].(map[string]any)["provenance"].(map[string]any)["key_id"] = "ags-other"
 			})
 		}, "verification.provenance is not AGS's signer key", false, false},
-		{"ES trusts another EGS key", func(h *rotationHost) {
+		{"ES trusts another EGS key", func(t *testing.T, h *rotationHost) {
 			h.edit("es", func(d map[string]any) {
 				d["verification"].(map[string]any)["trust_model"].(map[string]any)["public_key_hex"] = strings.Repeat("ab", 32)
 			})
 		}, "verification.trust_model is not EGS's signer key", false, false},
-		{"ES has a fifth verification entry", func(h *rotationHost) {
+		{"ES has a fifth verification entry", func(t *testing.T, h *rotationHost) {
 			h.edit("es", func(d map[string]any) {
 				v := d["verification"].(map[string]any)
 				v["a_fifth_entry"] = v["provenance"]
 			})
 		}, "not exactly", false, false},
-		{"AGS's signer spelled twice in letter case", func(h *rotationHost) {
+		{"AGS's signer names no key", func(t *testing.T, h *rotationHost) {
+			h.edit("ags", func(d map[string]any) {
+				d["signer"].(map[string]any)["key_name"] = ""
+			})
+		}, "ags.json has no signer.key_name", false, false},
+		{"EGS's signer has a number for its key", func(t *testing.T, h *rotationHost) {
+			h.edit("egs", func(d map[string]any) {
+				d["signer"].(map[string]any)["key_name"] = 1
+			})
+		}, "egs.json has no signer.key_name", false, false},
+		{"AGS's signer spelled twice in letter case", func(t *testing.T, h *rotationHost) {
 			h.appendMember(rotationConfigPaths["ags"], `"Signer": `+signer)
 		}, "differ only in letter case", false, false},
-		{"ES's verification spelled twice in letter case", func(h *rotationHost) {
+		{"ES's verification spelled twice in letter case", func(t *testing.T, h *rotationHost) {
 			h.appendMember(rotationConfigPaths["es"], `"VERIFICATION": {}`)
 		}, "differ only in letter case", false, false},
-		{"AGS's signer spelled with a long s", func(h *rotationHost) {
+		{"AGS's signer spelled with a long s", func(t *testing.T, h *rotationHost) {
 			h.appendMember(rotationConfigPaths["ags"], `"ſigner": `+signer)
 		}, "is not ASCII", false, false},
-		{"AGS's signer twice", func(h *rotationHost) {
+		{"AGS's signer twice", func(t *testing.T, h *rotationHost) {
 			h.appendMember(rotationConfigPaths["ags"], `"signer": `+signer)
 		}, "appears twice", false, false},
-		{"a config with NaN", func(h *rotationHost) {
+		{"a config with NaN", func(t *testing.T, h *rotationHost) {
 			h.appendMember(rotationConfigPaths["egs"], `"x": NaN`)
 		}, "NaN is not JSON", false, false},
 		// Go reads \ud800 alone as U+FFFD; Python keeps it and could not
 		// write the config back, so check must refuse what apply cannot do
 		// (audit S76-2).
-		{"a config with half a surrogate pair", func(h *rotationHost) {
+		{"a config with half a surrogate pair", func(t *testing.T, h *rotationHost) {
 			h.appendMember(rotationConfigPaths["es"], `"audit_note": "a\ud800b"`)
 		}, "half a UTF-16 surrogate pair", false, false},
-		{"a config with half a surrogate pair inside an object", func(h *rotationHost) {
+		{"a config with half a surrogate pair inside an object", func(t *testing.T, h *rotationHost) {
 			h.appendMember(rotationConfigPaths["egs"], `"audit": {"note": "a\udc00b"}`)
 		}, "half a UTF-16 surrogate pair", false, false},
-		{"a config with half a surrogate pair inside a list", func(h *rotationHost) {
+		{"a config with half a surrogate pair inside a list", func(t *testing.T, h *rotationHost) {
 			h.appendMember(rotationConfigPaths["ags"], `"audit_notes": ["ok", "a\ud800b"]`)
 		}, "half a UTF-16 surrogate pair", false, false},
-		{"a config with a number too large for the services", func(h *rotationHost) {
+		{"a config with a number too large for the services", func(t *testing.T, h *rotationHost) {
 			h.appendMember(rotationConfigPaths["egs"], `"audit_note": 1e400`)
 		}, "too large for the services to read", false, false},
-		{"a config that is not UTF-8", func(h *rotationHost) {
+		{"a config that is not UTF-8", func(t *testing.T, h *rotationHost) {
 			h.appendMember(rotationConfigPaths["egs"], "\"audit_note\": \"x\xffy\"")
 		}, "egs.json is not UTF-8", false, false},
-		{"EGS's signer policy has a field the rotation does not know", func(h *rotationHost) {
+		{"EGS's signer policy has a field the rotation does not know", func(t *testing.T, h *rotationHost) {
 			h.edit("egs", func(d map[string]any) {
 				d["runtime_trust"].(map[string]any)["signer_policy"].(map[string]any)["allowed_signers_next"] = []any{"ags-key-1"}
 			})
 		}, "signer_policy has fields other than", false, false},
-		{"AGS's signer with an extra field", func(h *rotationHost) {
+		{"AGS's signer with an extra field", func(t *testing.T, h *rotationHost) {
 			h.edit("ags", func(d map[string]any) { d["signer"].(map[string]any)["extra"] = "x" })
 		}, "not exactly", false, false},
-		{"EGS does not allow AGS", func(h *rotationHost) {
+		{"EGS does not allow AGS", func(t *testing.T, h *rotationHost) {
 			h.edit("egs", func(d map[string]any) {
 				d["runtime_trust"].(map[string]any)["signer_policy"].(map[string]any)["allowed_signers"] = []any{"ags-other"}
 			})
 		}, "does not allow AGS's signer key ID", false, false},
-		{"EGS has no publication revision", func(h *rotationHost) {
+		{"EGS has no publication revision", func(t *testing.T, h *rotationHost) {
 			h.edit("egs", func(d map[string]any) { delete(d, "publication") })
 		}, "publication.update_revision", false, false},
-		{"AGS and EGS share a key", func(h *rotationHost) {
+		{"AGS and EGS share a key", func(t *testing.T, h *rotationHost) {
 			egs := h.doc("egs")["signer"].(map[string]any)
 			h.edit("ags", func(d map[string]any) {
-				signer := d["signer"].(map[string]any)
-				signer["private_key_hex"], signer["public_key_hex"] = egs["private_key_hex"], egs["public_key_hex"]
+				d["signer"].(map[string]any)["public_key_hex"] = egs["public_key_hex"]
 			})
 		}, "AGS and EGS sign with the same key", false, false},
-		{"es.json is world-readable", func(h *rotationHost) {
+		{"es.json is world-readable", func(t *testing.T, h *rotationHost) {
 			if err := os.Chmod(h.path(rotationConfigPaths["es"]), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}, "es.json is not root:es 0640", false, false},
-		{"ars.json is world-readable", func(h *rotationHost) {
+		{"ars.json is world-readable", func(t *testing.T, h *rotationHost) {
 			if err := os.Chmod(h.path("etc/execution-substrate/ars.json"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}, "ars.json is not root:ars 0640", false, false},
-		{"es.json has a second link", func(h *rotationHost) {
+		{"es.json has a second link", func(t *testing.T, h *rotationHost) {
 			if err := os.Link(h.path(rotationConfigPaths["es"]), h.path("etc/execution-substrate/es.json.old")); err != nil {
 				t.Fatal(err)
 			}
 		}, "with one link", false, false},
-		{"es.json is in another group", func(h *rotationHost) {
+		{"es.json is in another group", func(t *testing.T, h *rotationHost) {
 			h.env = append(h.env, fmt.Sprintf("SIGNING_KEY_ROTATION_TEST_GID_ES=%d", os.Getgid()+1))
 		}, "es.json is not root:es 0640", false, false},
-		{"the configs belong to someone other than root", func(h *rotationHost) {
+		{"the configs belong to someone other than root", func(t *testing.T, h *rotationHost) {
 			h.env = append(h.env, fmt.Sprintf("SIGNING_KEY_ROTATION_TEST_ROOT_UID=%d", os.Getuid()+1))
 		}, "ags.json is not root:ags 0640", false, false},
-		{"others can write the config folder", func(h *rotationHost) {
+		{"others can write the config folder", func(t *testing.T, h *rotationHost) {
 			if err := os.Chmod(h.path("etc/execution-substrate"), 0o777); err != nil {
 				t.Fatal(err)
 			}
 		}, "the folder /etc/execution-substrate is writable by its group or others", false, false},
-		{"others can write healthcheck.env", func(h *rotationHost) {
+		{"others can write healthcheck.env", func(t *testing.T, h *rotationHost) {
 			if err := os.Chmod(h.path("etc/execution-substrate/healthcheck.env"), 0o666); err != nil {
 				t.Fatal(err)
 			}
 		}, "healthcheck.env is not a file root owns", false, false},
-		{"healthcheck.env has a second link", func(h *rotationHost) {
+		{"healthcheck.env has a second link", func(t *testing.T, h *rotationHost) {
 			if err := os.Link(h.path("etc/execution-substrate/healthcheck.env"), h.path("var/healthcheck-second-name")); err != nil {
 				t.Fatal(err)
 			}
 		}, "healthcheck.env is not a file root owns with one link", false, false},
-		{"EGS starts with another config", func(h *rotationHost) {
+		{"EGS starts with another config", func(t *testing.T, h *rotationHost) {
 			h.markWith("execstart-egs", "ExecStart={ path=/usr/local/lib/execution-substrate/bin/egs ; argv[]=/usr/local/lib/execution-substrate/bin/egs -config /etc/execution-substrate/egs.unit.json ; ignore_errors=no }\n")
 		}, "egs.service does not start /usr/local/lib/execution-substrate/bin/egs with -config /etc/execution-substrate/egs.json", false, false},
 		// With systemd's @ prefix, argv[0] is only the name the program gets;
 		// path= is what runs (Opus re-audit F2).
-		{"ES runs another program under its binary's name", func(h *rotationHost) {
+		{"ES runs another program under its binary's name", func(t *testing.T, h *rotationHost) {
 			h.markWith("execstart-es", "ExecStart={ path=/usr/local/sbin/es-shim ; argv[]=/usr/local/lib/execution-substrate/bin/es -config /etc/execution-substrate/es.json ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n")
 		}, "es.service does not start /usr/local/lib/execution-substrate/bin/es with -config /etc/execution-substrate/es.json (its ExecStart runs /usr/local/sbin/es-shim as", false, false},
 		// A second -config after the expected one is the one the binary
 		// reads (red-team RT10-8, mutant N05).
-		{"ES is started with a second -config", func(h *rotationHost) {
+		{"ES is started with a second -config", func(t *testing.T, h *rotationHost) {
 			h.markWith("execstart-es", "ExecStart={ path=/usr/local/lib/execution-substrate/bin/es ; argv[]=/usr/local/lib/execution-substrate/bin/es -config /etc/execution-substrate/es.json -config /etc/execution-substrate/other.json ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n")
 		}, "es.service does not start /usr/local/lib/execution-substrate/bin/es with -config /etc/execution-substrate/es.json", false, false},
-		{"ARS's ExecStart is not in the form systemctl show prints", func(h *rotationHost) {
+		{"ARS's ExecStart is not in the form systemctl show prints", func(t *testing.T, h *rotationHost) {
 			h.markWith("execstart-ars", "ExecStart=/usr/local/lib/execution-substrate/bin/ars -config /etc/execution-substrate/ars.json\n")
 		}, "ars.service does not start /usr/local/lib/execution-substrate/bin/ars", false, false},
 		// A path= with no argv[] after it is refused, not taken as the pinned
 		// command line (Sonnet re-audit 20, mutant S26).
-		{"AGS's ExecStart has no argv", func(h *rotationHost) {
+		{"AGS's ExecStart has no argv", func(t *testing.T, h *rotationHost) {
 			h.markWith("execstart-ags", "ExecStart={ path=/usr/local/lib/execution-substrate/bin/ags ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n")
 		}, "ags.service does not start /usr/local/lib/execution-substrate/bin/ags with -config /etc/execution-substrate/ags.json (its ExecStart runs /usr/local/lib/execution-substrate/bin/ags as ?)", false, false},
-		{"AGS starts two commands", func(h *rotationHost) {
+		{"AGS starts two commands", func(t *testing.T, h *rotationHost) {
 			line := "ExecStart={ path=/usr/local/lib/execution-substrate/bin/ags ; argv[]=/usr/local/lib/execution-substrate/bin/ags -config /etc/execution-substrate/ags.json ; ignore_errors=no }\n"
 			h.markWith("execstart-ags", line+line)
 		}, "ags.service has 2 ExecStart commands", false, false},
-		{"ARS's index folder is a link", func(h *rotationHost) {
+		{"ARS's index folder is a link", func(t *testing.T, h *rotationHost) {
 			if err := os.Rename(h.path("var/lib/ars"), h.path("var/lib/ars-real")); err != nil {
 				t.Fatal(err)
 			}
@@ -1737,43 +1851,43 @@ func TestSigningKeyRotationRefuses(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, "the folder /var/lib/ars is a symbolic link or not a folder", false, false},
-		{"others can write ARS's index folder", func(h *rotationHost) {
+		{"others can write ARS's index folder", func(t *testing.T, h *rotationHost) {
 			if err := os.Chmod(h.path("var/lib/ars"), 0o777); err != nil {
 				t.Fatal(err)
 			}
 		}, "the folder /var/lib/ars is writable by its group or others", false, false},
-		{"others can write ARS's index", func(h *rotationHost) {
+		{"others can write ARS's index", func(t *testing.T, h *rotationHost) {
 			if err := os.Chmod(h.path(rotationIndex), 0o620); err != nil {
 				t.Fatal(err)
 			}
 		}, "index.json is writable by its group or others", false, false},
-		{"ARS's index path is not in normal form", func(h *rotationHost) {
+		{"ARS's index path is not in normal form", func(t *testing.T, h *rotationHost) {
 			data := bytes.Replace(h.read("etc/execution-substrate/ars.json"), []byte(`/var/lib/ars/index.json`), []byte(`/var/lib/ars/../ars/index.json`), 1)
 			h.write("etc/execution-substrate/ars.json", data, 0o640)
 		}, "storage.index_file is not an absolute path in normal form", false, false},
 		// Above the index's own folder only root may own a folder: ARS's
 		// account could otherwise swap the index folder.
-		{"a folder above ARS's index folder belongs to ARS's account", func(h *rotationHost) {
+		{"a folder above ARS's index folder belongs to ARS's account", func(t *testing.T, h *rotationHost) {
 			h.env = append(h.env, fmt.Sprintf("SIGNING_KEY_ROTATION_TEST_UID_ARS=%d", os.Getuid()),
 				fmt.Sprintf("SIGNING_KEY_ROTATION_TEST_ROOT_UID=%d", os.Getuid()+1))
 		}, fmt.Sprintf("the folder /var/lib belongs to uid %d", os.Getuid()), false, false},
-		{"ARS's index has a second link", func(h *rotationHost) {
+		{"ARS's index has a second link", func(t *testing.T, h *rotationHost) {
 			if err := os.Link(h.path(rotationIndex), h.path("var/lib/ars/index.json.old")); err != nil {
 				t.Fatal(err)
 			}
 		}, "index.json has 2 links", false, false},
-		{"ARS's index belongs to another account", func(h *rotationHost) {
+		{"ARS's index belongs to another account", func(t *testing.T, h *rotationHost) {
 			h.env = append(h.env, fmt.Sprintf("SIGNING_KEY_ROTATION_TEST_UID_ARS=%d", os.Getuid()+1),
 				fmt.Sprintf("SIGNING_KEY_ROTATION_TEST_ROOT_UID=%d", os.Getuid()+2))
 		}, "not ARS's account or root", false, false},
-		{"ARS's index is nested too deeply to read", func(h *rotationHost) {
+		{"ARS's index is nested too deeply to read", func(t *testing.T, h *rotationHost) {
 			h.write(rotationIndex, []byte(strings.Repeat("[", 200000)+strings.Repeat("]", 200000)), 0o600)
 			h.edit("es", func(d map[string]any) { delete(d, "verification") })
 		}, "es.json has no verification object", false, false},
-		{"ARS's index is not a JSON object", func(h *rotationHost) {
+		{"ARS's index is not a JSON object", func(t *testing.T, h *rotationHost) {
 			h.write(rotationIndex, []byte("[1, 2, 3]\n"), 0o600)
 		}, "index.json is not a JSON object of records, as ARS writes it", false, false},
-		{"a rotation did not finish", func(h *rotationHost) {
+		{"a rotation did not finish", func(t *testing.T, h *rotationHost) {
 			if err := os.MkdirAll(h.path(rotationBackupRoot+"/20261127T000000Z-ags-x"), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -1781,7 +1895,7 @@ func TestSigningKeyRotationRefuses(t *testing.T) {
 		// A rollback writes rollback-started.json before it changes
 		// anything and rollback.json, with the same ID, when it ends (Opus
 		// re-audit F3).
-		{"a rollback did not finish", func(h *rotationHost) {
+		{"a rollback did not finish", func(t *testing.T, h *rotationHost) {
 			dir := rotationBackupRoot + "/20261127T000000Z-ags-x"
 			if err := os.MkdirAll(h.path(dir), 0o700); err != nil {
 				t.Fatal(err)
@@ -1790,7 +1904,7 @@ func TestSigningKeyRotationRefuses(t *testing.T) {
 			h.writeJSON(dir+"/rollback-started.json", map[string]any{"rollback_id": "second"}, 0o600)
 			h.writeJSON(dir+"/rollback.json", map[string]any{"result": "rollback_failed", "rollback_id": "first"}, 0o600)
 		}, "a rollback of /var/backups/execution-substrate-signing-keys/20261127T000000Z-ags-x did not finish", false, false},
-		{"a rollback did not finish: it could not put everything back", func(h *rotationHost) {
+		{"a rollback did not finish: it could not put everything back", func(t *testing.T, h *rotationHost) {
 			dir := rotationBackupRoot + "/20261127T000000Z-ags-x"
 			if err := os.MkdirAll(h.path(dir), 0o700); err != nil {
 				t.Fatal(err)
@@ -1799,51 +1913,121 @@ func TestSigningKeyRotationRefuses(t *testing.T) {
 			h.writeJSON(dir+"/rollback-started.json", map[string]any{"rollback_id": "first"}, 0o600)
 			h.writeJSON(dir+"/rollback.json", map[string]any{"result": "rollback_failed", "rollback_id": "first"}, 0o600)
 		}, "could not put everything back (rollback_failed)", false, false},
-		{"a rotation did not finish: its own rollback could not put everything back", func(h *rotationHost) {
+		{"a rotation did not finish: its own rollback could not put everything back", func(t *testing.T, h *rotationHost) {
 			if err := os.MkdirAll(h.path(rotationBackupRoot+"/20261127T000000Z-ags-x"), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			h.writeJSON(rotationBackupRoot+"/20261127T000000Z-ags-x/summary.json", map[string]any{"result": "rollback_failed"}, 0o600)
 		}, "could not put everything back (rollback_failed)", false, false},
-		{"an apply stopped while it made its backup", func(h *rotationHost) {
+		{"an apply stopped while it made its backup", func(t *testing.T, h *rotationHost) {
 			if err := os.MkdirAll(h.path(rotationBackupRoot+"/.incomplete-20261127T000000Z-ags-x"), 0o700); err != nil {
 				t.Fatal(err)
 			}
 		}, "stopped before it changed anything", false, false},
-		{"a rotation left a temporary file", func(h *rotationHost) {
+		{"a rotation left a temporary file", func(t *testing.T, h *rotationHost) {
 			h.write("etc/execution-substrate/.es.json.signing-key-rotation.0123456789abcdef", []byte("{}"), 0o640)
 		}, "was left by a rotation that was stopped", false, false},
-		{"ARS is not running", func(h *rotationHost) { h.mark("inactive-ars") }, "must all run", false, false},
-		{"EGS does not accept connections", func(h *rotationHost) {
+		{"ARS is not running", func(t *testing.T, h *rotationHost) { h.mark("inactive-ars") }, "must all run", false, false},
+		{"EGS does not accept connections", func(t *testing.T, h *rotationHost) {
 			h.stopListeners()
 			h.waitAccepting("egs", false)
 		}, "must all run", false, false},
-		{"ES does not answer", func(h *rotationHost) { h.mark("unhealthy") }, "must all run", false, false},
-		{"openssl gives a known key", func(h *rotationHost) { h.fakeOpenSSL(strings.Repeat("11", 32)) }, "known key", true, true},
-		{"openssl gives AGS and EGS the same key", func(h *rotationHost) {
-			h.fakeOpenSSL("8f1d2c3b4a596877e6d5c4b3a2918f7e6d5c4b3a29180716253443526170819a")
-		}, "openssl gave AGS and EGS the same key", true, true},
-		{"others can write the folder above the backup root", func(h *rotationHost) {
+		{"ES does not answer", func(t *testing.T, h *rotationHost) { h.mark("unhealthy") }, "must all run", false, false},
+		{"AGS uses the newest key", func(t *testing.T, h *rotationHost) {
+			h.editStore("ags", func(d map[string]any) { d["signing_keys"] = d["signing_keys"].([]any)[:1] })
+		}, "ags.json signs with ags-signing-1, the newest key in /etc/execution-substrate/secret-store/ags.json: make the next one with `scripts/vault_setup.sh configure --new-signing-key ags`", false, false},
+		{"EGS uses the newest key", func(t *testing.T, h *rotationHost) {
+			h.editStore("egs", func(d map[string]any) { d["signing_keys"] = d["signing_keys"].([]any)[:1] })
+		}, "make the next one with `scripts/vault_setup.sh configure --new-signing-key egs`", false, false},
+		{"AGS uses a key that vault_setup.sh did not make", func(t *testing.T, h *rotationHost) {
+			h.editStore("ags", func(d map[string]any) { d["signing_keys"] = d["signing_keys"].([]any)[1:] })
+		}, "ags.json signs with ags-signing-1, which is not among the keys in", false, false},
+		{"AGS's key has another public half in the store", func(t *testing.T, h *rotationHost) {
+			h.editStore("ags", func(d map[string]any) {
+				d["signing_keys"].([]any)[0].(map[string]any)["public_key_hex"] = strings.Repeat("ab", 32)
+			})
+		}, "ags.json signs with ags-signing-1, which is not among the keys in", false, false},
+		{"AGS has its key in the file and a way to the store", func(t *testing.T, h *rotationHost) {
+			h.keysInConfigs()
+			h.edit("ags", func(d map[string]any) { d["secret_store"] = h.storeDoc("ags")["secret_store"] })
+		}, "ags.json has its signing key in the file, and other fields than", false, false},
+		{"EGS has its key in the file and a key name", func(t *testing.T, h *rotationHost) {
+			h.keysInConfigs()
+			h.edit("egs", func(d map[string]any) { d["signer"].(map[string]any)["key_name"] = "egs-signing-1" })
+		}, "egs.json has its signing key in the file, and other fields than", false, false},
+		{"EGS signs through another store", func(t *testing.T, h *rotationHost) {
+			h.edit("egs", func(d map[string]any) {
+				d["secret_store"].(map[string]any)["base_url"] = "https://127.0.0.1:8201"
+			})
+		}, "egs.json secret_store is not the one in", false, false},
+		{"a run of vault_setup.sh was cut off", func(t *testing.T, h *rotationHost) {
+			h.editStore("ags", func(d map[string]any) { d["unfinished_signing_key"] = "ags-signing-3" })
+		}, "names a signing key that is not finished: run `scripts/vault_setup.sh configure` once", false, false},
+		{"the store's file has a field the rotation does not know", func(t *testing.T, h *rotationHost) {
+			h.editStore("ags", func(d map[string]any) { d["retired_keys"] = []any{} })
+		}, "not exactly ['secret_store', 'signing_keys']", false, false},
+		{"the store's file has a key with a field the rotation does not know", func(t *testing.T, h *rotationHost) {
+			h.editStore("egs", func(d map[string]any) { d["signing_keys"].([]any)[1].(map[string]any)["retired"] = true })
+		}, "signing_keys is not a list of keys, each with exactly ['name', 'public_key_hex']", false, false},
+		{"the store's file has a public key that is none", func(t *testing.T, h *rotationHost) {
+			h.editStore("egs", func(d map[string]any) { d["signing_keys"].([]any)[1].(map[string]any)["public_key_hex"] = "ab" })
+		}, "signing_keys is not a list of keys", false, false},
+		{"the store's file has no keys", func(t *testing.T, h *rotationHost) {
+			h.editStore("egs", func(d map[string]any) { d["signing_keys"] = []any{} })
+		}, "signing_keys is not a list of keys", false, false},
+		{"the group can write the store's file", func(t *testing.T, h *rotationHost) {
+			if err := os.Chmod(h.path(rotationStorePaths["ags"]), 0o664); err != nil {
+				t.Fatal(err)
+			}
+		}, "secret-store/ags.json is not a file root owns with one link that neither its group nor others can write", false, false},
+		{"others can write the store's file", func(t *testing.T, h *rotationHost) {
+			if err := os.Chmod(h.path(rotationStorePaths["ags"]), 0o646); err != nil {
+				t.Fatal(err)
+			}
+		}, "secret-store/ags.json is not a file root owns with one link that neither its group nor others can write", false, false},
+		{"the store's file has a second name", func(t *testing.T, h *rotationHost) {
+			if err := os.Link(h.path(rotationStorePaths["ags"]), h.path("var/backups/ags.json")); err != nil {
+				t.Fatal(err)
+			}
+		}, "secret-store/ags.json is not a file root owns with one link that neither its group nor others can write", false, false},
+		{"others can write the folder of the store's files", func(t *testing.T, h *rotationHost) {
+			if err := os.Chmod(h.path("etc/execution-substrate/secret-store"), 0o777); err != nil {
+				t.Fatal(err)
+			}
+		}, "the folder /etc/execution-substrate/secret-store is writable by its group or others", false, false},
+		{"the host has no secret store yet", func(t *testing.T, h *rotationHost) {
+			if err := os.Remove(h.path(rotationStorePaths["ags"])); err != nil {
+				t.Fatal(err)
+			}
+		}, "cannot open /etc/execution-substrate/secret-store/ags.json", false, false},
+		{"EGS revokes AGS's next key", func(t *testing.T, h *rotationHost) {
+			public, err := hex.DecodeString(h.storeKeys("ags")[1].(map[string]any)["public_key_hex"].(string))
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.edit("egs", func(d map[string]any) {
+				d["runtime_trust"].(map[string]any)["signer_policy"].(map[string]any)["revoked_signers"] = []any{"ags-" + sha256Hex(public)[:16]}
+			})
+		}, "the key that AGS would get: make another", false, false},
+		{"others can write the folder above the backup root", func(t *testing.T, h *rotationHost) {
 			if err := os.Chmod(h.path("var/backups"), 0o777); err != nil {
 				t.Fatal(err)
 			}
 		}, "the folder /var/backups is writable by its group or others", true, true},
 		// A backup that fails before it is complete leaves no folder.
-		{"the disk fills while the backup is written", func(h *rotationHost) {
+		{"the disk fills while the backup is written", func(t *testing.T, h *rotationHost) {
 			h.env = append(h.env, "SIGNING_KEY_ROTATION_TEST_FAIL_AT=backup-written")
 		}, "No space left on device; nothing was changed", true, true},
-		{"openssl gives something other than an Ed25519 key", func(h *rotationHost) { h.mark("openssl-bad-der") },
-			"did not give an Ed25519 PKCS #8 private key", true, true},
-		{"openssl gives something other than an Ed25519 public key", func(h *rotationHost) { h.mark("openssl-bad-pub-der") },
-			"did not give an Ed25519 public key", true, true},
 	} {
 		for _, mode := range []string{"check", "apply"} {
 			if tc.applyOnly && mode == "check" {
 				continue
 			}
 			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+
 				h := newRotationHost(t)
-				tc.setup(h)
+				tc.setup(t, h)
 				before := h.snapshot()
 				stdout, stderr, code := h.run(mode)
 				if code != 1 || !strings.Contains(stdout+stderr, tc.want) || !strings.Contains(stderr, "refused") ||
@@ -1886,6 +2070,8 @@ func TestSigningKeyRotationRefuses(t *testing.T) {
 // that is not a JSON object, or is nested too deeply for Python's parser,
 // is named by check with no traceback, and its count stays empty.
 func TestSigningKeyRotationRefusesAnIndexItCannotRead(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	h.write(rotationIndex, []byte(strings.Repeat("[", 200000)+strings.Repeat("]", 200000)), 0o600)
 	stdout, stderr, code := h.run("check")
@@ -1899,8 +2085,12 @@ func TestSigningKeyRotationRefusesAnIndexItCannotRead(t *testing.T) {
 // TestSigningKeyRotationSignalsRollBack sends each of SIGTERM, SIGHUP,
 // SIGINT and SIGQUIT while EGS restarts: apply rolls back at its next step.
 func TestSigningKeyRotationSignalsRollBack(t *testing.T) {
+	t.Parallel()
+
 	for _, sig := range []string{"TERM", "HUP", "INT", "QUIT"} {
 		t.Run(sig, func(t *testing.T) {
+			t.Parallel()
+
 			h := newRotationHost(t)
 			before := h.snapshot()
 			h.mark("signal-" + sig + "-at-restart-egs")
@@ -1922,6 +2112,8 @@ func TestSigningKeyRotationSignalsRollBack(t *testing.T) {
 // rollback of that backup puts the host back, removes what the kill left,
 // and leaves a host check accepts.
 func TestSigningKeyRotationAfterAKill(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name  string
 		setup func(*rotationHost)
@@ -1936,6 +2128,8 @@ func TestSigningKeyRotationAfterAKill(t *testing.T) {
 		}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			h := newRotationHost(t)
 			before := h.snapshot()
 			tc.setup(h)
@@ -2011,6 +2205,8 @@ func TestSigningKeyRotationAfterAKill(t *testing.T) {
 // rotated but summary.json cannot be written. apply prints its report first
 // and says so on its own line, which never says "refused".
 func TestSigningKeyRotationReportsWhenItsSummaryCannotBeWritten(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	h.env = []string{"SIGNING_KEY_ROTATION_TEST_FAIL_AT=write-summary.json"}
 	stdout, stderr, code := h.run("apply")
@@ -2021,14 +2217,17 @@ func TestSigningKeyRotationReportsWhenItsSummaryCannotBeWritten(t *testing.T) {
 	if strings.Contains(stderr, "refused") || !strings.Contains(stderr, "the result is rotated, but") || !strings.Contains(stderr, "summary.json could not be written") {
 		t.Fatalf("apply's last line: %s", stderr)
 	}
-	rotatedSigner(t, "ags", h.doc("ags")["signer"].(map[string]any))
+	h.rotatedSigner("ags")
 }
 
 // TestSigningKeyRotationRollbackTriesEveryStep: EGS fails to restart every
 // time, so apply rolls back, and the rollback still starts AGS and ES,
 // records the failed step, and ends rolled_back_unhealthy.
 func TestSigningKeyRotationRollbackTriesEveryStep(t *testing.T) {
+	// Not parallel: it gives the services 1 second so the wait that must give up ends.
+
 	h := newRotationHost(t)
+	h.env = []string{"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=1"}
 	before := h.snapshot()
 	h.mark("fail-restart-egs-always")
 	stdout, stderr, code := h.run("apply")
@@ -2057,6 +2256,8 @@ func TestSigningKeyRotationRollbackTriesEveryStep(t *testing.T) {
 // config, which the later start does not change, though every service still
 // answers. The rollback's result says the host is not clean.
 func TestSigningKeyRotationRollbackNamesAFailedStepEvenWhenTheServicesAnswer(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	before := h.snapshot()
 	backup := h.apply()["backup_dir"].(string)
@@ -2081,7 +2282,10 @@ func TestSigningKeyRotationRollbackNamesAFailedStepEvenWhenTheServicesAnswer(t *
 // for the services fails with an error, not an answer; apply still prints
 // its report, writes its summary, and names the error.
 func TestSigningKeyRotationRollbackWaitErrorKeepsTheReport(t *testing.T) {
+	// Not parallel: it gives the services 1 second so the wait that must give up ends.
+
 	h := newRotationHost(t)
+	h.env = []string{"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=1"}
 	h.mark("unhealthy-after-es-start-1")
 	h.mark("rm-healthcheck-at-es-start-2")
 	stdout, stderr, code := h.run("apply")
@@ -2097,9 +2301,11 @@ func TestSigningKeyRotationRollbackWaitErrorKeepsTheReport(t *testing.T) {
 // TestSigningKeyRotationWaitsForEGSBeforeES: EGS's stand-in starts listening
 // only a while after its restart, and ES is started only once it does.
 func TestSigningKeyRotationWaitsForEGSBeforeES(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	h.markWith("listen-delay-egs", "0.5")
-	h.env = []string{"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=5"}
+	h.env = []string{"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=60"}
 	report := h.apply()
 	if h.exists("es-started-before-egs") {
 		t.Fatal("apply started ES before EGS accepted connections")
@@ -2112,9 +2318,11 @@ func TestSigningKeyRotationWaitsForEGSBeforeES(t *testing.T) {
 // TestSigningKeyRotationHealthWaitsForSlowServices: ES answers 503 for a few
 // requests after it starts, then 200; apply waits and rotates.
 func TestSigningKeyRotationHealthWaitsForSlowServices(t *testing.T) {
+	t.Parallel()
+
 	h := newRotationHost(t)
 	h.markWith("slow-es-polls", "4")
-	h.env = []string{"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=10"}
+	h.env = []string{"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=60"}
 	h.apply()
 }
 
@@ -2122,6 +2330,8 @@ func TestSigningKeyRotationHealthWaitsForSlowServices(t *testing.T) {
 // name of the temporary file is neither followed nor replaced; apply fails
 // there and rolls back.
 func TestSigningKeyRotationTempFileRefusesAPlantedLink(t *testing.T) {
+	t.Parallel()
+
 	// A link left before the run is a leftover that check names.
 	h := newRotationHost(t)
 	before := h.snapshot()
@@ -2179,6 +2389,8 @@ func TestSigningKeyRotationTempFileRefusesAPlantedLink(t *testing.T) {
 // rollback refuse to run from a clone that anyone but root (under the test,
 // the uid it names) could change.
 func TestSigningKeyRotationRefusesACheckoutOthersCanChange(t *testing.T) {
+	t.Parallel()
+
 	// The clone's modes are set outright: a umask of 002, as many user
 	// accounts have, would otherwise leave it group-writable.
 	clone := func(t *testing.T) (string, string) {
@@ -2192,9 +2404,7 @@ func TestSigningKeyRotationRefusesACheckoutOthersCanChange(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(path, data, 0o755); err != nil {
-				t.Fatal(err)
-			}
+			testutil.WriteExecutable(t, path, data, 0o755)
 			for p := path; p != filepath.Dir(filepath.Dir(root)); p = filepath.Dir(p) {
 				if err := os.Chmod(p, 0o755); err != nil {
 					t.Fatal(err)
@@ -2239,6 +2449,8 @@ func TestSigningKeyRotationRefusesACheckoutOthersCanChange(t *testing.T) {
 	} {
 		for _, command := range [][]string{{"check"}, {"apply"}, {"rollback", "--backup-dir", "/nonexistent"}} {
 			t.Run(tc.name+"/"+command[0], func(t *testing.T) {
+				t.Parallel()
+
 				h := newRotationHost(t)
 				root, helper := clone(t)
 				tc.break_(t, root)
@@ -2261,6 +2473,8 @@ func TestSigningKeyRotationRefusesACheckoutOthersCanChange(t *testing.T) {
 	// pass, so as root the wrapper test's helper case covers this instead.
 	if os.Getuid() != 0 {
 		t.Run("a folder above scripts of another account", func(t *testing.T) {
+			t.Parallel()
+
 			h := newRotationHost(t)
 			root, helper := clone(t)
 			h.helper = helper
@@ -2276,6 +2490,8 @@ func TestSigningKeyRotationRefusesACheckoutOthersCanChange(t *testing.T) {
 	// refuses before it judges the real folders; the wrapper's link test
 	// stops such a start first (Opus re-audit 21, mutant A31).
 	t.Run("the helper reached through a link to the clone", func(t *testing.T) {
+		t.Parallel()
+
 		h := newRotationHost(t)
 		root, _ := clone(t)
 		alias := filepath.Join(filepath.Dir(root), "alias")
@@ -2301,6 +2517,8 @@ func TestSigningKeyRotationRefusesACheckoutOthersCanChange(t *testing.T) {
 // and with a host root that is / under another spelling, the rotation runs
 // against the real host, refuses anyone but root, and turns on no test hook.
 func TestSigningKeyRotationOnTheRealHostNeedsRoot(t *testing.T) {
+	t.Parallel()
+
 	if os.Geteuid() == 0 {
 		t.Skip("as root this would read the machine's own /etc/execution-substrate")
 	}
@@ -2335,6 +2553,8 @@ func TestSigningKeyRotationOnTheRealHostNeedsRoot(t *testing.T) {
 // keep every file's owner and group, a config or index of another owner is
 // refused, and so is a backup root another account owns.
 func TestSigningKeyRotationKeepsOwnersAndGroupsAsRoot(t *testing.T) {
+	t.Parallel()
+
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to give files to other owners and groups")
 	}
@@ -2394,20 +2614,25 @@ func TestSigningKeyRotationKeepsOwnersAndGroupsAsRoot(t *testing.T) {
 
 	for _, tc := range []struct {
 		name   string
-		break_ func(*rotationHost)
+		break_ func(t *testing.T, h *rotationHost)
 		want   string
 	}{
-		{"a config another uid owns", func(h *rotationHost) {
+		{"a config another uid owns", func(t *testing.T, h *rotationHost) {
 			if err := os.Chown(h.path(rotationConfigPaths["ags"]), 1, gids["ags"]); err != nil {
 				t.Fatal(err)
 			}
 		}, "ags.json is not root:ags 0640"},
-		{"an index another uid owns", func(h *rotationHost) {
+		{"a store's file another uid owns", func(t *testing.T, h *rotationHost) {
+			if err := os.Chown(h.path(rotationStorePaths["ags"]), 1, 0); err != nil {
+				t.Fatal(err)
+			}
+		}, "secret-store/ags.json is not a file root owns with one link"},
+		{"an index another uid owns", func(t *testing.T, h *rotationHost) {
 			if err := os.Chown(h.path(rotationIndex), 1, gids["ars"]); err != nil {
 				t.Fatal(err)
 			}
 		}, "not ARS's account or root"},
-		{"a backup root another uid owns", func(h *rotationHost) {
+		{"a backup root another uid owns", func(t *testing.T, h *rotationHost) {
 			if err := os.Mkdir(h.path(rotationBackupRoot), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -2417,8 +2642,10 @@ func TestSigningKeyRotationKeepsOwnersAndGroupsAsRoot(t *testing.T) {
 		}, "must be a folder root owns"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			h := setup(t)
-			tc.break_(h)
+			tc.break_(t, h)
 			before := h.snapshot()
 			stdout, stderr, code := h.run("apply")
 			if code != 1 || !strings.Contains(stdout+stderr, tc.want) || !strings.Contains(stderr, "refused") {
@@ -2433,6 +2660,8 @@ func TestSigningKeyRotationKeepsOwnersAndGroupsAsRoot(t *testing.T) {
 	// well when another account owns the backup root, before it removes
 	// anything, and changes nothing under the host root (check 41, R41-1).
 	t.Run("a rollback of an unfinished folder under a backup root another uid owns", func(t *testing.T) {
+		t.Parallel()
+
 		h := setup(t)
 		root := h.path(rotationBackupRoot)
 		if err := os.Mkdir(root, 0o700); err != nil {
@@ -2457,6 +2686,8 @@ func TestSigningKeyRotationKeepsOwnersAndGroupsAsRoot(t *testing.T) {
 // fields to the Go types the services decode into, so a field added to one
 // of them fails here until the rotation knows it.
 func TestSigningKeyRotationKnowsEveryKeyField(t *testing.T) {
+	t.Parallel()
+
 	read := exec.Command("python3", "-I", "-B", "-c", `
 import json, runpy, sys
 m = runpy.run_path(sys.argv[1])
@@ -2508,26 +2739,4 @@ print(json.dumps({
 			t.Fatalf("the rotation's %s fields %v are not %T's %v", tc.list, got, tc.value, want)
 		}
 	}
-}
-
-// TestSigningKeyRotationKeysFromOpenSSL runs apply with the openssl of the
-// machine running the test, as the box's /usr/bin/openssl runs it, and
-// checks the keys it gives with crypto/ed25519. The rotation runs only on
-// the Linux box, whose /usr/bin/openssl is OpenSSL. The /usr/bin/openssl of
-// macOS is LibreSSL, whose genpkey has no Ed25519, so the test skips itself
-// on any other system. On Linux a missing or unfit openssl fails it.
-func TestSigningKeyRotationKeysFromOpenSSL(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("the rotation runs only on the Linux box, whose /usr/bin/openssl is OpenSSL")
-	}
-	h := newRotationHost(t)
-	if err := os.Remove(h.path("usr/bin/openssl")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("/usr/bin/openssl", h.path("usr/bin/openssl")); err != nil {
-		t.Fatal(err)
-	}
-	h.apply()
-	rotatedSigner(t, "ags", h.doc("ags")["signer"].(map[string]any))
-	rotatedSigner(t, "egs", h.doc("egs")["signer"].(map[string]any))
 }

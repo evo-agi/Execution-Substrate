@@ -11,7 +11,7 @@ if [[ -z "${ES_CONFIG:-}" ]]; then
   echo "ES_CONFIG is required" >&2
   exit 1
 fi
-if [[ ! -r "${ES_CONFIG}" ]]; then
+if [[ ! -r "${ES_CONFIG}" || -d "${ES_CONFIG}" ]]; then
   echo "ES_CONFIG must point to a readable file: ${ES_CONFIG}" >&2
   exit 1
 fi
@@ -43,10 +43,10 @@ fi
 
 ensure_control_plane_image "${BRINGUP_DIR:-${REPO_ROOT}/.tmp/bringup}/logs/control-plane-image-build.log"
 verify_es_staging_invariant "${ES_CONFIG}"
-# In the container ES sees only the folders bound into it, so the host's
-# folders above state.dir are checked here, at every start, with the UID ES
-# runs as (verify_es_state_dir_on_host).
-verify_es_state_dir_on_host "${ES_CONFIG}" "${ES_CONTAINER_UID}"
+# In the container ES sees only what is bound into it, so the host's folders
+# above state.dir and its other paths are checked here, at every start, with
+# the UID ES runs as.
+verify_service_paths_on_host es "${ES_CONFIG}" "${ES_CONTAINER_UID}"
 docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 
 while IFS= read -r spec; do

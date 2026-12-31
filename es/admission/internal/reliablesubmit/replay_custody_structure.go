@@ -316,11 +316,11 @@ func (v *replayStructure) plan(f replayField) error {
 		if err := v.scalar(a[9], 'b', 1, false); err != nil {
 			return err
 		}
-		if err := v.object(a[10], 14, 3, false, func(auth []replayField) error {
+		if err := v.object(a[10], 9, 3, false, func(auth []replayField) error {
 			for i, f := range auth {
 				kind := byte('s')
 				max := 4096
-				if i == 1 || i == 12 || i == 13 {
+				if i == 7 || i == 8 {
 					kind = 'b'
 					max = 1
 				}

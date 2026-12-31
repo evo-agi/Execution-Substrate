@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 
 	"execution-substrate/es/admission/internal/grantcaller"
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/observability"
 )
 
@@ -50,11 +52,24 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult,
 			Message: "execution submission has no authenticated caller",
 		}
 	}
+	// A request that ended before ES asked for anything, for example because its
+	// body came too late, says nothing about EGS, ARS or Nomad.
+	if ctx.Err() != nil {
+		return SubmitResult{}, requestEndedSubmissionError(ctx, nil)
+	}
 	resolved, resolveErr := s.resolveExecutionForSubmit(ctx, req)
+	// A refusal returned while the request was still live keeps its own answer.
+	if ctx.Err() != nil {
+		return SubmitResult{}, requestEndedSubmissionError(ctx, resolveErr)
+	}
 	if resolveErr != nil {
 		return SubmitResult{}, resolveErr
 	}
-	if accessErr := s.nomadClient.verifyAccessControl(ctx); accessErr != nil {
+	accessErr := s.nomadClient.verifyAccessControl(ctx)
+	if ctx.Err() != nil {
+		return SubmitResult{}, requestEndedSubmissionError(ctx, accessErr)
+	}
+	if accessErr != nil {
 		return SubmitResult{}, accessErr
 	}
 	locator, locatorErr := newExecutionLocator()
@@ -101,13 +116,16 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult,
 	// receipt. The reserved runtime-identity workspace is provisioned as tmpfs
 	// and is not host-backed by the submit path.
 
-	stage, stageErr := materializeExecutionInputs(custody, run, resolved.material)
+	stage, stageErr := materializeExecutionInputs(ctx, custody, run, resolved.material)
 	if stageErr != nil {
 		return SubmitResult{}, stageErr
 	}
 	authorityHandoff := buildResolvedExecutionAuthorityHandoff(run.authorityHandoff)
 	jobSpec := buildNomadJobSpec(run.nomadJobProjection(stage.mounts))
-	if err := custody.revalidateBeforeHandoff(); err != nil {
+	if err := custody.revalidateBeforeHandoff(ctx); err != nil {
+		if ctx.Err() != nil {
+			return SubmitResult{}, requestEndedSubmissionError(ctx, nil)
+		}
 		return SubmitResult{}, &Error{
 			Status:  http.StatusInternalServerError,
 			Code:    codeSubmissionFailed,
@@ -135,6 +153,33 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult,
 		Status:           "submitted",
 		AuthorityHandoff: &authorityHandoff,
 	}, nil
+}
+
+// requestEndedSubmissionError answers a Submit whose context ended while ES
+// resolved the run, checked Nomad's access control, or staged or checked the
+// run's files. ES has sent nothing to Nomad by then, so the status is 500:
+// with 503, the caller would have to look in Nomad.
+//
+// stepErr is the refusal of the step that ran when the context ended, or nil.
+// It stays the answer when the time limit ended the Submit. If the limit cut off
+// a request to EGS, ARS or Nomad, that is the refusal ES gives whenever this
+// request fails.
+func requestEndedSubmissionError(ctx context.Context, stepErr *Error) *Error {
+	message := "the request ended before ES sent the run to Nomad, so no run was started: submit again"
+	switch cause := context.Cause(ctx); {
+	case errors.Is(cause, context.DeadlineExceeded):
+		if stepErr != nil {
+			return stepErr
+		}
+		message = "ES ran out of time before it sent the run to Nomad, so no run was started: submit again, with fewer files in the mounts if this repeats"
+	case errors.Is(cause, callerauth.ErrMoreData):
+		message = "more data arrived on the connection before ES answered, so no run was started: submit again, and send nothing more until the answer arrives"
+	}
+	return &Error{
+		Status:  http.StatusInternalServerError,
+		Code:    codeSubmissionFailed,
+		Message: message,
+	}
 }
 
 func stagingClaimSubmissionError(_ error) *Error {
@@ -199,49 +244,105 @@ func buildNomadJobSpec(projection resolvedNomadJobProjection) map[string]any {
 	taskConfig["mounts"] = projection.layout.runtimeMountSpecs(projection.runtimeMountInputs, projection.stagedMounts)
 	taskConfig["network_mode"] = projection.networkMode
 
-	return map[string]any{
-		"Job": map[string]any{
-			"ID":          projection.jobID,
-			"Name":        projection.jobID,
-			"Namespace":   nomadSubmitNamespace,
-			"Meta":        jobMeta,
-			"Type":        projection.jobEnvelope.jobType,
-			"Datacenters": copyStringSlice(projection.datacenters),
-			"TaskGroups": []any{
-				map[string]any{
-					"Name":  projection.jobEnvelope.groupName,
-					"Count": projection.jobEnvelope.groupCount,
-					"RestartPolicy": map[string]any{
-						"Attempts": projection.jobEnvelope.restartPolicy.attempts,
-						"Mode":     projection.jobEnvelope.restartPolicy.mode,
-						"Interval": projection.jobEnvelope.restartPolicy.interval,
-						"Delay":    projection.jobEnvelope.restartPolicy.delay,
-					},
-					"ReschedulePolicy": map[string]any{
-						"Attempts":      projection.jobEnvelope.reschedulePolicy.attempts,
-						"Unlimited":     projection.jobEnvelope.reschedulePolicy.unlimited,
-						"Delay":         projection.jobEnvelope.reschedulePolicy.delay,
-						"DelayFunction": projection.jobEnvelope.reschedulePolicy.delayFunction,
-						"MaxDelay":      projection.jobEnvelope.reschedulePolicy.maxDelay,
-					},
-					"Tasks": []any{
-						map[string]any{
-							"Name":   projection.jobEnvelope.taskName,
-							"Driver": projection.jobEnvelope.driver,
-							"User":   projection.jobEnvelope.user,
-							"Config": taskConfig,
-							"Env":    copyStringMap(projection.environment),
-							"Resources": map[string]any{
-								"CPU":      projection.resources.cpu,
-								"MemoryMB": projection.resources.memoryMB,
-							},
-							"Meta": nomadTaskMeta(projection),
-						},
-					},
-				},
-			},
+	task := map[string]any{
+		"Name":   projection.jobEnvelope.taskName,
+		"Driver": projection.jobEnvelope.driver,
+		"User":   projection.jobEnvelope.user,
+		"Config": taskConfig,
+		"Env":    copyStringMap(projection.environment),
+		"Resources": map[string]any{
+			"CPU":      projection.resources.cpu,
+			"MemoryMB": projection.resources.memoryMB,
 		},
+		"Meta": nomadTaskMeta(projection),
 	}
+	group := map[string]any{
+		"Name":  projection.jobEnvelope.groupName,
+		"Count": projection.jobEnvelope.groupCount,
+		"RestartPolicy": map[string]any{
+			"Attempts": projection.jobEnvelope.restartPolicy.attempts,
+			"Mode":     projection.jobEnvelope.restartPolicy.mode,
+			"Interval": projection.jobEnvelope.restartPolicy.interval,
+			"Delay":    projection.jobEnvelope.restartPolicy.delay,
+		},
+		"ReschedulePolicy": map[string]any{
+			"Attempts":      projection.jobEnvelope.reschedulePolicy.attempts,
+			"Unlimited":     projection.jobEnvelope.reschedulePolicy.unlimited,
+			"Delay":         projection.jobEnvelope.reschedulePolicy.delay,
+			"DelayFunction": projection.jobEnvelope.reschedulePolicy.delayFunction,
+			"MaxDelay":      projection.jobEnvelope.reschedulePolicy.maxDelay,
+		},
+		"Tasks": []any{task},
+	}
+	job := map[string]any{
+		"ID":          projection.jobID,
+		"Name":        projection.jobID,
+		"Namespace":   nomadSubmitNamespace,
+		"Meta":        jobMeta,
+		"Type":        projection.jobEnvelope.jobType,
+		"Datacenters": copyStringSlice(projection.datacenters),
+		"TaskGroups":  []any{group},
+	}
+	if container := projection.jobEnvelope.agentContainer; container.selected {
+		applyAgentContainer(job, group, task, taskConfig, container)
+	}
+	return map[string]any{"Job": job}
+}
+
+// The least Nomad an agent run is placed on, the version every setting of
+// applyAgentContainer was checked with. Nomad's API ignores a field it does
+// not know, so an older Nomad could start the run without its time limit.
+// The constraint is one every Nomad knows, and an older one never places the
+// run.
+const agentMinimumNomadVersion = "2.1.1"
+
+// applyAgentContainer writes the agent container into the parts of a run's
+// job (contracts.md section 6, agent runtime profile). Only a run on the
+// agent profile gets it.
+func applyAgentContainer(job map[string]any, group map[string]any, task map[string]any, taskConfig map[string]any, container resolvedAgentContainer) {
+	job["Constraints"] = []any{
+		map[string]any{"LTarget": "${attr.nomad.version}", "Operand": "semver", "RTarget": ">= " + agentMinimumNomadVersion},
+	}
+	// Nomad kills the run at this age even when the supervisor does not.
+	group["MaxRunDuration"] = container.maxRunDuration
+	task["LogConfig"] = map[string]any{"MaxFiles": 10, "MaxFileSizeMB": 10}
+
+	// The supervisor takes the place of the image's entrypoint, and the
+	// image's health check is off, so no program of the image runs as root.
+	taskConfig["entrypoint"] = []any{taskConfig["command"]}
+	delete(taskConfig, "command")
+	taskConfig["healthchecks"] = map[string]any{"disable": true}
+
+	taskConfig["readonly_rootfs"] = true
+	// The supervisor needs these as root to prepare the run's folders (chown,
+	// dac_override, fowner), to start the workload as its own user without
+	// privileges (setgid, setuid, setpcap) and to stop it (kill). The
+	// workload has none.
+	taskConfig["cap_drop"] = []string{"all"}
+	taskConfig["cap_add"] = []string{"chown", "dac_override", "fowner", "kill", "setgid", "setpcap", "setuid"}
+	taskConfig["pids_limit"] = container.processLimit
+	taskConfig["cpu_hard_limit"] = true
+	// An init process reaps finished background processes, which would
+	// otherwise count toward the process limit until the run ends.
+	taskConfig["init"] = true
+	// Docker deletes its older log file when the newer one is full, whether or
+	// not Nomad has copied it. These sizes let Nomad fall far behind a run that
+	// prints fast. Nomad's Docker driver takes the settings only as a list of
+	// maps.
+	taskConfig["logging"] = map[string]any{
+		"type":   "json-file",
+		"config": []any{map[string]any{"max-file": "2", "max-size": "256m"}},
+	}
+	mounts, _ := taskConfig["mounts"].([]any)
+	taskConfig["mounts"] = append(mounts, map[string]any{
+		"type":     "tmpfs",
+		"target":   "/tmp",
+		"readonly": false,
+		"tmpfs_options": map[string]any{
+			"size": container.temporaryFilesBytes,
+			"mode": 0o1777,
+		},
+	})
 }
 
 // nomadTaskMetaMountArtifactDigestsKey names the task meta key that holds a

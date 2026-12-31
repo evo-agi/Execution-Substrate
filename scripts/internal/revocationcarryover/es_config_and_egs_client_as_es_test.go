@@ -13,6 +13,7 @@ import (
 	"go/types"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -23,6 +24,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -139,12 +141,12 @@ func TestBuildsItsEGSClientWithTheFieldsESSets(t *testing.T) {
 		want    map[string]string
 	}{
 		{esRel, "newDependencyClient", map[string]string{
-			"esconfig": "execution-substrate/es/config", "fmt": "fmt", "http": "net/http", "observability": "execution-substrate/internal/observability",
+			"esconfig": "execution-substrate/es/config", "fmt": "fmt", "http": "net/http", "net": "net", "observability": "execution-substrate/internal/observability",
 			"os": "os", "strings": "strings", "time": "time", "tls": "crypto/tls", "url": "net/url", "x509": "crypto/x509",
 		}},
 		{commandRel, "servedRevocations", map[string]string{
 			"base64": "encoding/base64", "egscontract": "execution-substrate/egs/contract", "errors": "errors", "esconfig": "execution-substrate/es/config",
-			"fmt": "fmt", "http": "net/http", "io": "io", "os": "os", "rand": "crypto/rand", "time": "time", "tls": "crypto/tls", "url": "net/url",
+			"fmt": "fmt", "http": "net/http", "io": "io", "net": "net", "os": "os", "rand": "crypto/rand", "time": "time", "tls": "crypto/tls", "url": "net/url",
 			"x509": "crypto/x509",
 		}},
 	} {
@@ -666,15 +668,18 @@ const wantDependencyClient = `func newDependencyClient(cfg esconfig.DependencyCo
 		Certificates: []tls.Certificate{certificate},
 	}
 
+	timeout := time.Duration(cfg.TimeoutSeconds) * time.Second
 	transport := &http.Transport{
-		TLSClientConfig: tlsConfig,
+		DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
+		TLSHandshakeTimeout: timeout,
+		TLSClientConfig:     tlsConfig,
 	}
 
 	return &dependencyClient{
 		dependencyName: strings.TrimSpace(dependencyName),
 		baseURL:        baseURL,
 		client: &http.Client{
-			Timeout:   time.Duration(cfg.TimeoutSeconds) * time.Second,
+			Timeout:   timeout,
 			Transport: observability.WrapRoundTripper("execution", strings.TrimSpace(dependencyName), true, transport),
 
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -702,15 +707,20 @@ const wantServedRevocations = `func servedRevocations(d esconfig.DependencyConfi
 	if err != nil {
 		return nil, fmt.Errorf("ask EGS for its list: %v", err)
 	}
-	transport := &http.Transport{TLSClientConfig: &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		RootCAs:      rootCAs,
-		ServerName:   d.ServerName,
-		Certificates: []tls.Certificate{certificate},
-	}}
+	timeout := time.Duration(d.TimeoutSeconds) * time.Second
+	transport := &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
+		TLSHandshakeTimeout: timeout,
+		TLSClientConfig: &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			RootCAs:      rootCAs,
+			ServerName:   d.ServerName,
+			Certificates: []tls.Certificate{certificate},
+		},
+	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{
-		Timeout:   time.Duration(d.TimeoutSeconds) * time.Second,
+		Timeout:   timeout,
 		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -890,8 +900,21 @@ func TestFollowsEveryPlaceESReadsItsParts(t *testing.T) {
 		"es/admission/service.go NewService reads cfg.Verification.Provenance in: provenanceVerifier, err := newEd25519Verifier(cfg.Verification.Provenance)",
 		"es/admission/service.go NewService uses egsClient in: Service{egsClient: egsClient}",
 		"es/admission/service.go NewService uses provenanceVerifier in: Service{provenanceVerifier: provenanceVerifier}",
+		// The files that ES holds to the parent-folder rule when it starts
+		// (internal/pathtrust). An es.json that names a file the rule refuses
+		// has no running ES, which checkInEffect reports. The command does not
+		// repeat the rule: it judges by the user that runs it, and this
+		// command runs as root, not as ES's user, so it would refuse folders
+		// that ES accepts.
+		"es/config/config.go (Config).TrustedPaths reads c.Dependencies.ExecutionGovernance in: paths := []pathtrust.Path{",
+		"es/config/config.go (Config).TrustedPaths reads c.Dependencies.ExecutionGovernance in: paths := []pathtrust.Path{",
+		"es/config/config.go (Config).TrustedPaths reads c.Dependencies.ExecutionGovernance in: paths := []pathtrust.Path{",
+		"es/config/config.go (Config).TrustedPaths uses paths in: paths = append(paths, pathtrust.Path{Name: \"environment variable SSL_CERT_FILE\", Value: c.SystemCABundleFile})",
+		"es/config/config.go (Config).TrustedPaths uses paths in: return append(paths,",
+		"es/config/config.go (Config).TrustedPaths uses paths in: return paths",
 		"es/config/config.go (Config).Validate reads c.Dependencies.ExecutionGovernance in: egsAndNomadTimeout := uint64(c.Dependencies.ExecutionGovernance.TimeoutSeconds) + uint64(c.Nomad.TimeoutSeconds)",
-		"es/config/config.go (Config).Validate reads c.Dependencies.ExecutionGovernance in: err := c.Dependencies.ExecutionGovernance.Validate(\"dependencies.execution_governance\")",
+		"es/config/config.go (Config).Validate reads c.Dependencies.ExecutionGovernance in: err := c.Dependencies.ExecutionGovernance.validateFields(\"dependencies.execution_governance\")",
+		"es/config/config.go (Config).Validate reads c.Dependencies.ExecutionGovernance in: err := c.Dependencies.ExecutionGovernance.validateTimeoutLimit(\"dependencies.execution_governance\")",
 		// The limit on the EGS timeout plus nomad.timeout_seconds (SEC-1,
 		// the revocation runbook's two-minute wait): an es.json above it has
 		// no running ES, which checkInEffect reports. The command reads no
@@ -1819,6 +1842,7 @@ func TestReadsEGSsListExactlyWhenESDoes(t *testing.T) {
 		{"an EGS that speaks only TLS 1.1", speaking(tls.VersionTLS10, tls.VersionTLS11), false},
 		{"an answer within the timeout", standIn(4, slow(2500*time.Millisecond)), true},
 		{"an answer slower than the timeout", standIn(1, slow(1500*time.Millisecond)), false},
+		{"an EGS that takes connections and says nothing", (*fixture).pointAtASilentEGS, false},
 		{"a redirect to EGS", standIn(5, func(f *fixture, _ signed) http.HandlerFunc {
 			return func(w http.ResponseWriter, r *http.Request) {
 				http.Redirect(w, r, "https://"+f.egs.Addr()+egscontract.NoncedTrustModelPath+"?"+r.URL.RawQuery, http.StatusTemporaryRedirect)
@@ -1874,6 +1898,53 @@ func TestReadsEGSsListExactlyWhenESDoes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// pointAtASilentEGS points es.json at an address that takes connections and
+// says nothing, with a timeout of 1 second. When the test ends, both ES and
+// the command must have asked there, and none of their connections may have
+// stayed: net/http goes on making a connection after the request that wanted
+// it has ended.
+func (f *fixture) pointAtASilentEGS() {
+	f.t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	stayed := make(chan error)
+	go func() {
+		defer close(stayed)
+		var connections sync.WaitGroup
+		defer connections.Wait()
+		for {
+			connection, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			connections.Go(func() {
+				defer connection.Close()
+				_ = connection.SetReadDeadline(time.Now().Add(10 * time.Second))
+				_, err := io.Copy(io.Discard, connection)
+				stayed <- err
+			})
+		}
+	}()
+	f.t.Cleanup(func() {
+		_ = listener.Close()
+		count := 0
+		for err := range stayed {
+			count++
+			if err != nil {
+				f.t.Errorf("a connection was still there after 10 seconds, with a timeout of 1: %v", err)
+			}
+		}
+		if count < 2 {
+			f.t.Errorf("%d connections, want one of ES and one of the command", count)
+		}
+	})
+	f.changeESConfig(func(egs map[string]any) {
+		egs["base_url"], egs["timeout_seconds"] = "https://"+listener.Addr().String(), 1
+	})
 }
 
 // esStartsFrom starts ES in-process from the es.json at path, as es.service

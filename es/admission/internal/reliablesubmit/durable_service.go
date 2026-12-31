@@ -1291,9 +1291,7 @@ func (s *durableClaimService) mutateFixtureProgress(ctx context.Context, req mut
 	if next.equal(record) {
 		return fixtureMutationResult(FixtureProgressNoChange, record), nil
 	}
-	if store, ok := s.store.(*sqliteClaimStore); ok && store.progressBeforeCASTest != nil {
-		store.progressBeforeCASTest()
-	}
+	s.store.beforeProgressCompareAndSwap()
 	c := state.issuer
 	c.mu.RLock()
 	if !state.life.live() || !c.qualified(ctx) || s.store != c.custody.store {

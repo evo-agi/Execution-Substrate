@@ -17,8 +17,18 @@
   "signer": {
     "algorithm": "ed25519",
     "key_id": "egs-key-1",
-    "private_key_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+    "key_name": "egs-signing-1",
     "public_key_hex": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce"
+  },
+  "secret_store": {
+    "type": "vault",
+    "base_url": "https://127.0.0.1:8200",
+    "server_name": "127.0.0.1",
+    "root_ca_file": "/abs/path/secret-store/vault-ca.pem",
+    "client_cert_file": "/abs/path/secret-store/egs.pem",
+    "client_key_file": "/abs/path/secret-store/egs-key.pem",
+    "role": "egs",
+    "timeout_seconds": 5
   },
   "runtime_trust": {
     "signer_policy": {

@@ -49,7 +49,7 @@ func assertConnectionRefused(t *testing.T, recorder *httptest.ResponseRecorder, 
 func TestAuthenticateConnectionReadsTheCallerOfTheConnection(t *testing.T) {
 	credential := callerauthtest.IssueCredential(t, callerauthtest.RuntimeIssuer, callerauthtest.LeafProfile{}, "spiffe://execution.internal/operator/local")
 	r := connectionRequest(t, credential)
-	r.TLS = goodStateFor(t, "spiffe://execution.internal/service/control-plane")
+	r.TLS = goodStateFor(t, "spiffe://execution.internal/service/release-bot")
 	recorder := httptest.NewRecorder()
 	caller, ok := callerauth.NewAuthenticator(bootstrapIssuer).AuthenticateConnection(recorder, r)
 	if !ok || caller.ID().String() != "spiffe://execution.internal/operator/local" {
@@ -190,7 +190,9 @@ func TestNewListenerRefusesAConfigurationThatCouldChangeTheVerifiedChains(t *tes
 		"UnwrapSession": withCAs(func(c *tls.Config) {
 			c.UnwrapSession = func([]byte, tls.ConnectionState) (*tls.SessionState, error) { return nil, nil }
 		}),
-		"h2": withCAs(func(c *tls.Config) { c.NextProtos = []string{"h2", "http/1.1"} }),
+		"h2":                  withCAs(func(c *tls.Config) { c.NextProtos = []string{"h2", "http/1.1"} }),
+		"other ALPN protocol": withCAs(func(c *tls.Config) { c.NextProtos = []string{"acme-tls/1"} }),
+		"h2 after http/1.1":   withCAs(func(c *tls.Config) { c.NextProtos = []string{"http/1.1", "h2"} }),
 	} {
 		if listener, err := callerauth.NewListener(inner, config, nil); err == nil || listener != nil {
 			t.Errorf("%s: NewListener accepted the configuration", name)

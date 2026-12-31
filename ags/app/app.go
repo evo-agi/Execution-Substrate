@@ -15,6 +15,8 @@ import (
 	"execution-substrate/ags/api"
 	"execution-substrate/ags/config"
 	"execution-substrate/ags/publish"
+	"execution-substrate/internal/observability"
+	"execution-substrate/internal/pathtrust"
 )
 
 type App struct {
@@ -29,6 +31,10 @@ type App struct {
 
 func New(cfg config.Config) (*App, error) {
 	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	// Before the first of them is opened (internal/pathtrust).
+	if err := pathtrust.Service("AGS").Check(cfg.TrustedPaths()...); err != nil {
 		return nil, err
 	}
 
@@ -52,7 +58,7 @@ func New(cfg config.Config) (*App, error) {
 		Handler:      server.Handler(),
 		ReadTimeout:  cfg.ReadTimeout(),
 		WriteTimeout: cfg.WriteTimeout(),
-		ErrorLog:     log.New(os.Stderr, "ags-http: ", log.LstdFlags),
+		ErrorLog:     observability.NewServerErrorLog("ags-http: "),
 	}
 
 	return app, nil
@@ -74,11 +80,12 @@ func (a *App) Addr() string {
 }
 
 func (a *App) Start(ctx context.Context) (string, error) {
-	_ = ctx
-
 	tlsConfig, err := a.loadTLSConfig()
 	if err != nil {
 		return "", err
+	}
+	if err := a.service.CheckSigner(ctx); err != nil {
+		return "", fmt.Errorf("check the signing key: %w", err)
 	}
 
 	listener, err := net.Listen("tcp", a.httpServer.Addr)

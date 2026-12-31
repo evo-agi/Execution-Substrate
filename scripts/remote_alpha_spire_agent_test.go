@@ -72,7 +72,7 @@ var spireAgentHelperModule = filepath.Join(executionSubstrateRepoRoot, "scripts"
 // check's code, so the driver marks itself as that check before it calls
 // them (they refuse to run in root's process otherwise). It is test code
 // only.
-const spireAgentHelperDriver = `import dataclasses, importlib.util, json, sys
+const spireAgentHelperDriver = `import dataclasses, importlib.util, json, os, sys
 spec = importlib.util.spec_from_file_location("ra_spire_agent", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = mod
@@ -133,6 +133,188 @@ if sys.argv[2] == "--export-bundle":
         print(json.dumps({"ok": True, "count": len(ders)}))
     except mod.Refusal as exc:
         print(json.dumps({"ok": False, "reason": str(exc)}))
+    sys.exit(0)
+if sys.argv[2] == "--helper-rules":
+    root = sys.argv[3]
+    out = {}
+
+    def put(path, data, mode=0o644):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        with open(path, "wb") as fh:
+            fh.write(data)
+        os.chmod(path, mode)
+
+    def probe_file(path, limit=1 << 20):
+        try:
+            got = mod.read_regular_file(path, limit=limit)
+        except mod.Refusal as exc:
+            return {"state": "refused", "reason": str(exc)}
+        except Exception as exc:
+            return {"state": "error", "kind": type(exc).__name__, "reason": str(exc)}
+        if got is None:
+            return {"state": "missing"}
+        return {
+            "state": "read",
+            "data": got[0].decode("ascii", "replace"),
+            "mode": oct(got[1].st_mode & 0o7777),
+        }
+
+    out["files"] = {}
+    for name in ("small", "empty", "missing", "link", "folder", "fifo", "big"):
+        limit = 10 if name == "big" else 1 << 20
+        out["files"][name] = probe_file(os.path.join(root, name), limit)
+
+    grow = os.path.join(root, "grow")
+    real_fstat = os.fstat
+
+    def fstat_zero(fd):
+        fields = list(real_fstat(fd))
+        fields[6] = 0
+        return os.stat_result(fields)
+
+    os.fstat = fstat_zero
+    try:
+        out["files"]["grow"] = probe_file(grow, 10)
+    finally:
+        os.fstat = real_fstat
+
+    def create(path, data, mode):
+        try:
+            mod.create_exclusive(path, data, mode, os.geteuid(), os.getegid())
+            return {"state": "written"}
+        except OSError as exc:
+            return {"state": "refused", "kind": type(exc).__name__}
+
+    existing = os.path.join(root, "existing")
+    created = create(existing, b"new", 0o644)
+    created["content"] = open(existing).read()
+    out["create_existing"] = created
+
+    fresh = os.path.join(root, "create-mode")
+    created = create(fresh, b"data", 0o600)
+    created["mode"] = oct(os.lstat(fresh).st_mode & 0o7777)
+    with open(fresh, "rb") as fh:
+        created["content"] = fh.read().decode("ascii")
+    out["create_new"] = created
+
+    target_dir = os.path.join(root, "atomic-dir")
+    os.mkdir(target_dir)
+    try:
+        mod.atomic_write(target_dir, b"x", 0o644, os.geteuid(), os.getegid())
+    except OSError:
+        pass
+    out["atomic_left"] = [n for n in os.listdir(root) if n.startswith(".atomic-dir.")]
+
+    written = os.path.join(root, "atomic-written")
+    mod.atomic_write(written, b"payload", 0o640, os.geteuid(), os.getegid())
+    with open(written, "rb") as fh:
+        atomic_data = fh.read().decode("ascii")
+    out["atomic_written"] = {
+        "mode": oct(os.lstat(written).st_mode & 0o7777),
+        "data": atomic_data,
+    }
+
+    fields = (
+        "spire_server_bin", "spire_agent_bin", "systemctl_bin",
+        "setpriv_bin", "openssl_bin", "tmpfiles_bin",
+    )
+    executable = os.path.abspath(sys.executable)
+    base = {
+        "required_euid": os.geteuid(),
+        "python_argv": (executable, "-I", "-B", "-S"),
+    }
+    for name in fields:
+        base[name] = executable
+    commands = {}
+
+    def command_check(name, layout):
+        try:
+            mod.require_commands(layout)
+            commands[name] = "ran"
+        except mod.Refusal as exc:
+            commands[name] = str(exc)
+
+    for name in fields:
+        missing = os.path.join(root, "missing-" + name)
+        overrides = dict(base)
+        overrides[name] = missing
+        command_check(name, mod.Layout(**overrides))
+    relative = dict(base)
+    relative["python_argv"] = ("scripts/remote_alpha_spire_agent.sh", "-I", "-B", "-S")
+    command_check("relative", mod.Layout(**relative))
+    out["commands"] = commands
+
+    out["printable"] = {
+        "short": mod.printable("a\x1b[2Jbcdef", 4),
+        "long": mod.printable("abcdef", 4),
+    }
+
+    rep = mod.Report("pin", False)
+    rep.check("check", "info", "detail")
+    rep.planned("step")
+    rep.action("did")
+    rep.result = "ok"
+    rep.message = ""
+    doc = rep.document()
+    out["report"] = {
+        "text": rep.render_text(),
+        "schema": doc.get("schema_version"),
+        "escape": mod.report_line("\u0100"),
+    }
+
+    unknown = os.stat_result((0o100644, 0, 0, 1, 2147483647, 2147483647, 0, 0, 0, 0))
+    try:
+        out["owner"] = {
+            "user": mod.owner_names(unknown)[0],
+            "group": mod.owner_names(unknown)[1],
+            "describe": mod.describe(unknown),
+        }
+    except Exception as exc:
+        out["owner"] = {"error": type(exc).__name__, "reason": str(exc)}
+
+    target = os.path.join(root, "lstat-target")
+    put(target, "")
+    real_lstat = os.lstat
+
+    def deny_lstat(path, *args, **kwargs):
+        if os.fspath(path) == target:
+            raise PermissionError(13, "Permission denied", target)
+        return real_lstat(path, *args, **kwargs)
+
+    os.lstat = deny_lstat
+    try:
+        try:
+            value = mod.lstat_or_none(target)
+            out["lstat_check"] = {"state": "returned", "value": value}
+        except OSError as exc:
+            out["lstat_check"] = {
+                "state": "raised",
+                "kind": type(exc).__name__,
+                "errno": exc.errno,
+            }
+    finally:
+        os.lstat = real_lstat
+
+    runner = mod.Runner(mod.Layout(), mod.Report("status", False))
+    child_code = "import os\nprint(os.environ.get('LC_ALL'), os.getcwd(), sep='|')"
+    proc = runner.run([sys.executable, "-I", "-S", "-c", child_code])
+    out["child_env"] = proc.stdout.decode("utf-8", "replace")
+
+    def run_error(code):
+        try:
+            runner.run([sys.executable, "-I", "-S", "-c", code])
+        except mod.CommandError as exc:
+            return {"message": str(exc), "output": exc.output}
+        return {}
+
+    stdout_only = "import sys\nsys.stdout.write('ONLY-STDOUT')\nsys.exit(3)"
+    long_stdout = "import sys\nsys.stdout.write('A' * 1000)\nsys.exit(3)"
+    out["run_stdout"] = run_error(stdout_only)
+    out["run_long"] = run_error(long_stdout)
+
+    print(json.dumps(out))
     sys.exit(0)
 overrides = json.load(open(sys.argv[2]))
 for key, value in list(overrides.items()):
@@ -1321,7 +1503,8 @@ func TestRemoteAlphaSPIREAgentPinAgainstRealSPIRE(t *testing.T) {
 	plan := b.helper("pin")
 	plan.expect(t, 0, "planned")
 	if steps, _ := plan.report["plan"].([]any); len(steps) != 5 || !strings.Contains(fmt.Sprint(steps[0]), "write the server bundle") ||
-		!strings.Contains(fmt.Sprint(steps[0]), "(current file: absent)") || !strings.Contains(fmt.Sprint(steps[4]), "install the bundle refresh timer") {
+		!strings.Contains(fmt.Sprint(steps[0]), "(current file: absent)") || !strings.Contains(fmt.Sprint(steps[4]), "install the bundle refresh timer") ||
+		!strings.HasSuffix(fmt.Sprint(steps[4]), "; on a failure put these files back as they were") {
 		t.Fatalf("expected 5 planned steps (bundle for an absent file, boot rule, config, restart, refresh timer):\n%s", plan)
 	}
 	if !bytes.Equal(spireAgentHelperRead(t, b.agentConf), original) || len(spireAgentHelperGlob(t, b.bundlePath)) != 0 || len(spireAgentHelperGlob(t, filepath.Join(b.tmpfilesDir, "etc/tmpfiles.d/*"))) != 0 ||
@@ -2659,8 +2842,14 @@ func TestRemoteAlphaSPIREAgentConfigAnalysis(t *testing.T) {
 		{"both", strings.Replace(box, "agent {\n", "agent {\n    trust_bundle_path = \""+bundle+"\"\n", 1), "unrecognized"},
 		{"neither", strings.Replace(box, "    insecure_bootstrap = true\n", "", 1), "unrecognized"},
 		{"insecure_false", strings.Replace(box, "= true", "= false", 1), "unrecognized"},
+		// Rule: only the exact lowercase value true counts as insecure_bootstrap.
+		{"insecure_capital_true", strings.Replace(box, "= true", "= True", 1), "unrecognized"},
 		{"insecure_twice", strings.Replace(box, "agent {\n", "agent {\n    insecure_bootstrap = true\n", 1), "unrecognized"},
+		// Rule: insecure_bootstrap with trust_bundle_format is not classified insecure.
+		{"insecure_with_format", strings.Replace(box, "agent {\n", "agent {\n    trust_bundle_format = \"pem\"\n", 1), "unrecognized"},
 		{"url", strings.Replace(box, "agent {\n", "agent {\n    trust_bundle_url = \"https://x\"\n", 1), "unrecognized"},
+		// Rule: trust_bundle_unix_socket is refused even with insecure_bootstrap.
+		{"unix_socket", strings.Replace(box, "agent {\n", "agent {\n    trust_bundle_unix_socket = \"/tmp/x\"\n", 1), "unrecognized"},
 		{"commented_key", strings.Replace(box, "agent {\n", "agent {\n    # insecure_bootstrap = true\n", 1), "unrecognized"},
 		{"block_comment", "/* x */\n" + box, "unrecognized"},
 		{"outside_block", strings.Replace(box, "    insecure_bootstrap = true\n", "", 1) + "insecure_bootstrap = true\n", "unrecognized"},
@@ -2681,6 +2870,11 @@ func TestRemoteAlphaSPIREAgentConfigAnalysis(t *testing.T) {
 		{"pinned_plus_second_block_escaped_path", pinned + "agent { \"trust\\u005fbundle\\u005fpath\" = \"/tmp/other.pem\" }\n", "unrecognized"},
 		{"pinned_plus_same_line_escaped_path", strings.Replace(pinned, pinLine, pinLine+"    log_level = \"INFO\", \"trust\\u005fbundle\\u005fpath\" = \"/tmp/other.pem\"\n", 1), "unrecognized"},
 		{"pinned_plus_long_s_path", strings.Replace(pinned, pinLine, pinLine+"    tru\u017ft_bundle_path = \"/tmp/other.pem\"\n", 1), "unrecognized"},
+		// Rule: two trust_bundle_format lines are not pinned.
+		{"pinned_two_formats", strings.Replace(pinned, "agent {\n",
+			"agent {\n    trust_bundle_format = \"pem\"\n    trust_bundle_format = \"pem\"\n", 1), "unrecognized"},
+		// Rule: a config with no closing brace line at all is refused.
+		{"no_closing_brace", "agent {\n    insecure_bootstrap = true\n", "unrecognized"},
 	}
 	dir := t.TempDir()
 	for _, tc := range cases {
@@ -2781,6 +2975,10 @@ func TestRemoteAlphaSPIREAgentBundleExportChecks(t *testing.T) {
 		{"private_key_block", pemOf(current) + keyPEM, 0, "not a PEM bundle"},
 		{"crlf", strings.ReplaceAll(pemOf(current), "\n", "\r\n"), 0, "not a PEM bundle"},
 		{"empty", "", 0, "not a PEM bundle"},
+		// Rule: text that is not base64 is not accepted as a certificate. Five
+		// characters are refused by every Python version; excess padding
+		// (AAAA=) only since 3.13.
+		{"invalid_base64", "-----BEGIN CERTIFICATE-----\nAAAAA\n-----END CERTIFICATE-----\n", 0, "not a PEM bundle"},
 		{"repeated", pemOf(current, current), 0, "repeats a certificate"},
 	}
 	dir := t.TempDir()
@@ -3013,6 +3211,196 @@ func TestRemoteAlphaSPIREAgentInstallsOnlyAnOwnFileNoOneElseCanWrite(t *testing.
 			t.Fatalf("mode %o owner %s: got %+v, want refusal %q", tc.mode, tc.owner, got, tc.reason)
 		}
 	}
+}
+
+// Low-level file, report, child command and required-command rules.
+func TestRemoteAlphaSPIREAgentReportAndFileHelperRules(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skipf("needs python3: %v", err)
+	}
+	dir := t.TempDir()
+	fixtures := map[string]string{
+		"small":    "hello",
+		"empty":    "",
+		"big":      "0123456789X",
+		"grow":     "0123456789X",
+		"existing": "keep",
+	}
+	for name, data := range fixtures {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	symlink := filepath.Join(dir, "link")
+	if err := os.Symlink(filepath.Join(dir, "small"), symlink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "folder"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(dir, "fifo"), 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	driver := filepath.Join(dir, "driver.py")
+	if err := os.WriteFile(driver, []byte(spireAgentHelperDriver), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(python, "-I", "-B", driver, spireAgentHelperModule, "--helper-rules", dir)
+	cmd.Dir = executionSubstrateRepoRoot
+	raw, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("driver: %v", err)
+	}
+	var got struct {
+		Files          map[string]struct{ State, Reason, Data, Mode string } `json:"files"`
+		CreateExisting struct{ State, Content string }                       `json:"create_existing"`
+		CreateNew      struct{ State, Mode, Content string }                 `json:"create_new"`
+		AtomicLeft     []string                                              `json:"atomic_left"`
+		AtomicWritten  struct{ Mode, Data string }                           `json:"atomic_written"`
+		Printable      struct{ Short, Long string }                          `json:"printable"`
+		Report         struct{ Text, Schema, Escape string }                 `json:"report"`
+		Commands       map[string]string                                     `json:"commands"`
+		Owner          struct{ User, Group, Describe, Error, Reason string } `json:"owner"`
+		LstatCheck     struct {
+			State string `json:"state"`
+			Kind  string `json:"kind"`
+			Errno int    `json:"errno"`
+			Value any    `json:"value"`
+		} `json:"lstat_check"`
+		ChildEnv  string                           `json:"child_env"`
+		RunStdout struct{ Message, Output string } `json:"run_stdout"`
+		RunLong   struct{ Message, Output string } `json:"run_long"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("driver output %q: %v", raw, err)
+	}
+	// Rule: read_regular_file reads regular files and refuses odd input.
+	t.Run("read_regular_file_reads_plain_and_refuses_odd_input", func(t *testing.T) {
+		if g := got.Files["small"]; g.State != "read" || g.Data != "hello" || g.Mode != "0o644" {
+			t.Fatalf("small: %+v", g)
+		}
+		if g := got.Files["empty"]; g.State != "read" || g.Data != "" {
+			t.Fatalf("empty: %+v", g)
+		}
+		if g := got.Files["missing"]; g.State != "missing" {
+			t.Fatalf("missing: %+v", g)
+		}
+		refusals := map[string]string{
+			"link":   "cannot open",
+			"folder": "is not a regular file",
+			"fifo":   "is not a regular file",
+			"big":    "larger than 10",
+			"grow":   "larger than 10",
+		}
+		for name, want := range refusals {
+			if g := got.Files[name]; g.State != "refused" || !strings.Contains(g.Reason, want) {
+				t.Fatalf("%s: %+v, want %q", name, g, want)
+			}
+		}
+	})
+	// Rule: create_exclusive never overwrites and sets the requested mode.
+	t.Run("create_exclusive_never_overwrites_and_sets_the_mode", func(t *testing.T) {
+		existing := got.CreateExisting
+		if existing.State != "refused" || existing.Content != "keep" {
+			t.Fatalf("existing: %+v", existing)
+		}
+		created := got.CreateNew
+		if created.State != "written" || created.Mode != "0o600" || created.Content != "data" {
+			t.Fatalf("new: %+v", created)
+		}
+	})
+	// Rule: atomic_write cleans up after failure and sets mode before rename.
+	t.Run("atomic_write_cleans_up_and_sets_the_mode", func(t *testing.T) {
+		if len(got.AtomicLeft) != 0 || got.AtomicWritten.Mode != "0o640" ||
+			got.AtomicWritten.Data != "payload" {
+			t.Fatalf("atomic_write: %v %+v", got.AtomicLeft, got.AtomicWritten)
+		}
+	})
+	// Rule: printable replaces non-printable characters and cuts to the limit.
+	t.Run("printable_replaces_and_cuts", func(t *testing.T) {
+		if got.Printable.Short != "a?[2" || got.Printable.Long != "abcd" {
+			t.Fatalf("printable: %+v", got.Printable)
+		}
+	})
+	// Rule: report renders plain plan/result lines, schema and escapes U+0100.
+	t.Run("report_renders_plain_plan_result_and_schema", func(t *testing.T) {
+		text := got.Report.Text
+		wants := []string{
+			"SPIRE agent pin (execution-substrate.remote-alpha.spire-agent.v1)\n",
+			"  [info] check: detail\n",
+			"Plan:\n  - step\n",
+			"Changes made:\n  - did\n",
+		}
+		for _, want := range wants {
+			if !strings.Contains(text, want) {
+				t.Fatalf("text report lacks %q:\n%s", want, text)
+			}
+		}
+		bad := !strings.HasSuffix(text, "Result: ok\n")
+		bad = bad || strings.Contains(text, "Planned steps:")
+		bad = bad || strings.Contains(text, "Result: ok -")
+		bad = bad || got.Report.Schema != "execution-substrate.remote-alpha.spire-agent.v1"
+		bad = bad || got.Report.Escape != `\u0100`
+		if bad {
+			t.Fatalf("report: %+v\n%s", got.Report, text)
+		}
+	})
+	// Rule: require_commands demands every command and an absolute Python path.
+	t.Run("require_commands_refuses_missing_and_relative_commands", func(t *testing.T) {
+		for field, reason := range got.Commands {
+			want := "required command " + filepath.Join(dir, "missing-"+field)
+			want = want + " is missing or not executable"
+			if field == "relative" {
+				want = "required command scripts/remote_alpha_spire_agent.sh"
+				want = want + " is missing or not executable"
+			}
+			if reason != want {
+				t.Fatalf("%s: %q, want %q", field, reason, want)
+			}
+		}
+	})
+	// Rule: unknown owners are shown numerically and the mode has four digits.
+	t.Run("unknown_owner_is_numeric_and_mode_has_four_digits", func(t *testing.T) {
+		if got.Owner.Error != "" {
+			t.Fatalf("owner lookup: %+v", got.Owner)
+		}
+		if got.Owner.User != "2147483647" || got.Owner.Group != "2147483647" {
+			t.Fatalf("owner names: %+v", got.Owner)
+		}
+		if got.Owner.Describe != "2147483647:2147483647 0644" {
+			t.Fatalf("describe: %q", got.Owner.Describe)
+		}
+	})
+	// Rule: lstat_or_none only swallows FileNotFoundError, not other OSErrors.
+	t.Run("lstat_or_none_propagates_other_errors", func(t *testing.T) {
+		check := got.LstatCheck
+		if check.State != "raised" || check.Kind != "PermissionError" || check.Errno != 13 {
+			t.Fatalf("lstat_or_none: %+v", check)
+		}
+	})
+	// Rule: child commands get LC_ALL=C and run from /.
+	t.Run("runner_child_environment_and_working_directory", func(t *testing.T) {
+		if got.ChildEnv != "C|/\n" {
+			t.Fatalf("child env/cwd: %q", got.ChildEnv)
+		}
+	})
+	// Rule: command errors show stdout when stderr is empty and keep 600 chars.
+	t.Run("command_error_shows_stdout_and_cuts_at_600", func(t *testing.T) {
+		if !strings.Contains(got.RunStdout.Message, "ONLY-STDOUT") {
+			t.Fatalf("stdout only: %+v", got.RunStdout)
+		}
+		if got.RunStdout.Output != "ONLY-STDOUT" {
+			t.Fatalf("stdout output: %+v", got.RunStdout)
+		}
+		if len(got.RunLong.Output) != 1000 || len(got.RunLong.Message) > 640 {
+			t.Fatalf("long error: %+v", got.RunLong)
+		}
+		if !strings.HasSuffix(got.RunLong.Message, strings.Repeat("A", 600)) {
+			t.Fatalf("long error tail: %q", got.RunLong.Message)
+		}
+	})
 }
 
 func TestRemoteAlphaSPIREAgentUsageAndRootRefusal(t *testing.T) {

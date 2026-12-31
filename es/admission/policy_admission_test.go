@@ -272,53 +272,6 @@ func TestConfiguredStaticScriptLiteralDenyDisabledModeAllowsMatchingPayload(t *t
 	}
 }
 
-func TestAdmissionPolicyAllowsBenignControlPlaneNormalShellCompatibilityPath(t *testing.T) {
-	fixture := newPreparedArtifactFixture(t)
-	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
-	service.cfg.Execution = controlPlaneNormalShellProfileExecutionConfig()
-	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
-	})
-	fixture = fixture.withPayload(t, payload)
-	request := fixture.prepareRequest()
-	request.Invocation.Annotations = map[string]string{
-		runtimeProfileAnnotationKey: runtimeProfileControlPlaneNormalShell,
-	}
-
-	arsCalls := map[string]int{}
-	service.arsClient = newArtifactRegistryTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		arsCalls[r.URL.Path]++
-		switch r.URL.Path {
-		case "/v1/artifacts/" + fixture.discovery.Artifact.ArtifactDigest + "/discovery":
-			writeJSONResponse(t, w, http.StatusOK, fixture.discovery)
-		case "/v1/blobs/" + fixture.discovery.Evidence.Digest + ":json":
-			writeJSONResponse(t, w, http.StatusOK, fixture.evidence)
-		case "/v1/blobs/" + testWorkloadZoneVaultConfigDigest + ":json":
-			_, _ = w.Write([]byte(validWorkloadZoneVaultConfigBlob))
-		case "/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes":
-			_, _ = w.Write(payload)
-		default:
-			t.Fatalf("prepare reached unexpected ARS path %q", r.URL.Path)
-		}
-	}))
-	service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Fatalf("prepare must not call nomad, got %s %q", r.Method, r.URL.Path)
-	}))
-
-	result, err := service.Prepare(testCallerContext(), request)
-	if err != nil {
-		t.Fatalf("expected benign control-plane normal-shell compatibility prepare to succeed, got %+v", err)
-	}
-	if !result.Success {
-		t.Fatalf("expected successful prepare result")
-	}
-	assertDirectoryEmpty(t, stagingRoot)
-	assertDirectoryEmpty(t, resultsRoot)
-	if len(arsCalls) != 4 {
-		t.Fatalf("expected benign prepare to include bounded policy payload read, got %d ARS calls", len(arsCalls))
-	}
-}
-
 func TestAdmissionPolicyPreservesUnsupportedRuntimeProfileResult(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)
@@ -328,7 +281,7 @@ func TestAdmissionPolicyPreservesUnsupportedRuntimeProfileResult(t *testing.T) {
 	fixture = fixture.withPayload(t, payload)
 	request := fixture.prepareRequest()
 	request.Invocation.Annotations = map[string]string{
-		runtimeProfileAnnotationKey: runtimeProfileControlPlaneNormalShell,
+		runtimeProfileAnnotationKey: retiredControlPlaneNormalShellProfile,
 	}
 
 	service.arsClient = newArtifactRegistryTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

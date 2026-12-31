@@ -17,13 +17,25 @@ import (
 	"syscall"
 	"time"
 
+	"execution-substrate/es/internal/runend"
+	"execution-substrate/es/internal/runstart"
+
 	"golang.org/x/sys/unix"
 )
 
 const (
 	resultBundleMediaType = "application/gzip"
 	resultBundleFileName  = "result.tar.gz"
+
+	// The most a run's result may hold for ES to retain it (contracts.md
+	// section 9): bytes of the tar archive before compression, files and
+	// folders together, and folder levels below the result folder.
+	maximumResultArchiveBytes = 64 << 20
+	maximumResultEntries      = 10_000
+	maximumResultFolderLevels = 128
 )
+
+var errResultTooLarge = errors.New("execution result is over a result limit")
 
 func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBundle, *Error) {
 	locator, err := resolveExecutionLocator(runID)
@@ -63,24 +75,19 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 		return ExecutionResultBundle{}, retainedErr
 	}
 
-	allocation, err := s.nomadClient.fetchProjectedAllocation(ctx, locator.JobID())
+	run, err := s.observeRun(ctx, locator, job)
 	if err != nil {
-		if err.Status == http.StatusConflict {
-			return ExecutionResultBundle{}, resultUnavailableError("execution result is not available yet")
-		}
 		return ExecutionResultBundle{}, err
 	}
-
-	terminal := strings.TrimSpace(job.Status) == "dead"
-	if allocation != nil {
-		terminal = terminal || allocationTerminal(allocation)
-	}
-	if !terminal {
+	if !run.over {
 		return ExecutionResultBundle{}, resultUnavailableError("execution is not terminal")
 	}
 
 	if retained, retainErr := s.retainTerminalResult(locator, submitter); retainErr != nil {
 		log.Printf("es result retention failed run_id=%s", locator.RunID)
+		if errors.Is(retainErr, errResultTooLarge) {
+			return ExecutionResultBundle{}, resultTooLargeError()
+		}
 		return ExecutionResultBundle{}, resultUnavailableError("execution result bundle is not available")
 	} else if !retained {
 		return ExecutionResultBundle{}, &Error{
@@ -100,10 +107,100 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 	return bundle, nil
 }
 
-func (s *Service) maybeRetainTerminalResult(locator executionLocator, submitter runSubmitter, allocation *nomadAllocationDetail) {
-	if !allocationTerminal(allocation) {
-		return
+// runFolder is what the run's platform folder tells about the run. The workload
+// cannot write there.
+type runFolder struct {
+	// mayHaveStarted says that the supervisor recorded the run's one start. It
+	// is also true when the folder is gone, because ES makes one for every run
+	// and never deletes it.
+	mayHaveStarted bool
+	// end is what the supervisor recorded once the run had ended, nil when it
+	// left no record of that.
+	end *runend.End
+}
+
+// readRunFolder reads the run's folder. ES refuses to use its folders while the
+// host's mounts change, and Docker changes them when a container starts or
+// ends, so also when the caller asks for a run that has just ended.
+func (s *Service) readRunFolder(locator executionLocator) (runFolder, error) {
+	return readWithRetries(func() (runFolder, error) { return s.readRunFolderOnce(locator) })
+}
+
+func (s *Service) readRunFolderOnce(locator executionLocator) (runFolder, error) {
+	gone := runFolder{mayHaveStarted: true}
+	roots, err := qualifyExecutionRoots(s.cfg.Execution.StagingRootDir, s.cfg.Execution.ResultsRootDir, nil)
+	if err != nil {
+		return runFolder{}, err
 	}
+	defer roots.close()
+	if !roots.staging.observed() {
+		return gone, nil
+	}
+	stagingRoot, err := roots.duplicateStagingQualifiedDirectory()
+	if err != nil {
+		return runFolder{}, err
+	}
+	stageTree, err := openStagingTreeFromQualifiedRoot(stagingRoot, locator.RunID)
+	if errors.Is(err, unix.ENOENT) {
+		return gone, nil
+	}
+	if err != nil {
+		return runFolder{}, err
+	}
+	defer stageTree.close()
+	platformFD, err := stageTree.openDirectory(executionRunStageDirName + "/platform")
+	if errors.Is(err, unix.ENOENT) {
+		return gone, nil
+	}
+	if err != nil {
+		return runFolder{}, err
+	}
+	defer unix.Close(platformFD)
+
+	// The staging root belongs to the platform state owner.
+	end, err := readRunEnd(platformFD, stageTree.parentIdentity, locator.RunID)
+	if err == nil {
+		return runFolder{mayHaveStarted: true, end: &end}, nil
+	}
+	if !errors.Is(err, unix.ENOENT) {
+		return runFolder{}, err
+	}
+	var start unix.Stat_t
+	err = unix.Fstatat(platformFD, runstart.FileName, &start, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		return runFolder{}, nil
+	}
+	return runFolder{mayHaveStarted: true}, err
+}
+
+// readRunEnd reads the supervisor's record of the run's end, which only owner
+// can have written. A record that is not there is unix.ENOENT.
+func readRunEnd(platformFD int, owner custodyIdentity, runID string) (runend.End, error) {
+	record, err := readPlatformStateFileAt(platformFD, "run end", "record", runend.FileName, runend.MaximumBytes, &owner.UID, &owner.GID)
+	if err != nil {
+		return runend.End{}, err
+	}
+	return runend.Parse(record, runID)
+}
+
+const (
+	maximumReadAttempts = 5
+	readRetryPause      = 20 * time.Millisecond
+)
+
+// readWithRetries reads something of the staging root again when that fails,
+// unless it is not there.
+func readWithRetries[T any](read func() (T, error)) (T, error) {
+	for attempt := 1; ; attempt++ {
+		content, err := read()
+		if err == nil || errors.Is(err, unix.ENOENT) || attempt == maximumReadAttempts {
+			return content, err
+		}
+		time.Sleep(readRetryPause)
+	}
+}
+
+func (s *Service) maybeRetainTerminalResult(locator executionLocator, submitter runSubmitter) {
 	if _, err := s.retainTerminalResult(locator, submitter); err != nil {
 		log.Printf("es result retention failed run_id=%s", locator.RunID)
 	}
@@ -189,6 +286,16 @@ func (s *Service) retainTerminalResultWithHooks(locator executionLocator, submit
 		resultSourceIdentity.GID != targetOwner.GID {
 		return false, fmt.Errorf("retained result source directory has an invalid identity")
 	}
+	// Measure the whole result before anything is created in the results
+	// root, so a result over a limit leaves nothing there. The bundle written
+	// below is held to the same limits.
+	hasFiles, err := writeResultArchive(io.Discard, resultSourceFD, stageTree.rootIdentity.Device, &targetOwner)
+	if err != nil {
+		return false, err
+	}
+	if !hasFiles {
+		return false, nil
+	}
 	resultDirectory, _, err := openOrCreateRetainedResultDirectory(roots, locator.RunID, targetOwner)
 	if err != nil {
 		return false, err
@@ -201,7 +308,7 @@ func (s *Service) retainTerminalResultWithHooks(locator executionLocator, submit
 	}
 	defer tempFile.Close()
 	emitted := newRetainedResultEmissionWriter(tempFile)
-	hasFiles, err := writeResultBundleFromDescriptor(emitted, resultSourceFD, stageTree.rootIdentity.Device, &targetOwner)
+	hasFiles, err = writeResultBundleFromDescriptor(emitted, resultSourceFD, stageTree.rootIdentity.Device, &targetOwner)
 	if err != nil {
 		return false, err
 	}
@@ -377,31 +484,6 @@ func (s *Service) retainedResultRunDir(locator executionLocator) string {
 
 func (s *Service) retainedNormalizationEvidencePath(locator executionLocator) string {
 	return filepath.Join(s.retainedResultRunDir(locator), ownershipNormalizationMarkerName)
-}
-
-func (s *Service) reconcileRetainedResultArtifacts(
-	locator executionLocator,
-	targetOwner executionPlatformStateOwner,
-	stageMarker *ownershipNormalizationMarker,
-	stageMarkerBytes []byte,
-) error {
-	roots, err := qualifyExecutionRoots(s.cfg.Execution.StagingRootDir, s.cfg.Execution.ResultsRootDir, nil)
-	if err != nil {
-		return err
-	}
-	defer roots.close()
-	if !roots.results.observed() {
-		return fmt.Errorf("execution results root is absent")
-	}
-	resultDirectory, _, err := openOrCreateRetainedResultDirectory(roots, locator.RunID, targetOwner)
-	if err != nil {
-		return err
-	}
-	defer resultDirectory.close()
-	if _, err := resultDirectory.regularFileExists(resultBundleFileName, retainedResultBundleFileMode); err != nil {
-		return err
-	}
-	return resultDirectory.ensureNormalizationEvidence(stageMarker, stageMarkerBytes, ownershipExpectationsForRun(locator.RunID, targetOwner, false))
 }
 
 type retainedResultDirectory struct {
@@ -1026,14 +1108,8 @@ func writeResultBundle(writer io.Writer, root string) error {
 func writeResultBundleFromDescriptor(writer io.Writer, rootFD int, rootDevice uint64, expectedOwner *executionPlatformStateOwner) (bool, error) {
 	gzipWriter := gzip.NewWriter(writer)
 	gzipWriter.Header.ModTime = time.Unix(0, 0)
-	tarWriter := tar.NewWriter(gzipWriter)
-	hasFiles, walkErr := writeResultDirectoryEntries(tarWriter, rootFD, "", rootDevice, expectedOwner)
-	if walkErr != nil {
-		_ = tarWriter.Close()
-		_ = gzipWriter.Close()
-		return false, walkErr
-	}
-	if err := tarWriter.Close(); err != nil {
+	hasFiles, err := writeResultArchive(gzipWriter, rootFD, rootDevice, expectedOwner)
+	if err != nil {
 		_ = gzipWriter.Close()
 		return false, err
 	}
@@ -1043,11 +1119,50 @@ func writeResultBundleFromDescriptor(writer io.Writer, rootFD int, rootDevice ui
 	return hasFiles, nil
 }
 
-func writeResultDirectoryEntries(tarWriter *tar.Writer, directoryFD int, prefix string, rootDevice uint64, expectedOwner *executionPlatformStateOwner) (bool, error) {
-	entries, err := readDirectoryEntries(directoryFD)
+// resultArchiveLimiter passes a result's tar archive on to writer until one
+// of the result limits is reached. Every byte of the archive goes through
+// it, so names, headers and padding count like file contents.
+type resultArchiveLimiter struct {
+	writer      io.Writer
+	bytesLeft   int64
+	entriesLeft int
+}
+
+func (limiter *resultArchiveLimiter) Write(payload []byte) (int, error) {
+	if int64(len(payload)) > limiter.bytesLeft {
+		return 0, errResultTooLarge
+	}
+	n, err := limiter.writer.Write(payload)
+	limiter.bytesLeft -= int64(n)
+	return n, err
+}
+
+// writeResultArchive writes the tar archive of the result folder rootFD, and
+// reports whether it holds a file. It ends with errResultTooLarge when the
+// result is over a limit.
+func writeResultArchive(writer io.Writer, rootFD int, rootDevice uint64, expectedOwner *executionPlatformStateOwner) (bool, error) {
+	limiter := &resultArchiveLimiter{writer: writer, bytesLeft: maximumResultArchiveBytes, entriesLeft: maximumResultEntries}
+	tarWriter := tar.NewWriter(limiter)
+	hasFiles, err := writeResultDirectoryEntries(tarWriter, limiter, rootFD, "", 0, rootDevice, expectedOwner)
+	if err != nil {
+		_ = tarWriter.Close()
+		return false, err
+	}
+	if err := tarWriter.Close(); err != nil {
+		return false, err
+	}
+	return hasFiles, nil
+}
+
+func writeResultDirectoryEntries(tarWriter *tar.Writer, limiter *resultArchiveLimiter, directoryFD int, prefix string, level int, rootDevice uint64, expectedOwner *executionPlatformStateOwner) (bool, error) {
+	if level > maximumResultFolderLevels {
+		return false, errResultTooLarge
+	}
+	entries, err := readDirectoryEntries(directoryFD, limiter.entriesLeft)
 	if err != nil {
 		return false, err
 	}
+	limiter.entriesLeft -= len(entries)
 	hasFiles := false
 	for _, entry := range entries {
 		name := entry.Name()
@@ -1086,14 +1201,15 @@ func writeResultDirectoryEntries(tarWriter *tar.Writer, directoryFD int, prefix 
 				return false, fmt.Errorf("result directory %s identity changed", relativePath)
 			}
 			header, err := stableResultTarHeader(info, relativePath+"/")
-			if err != nil || tarWriter.WriteHeader(header) != nil {
+			if err != nil {
 				_ = file.Close()
-				if err != nil {
-					return false, err
-				}
-				return false, fmt.Errorf("write result directory header %s", relativePath)
+				return false, err
 			}
-			childHasFiles, err := writeResultDirectoryEntries(tarWriter, fd, relativePath, rootDevice, expectedOwner)
+			if err := tarWriter.WriteHeader(header); err != nil {
+				_ = file.Close()
+				return false, fmt.Errorf("write result directory header %s: %w", relativePath, err)
+			}
+			childHasFiles, err := writeResultDirectoryEntries(tarWriter, limiter, fd, relativePath, level+1, rootDevice, expectedOwner)
 			if closeErr := file.Close(); err == nil {
 				err = closeErr
 			}
@@ -1135,12 +1251,13 @@ func writeResultDirectoryEntries(tarWriter *tar.Writer, directoryFD int, prefix 
 				return false, err
 			}
 			header, err := stableResultTarHeader(info, relativePath)
-			if err != nil || tarWriter.WriteHeader(header) != nil {
+			if err != nil {
 				_ = file.Close()
-				if err != nil {
-					return false, err
-				}
-				return false, fmt.Errorf("write result file header %s", relativePath)
+				return false, err
+			}
+			if err := tarWriter.WriteHeader(header); err != nil {
+				_ = file.Close()
+				return false, fmt.Errorf("write result file header %s: %w", relativePath, err)
 			}
 			if _, err := io.CopyN(tarWriter, file, before.Size); err != nil {
 				_ = file.Close()
@@ -1220,15 +1337,12 @@ func resultBundleEntryName(root string, path string) (string, error) {
 	return relativePath, nil
 }
 
-func allocationTerminal(allocation *nomadAllocationDetail) bool {
-	if allocation == nil {
-		return false
+func resultTooLargeError() *Error {
+	return &Error{
+		Status:  http.StatusConflict,
+		Code:    codeResultTooLarge,
+		Message: "the run's result is over a result limit: write at most 64 MiB, 10,000 files and folders and 128 folder levels to /execution/run/result",
 	}
-	if isTerminalAllocationStatus(strings.TrimSpace(allocation.ClientStatus)) {
-		return true
-	}
-	taskState, ok := allocation.TaskStates[nomadTaskName]
-	return ok && strings.TrimSpace(taskState.State) == "dead"
 }
 
 func resultUnavailableError(message string) *Error {

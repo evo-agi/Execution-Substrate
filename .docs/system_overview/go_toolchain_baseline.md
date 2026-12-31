@@ -109,30 +109,56 @@ only on macOS and runs no test. Another step fails when `gofmt -l .` names a
 file or exits with an error, so every Go file of the repository, whatever its
 build constraints, has to be as `gofmt` of that Go version writes it.
 
+The runner builds, vets and tests with cgo on, and the CGO-free builds of
+section 4 have it off. Four more steps are for those builds. Two run
+`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...` and
+`CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...`. The third fails when a
+package of the module, or a package that one of them imports outside a test,
+has a file that uses cgo on either architecture, unless it is `net`, `os/user`
+or `runtime/cgo` of the standard library: the first two have a second version
+that works without cgo, and a CGO-free build does not need the third. It
+covers what the module imports with cgo on and what it imports with cgo off.
+The two builds do not see every such package: with cgo off, `./...` leaves out
+a package whose files all use cgo, and a package may have other files for that
+case, which build and then fail when they run. The fourth fails when either
+CGO-free build has other packages than the build with cgo on linux/amd64, the
+one that the workflow vets and tests. Without it, `./...` would leave out a
+command whose files all have a build constraint that a CGO-free build does not
+meet, and the two builds would pass.
+
+The tests run with cgo on, so they use the cgo code of `net` and `os/user`,
+and a CGO-free build uses the other code of those two packages. `syscall`
+works differently too: in a program that is linked with cgo,
+`AllThreadsSyscall` and `AllThreadsSyscall6` always fail with `ENOTSUP`, and
+the functions that set user and group IDs call the C library.
+`es-runtime-support` drops its privileges with these functions, so a test that
+calls that code in its own process fails on this runner. The `es/app` tests
+check the drop in a container, with an `es-runtime-support` that they build
+with cgo off.
+
 Before the tests, the workflow installs Nomad 2.1.1, Vault 2.2.2 and
 SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256
 values, and pulls the container images that the tests run by reviewed digest.
 It pulls them from `public.ecr.aws/docker/library`, the copy of the Docker
 official images on Amazon ECR Public, which serves them under the same
 digests, and tags each with the name that the tests use.
-ECR Public takes one pull a second from a client that has not signed in, so
-a pull that fails waits and tries again, five tries in all.
+When ECR Public refuses a pull, the step asks `mirror.gcr.io/library`,
+Google's cache of Docker Hub images, for the same digest. When both refuse,
+it waits and tries again, five tries in all. Docker checks what it receives
+against the digest, so neither registry can serve other content.
 It reads the SPIRE value from `scripts/internal/spire_release.sha256`, the pin
-file that `scripts/72_supported_local_setup.sh` and
-`scripts/73_supported_local_proof.sh` check SPIRE against, so CI and those
-scripts accept the same SPIRE file.
-The step reads that file as text and sources no script, because it also
-writes `GITHUB_PATH` and `GITHUB_ENV`: it runs nothing that the self-check
-does not hold.
-Like the scripts' reader, it refuses the file when any line is not a SHA-256,
-two spaces and a file name, and wants exactly one line for the SPIRE file; an
-`es/app` test runs the step's lines next to the scripts' reader on the same
-pin files and wants the same answer.
-So the `es/app` integration tests that start a Nomad agent with the Docker
-driver, and the supported-local setup test that runs Vault and SPIRE, run on
-that runner. The job sets `AWS_EC2_METADATA_DISABLED=true`: the runner's EC2
-metadata endpoint does not answer, and Nomad's AWS fingerprinter would
-otherwise fail the client of a test agent.
+file that `scripts/72_supported_local_setup.sh` checks SPIRE against, so CI
+and that script accept the same SPIRE file. The step reads that file as text
+and sources no script, because it also writes `GITHUB_PATH` and `GITHUB_ENV`:
+it runs nothing that the self-check does not hold. Like the script's reader,
+it refuses the file when any line is not a SHA-256, two spaces and a file
+name, and wants exactly one line for the SPIRE file; an `es/app` test runs the
+step's lines next to the script's reader on the same pin files and wants the
+same answer. So the `es/app` integration tests that start a Nomad agent with
+the Docker driver, and the supported-local setup test that runs Vault and
+SPIRE, run on that runner. The job sets `AWS_EC2_METADATA_DISABLED=true`: the
+runner's EC2 metadata endpoint does not answer, and Nomad's AWS fingerprinter
+would otherwise fail the client of a test agent.
 
 The tests run in shards, so that the workflow takes about as long as its
 slowest shard and not as long as all of them together. The work of the test
@@ -215,18 +241,18 @@ it stopped: a test that is not listed, or the time limit of `go test`, stopped
 it. They also fail the run when the run of an entry for a subtest starts
 another test under the path of that entry.
 Every `go test` of the gate that runs tests gives each test binary a time
-limit of 60 minutes instead of the default of 10 of `go test`: the slowest
-package, `execution-substrate/scripts`, took up to 1597 seconds, about
-27 minutes, in its run on macOS with nothing skipped in the runs of 2026-12-11
-after the gate began to run in shards (run 48761307418), and once went past an
-earlier limit of 20 minutes. Comparable runs of one
+limit of 100 minutes instead of the default of 10 of `go test`: the slowest
+package, `execution-substrate/scripts`, took up to 3311 seconds, about
+55 minutes, in its run on macOS with nothing skipped in the runs of 2026-12-26
+(run 51938367743), and went past earlier limits of 20 and of 60 minutes.
+Comparable runs of one
 tree have differed by up to 1.49 times on a runner that was slower throughout,
 within 1 percent of the 1.5 times the limit assumes, and once by 1.88 times
 from a stall of about 8 minutes inside one run. The limit assumes a runner 50
 percent slower than the slowest run that ended, with one such stall on top;
 `.github/ci/go_test_gate.py` names the runs and says when that holds. A test binary
 that runs longer panics with the stacks of its goroutines inside the shard
-job's own limit of 120 minutes, so the log shows where it hung. After every
+job's own limit of 200 minutes, so the log shows where it hung. After every
 `go test` that runs tests, the gate names the five slowest top-level tests of
 each package with the seconds that `go test` reported for them, and it warns
 on the page of the run when a test binary ran for more than half of its time
@@ -264,9 +290,15 @@ self-check runs in the job of the shard `scripts-gate`, after its units, so
 that a run of the workflow takes three macOS runners and not four: GitHub runs
 only a few macOS jobs of an account at a time. `go_test_gate.py` takes that
 package pattern as an optional third argument; without it the gate covers
-every package of the module. Each
-macOS shard job has a limit of 120 minutes, so a test binary that hangs there
-also reaches the gate's limit of 60 minutes inside the job. The job
+every package of the module. The Linux workflow checks the macOS list as well,
+in the job that builds and vets, with `go_test_gate.py check-list` for
+`GOOS=darwin GOARCH=arm64`. That step fails when a line is not of one of the
+two kinds, names a package that `./scripts/...` does not name, or names a test
+that no test file of its package holds for macOS. So a wrong line fails within
+minutes and without a macOS runner. The step builds and runs no test: whether
+a listed test still fails, or still skips itself, shows only on macOS. Each
+macOS shard job has a limit of 200 minutes, so a test binary that hangs there
+also reaches the gate's limit of 100 minutes inside the job. The job
 `test on macOS`, the check that the branch rules require, checks the records
 of those shards in the same way; it runs on `ubuntu-24.04`, because it runs no
 test and no `go` command.
