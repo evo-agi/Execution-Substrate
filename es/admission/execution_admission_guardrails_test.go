@@ -2980,6 +2980,14 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 		{"Service", "decisions", map[string]int{service + "NewService|initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 2, "es/admission/decision_record.go:Service.checkDecisionRecord|read": 2}},
 		{"Service", "decisionConfig", map[string]int{service + "NewService|initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 1}},
 		{"Service", "decisionRelease", map[string]int{service + "NewService|assignment": 1, service + "NewService|zero-initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 1}},
+		// The port to the run records is set once, after the literal in
+		// NewService, and read once when a decision begins, so that the admit
+		// and the handoff of a :submit write to it without reading live Service
+		// state after the request is frozen.
+		{"Service", "runs", map[string]int{
+			service + "NewService|assignment": 1, service + "NewService|zero-initializer": 1,
+			"es/admission/decision_record.go:Service.beginDecision|read": 1,
+		}},
 		// What a confirmation, a commission and an advance ask, with which key
 		// each verifies the answer, and what commissioning reads its content
 		// from. Each is set once, by the literal in NewService.
@@ -8721,6 +8729,10 @@ func planExpectedPostFreezeInventory(target productionBuildTarget) planPostFreez
 	if target.goos != "darwin" && target.goos != "linux" {
 		return planPostFreezeInventory{}
 	}
+	// The run record port adds the AdmitRun and SetHandoff calls, the
+	// detached contexts on which both can store after their caller left, one
+	// log line for a handoff that could not be stored, and the recover and
+	// panic of the defer that leaves a panic out of the never_taken rule.
 	inventory := planPostFreezeInventory{
 		reachable: planInventoryWords(`
 es/admission/authorityhandoff.go:buildResolvedExecutionAuthorityHandoff
@@ -8731,6 +8743,8 @@ es/admission/decision_record.go:decision.at
 es/admission/decision_record.go:decision.notConfirmed
 es/admission/decision_record.go:decision.write
 es/admission/decision_record.go:decisionRecordUnavailableError
+es/admission/decision_record.go:logDecisionEntry
+es/admission/decision_record.go:logDecisionWriteFailure
 es/admission/execution_roots.go:classifyExecutionRootCoordinateRelation
 es/admission/execution_roots.go:classifyExecutionRootPlatformObservations
 es/admission/execution_roots.go:classifyVisibleExecutionRootAncestry
@@ -8780,6 +8794,9 @@ es/admission/resolved_execution_plan.go:mountArtifactDigestsMeta
 es/admission/resolved_execution_plan.go:newResolvedRunProjection
 es/admission/resolved_execution_plan.go:resolvedRunProjection.nomadJobProjection
 es/admission/resource_limits.go:readBoundedResponseBody
+es/admission/run_record_submit.go:decision.hasRunRecords
+es/admission/run_record_submit.go:decision.setRunHandoff
+es/admission/run_record_submit.go:decision.writeAdmit
 es/admission/runtimeidentity.go:runtimeIdentityHandoff.endpointPath
 es/admission/runtimeidentity.go:runtimeIdentityHandoff.internalDir
 es/admission/runtimeidentity.go:runtimeIdentityHandoff.spireSourceDirPath
@@ -8851,9 +8868,11 @@ builtin.delete 3
 builtin.len 39
 builtin.make 9
 builtin.max 2
+builtin.panic 1
+builtin.recover 1
 bytes:bytes.NewReader 1
 context:context.Cause 1
-context:context.WithoutCancel 1
+context:context.WithoutCancel 3
 crypto/rand:crypto/rand.Read 1
 crypto/subtle:crypto/subtle.ConstantTimeCompare 1
 encoding/hex:encoding/hex.EncodeToString 1
@@ -8882,7 +8901,7 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Syscall 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Write 1
 io/fs:(io/fs.FileMode).Perm 8
 io:io.ReadAll 1
-log:log.Printf 4
+log:log.Printf 5
 net/http:(*net/http.Client).Do 3
 net/http:(net/http.Header).Set 3
 net/http:net/http.NewRequestWithContext 3
@@ -8927,6 +8946,8 @@ es/admission/mounts.go:materializeValidatedMountEntries->context:(context.Contex
 es/admission/mounts.go:materializeValidatedRuntimeMounts-><builtin>:(error).Error 1
 es/admission/mounts.go:materializeValidatedRuntimeMounts->context:(context.Context).Err 1
 es/admission/nomad_access.go:nomadClient.verifyAccessControl->io:(io.Closer).Close 2
+es/admission/run_record_submit.go:decision.setRunHandoff->execution-substrate/es/controlstate:(execution-substrate/es/controlstate.RunRecords).SetHandoff 1
+es/admission/run_record_submit.go:decision.writeAdmit->execution-substrate/es/controlstate:(execution-substrate/es/controlstate.RunRecords).AdmitRun 1
 es/admission/stable_mount_table.go:readStableMountTable->call-through-equal 1
 es/admission/stable_mount_table.go:readStableMountTable->call-through-read 2
 es/admission/staging_custody.go:claimRunRoot->call-through-failAfterCreation 11
@@ -8957,6 +8978,7 @@ es/admission/staging_custody.go:stagingCustody.reopenStagedFile:func-literal
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff:func-literal
 es/admission/staging_custody.go:stagingCustody.revalidateDirectoryChildren:func-literal
 es/admission/staging_custody.go:stagingCustody.revalidateExpectedChildAt:func-literal
+es/admission/submit.go:Service.Submit#post-freeze:func-literal
 es/admission/submit.go:Service.Submit#post-freeze:func-literal
 es/admission/submit.go:Service.Submit#post-freeze:func-literal
 `),
@@ -9007,10 +9029,12 @@ builtin.delete 3
 builtin.len 48
 builtin.make 13
 builtin.max 2
+builtin.panic 1
+builtin.recover 1
 bytes:bytes.NewReader 1
 bytes:bytes.Split 1
 context:context.Cause 1
-context:context.WithoutCancel 1
+context:context.WithoutCancel 3
 crypto/rand:crypto/rand.Read 1
 crypto/subtle:crypto/subtle.ConstantTimeCompare 1
 encoding/hex:encoding/hex.EncodeToString 1
@@ -9042,7 +9066,7 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Statx 2
 golang.org/x/sys/unix:golang.org/x/sys/unix.Write 1
 io/fs:(io/fs.FileMode).Perm 8
 io:io.ReadAll 1
-log:log.Printf 4
+log:log.Printf 5
 net/http:(*net/http.Client).Do 3
 net/http:(net/http.Header).Set 3
 net/http:net/http.NewRequestWithContext 3

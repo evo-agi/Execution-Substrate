@@ -476,6 +476,10 @@ type Service struct {
 	decisions       controlstate.DecisionRecord
 	decisionConfig  *controlstate.DecisionConfig
 	decisionRelease *controlstate.DecisionRelease
+	// runs is the port to the run records in the same database. NewService sets
+	// it once. It is nil while the database has none, as in a Service made
+	// without NewService.
+	runs controlstate.RunRecords
 
 	mu sync.RWMutex
 	// trustModel and trustModelSequence are the trust lists and the sequence
@@ -686,6 +690,7 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		// confirmTrustFloor has written it again.
 		trustFloorUnconfirmed: true,
 	}
+	service.runs, _ = trustFloor.(controlstate.RunRecords)
 	service.decisionRelease = decisionReleaseOf(service.operationalRelease)
 	service.setTrustFloor(floor)
 	service.confirmTrustFloor(context.Background())
