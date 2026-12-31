@@ -104,15 +104,14 @@ var publicJSONFieldRecords = []jsonFieldRecord{
 	{"ExecutionAuthorityHandoff", "AuthorityPath", "string", "authority_path", "authority_path", false, ""},
 	{"ExecutionAuthorityHandoff", "RuntimeProfile", "admission.ExecutionAuthorityRuntimeProfile", "runtime_profile", "runtime_profile", false, "ExecutionAuthorityRuntimeProfile"},
 	{"ExecutionAuthorityHandoff", "IdentityHandoff", "admission.ExecutionAuthorityIdentityHandoff", "identity_handoff", "identity_handoff", false, "ExecutionAuthorityIdentityHandoff"},
-	{"ExecutionAuthorityHandoff", "WorkloadVault", "admission.ExecutionAuthorityWorkloadVault", "workload_vault", "workload_vault", false, "ExecutionAuthorityWorkloadVault"},
-	{"ExecutionAuthorityHandoff", "RuntimeConfigRefs", "admission.ExecutionAuthorityRuntimeConfigRefs", "runtime_config_refs", "runtime_config_refs", false, "ExecutionAuthorityRuntimeConfigRefs"},
-	{"ExecutionAuthorityHandoff", "CodexCredentialLocation", "*admission.ExecutionAuthorityCodexCredential", "codex_credential_location", "codex_credential_location,omitempty", true, "ExecutionAuthorityCodexCredential"},
+	{"ExecutionAuthorityHandoff", "WorkloadVault", "admission.ExecutionAuthorityWorkloadVault", "workload_vault", "workload_vault,omitzero", true, "ExecutionAuthorityWorkloadVault"},
+	{"ExecutionAuthorityHandoff", "RuntimeConfigRefs", "admission.ExecutionAuthorityRuntimeConfigRefs", "runtime_config_refs", "runtime_config_refs,omitzero", true, "ExecutionAuthorityRuntimeConfigRefs"},
 	{"ExecutionAuthorityHandoff", "Evidence", "admission.ExecutionAuthorityEvidence", "evidence", "evidence", false, "ExecutionAuthorityEvidence"},
 	{"ExecutionAuthorityRuntimeProfile", "Name", "string", "name", "name", false, ""},
 	{"ExecutionAuthorityIdentityHandoff", "Mode", "string", "mode", "mode", false, ""},
-	{"ExecutionAuthorityIdentityHandoff", "EndpointEnv", "string", "endpoint_env", "endpoint_env", false, ""},
-	{"ExecutionAuthorityIdentityHandoff", "EndpointURI", "string", "endpoint_uri", "endpoint_uri", false, ""},
-	{"ExecutionAuthorityIdentityHandoff", "JWTSVIDTarget", "string", "jwt_svid_target", "jwt_svid_target", false, ""},
+	{"ExecutionAuthorityIdentityHandoff", "EndpointEnv", "string", "endpoint_env", "endpoint_env,omitempty", true, ""},
+	{"ExecutionAuthorityIdentityHandoff", "EndpointURI", "string", "endpoint_uri", "endpoint_uri,omitempty", true, ""},
+	{"ExecutionAuthorityIdentityHandoff", "JWTSVIDTarget", "string", "jwt_svid_target", "jwt_svid_target,omitempty", true, ""},
 	{"ExecutionAuthorityWorkloadVault", "AuthMode", "string", "auth_mode", "auth_mode", false, ""},
 	{"ExecutionAuthorityWorkloadVault", "Address", "string", "address", "address", false, ""},
 	{"ExecutionAuthorityWorkloadVault", "AuthMount", "string", "auth_mount", "auth_mount", false, ""},
@@ -124,16 +123,11 @@ var publicJSONFieldRecords = []jsonFieldRecord{
 	{"ExecutionAuthorityWorkloadVault", "TLSBundlePath", "string", "tls_bundle_path", "tls_bundle_path,omitempty", true, ""},
 	{"ExecutionAuthorityRuntimeConfigRefs", "WorkloadZoneVaultConfig", "admission.ExecutionAuthorityRuntimeConfigRef", "workload_zone_vault_config", "workload_zone_vault_config", false, "ExecutionAuthorityRuntimeConfigRef"},
 	{"ExecutionAuthorityRuntimeConfigRef", "Digest", "string", "digest", "digest", false, ""},
-	{"ExecutionAuthorityCodexCredential", "CLIPath", "string", "cli_path", "cli_path", false, ""},
-	{"ExecutionAuthorityCodexCredential", "CredentialSource", "string", "credential_source", "credential_source", false, ""},
-	{"ExecutionAuthorityCodexCredential", "VaultSecretPath", "string", "vault_secret_path", "vault_secret_path", false, ""},
-	{"ExecutionAuthorityCodexCredential", "VaultSecretField", "string", "vault_secret_field", "vault_secret_field", false, ""},
 	{"ExecutionAuthorityEvidence", "Source", "string", "source", "source", false, ""},
 	{"ExecutionAuthorityEvidence", "RuntimeProfile", "string", "runtime_profile", "runtime_profile", false, ""},
 	{"ExecutionAuthorityEvidence", "IdentityHandoff", "string", "identity_handoff", "identity_handoff", false, ""},
-	{"ExecutionAuthorityEvidence", "WorkloadVault", "string", "workload_vault", "workload_vault", false, ""},
-	{"ExecutionAuthorityEvidence", "RuntimeConfigRefs", "string", "runtime_config_refs", "runtime_config_refs", false, ""},
-	{"ExecutionAuthorityEvidence", "CodexCredentialLocation", "string", "codex_credential_location", "codex_credential_location,omitempty", true, ""},
+	{"ExecutionAuthorityEvidence", "WorkloadVault", "string", "workload_vault", "workload_vault,omitempty", true, ""},
+	{"ExecutionAuthorityEvidence", "RuntimeConfigRefs", "string", "runtime_config_refs", "runtime_config_refs,omitempty", true, ""},
 	{"ExecutionCancelResult", "Success", "bool", "success", "success", false, ""},
 	{"ExecutionCancelResult", "RunID", "string", "run_id", "run_id", false, ""},
 	{"ExecutionCancelResult", "Status", "string", "status", "status", false, ""},
@@ -159,13 +153,12 @@ var publicJSONOwners = map[string]reflect.Type{
 	"ExecutionAuthorityWorkloadVault":     reflect.TypeOf(ExecutionAuthorityWorkloadVault{}),
 	"ExecutionAuthorityRuntimeConfigRefs": reflect.TypeOf(ExecutionAuthorityRuntimeConfigRefs{}),
 	"ExecutionAuthorityRuntimeConfigRef":  reflect.TypeOf(ExecutionAuthorityRuntimeConfigRef{}),
-	"ExecutionAuthorityCodexCredential":   reflect.TypeOf(ExecutionAuthorityCodexCredential{}),
 	"ExecutionAuthorityEvidence":          reflect.TypeOf(ExecutionAuthorityEvidence{}),
 	"ExecutionCancelResult":               reflect.TypeOf(ExecutionCancelResult{}),
 	"ErrorResponse":                       reflect.TypeOf(ErrorResponse{}),
 }
 
-// These 20 records freeze only the eight Nomad response/decode structs and
+// These 20 records freeze only the seven Nomad response/decode structs and
 // fields current production consumes. Compatible unknown provider fields are
 // intentionally accepted by behavior below.
 var providerJSONFieldRecords = []jsonFieldRecord{
@@ -178,12 +171,11 @@ var providerJSONFieldRecords = []jsonFieldRecord{
 	{"nomadJobTaskGroup", "Tasks", "[]admission.nomadJobTask", "Tasks", "Tasks", false, "nomadJobTask"},
 	{"nomadJobTask", "Name", "string", "Name", "Name", false, ""},
 	{"nomadJobTask", "Env", "map[string]string", "Env", "Env", false, ""},
-	{"nomadAllocationListEntry", "ID", "string", "ID", "ID", false, ""},
-	{"nomadAllocationListEntry", "ModifyIndex", "uint64", "ModifyIndex", "ModifyIndex", false, ""},
-	{"nomadAllocationDetail", "ID", "string", "ID", "ID", false, ""},
-	{"nomadAllocationDetail", "ClientStatus", "string", "ClientStatus", "ClientStatus", false, ""},
-	{"nomadAllocationDetail", "ModifyIndex", "uint64", "ModifyIndex", "ModifyIndex", false, ""},
-	{"nomadAllocationDetail", "TaskStates", "map[string]admission.nomadTaskState", "TaskStates", "TaskStates", false, "nomadTaskState"},
+	{"nomadAllocation", "ID", "string", "ID", "ID", false, ""},
+	{"nomadAllocation", "ClientStatus", "string", "ClientStatus", "ClientStatus", false, ""},
+	{"nomadAllocation", "CreateIndex", "uint64", "CreateIndex", "CreateIndex", false, ""},
+	{"nomadAllocation", "ModifyIndex", "uint64", "ModifyIndex", "ModifyIndex", false, ""},
+	{"nomadAllocation", "TaskStates", "map[string]admission.nomadTaskState", "TaskStates", "TaskStates", false, "nomadTaskState"},
 	{"nomadTaskState", "State", "string", "State", "State", false, ""},
 	{"nomadTaskState", "Failed", "bool", "Failed", "Failed", false, ""},
 	{"nomadTaskState", "Events", "[]admission.nomadTaskEvent", "Events", "Events", false, "nomadTaskEvent"},
@@ -196,25 +188,24 @@ var providerJSONOwners = map[string]reflect.Type{
 	"nomadJobSummary":          reflect.TypeOf(nomadJobSummary{}),
 	"nomadJobTaskGroup":        reflect.TypeOf(nomadJobTaskGroup{}),
 	"nomadJobTask":             reflect.TypeOf(nomadJobTask{}),
-	"nomadAllocationListEntry": reflect.TypeOf(nomadAllocationListEntry{}),
-	"nomadAllocationDetail":    reflect.TypeOf(nomadAllocationDetail{}),
+	"nomadAllocation":          reflect.TypeOf(nomadAllocation{}),
 	"nomadTaskState":           reflect.TypeOf(nomadTaskState{}),
 	"nomadTaskEvent":           reflect.TypeOf(nomadTaskEvent{}),
 }
 
 func TestCompactPublicJSONFieldInventory(t *testing.T) {
-	if len(publicJSONFieldRecords) != 79 {
-		t.Fatalf("public execution field record count = %d, want 79", len(publicJSONFieldRecords))
+	if len(publicJSONFieldRecords) != 73 {
+		t.Fatalf("public execution field record count = %d, want 73", len(publicJSONFieldRecords))
 	}
 	assertJSONFieldInventory(t, publicJSONFieldRecords, publicJSONOwners)
 }
 
 func TestCompactProviderJSONFieldInventory(t *testing.T) {
-	if len(providerJSONFieldRecords) != 20 {
-		t.Fatalf("Nomad provider field record count = %d, want 20", len(providerJSONFieldRecords))
+	if len(providerJSONFieldRecords) != 19 {
+		t.Fatalf("Nomad provider field record count = %d, want 19", len(providerJSONFieldRecords))
 	}
-	if got := len(publicJSONFieldRecords) + len(providerJSONFieldRecords); got != 99 {
-		t.Fatalf("direct semantic field record count = %d, want 99", got)
+	if got := len(publicJSONFieldRecords) + len(providerJSONFieldRecords); got != 92 {
+		t.Fatalf("direct semantic field record count = %d, want 92", got)
 	}
 	assertJSONFieldInventory(t, providerJSONFieldRecords, providerJSONOwners)
 }
@@ -255,7 +246,7 @@ func assertJSONFieldInventory(t *testing.T, records []jsonFieldRecord, owners ma
 			parts := strings.Split(tag, ",")
 			omitEmpty := false
 			for _, option := range parts[1:] {
-				if option == "omitempty" {
+				if option == "omitempty" || option == "omitzero" {
 					omitEmpty = true
 				}
 			}
@@ -406,10 +397,10 @@ func TestGoldenDeclarationsAndDirectEqualityAreLocal(t *testing.T) {
 	}
 
 	wantValues := map[string]ast.Expr{
-		"controlPlaneNormalShellNomadJobGolden":              nil,
-		"controlPlaneNormalShellAuthorityHandoffGolden":      nil,
-		"controlPlaneNormalShellNomadJobTokenLedger":         nil,
-		"controlPlaneNormalShellAuthorityHandoffTokenLedger": nil,
+		"fullRequestNomadJobGolden":              nil,
+		"fullRequestAuthorityHandoffGolden":      nil,
+		"fullRequestNomadJobTokenLedger":         nil,
+		"fullRequestAuthorityHandoffTokenLedger": nil,
 	}
 	var owningTest *ast.FuncDecl
 	for _, declaration := range file.Decls {
@@ -431,7 +422,7 @@ func TestGoldenDeclarationsAndDirectEqualityAreLocal(t *testing.T) {
 				}
 			}
 		case *ast.FuncDecl:
-			if typed.Name.Name == "TestControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff" {
+			if typed.Name.Name == "TestFullRequestLiteralNomadJobAndAuthorityHandoff" {
 				if owningTest != nil {
 					t.Fatal("B2 golden owning test is duplicated")
 				}
@@ -441,16 +432,16 @@ func TestGoldenDeclarationsAndDirectEqualityAreLocal(t *testing.T) {
 	}
 
 	for _, name := range []string{
-		"controlPlaneNormalShellNomadJobGolden",
-		"controlPlaneNormalShellAuthorityHandoffGolden",
+		"fullRequestNomadJobGolden",
+		"fullRequestAuthorityHandoffGolden",
 	} {
 		literal, ok := wantValues[name].(*ast.BasicLit)
 		if !ok || literal.Kind != token.STRING {
 			t.Fatalf("%s must be one direct string literal", name)
 		}
 	}
-	assertDirectTokenLedger(t, wantValues["controlPlaneNormalShellNomadJobTokenLedger"], 14)
-	assertDirectTokenLedger(t, wantValues["controlPlaneNormalShellAuthorityHandoffTokenLedger"], 1)
+	assertDirectTokenLedger(t, wantValues["fullRequestNomadJobTokenLedger"], 14)
+	assertDirectTokenLedger(t, wantValues["fullRequestAuthorityHandoffTokenLedger"], 1)
 	if owningTest == nil || owningTest.Body == nil {
 		t.Fatal("B2 golden owning test is missing")
 	}

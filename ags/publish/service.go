@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,13 +26,16 @@ import (
 	"execution-substrate/ags/sign"
 	arscontract "execution-substrate/ars/contract"
 	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/httpx"
 	"execution-substrate/internal/observability"
+	"execution-substrate/internal/secretstore"
 )
 
 const (
 	codeInvalidRequest   = "invalid_request"
 	codePublishFailed    = "publish_failed"
 	codeDependencyError  = "artifact_registry_unavailable"
+	codeStoreUnavailable = "secret_store_unavailable"
 	codePublishForbidden = "publish_forbidden"
 	codeArtifactConflict = "artifact_fact_conflict"
 	codeRequestTooLarge  = "request_too_large"
@@ -99,7 +103,15 @@ func NewService(cfg config.Config) (*Service, error) {
 		return nil, fmt.Errorf("build artifact registry client: %w", err)
 	}
 
-	signer, err := sign.NewEd25519Signer(cfg.Signer.KeyID, cfg.Signer.PrivateKeyHex, cfg.Signer.PublicKeyHex)
+	publicKey, err := cfg.Signer.PublicKey()
+	if err != nil {
+		return nil, err
+	}
+	store, err := cfg.SecretStore.Open(builderServiceName)
+	if err != nil {
+		return nil, err
+	}
+	signer, err := sign.NewStoreSigner(store, strings.TrimSpace(cfg.Signer.KeyID), cfg.Signer.KeyName, publicKey)
 	if err != nil {
 		return nil, err
 	}
@@ -111,10 +123,20 @@ func NewService(cfg config.Config) (*Service, error) {
 	}, nil
 }
 
+// CheckSigner shows that the secret store signs with the configured key. AGS
+// does not listen before it has.
+func (s *Service) CheckSigner(ctx context.Context) error {
+	return s.signer.Check(ctx)
+}
+
+// Health asks both things that a publish needs, at the same time: the artifact
+// registry, and the secret store for a signature.
 func (s *Service) Health(ctx context.Context) HealthSnapshot {
+	signerReady := make(chan bool, 1)
+	go func() { signerReady <- s.signer.Check(ctx) == nil }()
 	return HealthSnapshot{
 		ArtifactRegistryHealthy: s.arsClient.checkReady(ctx),
-		SignerReady:             s.signer != nil,
+		SignerReady:             <-signerReady,
 	}
 }
 
@@ -128,7 +150,7 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 	identity, err := evidence.NewArtifactIdentity(
 		payloadDigest,
 		strings.TrimSpace(req.Artifact.ArtifactType),
-		strings.TrimSpace(req.Artifact.IntentDigest),
+		req.Artifact.IntentDigest,
 		validation.invoker.Principal,
 	)
 	if err != nil {
@@ -139,16 +161,20 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 	manifest := Manifest{
 		ArtifactDigest:   artifactDigest,
 		ArtifactType:     strings.TrimSpace(req.Artifact.ArtifactType),
-		IntentDigest:     strings.TrimSpace(req.Artifact.IntentDigest),
+		IntentDigest:     req.Artifact.IntentDigest,
 		RuntimeInterface: req.Admission.Runtime,
 	}
 
 	metadata := DerivationMetadata{
-		DerivationSpecDigest: strings.TrimSpace(req.Admission.Derivation.DerivationSpecDigest),
+		DerivationSpecDigest: req.Admission.Derivation.DerivationSpecDigest,
 		OutputID:             strings.TrimSpace(req.Admission.Derivation.OutputID),
 	}
 
-	artifactEvidence, err := s.buildArtifactEvidence(identity, manifest, metadata, req, validation.invoker)
+	artifactEvidence, err := s.buildArtifactEvidence(ctx, identity, manifest, metadata, req, validation.invoker)
+	var unsigned *signingError
+	if errors.As(err, &unsigned) {
+		return PublishResult{}, signingFailed(ctx, unsigned.err)
+	}
 	if err != nil {
 		return PublishResult{}, &Error{Status: http.StatusInternalServerError, Code: codePublishFailed, Message: err.Error()}
 	}
@@ -367,19 +393,55 @@ func registryUnavailable(ctx context.Context, err error) *Error {
 	return &Error{Status: http.StatusServiceUnavailable, Code: codeDependencyError, Message: message}
 }
 
+// signingError is a signature that the secret store did not give.
+type signingError struct{ err error }
+
+func (e *signingError) Error() string { return e.err.Error() }
+
+// signingFailed is the publish error for evidence that AGS could not seal. AGS
+// has uploaded nothing then. Its message says whether another try can work,
+// and nothing about the store: the reason goes into AGS's log, as one
+// signing_failure event with the inbound request's trace ID.
+func signingFailed(ctx context.Context, err error) *Error {
+	event := signingFailureEvent{Event: "signing_failure", Service: builderServiceName, Dependency: "secret-store", Error: err.Error()}
+	if trace, ok := observability.TraceContextFromContext(ctx); ok {
+		event.TraceID, event.RequestID = trace.TraceID, trace.RequestID
+	}
+	if line, marshalErr := json.Marshal(event); marshalErr == nil {
+		log.Print(string(line))
+	}
+	if errors.Is(err, secretstore.ErrUnavailable) {
+		return &Error{Status: http.StatusServiceUnavailable, Code: codeStoreUnavailable, Message: "AGS got no signature, because the secret store is not available; publish again once it is"}
+	}
+	return &Error{Status: http.StatusInternalServerError, Code: codePublishFailed, Message: "AGS cannot sign the artifact evidence; its operator finds the reason in the signing_failure line of AGS's log"}
+}
+
+// signingFailureEvent is the log line signingFailed writes.
+type signingFailureEvent struct {
+	Event      string `json:"event"`
+	TraceID    string `json:"trace_id,omitempty"`
+	RequestID  string `json:"request_id,omitempty"`
+	Service    string `json:"service"`
+	Dependency string `json:"dependency"`
+	Error      string `json:"error"`
+}
+
 // maxLogFieldBytes bounds each free-text field of registryFailureEvent.
 const maxLogFieldBytes = 512
 
+// cutLogField returns value as such a field carries it. The registry, or
+// whoever answers at its address, chose part of it.
 func cutLogField(value string) string {
+	value = observability.LogText(value)
 	if len(value) > maxLogFieldBytes {
 		return value[:maxLogFieldBytes]
 	}
 	return value
 }
 
-// registryFailureEvent is the log line registryUnavailable writes. JSON
-// encoding escapes any control character, so no field can start another log
-// line. AnswerBytes is how much of the registry's answer AGS read, at most
+// registryFailureEvent is the log line registryUnavailable writes. cutLogField
+// leaves only printable ASCII in a field, so none can start another log line.
+// AnswerBytes is how much of the registry's answer AGS read, at most
 // maxRegistryAnswerBytes, and AnswerTruncated says whether there was more.
 type registryFailureEvent struct {
 	Event           string `json:"event"`
@@ -397,6 +459,7 @@ type registryFailureEvent struct {
 }
 
 func (s *Service) buildArtifactEvidence(
+	ctx context.Context,
 	identity evidence.ArtifactIdentity,
 	manifest Manifest,
 	metadata DerivationMetadata,
@@ -415,7 +478,7 @@ func (s *Service) buildArtifactEvidence(
 						Principal: invoker.Principal,
 					},
 					PolicyDecisions: toEvidencePolicyDecisions(normalizePolicyDecisions(req.Publication.PolicyDecisions)),
-					BuildLogDigest:  strings.TrimSpace(req.Publication.BuildLogDigest),
+					BuildLogDigest:  req.Publication.BuildLogDigest,
 				},
 			},
 			Admission: evidence.AdmissionClaims{
@@ -446,9 +509,15 @@ func (s *Service) buildArtifactEvidence(
 	if err != nil {
 		return evidence.ArtifactEvidence{}, err
 	}
-	signature, err := s.signer.SignDetached(canonical)
+	signed, err := evidence.SignedBytes(canonical)
 	if err != nil {
 		return evidence.ArtifactEvidence{}, err
+	}
+	signCtx, stop := httpx.LeaveTimeToAnswer(ctx)
+	defer stop()
+	signature, err := s.signer.SignDetached(signCtx, signed)
+	if err != nil {
+		return evidence.ArtifactEvidence{}, &signingError{err}
 	}
 	record.Seal = evidence.NewSeal(canonical, s.signer.KeyID(), s.signer.Algorithm(), signature)
 	return record, nil
@@ -510,6 +579,10 @@ func expectedInvokerForCaller(caller CallerIdentity) (InvokerInfo, *Error) {
 	}, nil
 }
 
+// idleConnectionTimeout is how long AGS keeps a connection that no request
+// uses, the same time as Go's default transport.
+const idleConnectionTimeout = 90 * time.Second
+
 func newDependencyClient(cfg config.DependencyConfig) (*dependencyClient, error) {
 	certificate, err := tls.LoadX509KeyPair(cfg.ClientCertFile, cfg.ClientKeyFile)
 	if err != nil {
@@ -530,9 +603,16 @@ func newDependencyClient(cfg config.DependencyConfig) (*dependencyClient, error)
 		return nil, fmt.Errorf("parse dependency url: %w", err)
 	}
 
+	// The client's Timeout does not end a connection that is being made:
+	// net/http goes on with it for a later request. The transport's two
+	// limits do.
+	timeout := time.Duration(cfg.TimeoutSeconds) * time.Second
 	client := &http.Client{
-		Timeout: time.Duration(cfg.TimeoutSeconds) * time.Second,
+		Timeout: timeout,
 		Transport: observability.WrapRoundTripper(builderServiceName, "artifact-registry", true, &http.Transport{
+			DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
+			TLSHandshakeTimeout: timeout,
+			IdleConnTimeout:     idleConnectionTimeout,
 			TLSClientConfig: &tls.Config{
 				MinVersion:   tls.VersionTLS12,
 				Certificates: []tls.Certificate{certificate},
@@ -540,6 +620,11 @@ func newDependencyClient(cfg config.DependencyConfig) (*dependencyClient, error)
 				ServerName:   cfg.ServerName,
 			},
 		}),
+		// A redirect is the registry's answer, never an instruction: AGS
+		// sends requests to the configured address only.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
 	return &dependencyClient{
@@ -697,19 +782,6 @@ func (c *dependencyClient) get(ctx context.Context, path string) (*http.Response
 	return c.client.Do(request)
 }
 
-func decodeJSON(reader io.Reader, target any) error {
-	decoder := json.NewDecoder(reader)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	var trailing json.RawMessage
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		return fmt.Errorf("trailing data after first JSON document")
-	}
-	return nil
-}
-
 func normalizePolicyDecisions(decisions []PolicyDecision) []PolicyDecision {
 	normalized := append([]PolicyDecision(nil), decisions...)
 	sort.Slice(normalized, func(i, j int) bool {
@@ -745,5 +817,5 @@ func digestBytes(data []byte) string {
 }
 
 func isLabeledSHA256Digest(value string) bool {
-	return labeledSHA256DigestPattern.MatchString(strings.TrimSpace(value))
+	return labeledSHA256DigestPattern.MatchString(value)
 }

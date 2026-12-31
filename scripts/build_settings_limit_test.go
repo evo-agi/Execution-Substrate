@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-// The build settings check that the AGS upgrade, the ES upgrade and the ES
+// The build settings check that the service upgrade, the ES upgrade and the ES
 // binary deployment carry word for word (build_settings_problem in their
 // shared "go build info" block) reads what a binary's Go build info records,
 // and nothing else. Under -trimpath, which every remote alpha build uses,
@@ -20,6 +20,7 @@ import (
 // test holds it to that, real go builds, so that a go that starts to record
 // them, or a check that starts to see them, shows up here.
 func TestBuildSettingsCheckSeesOnlyWhatTheBuildInfoRecords(t *testing.T) {
+	t.Parallel()
 	// Each copy of the block says what the check does not see, and names
 	// this test.
 	for _, carrier := range sharedBuildBlockCarriers {

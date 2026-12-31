@@ -16,6 +16,8 @@ import (
 	"execution-substrate/es/api"
 	"execution-substrate/es/config"
 	"execution-substrate/internal/callerauth"
+	"execution-substrate/internal/observability"
+	"execution-substrate/internal/pathtrust"
 )
 
 type App struct {
@@ -30,6 +32,10 @@ type App struct {
 
 func New(cfg config.Config) (*App, error) {
 	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	// Before the first of them is opened (internal/pathtrust).
+	if err := pathtrust.Service("ES").Check(cfg.TrustedPaths()...); err != nil {
 		return nil, err
 	}
 
@@ -59,7 +65,7 @@ func New(cfg config.Config) (*App, error) {
 		ConnContext:  callerauth.ConnContext,
 		ReadTimeout:  cfg.ReadTimeout(),
 		WriteTimeout: cfg.WriteTimeout(),
-		ErrorLog:     log.New(os.Stderr, "es-http: ", log.LstdFlags),
+		ErrorLog:     observability.NewServerErrorLog("es-http: "),
 	}
 
 	return app, nil

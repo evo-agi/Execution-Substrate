@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"execution-substrate/internal/pathtrust"
 )
 
 var sha256DigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
@@ -33,6 +35,61 @@ func NewFilesystemStore(rootDir string) (*FilesystemStore, error) {
 	return &FilesystemStore{rootDir: rootDir}, nil
 }
 
+// The blobs lie blobFolderLevels folders below the storage root:
+// sha256/<two hexadecimal digits>/<two more> (ResolvePath).
+const blobFolderLevels = 3
+
+var blobFolderPattern = regexp.MustCompile(`^[0-9a-f]{2}$`)
+
+// CheckFolders holds the folders of the blobs that exist to the rule for the
+// paths a service trusts (internal/pathtrust). ARS calls it once when it
+// starts, after it accepted the storage root: a user who could write the
+// root before then may have left a folder there that is still theirs, and
+// could take blobs out of it.
+func (s *FilesystemStore) CheckFolders() error {
+	err := checkBlobFolder(filepath.Join(s.rootDir, "sha256"), blobFolderLevels)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil // no blob was stored yet
+	}
+	return err
+}
+
+func checkBlobFolder(folder string, levels int) error {
+	if err := pathtrust.Service("ARS").CheckItself(pathtrust.Path{Name: "the blob folder", Value: folder, Folder: true}); err != nil {
+		return err
+	}
+	if levels == 1 {
+		return nil
+	}
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		return fmt.Errorf("list the blob folder: %w", err)
+	}
+	for _, entry := range entries {
+		if !blobFolderPattern.MatchString(entry.Name()) {
+			continue // ARS never looks there
+		}
+		if err := checkBlobFolder(filepath.Join(folder, entry.Name()), levels-1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkBlob holds the file of a blob to the same rule. ARS does so each time
+// it looks at one: a link, a named pipe or a file of another user that was
+// left in a blob folder holds no blob of ARS's.
+func checkBlob(path string) error {
+	return pathtrust.Service("ARS").CheckItself(pathtrust.Path{Name: "the blob", Value: path})
+}
+
+func readBlob(path string) ([]byte, error) {
+	if err := checkBlob(path); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
+}
+
 func (s *FilesystemStore) RootDir() string {
 	return s.rootDir
 }
@@ -43,14 +100,14 @@ func (s *FilesystemStore) Exists(digest string) (bool, error) {
 		return false, err
 	}
 
-	_, err = os.Stat(blobPath)
+	err = checkBlob(blobPath)
 	if err == nil {
 		return true, nil
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
-	return false, fmt.Errorf("stat blob: %w", err)
+	return false, fmt.Errorf("look for blob: %w", err)
 }
 
 func (s *FilesystemStore) Read(digest string) ([]byte, error) {
@@ -64,7 +121,7 @@ func (s *FilesystemStore) Read(digest string) ([]byte, error) {
 	// 		 read-only ARS contract correct for small blobs, but it is not the intended
 	// 		 long-term scaling strategy. Revisit with streaming verification or explicit
 	// 		 read limits before supporting larger runtime artifacts.
-	data, err := os.ReadFile(blobPath)
+	data, err := readBlob(blobPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, ErrBlobNotFound
@@ -97,7 +154,7 @@ func (s *FilesystemStore) Write(digest string, data []byte) (bool, error) {
 		}
 	}
 
-	existing, err := os.ReadFile(blobPath)
+	existing, err := readBlob(blobPath)
 	if err == nil {
 		existingDigest := DigestBytes(existing)
 		if existingDigest != digest {

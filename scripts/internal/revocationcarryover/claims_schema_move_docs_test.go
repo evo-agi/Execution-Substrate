@@ -23,7 +23,7 @@ func claimsSchemaMoveSection(t *testing.T) string {
 func TestClaimsSchemaMoveChecksTheCarryOverBetweenTheUpgrades(t *testing.T) {
 	testutil.ContainsAll(t, "Claims Schema v2 Move", claimsSchemaMoveSection(t),
 		"Exit 0 also means that they are in effect: `egs.service` and `es.service` are active, ES started after EGS, and the running EGS serves every revoked digest in `egs.json`.",
-		"2. Upgrade ES (section \"Remote ES Binary Deployment Surface\") to the schema `v2` commit. Then run step 7 again, and upgrade AGS (section \"Remote AGS Upgrade\") only once it exits 0 again:",
+		"2. Upgrade ES (section \"Remote ES Binary Deployment Surface\") to the schema `v2` commit. Then run step 7 again, and upgrade AGS (section \"Remote Service Upgrade\") only once it exits 0 again:",
 		"From that run until AGS is upgraded, add no revocation; if one must be added, run step 7 again before AGS is upgraded.",
 		"an ES on schema `v2` refuses every schema `v1` record, and an AGS on schema `v1` writes no other.",
 	)

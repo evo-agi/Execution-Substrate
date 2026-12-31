@@ -153,6 +153,35 @@ func TestRegistryRefusalsNameTheStepAndStatusButNotTheAnswer(t *testing.T) {
 	}
 }
 
+// A digest field with a blank before or after it is not a digest: AGS leaves
+// registry_digest out of the log line, while still logging the status, the
+// registry's error text and the number of answer bytes.
+func TestRegistryFailureLeavesOutADigestPaddedWithABlank(t *testing.T) {
+	for name, digest := range map[string]string{
+		"blank before": " " + registryAnswerDigest,
+		"blank after":  registryAnswerDigest + " ",
+	} {
+		t.Run(name, func(t *testing.T) {
+			buffer := captureLog(t)
+			answer := `{"error":"` + registryInternalDetail + `","digest":"` + digest + `"}`
+			publishErr, _ := publishAgainstRegistry(t, http.StatusCreated, http.StatusBadGateway, answer)
+			requireRegistryRefusalMessage(t, publishErr.Message, http.StatusBadGateway, "the registration of discovery record sha256:", answer)
+			events := registryFailureEvents(t, buffer)
+			if len(events) != 1 {
+				t.Fatalf("logged %d artifact_registry_failure events, want 1: %q", len(events), buffer.String())
+			}
+			event := events[0]
+			if event["status"] != float64(http.StatusBadGateway) || event["registry_error"] != registryInternalDetail ||
+				event["answer_bytes"] != float64(len(answer)) || event["answer_truncated"] != nil || event["registry_digest"] != nil {
+				t.Fatalf("logged %v, want status %d, error %q, %d bytes and no registry_digest", event, http.StatusBadGateway, registryInternalDetail, len(answer))
+			}
+			if strings.Contains(buffer.String(), registryAnswerDigest) {
+				t.Fatalf("the log carries the digest %q: %q", registryAnswerDigest, buffer.String())
+			}
+		})
+	}
+}
+
 // A registry that does not answer: the message says so and names the step,
 // but not the registry's address or the transport error, which go to AGS's
 // log.
@@ -188,13 +217,14 @@ func TestAnUnansweredRegistryRequestNamesTheStepButNotTheTransportError(t *testi
 }
 
 // The log line carries the inbound request's trace ID, so the operator can
-// match it to AGS's inbound_request_complete event. JSON escapes any control
-// character in the registry's error, so the registry cannot forge another
-// log line, and a long error is cut.
+// match it to AGS's inbound_request_complete event. Each character of the
+// registry's error that is not printable ASCII is escaped, so the registry
+// cannot forge another log line or bring a terminal command into the log, and
+// a long error is cut. The same holds for the reason why there is no answer.
 func TestRegistryFailureEventCarriesTheTraceAndEscapesTheError(t *testing.T) {
 	buffer := captureLog(t)
 	ctx := observability.WithTraceContext(context.Background(), observability.TraceContext{TraceID: "0123456789abcdef0123456789abcdef", RequestID: "0123456789abcdef"})
-	forged := "first line\n{\"event\":\"artifact_registry_failure\",\"forged\":true}"
+	forged := "first line\x1b[2J\u009b\u202e\x7f\n{\"event\":\"artifact_registry_failure\",\"forged\":true}"
 	answer, err := json.Marshal(map[string]string{"error": forged})
 	if err != nil {
 		t.Fatal(err)
@@ -207,8 +237,16 @@ func TestRegistryFailureEventCarriesTheTraceAndEscapesTheError(t *testing.T) {
 		t.Fatalf("logged %d lines, want 1: %q", lines, buffer.String())
 	}
 	events := registryFailureEvents(t, buffer)
-	if len(events) != 1 || events[0]["trace_id"] != "0123456789abcdef0123456789abcdef" || events[0]["request_id"] != "0123456789abcdef" || events[0]["registry_error"] != forged || events[0]["forged"] != nil {
+	if len(events) != 1 || events[0]["trace_id"] != "0123456789abcdef0123456789abcdef" || events[0]["request_id"] != "0123456789abcdef" || events[0]["registry_error"] != observability.LogText(forged) || events[0]["forged"] != nil {
 		t.Fatalf("logged %v, want one event with the trace and the registry's error as one string", events)
+	}
+	registryUnavailable(ctx, &registryRequestError{operation: "x", err: errors.New(forged)})
+	registryUnavailable(ctx, errors.New(forged))
+	if events = registryFailureEvents(t, buffer); len(events) != 3 || events[1]["error"] != observability.LogText(forged) || events[2]["error"] != observability.LogText(forged) {
+		t.Fatalf("logged %v, want the reason why there is no answer as one string", events)
+	}
+	if strings.ContainsFunc(strings.ReplaceAll(buffer.String(), "\n", ""), func(character rune) bool { return character < ' ' || character > '~' }) {
+		t.Fatalf("logged %q, want printable ASCII only", buffer.String())
 	}
 
 	buffer.Reset()
@@ -456,6 +494,8 @@ func TestAGSReadsNoFieldOfALongerRegistryAnswer(t *testing.T) {
 		"healthy document, padding, then text past bound":   {healthy + strings.Repeat(" ", 70<<10) + "not json", false},
 		"healthy document, padding, then text within bound": {healthy + strings.Repeat(" ", 1<<10) + "not json", false},
 		"healthy fields, then a ready of the wrong type":    {`{"status":"healthy","ready":true,"ready":"yes"}`, false},
+		"healthy status, not ready":                         {`{"status":"healthy","ready":false}`, false},
+		"not healthy status, ready":                         {`{"status":"degraded","ready":true}`, false},
 	} {
 		client := &dependencyClient{
 			baseURL: mustParseURL(t, "https://registry.invalid"),

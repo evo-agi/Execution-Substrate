@@ -13,7 +13,7 @@ import (
 )
 
 func TestReliableSubmitClaimRefsUseSpecifiedDerivation(t *testing.T) {
-	callerURI := "spiffe://execution.internal/control-plane/prod"
+	callerURI := "spiffe://execution.internal/service/prod"
 	keyText := reliableSubmitTestKeyString(0x66)
 	rawKey, err := decodeCanonicalReliableSubmitKey(keyText)
 	if err != nil {

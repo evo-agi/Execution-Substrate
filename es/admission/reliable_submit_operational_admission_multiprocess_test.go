@@ -10,6 +10,7 @@ package admission
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"math/rand"
@@ -128,8 +129,8 @@ func assertDurableAfterCrash(t *testing.T, f *operationalFixture, before operati
 
 // finishWithSurvivor lets the fixture's own Service, a live process of the same
 // generation, take the claim after the others ended, and names the end state.
-// Every end state other than completion is one the owner document accepts
-// after a crash: charged stage residue, or a marker without its sender.
+// The one end state other than completion that the owner document accepts after
+// a crash is a marker whose sender ended with its process.
 func finishWithSurvivor(t *testing.T, f *operationalFixture, before operationalPrestageState, what string) string {
 	t.Helper()
 	ctx := context.Background()
@@ -143,8 +144,6 @@ func finishWithSurvivor(t *testing.T, f *operationalFixture, before operationalP
 		return "completed"
 	case after.Posts == 0 && after.Marker:
 		return "marker without sender"
-	case after.Posts == 0 && (after.Stamp || after.StageEntries > 0):
-		return "stage residue"
 	case after.Posts == 1:
 		again := f.service.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw)
 		assertDurableAfterCrash(t, f, after, what+": second survivor call")
@@ -155,23 +154,41 @@ func finishWithSurvivor(t *testing.T, f *operationalFixture, before operationalP
 	}
 }
 
-// foreignCheckpoints truncates the write-ahead log from a foreign connection
-// until the returned function is called.
-func foreignCheckpoints(f *operationalFixture, enabled bool) func() {
+// foreignRead reads the store in one transaction of a foreign connection and
+// keeps it open for the given time. A COMMIT waits for it, and it can meet the
+// journal of a killed process, which it then plays back. What it reads does
+// not matter.
+func foreignRead(ctx context.Context, conn *sql.Conn, hold time.Duration) {
+	if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
+		return
+	}
+	var claims int
+	_ = conn.QueryRowContext(ctx, "SELECT count(*) FROM reliable_submit_claims").Scan(&claims)
+	time.Sleep(hold)
+	_, _ = conn.ExecContext(ctx, "ROLLBACK")
+}
+
+// foreignReads repeats foreignRead until the returned function is called.
+func foreignReads(t *testing.T, f *operationalFixture, enabled bool) func() {
+	t.Helper()
 	if !enabled {
 		return func() {}
+	}
+	conn, err := f.db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
 	}
 	stop, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
+		defer conn.Close()
 		for {
 			select {
 			case <-stop:
 				return
 			default:
 			}
-			// A busy answer is expected and ignored: the point is the attempt.
-			_, _ = f.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
+			foreignRead(context.Background(), conn, 200*time.Microsecond)
 			time.Sleep(200 * time.Microsecond)
 		}
 	}()
@@ -180,11 +197,11 @@ func foreignCheckpoints(f *operationalFixture, enabled bool) func() {
 
 // Two processes in a row take a retained claim and each is killed with
 // SIGKILL at a random instant, so the second kill can land in the recovery of
-// what the first left. In half of the rounds a foreign connection truncates
-// the write-ahead log throughout. Whatever the two instants are, the store
-// stays sound, the claim never moves backwards, nothing is sent twice, and
-// the surviving process completes the claim with exactly one POST or leaves it
-// in a documented stopped state without a second POST.
+// what the first left. In half of the rounds a foreign connection reads the
+// store throughout. Whatever the two instants are, the store stays sound, the
+// claim never moves backwards, nothing is sent twice, and the surviving process
+// completes the claim with exactly one POST, unless a killed process left a
+// marker.
 func TestOperationalAdmissionTwoSIGKILLsThenASurvivor(t *testing.T) {
 	random := rand.New(rand.NewSource(raceSeed(t)))
 	low, span := killWindow(t)
@@ -192,11 +209,11 @@ func TestOperationalAdmissionTwoSIGKILLsThenASurvivor(t *testing.T) {
 	for round, rounds := 0, raceRounds(t, 16); round < rounds; round++ {
 		delays := []time.Duration{time.Duration(low+random.Intn(span)) * time.Millisecond,
 			time.Duration(low+random.Intn(span)) * time.Millisecond}
-		checkpoints := round%2 == 1
-		t.Run(fmt.Sprintf("round %d after %v and %v checkpoints %t", round, delays[0], delays[1], checkpoints), func(t *testing.T) {
+		reads := round%2 == 1
+		t.Run(fmt.Sprintf("round %d after %v and %v foreign reads %t", round, delays[0], delays[1], reads), func(t *testing.T) {
 			f, _, state := operationalSeedAt(t, reliablesubmit.OperationalEstablish)
 			path := childFixturePath(t, f)
-			stop := foreignCheckpoints(f, checkpoints)
+			stop := foreignReads(t, f, reads)
 			trace := ""
 			for i, delay := range delays {
 				child := startBarrierChild(t, path)
@@ -282,9 +299,9 @@ func TestOperationalAdmissionLiveProcessesRaceForOneClaim(t *testing.T) {
 
 // A foreign connection takes the writer lock of the store again and again for
 // a few milliseconds, far below the busy timeout of five seconds, and
-// truncates the write-ahead log in between, while a fresh delivery runs.
-// Short contention neither strands the claim nor repeats an effect: the
-// delivery completes with exactly one POST and the receipt.
+// reads the store in between, while a fresh delivery runs. Short contention
+// neither strands the claim nor repeats an effect: the delivery completes with
+// exactly one POST and the receipt.
 func TestOperationalAdmissionShortWriterLockContentionDoesNotStrandAClaim(t *testing.T) {
 	seed := raceSeed(t)
 	for round, rounds := 0, raceRounds(t, 16); round < rounds; round++ {
@@ -317,7 +334,7 @@ func TestOperationalAdmissionShortWriterLockContentionDoesNotStrandAClaim(t *tes
 						_, _ = conn.ExecContext(ctx, "ROLLBACK")
 					}
 					if random.Intn(3) == 0 {
-						_, _ = conn.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+						foreignRead(ctx, conn, time.Duration(random.Intn(8000))*time.Microsecond)
 					}
 					time.Sleep(time.Duration(random.Intn(8000)) * time.Microsecond)
 				}

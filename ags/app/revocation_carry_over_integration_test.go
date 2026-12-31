@@ -6,9 +6,8 @@ import (
 	"testing"
 )
 
-// controlPlaneCallerPathForCarryOver is the second publisher, the
-// repository's first non-operator AGS caller.
-const controlPlaneCallerPathForCarryOver = "service/control-plane"
+// otherPublisherPath is the second publisher.
+const otherPublisherPath = "service/release-bot"
 
 // carriedOverOperatorArtifact is the claims schema v2 artifact digest that
 // scripts/internal/revocationcarryover derives for the claims schema v1
@@ -27,7 +26,7 @@ const carriedOverOperatorArtifact = "sha256:51ba4c081a7f2c2ec56653c0e5ba2494861a
 // publisher's copy of the same request is a different artifact, which that
 // revocation does not name (the Revoke runbook says so).
 func TestARevokedArtifactCarriedOverStaysRevokedWhenPublishedAgain(t *testing.T) {
-	stack := startDependencyStackWithTrust(t, []string{operatorCallerPath, controlPlaneCallerPathForCarryOver}, nil, []string{carriedOverOperatorArtifact})
+	stack := startDependencyStackWithTrust(t, []string{operatorCallerPath, otherPublisherPath}, nil, []string{carriedOverOperatorArtifact})
 	publishArtifact(t, stack)
 	if stack.publishResponse.ArtifactDigest != carriedOverOperatorArtifact {
 		t.Fatalf("operator/local republished the artifact as %s, want the carried-over digest %s", stack.publishResponse.ArtifactDigest, carriedOverOperatorArtifact)
@@ -35,7 +34,7 @@ func TestARevokedArtifactCarriedOverStaysRevokedWhenPublishedAgain(t *testing.T)
 	startES(t, stack)
 	assertPrepareError(t, stack, http.StatusForbidden, "artifact_revoked")
 
-	response := publishArtifactRequest(t, stack, controlPlaneCallerPathForCarryOver, false, nil)
+	response := publishArtifactRequest(t, stack, otherPublisherPath, false, nil)
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("another publisher's publish: expected 200, got %d body=%s", response.StatusCode, mustReadBody(t, response.Body))

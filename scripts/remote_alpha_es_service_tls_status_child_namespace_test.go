@@ -201,6 +201,8 @@ def kinds(backend,*wanted):
 // the control pipe, the end only waits for the anchor. Every refusal happens
 // before the step it protects.
 func TestRemoteAlphaESServiceTLSStatusChildNamespaceSequence(t *testing.T) {
+	t.Parallel()
+
 	const probe = remoteAlphaESProcessIdentityLoader + remoteAlphaESChildNamespaceModel + `
 backend=Backend();namespace,raised=opened(backend);at_open=list(backend.events)
 namespace.restore();at_reset=list(backend.events);unproved=namespace.close()
@@ -336,6 +338,7 @@ print(json.dumps({"cases":cases,"detail":detail}))
 // anchor is its unreaped child. An anchor that is not terminal holds the
 // caller without a time limit. A lost reap is unproved and nothing is
 // signaled after it, because the process ID is no longer reserved.
+// Not parallel: it measures the grace period and elapsed wait of the anchor.
 func TestRemoteAlphaESServiceTLSStatusChildNamespaceAnchorWait(t *testing.T) {
 	const probe = remoteAlphaESProcessIdentityLoader + remoteAlphaESChildNamespaceModel + `
 def ended(grace=1000.0,**faults):
@@ -424,6 +427,8 @@ print(json.dumps({"cases":cases,"detail":detail}))
 // reaped too. The fixed child stays unreaped for the cleanup owner. A child
 // at home is never waited for or signaled.
 func TestRemoteAlphaESServiceTLSStatusChildNamespaceEnd(t *testing.T) {
+	t.Parallel()
+
 	const probe = remoteAlphaESProcessIdentityLoader + remoteAlphaESChildNamespaceModel + `
 module.CHILD_GRACE=1000.0
 def spawned(**options):
@@ -529,6 +534,8 @@ print(json.dumps({"cases":cases,"detail":detail}))
 // with the capability literal, and on every path both children are reaped and
 // every probe descriptor is closed.
 func TestRemoteAlphaESServiceTLSStatusChildNamespaceProbe(t *testing.T) {
+	t.Parallel()
+
 	const probe = remoteAlphaESProcessIdentityLoader + remoteAlphaESChildNamespaceModel + `
 def probed(grace=1000.0,**faults):
     module.CHILD_GRACE=grace;module.WITNESS_DISPOSITION_UNPROVED=False
@@ -661,6 +668,7 @@ print(json.dumps({"cases":cases,"detail":detail}))
 // otherwise good command incomplete. The namespace here is
 // a recorder, so this runs on every host; the process boundary is the shared
 // local stand-in.
+// Not parallel: it gives a fixed child a 0.2-second timeout to test the timeout path.
 func TestRemoteAlphaESServiceTLSStatusChildNamespaceFixedCommand(t *testing.T) {
 	const probe = remoteAlphaESProcessIdentityLoader + remoteAlphaESStatusLocalProcessBoundary + `
 root=pathlib.Path(sys.argv[2]);child=root/"fixed-openssl"
@@ -811,6 +819,8 @@ print(json.dumps({"cases":cases,"detail":detail}))
 // with pidfd_send_signal, and prctl. Only the explicit answer that one of them
 // is missing skips.
 func TestRemoteAlphaESServiceTLSStatusChildNamespaceAnchorProcess(t *testing.T) {
+	t.Parallel()
+
 	const probe = remoteAlphaESProcessIdentityLoader + `
 import ctypes,select
 def unavailable():
@@ -840,7 +850,7 @@ def reaped(pidfd):
     return False
 def until(condition):
     # The bound only ends a failing case; a passing one returns at once.
-    deadline=time.monotonic()+20.0
+    deadline=time.monotonic()+60.0
     while not condition():
         if time.monotonic()>deadline:return False
         time.sleep(0.005)
@@ -881,11 +891,11 @@ first,second=(int(word) for word in os.read(report_r,64).split());os.close(repor
 pidfds={first:os.pidfd_open(first),second:os.pidfd_open(second)}
 # While the anchor's byte waits, the inherited write end of kept must already
 # be closed: the probe reads the ready pipe only after that end of input.
-ready,_write,_error=select.select([kept_r],[],[],20.0)
+ready,_write,_error=select.select([kept_r],[],[],60.0)
 closed=bool(ready) and os.read(kept_r,1)==b""
 data=b""
 while len(data)<=filled:
-    ready,_write,_error=select.select([ready_r],[],[],20.0)
+    ready,_write,_error=select.select([ready_r],[],[],60.0)
     chunk=os.read(ready_r,65536) if ready else b""
     if not chunk:break
     data+=chunk
@@ -896,7 +906,7 @@ held=sorted(int(name) for name in os.listdir("/proc/%d/fd"%anchor))
 record("the anchor closes every inherited descriptor but its standard streams, the control pipe and the ready pipe before it reports ready",
        closed and data[:filled]==b"f"*filled and word==b"r" and set(held)<={0,1,2,control_r,ready_w}
        and not terminal(anchor),(closed,filled,len(data),word,held))
-ready,_write,_error=select.select([ready_r],[],[],20.0)
+ready,_write,_error=select.select([ready_r],[],[],60.0)
 record("the anchor reports ready with one byte and then closes the ready pipe",
        bool(ready) and os.read(ready_r,1)==b"" and not terminal(anchor),ready)
 os.close(ready_r)
@@ -935,7 +945,7 @@ if parent==0:
 os.close(control_r);os.close(report_w)
 answer=os.read(report_r,64).decode().split();os.close(report_r);os.waitpid(parent,0)
 orphan=int(answer[0]) if len(answer)==2 else -1
-status=None;deadline=time.monotonic()+20.0
+status=None;deadline=time.monotonic()+60.0
 while orphan>0 and status is None and time.monotonic()<deadline:
     waited,code=os.waitpid(orphan,os.WNOHANG)
     if waited==orphan:status=code
@@ -949,7 +959,7 @@ record("an anchor whose parent ends is killed by the kernel while its control pi
        and os.WTERMSIG(status)==signal.SIGKILL,(answer,status))
 # The two anchors were the probe's only children. A process that an anchor
 # left behind came to the probe, which adopts orphans.
-left=[];remaining=True;deadline=time.monotonic()+20.0
+left=[];remaining=True;deadline=time.monotonic()+60.0
 while time.monotonic()<deadline:
     try:pid,_status=os.waitpid(-1,os.WNOHANG)
     except ChildProcessError:remaining=False;break
@@ -986,6 +996,8 @@ print(json.dumps({"capability":True,"cases":cases,"detail":detail}))
 // The three documents state the same rule, and the collector's source holds
 // the steps that the rule names.
 func TestRemoteAlphaESServiceTLSStatusChildNamespaceDocumentsContract(t *testing.T) {
+	t.Parallel()
+
 	routeRules := compactDocSection(t, mustRead(t, standingRouteRulesPath),
 		"`Bounded slice rule` fixed-child containment refinement:",
 		"The facade uses one fixed remote Python stage-creation helper.")
@@ -1194,7 +1206,7 @@ if reason is not None:
     print(json.dumps({"capability":False,"reason":reason}));sys.exit(0)
 # The grace bound is not under test here: a loaded test host must not turn one
 # late scheduling into a failure.
-module.CHILD_GRACE=30.0
+module.CHILD_GRACE=60.0
 def at_home():
     own=os.stat("/proc/self/ns/pid");children=os.stat("/proc/self/ns/pid_for_children")
     return (own.st_dev,own.st_ino)==(children.st_dev,children.st_ino)
@@ -1330,7 +1342,7 @@ def drain(reader):
         if chunk==b"":return data,False
         data+=chunk
 def let_go(reader,release):
-    release.write_bytes(b"");deadline=time.monotonic()+30
+    release.write_bytes(b"");deadline=time.monotonic()+60
     while time.monotonic()<deadline:
         if not drain(reader)[1]:return True
         time.sleep(0.02)
@@ -1349,6 +1361,8 @@ def reports(data):
 // pipe. A fork after the reset is an ordinary child. A namespace whose anchor
 // is gone admits no new process.
 func TestRemoteAlphaESServiceTLSStatusChildNamespaceRealKernel(t *testing.T) {
+	t.Parallel()
+
 	const probe = remoteAlphaESChildNamespaceRealPrelude + `
 before=descriptors()
 try:module.validate_process_capability();raised=None
@@ -1382,7 +1396,7 @@ os.close(report_w);outside=json.loads(os.read(report_r,64));os.close(report_r);o
 record("a fork after the reset is an ordinary child",outside==ordinary,(outside,ordinary))
 
 control=os.readlink("/proc/self/fd/%d"%namespace.control_write)
-deadline=time.monotonic()+10;held=[]
+deadline=time.monotonic()+60;held=[]
 while time.monotonic()<deadline:
     held=descriptors(namespace.anchor)
     if len(held)==4:break
@@ -1399,7 +1413,7 @@ record("the namespace leaves no descriptor in the collector",descriptors()==befo
 
 namespace=module.ChildNamespace();namespace.open()
 os.kill(namespace.anchor,signal.SIGKILL)  # this probe's own unreaped child
-deadline=time.monotonic()+10
+deadline=time.monotonic()+60
 while not module.waitid_terminal(namespace.anchor) and time.monotonic()<deadline:time.sleep(0.01)
 refusal=None;stray=-1
 try:
@@ -1450,6 +1464,7 @@ print(json.dumps({"capability":True,"cases":cases,"detail":detail}))
 // leaves the same descendant alive after the command returned, and a
 // descendant that keeps an ended child in the group holds the cleanup until it
 // ends by itself, so the cases above can fail.
+// Not parallel: it measures command time against the descendant lapse and uses a one-second child timeout.
 func TestRemoteAlphaESServiceTLSStatusChildNamespaceRealDescendants(t *testing.T) {
 	const probe = remoteAlphaESChildNamespaceRealPrelude + `
 root=pathlib.Path(sys.argv[2])
@@ -1550,6 +1565,7 @@ print(json.dumps({"capability":True,"cases":cases,"detail":detail}))
 // here is a child of the probe that runs the real fixed command with a fixed
 // child that never ends by itself. The control runs the same collector
 // without the namespace, and there both processes outlive it.
+// Not parallel: its control case waits one second to observe children outliving a killed collector.
 func TestRemoteAlphaESServiceTLSStatusChildNamespaceRealCollectorDeath(t *testing.T) {
 	const probe = remoteAlphaESChildNamespaceRealPrelude + `
 root=pathlib.Path(sys.argv[2])
@@ -1715,11 +1731,13 @@ hostile.chmod(0o700);module.OPENSSL=str(hostile)
 // therefore reaps every such stray.
 //
 // Each case runs its own collector as a child of the probe, with the real
-// probe and the real fixed command, and the probe gives it twenty seconds. A
+// probe and the real fixed command, and the probe gives it sixty seconds. A
 // collector that has not returned by then is killed, and the case fails. A
 // collector that returned must have returned the fixed child's output and
 // left no process of the command and no child of its own.
 func TestRemoteAlphaESServiceTLSStatusChildNamespaceRealSiblings(t *testing.T) {
+	t.Parallel()
+
 	const probe = remoteAlphaESChildNamespaceRealPrelude + `
 root=pathlib.Path(sys.argv[2])
 ` + remoteAlphaESChildNamespaceHostileChild + `
@@ -1734,7 +1752,7 @@ try:os.waitpid(-1,os.WNOHANG);child=True
 except ChildProcessError:child=False
 print(json.dumps({"answer":answer,"child":child}))
 '''
-BOUND=20.0
+BOUND=60.0
 def bounded(mode):
     fifo=root/("events-"+mode);release=root/("release-"+mode);log=root/("collector-"+mode+".log")
     os.mkfifo(fifo);reader=os.open(fifo,os.O_RDONLY|os.O_NONBLOCK)
@@ -1751,7 +1769,7 @@ def bounded(mode):
     os.close(reader)
     try:answer=json.loads(output)
     except ValueError:answer=None
-    return held,took,answer,alive,released,reports(data),reap_all(30),log.read_bytes()[-2000:]
+    return held,took,answer,alive,released,reports(data),reap_all(60),log.read_bytes()[-2000:]
 children=[]
 for mode,label,inside in (("sibling","that stays in its group",True),
                           ("sibling-setsid","that left the group with setsid",False)):
@@ -1794,6 +1812,7 @@ print(json.dumps({"capability":True,"cases":cases,"detail":detail}))
 // by itself, and give the kernel ten seconds. A kernel that refuses the
 // ptrace request leaves the descendant of the "stop" modes no way to stop
 // the anchor; the case then holds as it does for any other descendant.
+// Not parallel: it measures command time against the descendant lapse.
 func TestRemoteAlphaESServiceTLSStatusChildNamespaceRealDeafAnchor(t *testing.T) {
 	const probe = remoteAlphaESChildNamespaceRealPrelude + `
 root=pathlib.Path(sys.argv[2])

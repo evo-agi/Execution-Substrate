@@ -17,9 +17,9 @@ import (
 
 // writeIndexFile is how the index reaches the disk, through ars/store's
 // durable writes, syncFailure says whether those writes have stopped after a
-// failed sync, and withheldRegistrations names the registrations that the
-// ARS process whose sync failed answered with a failure. Tests replace them
-// to see that the index uses them.
+// failed or interrupted sync, and withheldRegistrations names the
+// registrations that were being written then and that ARS did not answer with
+// success. Tests replace them to see that the index uses them.
 var (
 	writeIndexFile        = store.WriteIndexAtomically
 	syncFailure           = store.SyncFailure
@@ -32,25 +32,36 @@ type FileIndex struct {
 	mu      sync.RWMutex
 }
 
-func Load(path string) (*FileIndex, error) {
+// Read returns the entries of the artifact index at path, by artifact digest,
+// checked as Load checks them. It writes nothing, unlike Load, so a command
+// that only looks at an index uses Read: one that runs as root would leave
+// ARS an index of root's.
+func Read(path string) (map[string]Entry, error) {
+	_, entries, err := readIndexFile(path)
+	return entries, err
+}
+
+// readIndexFile returns the bytes of the artifact index at path and the
+// entries they hold.
+func readIndexFile(path string) ([]byte, map[string]Entry, error) {
 	if strings.TrimSpace(path) == "" {
-		return nil, fmt.Errorf("storage.index_file is required")
+		return nil, nil, fmt.Errorf("storage.index_file is required")
 	}
 
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("open artifact index: %w", err)
+		return nil, nil, fmt.Errorf("open artifact index: %w", err)
 	}
 
 	var entries map[string]Entry
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&entries); err != nil {
-		return nil, fmt.Errorf("decode artifact index: %w", err)
+		return nil, nil, fmt.Errorf("decode artifact index: %w", err)
 	}
 	var trailing json.RawMessage
 	if err := decoder.Decode(&trailing); err != io.EOF {
-		return nil, fmt.Errorf("decode artifact index: trailing data after first JSON document")
+		return nil, nil, fmt.Errorf("decode artifact index: trailing data after first JSON document")
 	}
 
 	if entries == nil {
@@ -59,8 +70,18 @@ func Load(path string) (*FileIndex, error) {
 
 	for artifactDigest, entry := range entries {
 		if err := validateEntry(artifactDigest, entry); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+	}
+	return data, entries, nil
+}
+
+// Load reads the artifact index at path for ARS to serve, and writes it
+// again.
+func Load(path string) (*FileIndex, error) {
+	data, entries, err := readIndexFile(path)
+	if err != nil {
+		return nil, err
 	}
 
 	// An earlier ARS process may have renamed a new index into place and
@@ -71,11 +92,12 @@ func Load(path string) (*FileIndex, error) {
 	// so ARS writes the same bytes again as a new index and renames it into
 	// place. That also proves at startup that ARS can write and open the index
 	// directory, which every registration does. When ARS starts with its
-	// writes stopped by an earlier failed sync, it writes nothing: it serves
-	// the index for reading and refuses every registration. It does not serve
-	// a registration that the process whose sync failed was writing: that
-	// process answered it with a failure, but its rename may have put it in
-	// the index found.
+	// writes stopped because an earlier process's sync failed or was
+	// interrupted, it writes nothing: it serves the index for reading and
+	// refuses every registration. It does not serve the registration that
+	// the earlier process was writing then: that process answered it with a
+	// failure or not at all, but its rename may have put it in the index
+	// found.
 	if syncFailure() == nil {
 		if err := writeIndexFile(path, data, ".artifact-index-", filepath.Dir(path), ""); err != nil {
 			return nil, fmt.Errorf("write artifact index again: %w", err)
@@ -84,7 +106,7 @@ func Load(path string) (*FileIndex, error) {
 		for _, artifactDigest := range withheldRegistrations() {
 			if _, held := entries[artifactDigest]; held {
 				delete(entries, artifactDigest)
-				log.Printf("ARS does not serve the registration of %s, which it answered with a failure when a sync failed; publish it again once the host rebooted", artifactDigest)
+				log.Printf("ARS does not serve the registration of %s, which it did not answer with success before its writes stopped; publish it again once the host rebooted", artifactDigest)
 			}
 		}
 	}

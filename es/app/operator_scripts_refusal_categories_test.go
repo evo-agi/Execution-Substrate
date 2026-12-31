@@ -21,9 +21,9 @@ import (
 // grant for this caller, the helper now files it as an admission policy
 // refusal and names the operator's workload grant.
 func TestPrepareScriptCategorizesANetworkRefusalAsAnAdmissionPolicyRefusal(t *testing.T) {
-	const operator, controlPlane = "operator/local", "service/control-plane"
+	const operator, other = "operator/local", "user/alice"
 	stack := startStack(t, stackOptions{
-		AllowedExecutionCallerPrefixes: []string{operator, controlPlane},
+		AllowedExecutionCallerPrefixes: []string{operator, other},
 		NetworkAccess:                  true,
 		// The only grant names another ES caller, so operator/local's
 		// network run is refused.
@@ -32,9 +32,9 @@ func TestPrepareScriptCategorizesANetworkRefusalAsAnAdmissionPolicyRefusal(t *te
 			return &esconfig.AdmissionPolicyConfig{WorkloadGrants: &esconfig.WorkloadGrantsConfig{
 				EgressLanes: []esconfig.WorkloadEgressLaneConfig{{Name: esconfig.WorkloadEgressLaneUnrestricted, ReachesWorkloadVault: &reaches}},
 				Rules: []esconfig.WorkloadGrantRuleConfig{{
-					ID:                 "control-plane-only",
+					ID:                 "other-caller-only",
 					PublisherPrincipal: "spiffe://execution.internal/" + operator,
-					CallerPrincipal:    "spiffe://execution.internal/" + controlPlane,
+					CallerPrincipal:    "spiffe://execution.internal/" + other,
 					SignerKeyID:        keyID,
 					ArtifactType:       "static-service",
 					RuntimeProfile:     esconfig.WorkloadGrantRuntimeProfileDefault,
@@ -251,7 +251,11 @@ func TestDiagnosticsPolicyBundleCollectsTheESLog(t *testing.T) {
 
 	repoRoot := executionPlatformRepoRoot(t)
 	scriptPath := filepath.Join(repoRoot, "scripts", "70_diagnostics.sh")
+	// The script refuses a folder that its group can write, as umask 002 leaves it.
 	bundleBase := t.TempDir()
+	if err := os.Chmod(bundleBase, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	cmd := exec.Command(scriptPath, "--category", "admission policy refusal", "--output-dir", bundleBase)
 	cmd.Dir = repoRoot
 	cmd.Env = append(os.Environ(), "BRINGUP_DIR="+bringupDir)

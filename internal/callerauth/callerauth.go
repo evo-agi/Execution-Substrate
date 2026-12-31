@@ -1,5 +1,5 @@
 // Package callerauth authenticates the caller of a request to an ES service
-// (ARS, AGS, EGS, CGS and ES). It reads the caller's SPIFFE ID from the
+// (ARS, AGS, EGS and ES). It reads the caller's SPIFFE ID from the
 // verified TLS client certificate and refuses the request when that identity
 // is missing, ambiguous, malformed, outside the ES trust domain or a workload
 // identity, when the verified chain is no longer (or not yet) within its
@@ -9,7 +9,9 @@
 // issuing CA together and the certificate does not keep to it.
 //
 // The package owns authentication only: who is calling. Which authenticated
-// callers may use which route (authorization) stays with each service.
+// callers may use which route (authorization) stays with each service. Because
+// it alone reads the connections ES accepts, it also tells ES when a caller
+// sends more before its request is answered (UntilMoreData).
 //
 // ES reads its caller from the TLS connection its server accepted, not from
 // the request: its server accepts connections through NewListener, which
@@ -22,7 +24,7 @@
 // state or a request, or change the certificates it is read from.
 //
 // The rules are the contract in .docs/system_overview/contracts.md, section
-// "3A. Caller Authentication". The six services use this package and keep
+// "3A. Caller Authentication". The four services use this package and keep
 // no copy of these rules.
 package callerauth
 
@@ -71,6 +73,10 @@ var (
 	ErrIssuerNamespace       = errors.New("callerauth: the certificate's issuing CA and its path namespace do not keep to a namespace issuer binding")
 )
 
+// ErrMoreData is the cause of the end of an UntilMoreData context whose caller
+// sent more before it was answered.
+var ErrMoreData = errors.New("callerauth: the caller sent more on the connection before its request was answered")
+
 // workloadPathSegment is the first path segment of every workload identity:
 // the named identities spiffe://execution.internal/workload/<name>, the
 // per-run identities reserved below them, and the shared ID
@@ -102,7 +108,7 @@ type SPIFFEID struct {
 // requirement of a path, because the trust domain's own ID names no
 // workload, plus the refusal of workload identities. Callers use
 // ParseSPIFFEID for caller identities only: an authenticated caller, an
-// allowlist prefix, or a CGS principal.
+// allowlist prefix, or a principal that a workload grant names.
 func ParseSPIFFEID(raw string) (SPIFFEID, error) {
 	if !strings.HasPrefix(raw, spiffeScheme) {
 		return SPIFFEID{}, ErrMalformedSPIFFEID
@@ -514,6 +520,11 @@ type serverConn struct {
 	deadlines     sync.Mutex
 	readDeadline  time.Time
 	writeDeadline time.Time
+
+	// endRequest ends the context UntilMoreData made for the request being
+	// answered. It is nil while there is none.
+	watch      sync.Mutex
+	endRequest context.CancelCauseFunc
 }
 
 // handshake runs the connection's TLS handshake once, as Go's HTTP server
@@ -580,7 +591,18 @@ func (c *serverConn) Read(b []byte) (int, error) {
 	if err := c.handshake(); err != nil {
 		return 0, err
 	}
-	return c.tls.Read(b)
+	n, err := c.tls.Read(b)
+	if n > 0 && len(b) == 1 {
+		// Go's HTTP server reads a single byte only to notice, while a
+		// request is answered, that its caller has left. The byte it got
+		// ends that watch.
+		c.watch.Lock()
+		if c.endRequest != nil {
+			c.endRequest(ErrMoreData)
+		}
+		c.watch.Unlock()
+	}
+	return n, err
 }
 
 func (c *serverConn) Write(b []byte) (int, error) {
@@ -637,6 +659,32 @@ func ConnContext(ctx context.Context, c net.Conn) context.Context {
 		return context.WithValue(ctx, connectionKey{}, conn)
 	}
 	return ctx
+}
+
+// UntilMoreData returns r's context, ended with the cause ErrMoreData once the
+// caller sends anything more on r's connection. Go's HTTP server ends r's
+// context when the caller closes the connection, but stops watching for that
+// at the first byte after the request, so a caller who sends one and leaves
+// would otherwise go unnoticed. Call it before r's body is read, and call stop
+// when r is answered. A request on a connection that ConnContext did not keep
+// gets its own context.
+func UntilMoreData(r *http.Request) (ctx context.Context, stop context.CancelFunc) {
+	ctx, end := context.WithCancelCause(r.Context())
+	conn, ok := r.Context().Value(connectionKey{}).(*serverConn)
+	if !ok || conn == nil {
+		return ctx, func() { end(nil) }
+	}
+	conn.setEndRequest(end)
+	return ctx, func() {
+		conn.setEndRequest(nil)
+		end(nil)
+	}
+}
+
+func (c *serverConn) setEndRequest(end context.CancelCauseFunc) {
+	c.watch.Lock()
+	defer c.watch.Unlock()
+	c.endRequest = end
 }
 
 // ConnectionCaller is a caller that AuthenticateConnection read from the TLS

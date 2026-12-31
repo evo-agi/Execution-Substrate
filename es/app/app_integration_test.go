@@ -9,7 +9,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -40,7 +39,9 @@ import (
 	"execution-substrate/es/controlstate"
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence/evidencetest"
 	"execution-substrate/internal/contracts/runtimeconfig"
+	"execution-substrate/internal/secretstore/secretstoretest"
 )
 
 func TestPrepareFlowReturnsBoundedPreflightSuccess(t *testing.T) {
@@ -232,12 +233,12 @@ func TestPrepareReturns403WhenCallerIsDisallowed(t *testing.T) {
 	}
 }
 
-func TestPrepareAllowsConfiguredControlPlaneCaller(t *testing.T) {
+func TestPrepareAllowsConfiguredServiceCaller(t *testing.T) {
 	stack := startStack(t, stackOptions{
-		AllowedExecutionCallerPrefixes: []string{"service/control-plane"},
+		AllowedExecutionCallerPrefixes: []string{"service/release-bot"},
 	})
 
-	response := doJSONRequest(t, stack.es.Addr(), http.MethodPost, "/v1/executions:prepare", stack.fixture.clientTLSConfig(t, "service/control-plane", false), buildPrepareRequestBody(t, stack))
+	response := doJSONRequest(t, stack.es.Addr(), http.MethodPost, "/v1/executions:prepare", stack.fixture.clientTLSConfig(t, "service/release-bot", false), buildPrepareRequestBody(t, stack))
 	defer response.Body.Close()
 
 	if response.StatusCode != http.StatusOK {
@@ -294,7 +295,7 @@ func TestPrepareAppliesConfiguredNamespaceIssuers(t *testing.T) {
 // for the same artifact that requests the network, get different answers
 // when the one grant names only one of them.
 func TestPrepareGivesTheNetworkOnlyToTheCallerItsGrantNames(t *testing.T) {
-	const operator, controlPlane = "operator/local", "service/control-plane"
+	const operator, other = "operator/local", "user/alice"
 	grantTo := func(caller string) func(string) *esconfig.AdmissionPolicyConfig {
 		return func(keyID string) *esconfig.AdmissionPolicyConfig {
 			reaches := true
@@ -312,14 +313,14 @@ func TestPrepareGivesTheNetworkOnlyToTheCallerItsGrantNames(t *testing.T) {
 			}}
 		}
 	}
-	for _, granted := range []string{operator, controlPlane} {
+	for _, granted := range []string{operator, other} {
 		t.Run("grant names "+granted, func(t *testing.T) {
 			stack := startStack(t, stackOptions{
-				AllowedExecutionCallerPrefixes: []string{operator, controlPlane},
+				AllowedExecutionCallerPrefixes: []string{operator, other},
 				NetworkAccess:                  true,
 				AdmissionPolicy:                grantTo(granted),
 			})
-			for _, caller := range []string{operator, controlPlane} {
+			for _, caller := range []string{operator, other} {
 				response := doJSONRequest(t, stack.es.Addr(), http.MethodPost, "/v1/executions:prepare", stack.fixture.clientTLSConfig(t, caller, false), buildPrepareRequestBody(t, stack))
 				body := mustReadBody(t, response.Body)
 				response.Body.Close()
@@ -740,11 +741,12 @@ func startDependencyStack(t *testing.T, opts stackOptions) *testStack {
 			BootstrapIssuerCommonName: fixture.bootstrapCACN,
 		},
 		Signer: egsconfig.SignerConfig{
-			Algorithm:     "ed25519",
-			KeyID:         fixture.egsKeyID,
-			PrivateKeyHex: fixture.egsPrivateKeyHex,
-			PublicKeyHex:  fixture.egsPublicKeyHex,
+			Algorithm:    "ed25519",
+			KeyID:        fixture.egsKeyID,
+			KeyName:      "egs-signing-1",
+			PublicKeyHex: fixture.egsPublicKeyHex,
 		},
+		SecretStore: fixture.egsStore.Config(),
 		RuntimeTrust: egscontract.RuntimeTrustPolicy{
 			SignerPolicy: egscontract.SignerPolicy{
 				AllowedSigners: allowedSigners,
@@ -1079,21 +1081,6 @@ func writeBlobBytes(t *testing.T, rootDir string, data []byte) string {
 	return digest
 }
 
-func overwriteBlobBytes(t *testing.T, rootDir string, digest string, data []byte) {
-	t.Helper()
-
-	blobPath, err := arsstore.ResolvePath(rootDir, digest)
-	if err != nil {
-		t.Fatalf("resolve blob path: %v", err)
-	}
-	if err := os.MkdirAll(filepath.Dir(blobPath), 0o755); err != nil {
-		t.Fatalf("mkdir blob dir: %v", err)
-	}
-	if err := os.WriteFile(blobPath, data, 0o600); err != nil {
-		t.Fatalf("overwrite blob: %v", err)
-	}
-}
-
 func readJSONBlob(t *testing.T, rootDir string, digest string, target any) {
 	t.Helper()
 
@@ -1163,18 +1150,26 @@ type tlsFixture struct {
 	agsClientCertPath       string
 	agsClientKeyPath        string
 
-	egsKeyID         string
-	egsPublicKey     ed25519.PublicKey
-	egsPublicKeyHex  string
-	egsPrivateKeyHex string
+	egsKeyID        string
+	egsPublicKey    ed25519.PublicKey
+	egsPublicKeyHex string
+	egsStore        *secretstoretest.Server
 
-	agsKeyID         string
-	agsPublicKey     ed25519.PublicKey
-	agsPublicKeyHex  string
-	agsPrivateKey    ed25519.PrivateKey
-	agsPrivateKeyHex string
+	agsKeyID        string
+	agsPublicKey    ed25519.PublicKey
+	agsPublicKeyHex string
+	agsPrivateKey   ed25519.PrivateKey
+	agsStore        *secretstoretest.Server
 
 	bootstrapCACN string
+}
+
+// storeWithKey starts the secret store of a service that signs with key.
+func storeWithKey(t *testing.T, service string, key ed25519.PrivateKey) *secretstoretest.Server {
+	t.Helper()
+	store := secretstoretest.NewServer(t, service)
+	store.Memory.PutSigningKey(service+"-signing-1", key)
+	return store
 }
 
 func newTLSFixture(t *testing.T) *tlsFixture {
@@ -1257,12 +1252,12 @@ func newTLSFixture(t *testing.T) *tlsFixture {
 		egsKeyID:                "egs-trust-model-signer",
 		egsPublicKey:            egsPublicKey,
 		egsPublicKeyHex:         hex.EncodeToString(egsPublicKey),
-		egsPrivateKeyHex:        hex.EncodeToString(egsPrivateKey),
+		egsStore:                storeWithKey(t, "egs", egsPrivateKey),
 		agsKeyID:                "ags-artifact-fact-signer",
 		agsPublicKey:            agsPublicKey,
 		agsPublicKeyHex:         hex.EncodeToString(agsPublicKey),
 		agsPrivateKey:           agsPrivateKey,
-		agsPrivateKeyHex:        hex.EncodeToString(agsPrivateKey),
+		agsStore:                storeWithKey(t, "ags", agsPrivateKey),
 		bootstrapCACN:           "bootstrap-ca",
 	}
 }
@@ -1309,19 +1304,6 @@ func (f *tlsFixture) clientTLSConfigForServer(t *testing.T, serverName string, s
 	}
 	cfg.Certificates = []tls.Certificate{certificate}
 	return cfg
-}
-
-func (f *tlsFixture) serverTLSConfig(t *testing.T, serverName string) *tls.Config {
-	t.Helper()
-
-	rootCAs := x509.NewCertPool()
-	rootCAs.AddCert(f.runtimeCA)
-
-	return &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		RootCAs:    rootCAs,
-		ServerName: serverName,
-	}
 }
 
 func signedArtifactEvidenceJSON(
@@ -1385,7 +1367,7 @@ func signedArtifactEvidenceJSON(
 	if err != nil {
 		t.Fatalf("canonicalize artifact evidence: %v", err)
 	}
-	record.Seal = evidence.NewSeal(canonical, fixture.agsKeyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(fixture.agsPrivateKey, canonical)))
+	record.Seal = evidencetest.Seal(t, canonical, fixture.agsKeyID, fixture.agsPrivateKey)
 	return mustMarshalJSON(t, record)
 }
 
@@ -1453,11 +1435,6 @@ func artifactDiscoveryJSON(
 			MediaType: "application/octet-stream",
 		},
 	})
-}
-
-func digestBytes(data []byte) string {
-	sum := sha256.Sum256(data)
-	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 func createCertificateAuthority(t *testing.T, commonName string) (*x509.Certificate, *rsa.PrivateKey, []byte) {

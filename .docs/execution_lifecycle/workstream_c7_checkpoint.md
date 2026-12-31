@@ -93,7 +93,6 @@ Workstream C0-C6 are present.
 The next Workstream C slice must explicitly preserve these current edges until
 a documented migration or versioning plan changes them:
 
-- `control-plane-normal-shell/v1`.
 - `execution_substrate.runtime_profile`.
 - `GET /v1/executions:contract` remains a narrow producer declaration, not
   health/readiness/run authority.
@@ -171,8 +170,8 @@ evidence appears.
 
 ### Runtime Profile Compatibility Matrix Cleanup
 
-- Why safe: clarifies the current `execution_substrate.runtime_profile` and
-  `control-plane-normal-shell/v1` compatibility matrix before new behavior.
+- Why safe: clarifies the current `execution_substrate.runtime_profile`
+  compatibility matrix before new behavior.
 - Risks: treating the current annotation/profile vocabulary as settled
   architecture or changing enablement semantics by documentation drift.
 - Stop conditions: cleanup implies a new runtime profile, package kind,

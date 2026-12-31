@@ -36,8 +36,8 @@ receipt verification, or authority-bearing state machine, those contracts and
 the documented permit/receipt identifier-grammar mismatch require an explicit
 owning design decision and review. Pure future image-relation work may reason
 only about untrusted bytes. This pointer changes no ES Workstream C priority,
-current admission/Nomad lifecycle authority, caller SPIFFE allowlist, workload
-JWT endpoint, or `control-plane-normal-shell/v1` compatibility edge.
+current admission/Nomad lifecycle authority, caller SPIFFE allowlist, or
+workload JWT endpoint.
 
 Active bounded contract tranche: submit idempotency, submit correlation, and
 recovery are now selected as the ES-owned documentation seam for the
@@ -48,7 +48,10 @@ admission-local pure Go model and tests in
 `es/admission/internal/reliablesubmit`. The current source-bearing persistence
 tranche extends that same private package with a backend-neutral claim-store
 port, durable semantic service, private durable-record codec, shared backend
-conformance tests, and a same-package SQLite implementation. The package remains
+conformance tests, and a same-package SQLite implementation. That port carries
+claims, replay-key use, progress writes, operational admission, operational
+writer turns, operational expiry and replay-object allocation; SQLite remains
+its only implementation. The package remains
 transport-neutral, unwired from submit, and unavailable through public runtime
 surfaces. It models opaque caller/key, effective-plan binding, phase, replay,
 disclosure, durable uniqueness, revision/CAS, and provider-effect ordering
@@ -143,11 +146,10 @@ tests; this documentation; the signed trust sequence, the release and Nomad
 access answers, retention, and the run submitter; commissioning; the public
 wire; the reconciler; the proven-not-sent dispatch; the client and the native
 box run; and last the refusal of unkeyed submit. That last change is the
-coordinated compatibility plan the current decision rules require before
-`control-plane-normal-shell/v1`, `sync` mode, caller mounts, granted workload
-network access and other images stop being accepted; they return only as the
-keyed shape widens. Until each change lands, this section's statements about
-current behavior hold.
+coordinated compatibility plan the current decision rules require before `sync`
+mode, caller mounts, granted workload network access and other images stop being
+accepted; they return only as the keyed shape widens. Until each change lands, this
+section's statements about current behavior hold.
 
 **Current invariant:** real artifact, capability, target, runtime-profile,
 policy and trust admission remain authoritative; successful legacy receipt,
@@ -159,8 +161,8 @@ zero, and omitted CPU/memory to 10/128. Request maps, slices and resources are
 owned after the admission copy. Environment and mount admission are those of
 the shared admission path (`.docs/execution_lifecycle/contracts.md`, section
 5); the foundation adds no rule of its own. Caller, profile and platform
-environment precedence, policy-fetched payload reuse and both implicit default
-and explicit `control-plane-normal-shell/v1` profile behavior remain in force.
+environment precedence, policy-fetched payload reuse and the implicit default
+profile remain in force.
 
 **Bounded slice rule:** `prepareAdmission` first owns a copy of the request and
 performs its established artifact, trust, Vault/auth and policy reads and gates.
@@ -343,6 +345,8 @@ bodies, dependency JSON and admission-policy payloads are each limited to
 per-mount compressed transport and extracted regular-file bodies to 8 MiB,
 with 32 MiB aggregate limits for each; complete decompressed tar streams to
 16 MiB per mount and 64 MiB aggregate, including headers and trailing bytes;
+all mounts together to 4,096 files and folders, and each path in a mount
+archive to 64 names of at most 255 bytes;
 runtime support to one stable no-follow regular file of at most 32 MiB;
 normalized Vault and selected system CA inputs to 256 KiB each, with a combined
 bundle limit of 524,289 bytes. These are per-submission limits, not a global
@@ -354,7 +358,9 @@ A genuinely Submit-disabled service does not acquire run or staging effects.
 canonical generated service remains Submit-configured and still performs key
 loading and root capability qualification before listening.
 Root claim refuses every pre-existing object and never chowns, chmods, adopts,
-recurses through or deletes it. Two missing roots under the same deepest
+recurses through or deletes it; the private keyed handoff's claim of a stopped
+attempt's root is the one exception
+(`../execution_lifecycle/reliable_submit_operational_handoff.md`, section 5). Two missing roots under the same deepest
 existing lookup context reject before provisioning; roots with provably
 disjoint existing parents may be created one component at a time with the pair
 requalified after each creation. Cleanup may remove only an exact object whose
@@ -410,114 +416,14 @@ Review-07 post-registration check, and cleanup authority do not change. This
 candidate requires a fresh independent Review-08 audit; native runtime,
 mounted-topology, and deployment gates remain open.
 
-**Review-09 PROOF-EVIDENCE-01 bounded proof-artifact refinement:** the accepted
-Review-08 source and native linux/amd64 fixtures do not qualify the remaining
-live supported-local proof. The existing proof wrapper copied the whole guest
-proof workspace into host `.out`, including `managed-secrets.conf`, private
-keys, SPIRE/Vault state, and workdirs. The runtime-identity example also emits
-the proof secret value in its raw logs, so raw execution logs are not safe
-evidence. The selected repair collects only explicitly classified top-level
-proof evidence, records a deterministic relative-path and SHA-256 manifest,
-uses a private `0700` host proof directory, and uses the same fail-closed
-collector on normal progress and failure finalization. Missing safe outputs may
-be omitted; selected unsafe types or excessive sizes fail collection without
-recursive fallback. The proof collector is evidence projection, not ES,
-Nomad, Vault, SPIRE, result-auth, or cleanup authority. The externally
-provisioned retained-result key remains outside proof-owned cleanup. The live
-supported-local compatibility proof and independent Review-09 audit remain
-open; this repair does not enable reliable submit or deployment.
-
-**Review-10 PROOF-RAW-OBS-01 / PROOF-RESULT-01 / PROOF-HOST-SCRATCH-01 /
-PROOF-GENERATION-01 bounded proof-artifact repair:** artifact review of the
-authenticated Review-09 candidate found that filename admission still copied
-raw Nomad/Docker/systemd observations and opaque result bytes, while a
-recursive host source snapshot and direct transcripts remained under host
-`.out`. The host proof directory is evidence-only. A separate task-owned
-private bootstrap scratch holds transport inputs and is removed only after
-identity-bound exact cleanup; failure to prove that cleanup retains scratch
-and reports the condition without widening deletion. The source snapshot uses
-guarded Git's tracked and non-ignored untracked source selection, including
-tracked `.out/Dockerfile`, with deterministic manifest and archive metadata;
-ignored or sensitive local files never enter it. Guest evidence is fixed-schema
-projection only: raw Nomad/Docker/systemd configuration, logs, response bodies,
-and retained result bundles are not host evidence. The controlled normal-shell
-bundle is checked against an exact bounded proof-only schema and represented
-only by hashes, sizes, and fixed assertions. Each guest collection publishes
-an exclusive setup, final, or failure generation; a complete final host
-manifest covers every other retained evidence file and explicitly excludes
-its own root record. This is a bounded slice rule
-refinement of proof artifacts, not ES/CP/Nomad authority. Live supported-local
-proof, independent Review-10 audit, deployment, and reliable-submit enablement
-remain open.
-
-**Review-11 PROOF-EXEC-STATUS-01 / PROOF-NODE-DETAILS-01 /
-PROOF-HOST-MANIFEST-01 / PROOF-RUN-LINEAGE-01 bounded proof repair:**
-source review of the authenticated Review-10 candidate found a deterministic
-second-capture collision on the base status projection, an aggregate-unbounded
-node-detail fetch with prefix-only URL admission, a host-manifest self-coverage
-overclaim, and missing retained run lineage. A labeled capture writes only its
-labeled summary, status, and execution projections, avoiding mixed base
-lineage after a partial second capture. It retains a validated public run ID, its derived
-Nomad job ID, and a bounded allocation ID with its labeled summary and fixed
-execution projection. An unlabeled capture alone may write the base status
-projection. Node details are fetched only from a precisely parsed loopback
-authority, with per-response and aggregate bounds and incremental fixed-count
-projection. The final host manifest is the root evidence record: its explicit
-self-exclusion field states that rows cover every other retained evidence file,
-and its bytes and digest are verified after writing. This is a proof-only
-bounded slice rule refinement with no ES source, runtime, result-authentication,
-public API, or reliable-submit authority change. Live supported-local proof,
-fresh independent Review-11 audit, deployment, and reliable-submit enablement
-remain open.
-
-**Review-12 PROOF-RUN-LINEAGE-01 exact-one allocation repair:** the independent
-Review-11 source audit blocked allocation lineage because the proof wrapper
-retained the first entry from `nomad job allocs -json` without a repository-backed
-ordering guarantee. Each unique supported-local proof job must have exactly one
-Nomad allocation before the wrapper observes that allocation and retains its
-bounded ID. Zero or multiple entries, a malformed entry, or an invalid ID fail
-closed without a Nomad execution projection, result validation, or proof
-success. Previously captured safe evidence remains eligible only for the
-exclusive failure generation, with the primary failure status preserved. This
-is a proof-only bounded slice rule, not a general Nomad retry, reschedule, or
-multi-allocation policy; it does not alter ES's internal allocation-selection
-policy. If multiple meaningful allocations become normal, the
-proof contract must be redesigned explicitly. Live supported-local proof,
-fresh independent Review-12 audit, deployment, and reliable-submit enablement
-remain open.
-
-**Review-13 PROOF-RUN-LINEAGE-01 strict-JSON allocation refinement:** the
-independent Review-12 source audit blocked the proof allocation parser because
-Python's default JSON decoder accepts nonstandard `NaN`, `Infinity`, and
-`-Infinity` constants in otherwise selectable allocation responses. The
-proof-only bounded slice rule requires strict JSON for the complete allocation
-list, including unknown and nested fields. Any nonstandard constant fails with
-the fixed safe allocation-list error before entry or ID selection, allocation
-observation, lineage publication, staging check, result validation, or proof
-success. Exact-one record count, order independence, duplicate refusal, and
-the fixed lineage projection remain unchanged. This refinement does not alter
-ES's internal allocation-selection policy, public contracts, runtime, or
-reliable-submit wiring. Live supported-local proof, fresh independent
-Review-13 audit, deployment, and reliable-submit enablement remain open.
-
-**Review-17 PROOF-RESULT-HANDOFF-01 bounded proof-consumer repair:** the
-Review-16 live supported-local proof passed both executions and captures but
-stopped at result-validation because the producer's private workdir result
-was never copied to the proof-root input expected by the consumer. The
-selected correction binds validation to the already captured normal-shell
-summary, its exact selected workdir and result path, and the matching fixed
-Nomad lineage. It requires successful terminal exit-zero result availability,
-positive bounded byte count, an unchanged original summary, and a stable
-regular single-link result reached through held no-follow directories. It
-then applies the unchanged exact proof bundle schema to those bytes and
-publishes only the existing fixed safe result projection. Missing or rejected
-input fails the existing result-validation phase and failure finalizer; no
-legacy alias or another workdir is selected. The synthetic producer-shaped
-regression no longer pre-creates the old alias. This proof-only bounded slice
-rule does not widen result authentication, execution, collection, cleanup,
-or cross-service authority. The historical live bundle was not inspected for
-schema acceptance; independent source review and a separately authorized
-live proof remain open.
+**Supported-local proof wrapper, retired:** script 73, which ran the
+supported-local proof on the Mac VM and collected its evidence, is gone with
+the Control Plane runtime profile it proved, and so are its evidence, lineage
+and result-handoff rules (Reviews 09 to 13 and 17). A later proof tool that
+copies guest files to a host starts from their one lasting lesson: the proof
+workspace holds private keys, SPIRE and Vault state and raw logs that can carry
+secrets, so it collects only named, classified evidence files and never the
+workspace.
 
 **Targeted source-review repair status:** R2 through R5 are bounded local
 corrections to the isolated candidate. R1 is selected for a candidate-only
@@ -616,15 +522,14 @@ remaining acceptance gates.
 
 **Review-04 follow-up status:** source review found two remaining F1
 configured-consumer defects. The setup script's sourceability guard does not
-dispatch the wrapper's canonical `bash -s -- setup` stdin invocation, and the
+dispatch the canonical `bash -s -- setup` stdin invocation, and the
 supported-local key-placement fence fails to reject a filesystem-root owned
-proof scope before the wrapper's later collection path. Review-05 selects only
-the entrypoint and lexical owned-scope repair: direct-file and canonical stdin
-setup dispatch exactly once, sourcing remains inert, and every declared
-proof/bootstrap/repository/collection scope must be a clean single-leading-slash
-non-root path before wrapper mutation or finalizer registration. Root and
-ancestor/descendant overlap must fail closed without key-path diagnostics.
-The Review-04 F2 retention and F3 key-parent fixes remain in force. Synthetic
+proof scope. Review-05 selects only the entrypoint and lexical owned-scope
+repair: direct-file and canonical stdin setup dispatch exactly once, sourcing
+remains inert, and every declared proof scope must be a clean
+single-leading-slash non-root path before setup writes anything. Root and
+ancestor/descendant overlap must fail closed without key-path diagnostics. The
+Review-04 F2 retention and F3 key-parent fixes remain in force. Synthetic
 entrypoint evidence does not qualify a live guest, physical alias isolation,
 independent assessment, or any remaining acceptance gate.
 
@@ -638,6 +543,15 @@ bounded before rollout. The held descriptor and pre-dispatch validation do not
 by themselves prove the later Nomad/Docker host mount, and captured in-memory
 bytes are not durable replay custody. Image tags do not prove immutable image
 content. One Nomad registration per unkeyed Submit does not deduplicate retries.
+
+One narrow exception is accepted and not implemented, to this rule and to every
+page that repeats it: once the time that the owner set for a finished run's
+output is over, or when the owner trims the record of that run, ES deletes the
+run's own output in the staging folder: its result files, and the log and the
+list of those files that ES's supervisor left. The conditions are those of the
+[run record](../execution_lifecycle/run_record.md), section 9. The right to
+delete comes from the owner, who set the time or trims the record, not from the
+end of the run or from its output. Everything else of a run root stays retained.
 
 **Acceptance boundaries selected on 2026-11-13:** the development-qualified
 source foundation above is an evidence disposition for the exact authenticated
@@ -712,8 +626,7 @@ owned material. ES does not rely on ARS for their integrity: every ARS blob
 read by digest is hashed by ES and used only when it equals the requested
 digest (`.docs/execution_lifecycle/contracts.md` section 5A). Current authority
 handoff is unconditionally applicable for every admitted Submit; no plan-level
-applicability degree of freedom remains, while the Codex credential-location
-subcomponent remains genuinely optional.
+applicability degree of freedom remains.
 
 Separate private material owns payload, runtime-support, compressed/parsed
 mount, normalized Vault CA, and combined trust-bundle bytes. Captured host
@@ -764,36 +677,33 @@ are not public or ordinary-log diagnostics. The three governed result-retention
 calls emit only `es result retention failed run_id=%s` with the validated public
 run ID.
 
-Submit registration, projected-allocation list, and allocation-detail JSON use
-the existing 256 KiB transport boundary and one compatible JSON document;
+Submit registration and projected-allocation list JSON use the existing 256 KiB
+transport boundary and one compatible JSON document;
 unknown provider fields remain accepted. `fetchJob` remains explicitly
 unbounded but one-document because Nomad job summaries echo `Task.Env` and the
 rest of the job, and no rule bounds that echo: caller-environment aggregates
 are bounded by the 256 KiB `:prepare` and `:submit` request body, but the echo
 also carries ES's own job fields and environment entries. Successful
-authenticated public Logs remain unbounded opaque workload-output bytes and are
-not structured provider JSON. B2 therefore selects neither a universal
-provider-response limit nor a public Logs byte/oversize policy.
+authenticated public Logs are opaque workload-output bytes of at most 64 MiB,
+the limit of `.docs/execution_lifecycle/contracts.md` section 8, and are
+not structured provider JSON. B2 selects no universal provider-response limit.
 
 `preparedAdmission` carries the private formatter marker as its first anonymous
 field, redacts ordinary formatting and formatted standard-library logging to
 `<private execution value redacted>`, and remains `{}` under ordinary
 `encoding/json`. This is bounded defense in depth, not reflection, `unsafe`,
 malicious same-package, arbitrary-serializer, secure-erasure, or authorization-
-to-log protection. A second complete source-distinct direct literal job and
-authority-handoff golden covers `control-plane-normal-shell/v1` through real
-`Service.Submit`; it is ES profile-coverage evidence, not a snapshot of the
-current Control Plane request or a transfer of CP authority. The rejected
-2.9 MB position-indexed B2 guard is not accepted assurance and is replaced,
-not repaired or rolled back. Permanent B2 assurance is behavior-first; the
-structural part is local, directly authored, and position-independent; and
-non-purging cancellation is enforced by a private construction that has no
-purge option. Its compact inventory freezes the current public execution JSON
-fields and the Nomad response fields production consumes without rejecting
-unknown incoming provider fields. The `preparedAdmission` checks cover only
-ordinary formatting, formatted standard-library logging, ordinary JSON,
-marker placement, and field visibility. The `fetchJob` and authenticated
-public Logs exceptions remain exactly as selected above.
+to-log protection. The rejected 2.9 MB position-indexed B2 guard is not
+accepted assurance and is replaced, not repaired or rolled back. Permanent B2
+assurance is behavior-first; the structural part is local, directly authored,
+and position-independent; and non-purging cancellation is enforced by a private
+construction that has no purge option. Its compact inventory freezes the
+current public execution JSON fields and the Nomad response fields production
+consumes without rejecting unknown incoming provider fields. The
+`preparedAdmission` checks cover only ordinary formatting, formatted
+standard-library logging, ordinary JSON, marker placement, and field
+visibility. The `fetchJob` and authenticated public Logs exceptions remain
+exactly as selected above.
 
 Open-world source-flow and test-honesty questions remain fresh-audit
 obligations. Provenance proves byte identity only. No positional records,
@@ -820,9 +730,13 @@ edge-segment bytes plus expected nodes, and validation uses the expected tree
 plus one fixed read batch. Each observation is processed immediately and
 validation stops after at most the expected-child count plus one observed
 entry, so it never materializes or sorts the complete untrusted directory
-inventory. These are structural bounds, not exact Go heap, allocator, stack,
+inventory. The validation opens each directory from its held parent, never
+again from the root, so its work is linear in the staged objects however deep
+they are, and it holds one descriptor for each level of its current path. These
+are structural bounds, not exact Go heap, allocator, stack,
 descriptor, RSS, or secure-erasure claims. Each expected object's no-follow
-identity and policy is revalidated.
+identity and policy is revalidated, and each directory is checked once more
+after everything below it.
 Missing, replaced, malformed, duplicate, or unexpected descendants fail before
 Nomad without disclosing an unexpected child name.
 Regular expected children require link count exactly one; expected directories
@@ -847,8 +761,20 @@ following bounded slice rules without beginning the later semantic-plan repair:
   The complete decompressed tar stream is additionally bounded to 16 MiB per
   mount and 64 MiB aggregate before `archive/tar` parsing so headers, PAX/GNU
   extension records, names, padding, bodies, end records, and trailing
-  decompressed bytes share one budget. There is no separate ES 4096-entry or
-  4096-byte-name rule.
+  decompressed bytes share one budget.
+- All mounts of a request together hold at most 4,096 files and folders,
+  counting folders that only a path names, and an entry that names a folder
+  again once more. A path in a mount archive has at most 64 names of at most
+  255 bytes. A change to this work keeps staging and handoff validation linear
+  in the files and folders, and bounds any new cost that grows with depth.
+- A mount target is at most 1,024 bytes long, in names of at most 255 bytes.
+  One `argv` element, and one environment key with its equals sign and value,
+  is at most 131,071 bytes, the most Linux starts a program with.
+- ES stops staging and checking once a Submit has ended, and then starts no run.
+  A Submit ends when its caller leaves or sends more on the connection, and at
+  four fifths of `http.write_timeout_seconds`, so ES sends no run to Nomad once
+  it can tell that the caller will not get the answer.
+- `invocation.output_id` is at most 256 bytes long.
 - Runtime-support capture is limited to one stable no-follow regular file of at
   most 32 MiB. Normalized Vault and selected system CA inputs are each limited
   to 256 KiB; the combined bundle is limited to 524,289 bytes.
@@ -856,7 +782,10 @@ following bounded slice rules without beginning the later semantic-plan repair:
   without symlink traversal. Submit exclusively creates the descriptor-held
   run-root name and refuses every pre-existing object type. It never adopts,
   mutates, quarantines, renames, or recursively deletes a pre-existing run
-  root. General residue discovery and cleanup scanning remain prohibited. The
+  root. Only the private keyed handoff reuses one: it completes in place the
+  locked root that a stopped attempt at the same run left
+  (`../execution_lifecycle/reliable_submit_operational_handoff.md`, section
+  5). General residue discovery and cleanup scanning remain prohibited. The
   sole enumeration exception is the bounded operation-local direct-child
   completeness check immediately before handoff; it neither follows nor
   changes an unexpected entry.
@@ -865,7 +794,7 @@ following bounded slice rules without beginning the later semantic-plan repair:
   registration, successful registration, every terminal lifecycle state, and
   every result-publication outcome. Descriptor-close errors do not replace a
   primary failure or convert an accepted registration into a public failure.
-- `openStagingTree` may reopen a retained root read-only solely for result
+- `openStagingTreeFromQualifiedRoot` may reopen a retained root read-only solely for result
   packaging. Its handle exposes verification, read-only directory opening, and
   descriptor closure only; it grants no mutation, deletion, adoption, cleanup,
   quarantine, lifecycle, or reclamation authority.
@@ -876,7 +805,9 @@ following bounded slice rules without beginning the later semantic-plan repair:
 - Retained staging increases disk use, sensitive-material residence, capacity
   pressure, and operator burden. Automatic whole-run-root reclamation is not
   implemented; future reclamation requires a separately governed ES-owned
-  design and cannot be inferred from lifecycle or retained-result facts.
+  design and cannot be inferred from lifecycle or retained-result facts. The one
+  accepted exception, not implemented, is a finished run's own output
+  ([run record](../execution_lifecycle/run_record.md), section 9).
 - Retained-result publication constructs, validates, normalizes, and syncs a
   complete temporary bundle, then publishes it with the existing platform
   no-replace rename primitive. A conflict is idempotent success only after the
@@ -1002,10 +933,11 @@ compressed byte-radix ledger. Labels are substring views into retained
 normalized entry names, branching is byte-keyed, ancestry is recognized only
 at `/` boundaries, and commit follows all fallible per-entry work. It retains
 existing namespace/error precedence and the 16/64-MiB complete decompressed-
-stream budgets without adding an ES name or entry cap. Reachable PAX/GNU and
+stream budgets, and counts the files and folders each name creates for the
+4,096 limit above. Reachable PAX/GNU and
 32,768-header EOF cases exercise production probe/commit counters. The pinned
 `archive/tar` implementation's 1-MiB hidden special-file processing ceiling is
-dependency behavior, not an ES resolved-name or entry-count policy.
+dependency behavior; ES's own limits on names and entries are lower.
 
 **App-fixture migration and local revalidation scope.** The positive app
 integration stack closes its test-fixture `Temporary compatibility edge` by
@@ -1022,11 +954,10 @@ direct-construction defect in another app test.
 
 The corresponding external validation runner must use short, unique,
 mode-`0700` lane scratch roots under `/private/tmp` and preserve the inherited
-umask. This removes runner-created Unix-socket pathname inflation without
-changing `TestProofCodexShimAcquiresCredentialAndMutatesWorkspace` or widening
-its capability skip. Passing local app, admission, default, physical-temp, and race lanes does not
-qualify an operational deployment or turn C's historical native observations
-into integrated-source execution. Running-deployment topology, key exposure,
+umask. This removes runner-created Unix-socket pathname inflation. Passing
+local app, admission, default, physical-temp, and race lanes does not qualify
+an operational deployment or turn C's historical native observations into
+integrated-source execution. Running-deployment topology, key exposure,
 capacity, residence, reclamation, publication, and claimed-architecture native
 witnesses remain operational gates. A new integrated-source bounded witness is
 selected only for a concrete changed interaction; these gates do not
@@ -1034,22 +965,18 @@ collectively become a blanket local pre-commit requirement.
 
 **CUST-2 nsfs assurance continuation.** The current continuation is a bounded
 test-assurance refinement only: it may align the explicit Linux post-freeze
-semantic-call ledger with the already documented nsfs implementation and may
-replace the proof-Codex test's caller-temp-derived Unix-socket path with a
-unique, owner-only, test-owned short physical fixture beneath `/tmp`.
+semantic-call ledger with the already documented nsfs implementation.
 Production nsfs behavior, capability policy, lifecycle contracts, credential
-flow assertions, and all external gates remain unchanged. Allocation and
-listener failures in that required local test fail rather than masquerade as a
-capability skip. After a single freeze, validation remains ordered local
-default, local physical-temp, local race, native linux/amd64, then native
-linux/arm64. One distinct successor generation is allowed only after closing
-and preserving a causally demonstrated defect confined to the authorized test
-expectation, socket fixture, or minimal validation plumbing; at most two final
-generations may run, unchanged failures are never retried, and no earlier pass
-is credited to changed bytes. This continuation does not pass or waive the
-running-deployment observation, mounted-topology fixtures, supported-local
-consumer/operator proof, fresh independent audit, or exact-byte publication
-authority.
+flow assertions, and all external gates remain unchanged. After a single
+freeze, validation remains ordered local default, local physical-temp, local
+race, native linux/amd64, then native linux/arm64. One distinct successor
+generation is allowed only after closing and preserving a causally demonstrated
+defect confined to the authorized test expectation or minimal validation
+plumbing; at most two final generations may run, unchanged failures are never
+retried, and no earlier pass is credited to changed bytes. This continuation
+does not pass or waive the running-deployment observation, mounted-topology
+fixtures, supported-local consumer/operator proof, fresh independent audit, or
+exact-byte publication authority.
 
 This foundation does not select or implement canonical effective-plan
 encoding, `PlanBinding`, a complete effective-plan witness, durable material or
@@ -1081,8 +1008,11 @@ Reliable dispatch remains blocked until later implementation and audit. Both
 caller-to-ES response loss and ES-to-Nomad registration-response uncertainty
 are in scope for the target contract. The target must prevent duplicate
 semantic execution from transport redelivery while preserving the current
-no-key submit compatibility path, `control-plane-normal-shell/v1`, Nomad
-lifecycle authority, and the prohibition on a broad ES lifecycle store. The
-record of ES's admission decisions that the
+no-key submit compatibility path, Nomad lifecycle authority, and the
+prohibition on a broad ES lifecycle store. The record of ES's admission
+decisions that the
 [Workstream D decision record](workstream_decisions.md#workstream-d-decision-record)
-accepts is not such a store: it says what ES decided, not what a run did.
+accepts is not such a store: it says what ES decided, not what a run did. The
+[run record](../execution_lifecycle/run_record.md), accepted and not implemented,
+does say what a run did. It is a narrow exception to that prohibition: it holds
+how a run began and how it ended, and no state in between.
