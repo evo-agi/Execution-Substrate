@@ -171,6 +171,11 @@ func TestStatusDoesNotReturnToSubmittedWhenANomadAllocationShowsAStart(t *testin
 			"running", outcomeObservationNomadTaskStateProjection,
 		},
 		{
+			"a second allocation runs after the first one was lost before its start",
+			`[{"ID":"first","ClientStatus":"lost","CreateIndex":1,"ModifyIndex":2,"TaskStates":{}},{"ID":"second","ClientStatus":"running","CreateIndex":5,"ModifyIndex":4,"TaskStates":{"task":{"State":"running"}}}]`,
+			"running", outcomeObservationNomadTaskStateProjection,
+		},
+		{
 			"the start is no longer listed after the last ten events",
 			`[{"ID":"first","ClientStatus":"complete","CreateIndex":1,"ModifyIndex":2,"TaskStates":` + deadStartGone + `}]`,
 			"running", outcomeObservationNomadTaskStateProjection,
