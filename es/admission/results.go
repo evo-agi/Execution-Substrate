@@ -48,6 +48,9 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 	}
 
 	submitter := runSubmitterFrom(ctx)
+	if access.foreign {
+		submitter = runSubmitter{}
+	}
 	bundle, retained, runPair, retainedErr := s.readRetainedResultPair(locator, submitter)
 	if retained {
 		return bundle, nil
@@ -61,13 +64,17 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 	}
 	// A run record that names the caller decided before the kept result was
 	// read (run_record_access.go), and then the job's submitter is not
-	// compared again. Without such a record, no retained record shows that
-	// the caller submitted the run, so answer as for a run_id without a
-	// retained bundle until the live job shows it: a caller that is not the
-	// run's submitter gets exactly the answer for a run that does not exist
-	// (contracts section 4, run submitter). An invalid pair of this run is
-	// answered only to its submitter, after the job lookup and nothing else:
-	// ES neither retains nor repairs it.
+	// compared again. A run record of another submitter, or a request without
+	// a caller, reads the kept result with the zero runSubmitter, so no kept
+	// result is served; after the runtime check and the job lookup the route
+	// refuses at the end, before an invalid pair's error (run_record_access.go).
+	// Without such a record, no retained record shows that the caller
+	// submitted the run, so answer as for a run_id without a retained bundle
+	// until the live job shows it: a caller that is not the run's submitter
+	// gets exactly the answer for a run that does not exist (contracts
+	// section 4, run submitter). An invalid pair of this run is answered only
+	// to its submitter, after the job lookup and nothing else: ES neither
+	// retains nor repairs it.
 	if err := s.lifecycleRuntimeUnavailableError(); err != nil {
 		return ExecutionResultBundle{}, err
 	}
@@ -79,10 +86,8 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 	if jobErr != nil {
 		return ExecutionResultBundle{}, jobErr
 	}
-	if !access.recorded {
-		if err := runSubmitterError(ctx, job); err != nil {
-			return ExecutionResultBundle{}, err
-		}
+	if err := access.submitterError(ctx, job); err != nil {
+		return ExecutionResultBundle{}, err
 	}
 	if retainedErr != nil {
 		return ExecutionResultBundle{}, retainedErr
@@ -221,8 +226,8 @@ func (s *Service) maybeRetainTerminalResult(locator executionLocator, submitter 
 
 // retainTerminalResult retains the run's result for submitter, whom the
 // caller has already checked against the run's job (runSubmitterError) or the
-// run record (accessRunRecord): the record it publishes binds the result to
-// that submitter.
+// run record (runRecordAccess.submitterError): the record it publishes binds
+// the result to that submitter.
 func (s *Service) retainTerminalResult(locator executionLocator, submitter runSubmitter) (bool, error) {
 	return s.retainTerminalResultWithHooks(locator, submitter, retainedResultInstallHooks{})
 }
