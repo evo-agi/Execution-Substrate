@@ -1047,6 +1047,19 @@ func TestOperationalProviderObserveAcceptsQualifiedAnswers(t *testing.T) {
 			operationalRulesCheck(t, reason == reliablesubmit.OperationalReasonNone && result != nil, "status %q refused: %v", status, reason)
 		})
 	}
+	t.Run("maximum evaluation count", func(t *testing.T) {
+		h.reset()
+		h.evalMutate = func(list []any, _ http.Header) []any {
+			for n := 1; n <= 63; n++ {
+				list = append(list, operationalRulesEval(h.job.name,
+					fmt.Sprintf("00000000-0000-4000-8000-%012x", n), "unrelated"))
+			}
+			return list
+		}
+		result, reason := h.observe(operationalAck{})
+		operationalRulesCheck(t, result != nil && reason == reliablesubmit.OperationalReasonNone,
+			"maximum evaluation count: result=%v reason=%v", result != nil, reason)
+	})
 	template := h.provider.template
 	h.provider.template = map[string]any{"ID": map[string]any{"$job0": "/Missing"}}
 	_, err := h.provider.project(h.run, h.job.name)
@@ -1313,6 +1326,15 @@ func TestOperationalProviderObserveRefusesUnqualifiedAnswers(t *testing.T) {
 			nil,
 			reliablesubmit.OperationalMalformed,
 		},
+		{
+			"high byte in trigger",
+			nil,
+			extra(func(e map[string]any) { e["TriggeredBy"] = "bad\u0080" }),
+			"",
+			"",
+			nil,
+			reliablesubmit.OperationalMalformed,
+		},
 		{"ack evaluation mismatch", nil, nil, "", "", func() operationalAck {
 			changed := idBytes
 			changed[0] ^= 0xff
@@ -1335,7 +1357,9 @@ func TestOperationalProviderObserveRefusesUnqualifiedAnswers(t *testing.T) {
 			if tc.ack != nil {
 				ack = tc.ack()
 			}
-			if result, reason := h.observe(ack); result != nil || reason != tc.want {
+			result, reason := h.observe(ack)
+			t.Logf("%s: reason=%v", tc.name, reason)
+			if result != nil || reason != tc.want {
 				t.Fatalf("observe = result %v reason %v, want %v", result != nil, reason, tc.want)
 			}
 		})
