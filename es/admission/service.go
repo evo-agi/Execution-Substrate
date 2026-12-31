@@ -796,7 +796,7 @@ func (s *Service) fetchVerifiedNoncedTrustModel(ctx context.Context) (_ egscontr
 		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("fetch trust model v2: unexpected status %d", response.StatusCode)
 	}
 	var payload signedNoncedTrustModelResponse
-	if err := decodeBoundedJSONResponse(response, &payload); err != nil {
+	if err := decodeBoundedJSONResponseWithLimit(response, egscontract.MaxTrustModelResponseBytes, &payload); err != nil {
 		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("decode trust model v2: %w", err)
 	}
 	if payload.TrustModel.Nonce != nonce {
@@ -1714,7 +1714,11 @@ func decodeJSON(reader io.Reader, target any) error {
 }
 
 func decodeBoundedJSONResponse(response *http.Response, target any) error {
-	payload, err := readBoundedResponseBody(response, maxDependencyJSONResponseBytes)
+	return decodeBoundedJSONResponseWithLimit(response, maxDependencyJSONResponseBytes, target)
+}
+
+func decodeBoundedJSONResponseWithLimit(response *http.Response, limit int64, target any) error {
+	payload, err := readBoundedResponseBody(response, limit)
 	if err != nil {
 		return err
 	}

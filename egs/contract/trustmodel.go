@@ -1,7 +1,10 @@
 package contract
 
 import (
+	"bytes"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -11,6 +14,86 @@ import (
 
 	"execution-substrate/internal/contracts/signedstatement"
 )
+
+// MaxTrustModelResponseBytes is the largest trust model answer body ES reads
+// and EGS sends: 256 KiB. It bounds the whole body of GET /v2/trust-model
+// and GET /v1/trust-model, lists, nonce, key ID, signature and all other
+// fields included, as EGS writes them.
+const MaxTrustModelResponseBytes int64 = 256 << 10
+
+// SignedRuntimeTrustResponse is the answer of GET /v1/trust-model.
+type SignedRuntimeTrustResponse struct {
+	RuntimeTrust  RuntimeTrustPolicy  `json:"runtime_trust"`
+	Algorithm     string              `json:"algorithm"`
+	KeyID         string              `json:"key_id"`
+	PayloadDigest string              `json:"payload_digest"`
+	Signature     string              `json:"signature"`
+	Publication   PublicationMetadata `json:"publication"`
+}
+
+// SignedNoncedTrustModelResponse is the answer of GET /v2/trust-model
+// (.docs/system_overview/contracts.md, section 8).
+type SignedNoncedTrustModelResponse struct {
+	TrustModel NoncedTrustModel `json:"trust_model"`
+	Algorithm  string           `json:"algorithm"`
+	KeyID      string           `json:"key_id"`
+	Signature  string           `json:"signature"`
+}
+
+// TrustModelResponseLengths returns the length in bytes of the bodies EGS
+// sends for GET /v1/trust-model and GET /v2/trust-model with runtimeTrust,
+// publication and keyID. It encodes the response types with encoding/json's
+// Encoder, with HTML escaping on and the trailing newline Encode writes,
+// exactly as httpx.WriteJSON writes them for handleTrustModel and
+// handleNoncedTrustModel, with the configured key ID (the one every answer
+// for this EGS carries and the only key ID that can occur, escaped the same
+// way), the longest nonce (43 characters, the only length a valid nonce has),
+// the longest Ed25519 signature (88 characters in standard base64) and the
+// longest payload digest (71 characters) that can occur. None of the nonce,
+// signature or payload digest characters is escaped by the JSON encoder, and
+// the lists, publication and sequence are the same values a real answer
+// carries, so the measured length cannot be shorter than a real answer (with
+// the same values it is the same length).
+func TrustModelResponseLengths(
+	runtimeTrust RuntimeTrustPolicy,
+	publication PublicationMetadata,
+	keyID string,
+) (v1Bytes int64, v2Bytes int64) {
+	normalizedTrust := runtimeTrust.Normalized()
+	normalizedPublication := publication.Normalized()
+	trimmedKeyID := strings.TrimSpace(keyID)
+	nonce := base64.RawURLEncoding.EncodeToString(make([]byte, NoncedTrustModelNonceBytes))
+	signature := base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
+	payloadDigest := "sha256:" + strings.Repeat("0", 64)
+	v1 := SignedRuntimeTrustResponse{
+		RuntimeTrust:  normalizedTrust,
+		Algorithm:     "ed25519",
+		KeyID:         trimmedKeyID,
+		PayloadDigest: payloadDigest,
+		Signature:     signature,
+		Publication:   normalizedPublication,
+	}
+	v2 := SignedNoncedTrustModelResponse{
+		TrustModel: NoncedTrustModel{
+			Format:       NoncedTrustModelFormat,
+			Nonce:        nonce,
+			RuntimeTrust: normalizedTrust,
+			Sequence:     int64(normalizedPublication.UpdateRevision),
+		},
+		Algorithm: "ed25519",
+		KeyID:     trimmedKeyID,
+		Signature: signature,
+	}
+	return responseBodyLength(v1), responseBodyLength(v2)
+}
+
+func responseBodyLength(payload any) int64 {
+	var body bytes.Buffer
+	encoder := json.NewEncoder(&body)
+	encoder.SetEscapeHTML(true)
+	_ = encoder.Encode(payload)
+	return int64(body.Len())
+}
 
 // RuntimeTrustPolicy is the signed runtime trust payload that EGS publishes
 // and ES enforces. It intentionally carries only signer and artifact trust

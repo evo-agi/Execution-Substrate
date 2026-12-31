@@ -141,6 +141,11 @@ func (c Config) Validate() error {
 	if err := c.Publication.Validate(); err != nil {
 		return err
 	}
+	v1Bytes, v2Bytes := contract.TrustModelResponseLengths(c.RuntimeTrust, c.Publication, c.Signer.KeyID)
+	if length := max(v1Bytes, v2Bytes); length > contract.MaxTrustModelResponseBytes {
+		return fmt.Errorf("the trust model answer would be %d bytes, longer than the %d-byte limit; "+
+			"ES reads no longer one", length, contract.MaxTrustModelResponseBytes)
+	}
 
 	return nil
 }
