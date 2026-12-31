@@ -268,10 +268,10 @@ open(base + "/way/file", "w").close()
 	}
 }
 
-// Only a folder that went away is "nothing there" for the host updates. One
-// that is there and cannot be entered is named, whatever the error, also when
-// the look that asks whether it went away fails too ("down"), or already the
-// first look at it ("dead").
+// Only a folder that went away is "nothing there" for entry_problem of the host
+// updates. It names one that is there and cannot be entered, also when the look
+// that asks whether it went away fails too ("down"), or already the first look
+// at it ("dead").
 func TestHostUpdatesNameAFolderThatCannotBeEntered(t *testing.T) {
 	t.Parallel()
 
@@ -330,9 +330,10 @@ def failing(ask, itself):
 real = {name: getattr(os, name) for name in ("stat", "lstat", "listdir", "open")}
 `
 
-// Each command names the folder that cannot be entered, never one below it, on
-// a host that has the layout otherwise. Whatever goes through the folder fails,
-// and for ENOTCONN, as at a dead FUSE mount, also the look at its name.
+// Each command names each of these folders when it cannot be entered, never one
+// below it, on a host that has the layout otherwise. Whatever goes through the
+// folder fails, and for ENOTCONN, as at a dead FUSE mount, also the look at its
+// name.
 func TestHostUpdatesStopAtAFolderThatCannotBeEntered(t *testing.T) {
 	t.Parallel()
 	h := newInstalledHost(t)
@@ -378,9 +379,9 @@ for folder in sys.argv[3:]:
 }
 
 // The folders on the way to the time stamp of the daily updates are not all of
-// the layout. check names one that cannot be entered too, and says that another
-// account could write the stamp only if one could. A stamp that cannot be looked
-// at is no folder, so there the system's error says what is wrong.
+// the layout. check names one that cannot be entered too, and then doesn't say
+// that another account could write the stamp. A stamp that cannot be looked at is
+// no folder, so there the system's error says what is wrong.
 func TestHostUpdatesCheckNamesAFolderOnTheWayToAStamp(t *testing.T) {
 	t.Parallel()
 	h := newInstalledHost(t)

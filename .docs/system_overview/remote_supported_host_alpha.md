@@ -10144,8 +10144,8 @@ payload and a backup in a folder in which no other account can write, and which
 lies below no folder in which one can. Of these two, only a payload's folder may
 lie in a sticky folder of root's, such as `/tmp`.
 
-The list names the main folders of each tool, not every folder that it looks at
-twice.
+The list names the main folders of these tools, not every folder that they look
+at twice.
 
 - The `build` of the ES upgrade, of the service upgrade and of the ES binary
   deployment: the folders below `/` that lead to Go, to `GOROOT`, to `git`, to
@@ -10160,7 +10160,6 @@ twice.
   that it restores or removes.
 - The SPIRE agent helper: the folders of the copy that its refresh timer runs.
 - The user identity helper: the folder of `es.json` and `ags.json`.
-- The host updates: every folder of the one layout (below).
 - The client helpers: the output folder and each folder above it.
 
 ## Host Updates
