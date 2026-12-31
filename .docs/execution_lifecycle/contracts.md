@@ -197,6 +197,7 @@ These labels are intentionally different. A contract may be live today, relied o
 
 **Observed current contract**
 
+- ES refuses cross-site browser requests with `403` `cross_origin_request_denied` under the rule in `.docs/system_overview/contracts.md` section 3A.
 - All lifecycle/execution endpoints require an authenticated caller identity.
 - The authenticated caller identity is defined once for all services by the
   caller authentication contract in
@@ -679,6 +680,7 @@ Successful response is `200` JSON with these contract fields:
 | --- | --- | --- |
 | Malformed request body, invalid request fields, or request/fact mismatch | `400` | `invalid_request` |
 | Request body longer than 256 KiB | `413` | `request_too_large` |
+| Cross-site browser request on a route that changes something, refused before caller authentication and body reading | `403` | `cross_origin_request_denied` |
 | Missing authenticated caller | `401` | plain text |
 | Disallowed or bootstrap caller | `403` | plain text |
 | Aggregate artifact evidence is structurally invalid or fails signature verification | `403` | `artifact_evidence_invalid` |
@@ -1121,8 +1123,10 @@ accepts this record and sets its conditions.
   `Expect` header, `431` for headers that are too long and `501` for an unknown
   transfer encoding.
 - A request that section 4 refuses, with `401` or `403` in plain text, gets
-  none, so a caller that ES does not serve cannot fill the record. No other
-  route writes to it.
+  none, so a caller that ES does not serve cannot fill the record. A
+  cross-site browser request that ES refuses before caller authentication with
+  `403 cross_origin_request_denied` also gets none, because ES decides no
+  admission on it. No other route writes to it.
 - ES stores the admit of a `:submit` after the checks of every stage that stands
   before `staging` in the table below, once the run has its run ID, and before
   it creates anything for the run in the staging folder or sends Nomad the job.
@@ -1918,6 +1922,7 @@ Successful response is `202` JSON with these fields:
 | --- | --- | --- |
 | Malformed or invalid request body | `400` | `invalid_request` |
 | Request body longer than 256 KiB | `413` | `request_too_large` |
+| Cross-site browser request on a route that changes something, refused before caller authentication and body reading | `403` | `cross_origin_request_denied` |
 | Missing authenticated caller | `401` | plain text |
 | Disallowed or bootstrap caller | `403` | plain text |
 | Prepare-time validation or trust errors | same as `:prepare` | propagated |
@@ -2829,6 +2834,7 @@ Successful response is `200` JSON with these fields:
 | --- | --- | --- |
 | Missing authenticated caller | `401` | plain text |
 | Disallowed or bootstrap caller | `403` | plain text |
+| Cross-site browser request on a route that changes something, refused before caller authentication and body reading | `403` | `cross_origin_request_denied` |
 | Invalid `run_id` | `400` | `invalid_run_id` |
 | Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |
 | Nomad unavailable or unusable runtime response | `503` | `execution_runtime_unavailable` |
@@ -2936,6 +2942,7 @@ Successful response is `200` JSON with these fields:
 | Successful cancel | `cancel` | `200` | JSON | `ExecutionCancelResult` |
 | Invalid request body, request validation failure, or request/fact mismatch | `:prepare`, `:submit` | `400` | JSON | `invalid_request` |
 | Request body longer than 256 KiB | `:prepare`, `:submit` | `413` | JSON | `request_too_large` |
+| Cross-site browser request on a route that changes something | `:prepare`, `:submit`, `cancel` | `403` | JSON | `cross_origin_request_denied`; before caller authentication and body reading |
 | Unsupported, disabled, or invalid runtime profile selection | `:prepare`, `:submit` | `400` | JSON | `unsupported_runtime_profile` |
 | `timeout_seconds` or `resources` above the owner's maximum for the runtime profile | `:prepare`, `:submit` | `403` | JSON | `resource_limit_exceeded` |
 | Unauthorized caller | all lifecycle/execution endpoints | `401` | plain text | authenticated caller identity required |

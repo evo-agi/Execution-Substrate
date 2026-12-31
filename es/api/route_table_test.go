@@ -72,6 +72,49 @@ func TestESRoutesAnswerOnlyTheirDocumentedMethodsAndPaths(t *testing.T) {
 	}
 }
 
+// Every route of ES is on exactly one of these lists: the routes that only
+// read something, and the routes that change something. A route that changes
+// something must be POST: http.CrossOriginProtection always lets GET, HEAD
+// and OPTIONS pass, and a browser adds ES its client certificate by itself.
+func TestEveryESRouteThatChangesSomethingIsPost(t *testing.T) {
+	readOnlyRoutes := []string{
+		"GET /health",
+		"GET /v1/executions:contract",
+		"GET /v1/executions/",
+	}
+	changingRoutes := []string{
+		"POST /v1/executions:prepare",
+		"POST /v1/executions:submit",
+		"POST /v1/executions/",
+	}
+	patterns := serverRoutePatterns(t)
+	for _, pattern := range patterns {
+		readOnly := slices.Contains(readOnlyRoutes, pattern)
+		changing := slices.Contains(changingRoutes, pattern)
+		if readOnly == changing {
+			t.Errorf("route %q must be on exactly one of the read-only or changing routes lists", pattern)
+			continue
+		}
+		if readOnly {
+			continue
+		}
+		method, _, ok := strings.Cut(pattern, " ")
+		if !ok || method != http.MethodPost {
+			t.Errorf("route %q changes something and must be POST, because CrossOriginProtection always allows GET, HEAD and OPTIONS", pattern)
+		}
+	}
+	for _, pattern := range readOnlyRoutes {
+		if !slices.Contains(patterns, pattern) {
+			t.Errorf("read-only route %q is not registered in server.go", pattern)
+		}
+	}
+	for _, pattern := range changingRoutes {
+		if !slices.Contains(patterns, pattern) {
+			t.Errorf("changing route %q is not registered in server.go", pattern)
+		}
+	}
+}
+
 func serverRoutePatterns(t *testing.T) []string {
 	t.Helper()
 	source, err := os.ReadFile("server.go")

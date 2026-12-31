@@ -84,7 +84,19 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /v1/executions/", s.handleLifecycleGet)
 	mux.HandleFunc("POST /v1/executions/", s.handleLifecyclePost)
-	return observability.WrapHandler(serviceName, httpx.WithAnswerDeadline(mux))
+	// A browser adds the client certificate by itself, so the cross-origin
+	// check stands before the mux, the caller lookup and the body read.
+	crossOrigin := http.NewCrossOriginProtection()
+	crossOrigin.SetDenyHandler(http.HandlerFunc(denyCrossOriginRequest))
+	return observability.WrapHandler(serviceName, httpx.WithAnswerDeadline(crossOrigin.Handler(mux)))
+}
+
+func denyCrossOriginRequest(w http.ResponseWriter, _ *http.Request) {
+	httpx.WriteJSON(w, http.StatusForbidden, admission.ErrorResponse{
+		Success: false,
+		Error:   "cross-origin request denied",
+		Code:    "cross_origin_request_denied",
+	})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
