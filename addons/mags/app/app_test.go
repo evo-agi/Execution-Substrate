@@ -345,6 +345,11 @@ func TestARunFromItsFirstRequestToItsLedger(t *testing.T) {
 	if status, text := send(t, f.issuer.caller(t, ""), http.MethodGet, "https://"+addresses.Control+"/health", nil, nil); status != 0 {
 		t.Errorf("a caller without a certificate: %d %s", status, text)
 	}
+	old := f.issuer.caller(t, "/service/execution")
+	old.Transport.(*http.Transport).TLSClientConfig.MaxVersion = tls.VersionTLS12
+	if status, text := send(t, old, http.MethodGet, "https://"+addresses.Control+"/health", nil, nil); status != 0 {
+		t.Errorf("a caller with TLS 1.2 only: %d %s", status, text)
+	}
 	if status, _ := send(t, http.DefaultClient, http.MethodGet, "http://"+addresses.Scopes[0]+"/health", nil, nil); status != 403 {
 		t.Errorf("health at the door of a scope: %d", status)
 	}

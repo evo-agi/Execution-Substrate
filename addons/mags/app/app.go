@@ -262,7 +262,7 @@ func (a *App) loadTLSConfig() (*tls.Config, error) {
 		return nil, fmt.Errorf("append client ca file: no valid certificates found")
 	}
 	return &tls.Config{
-		MinVersion:   tls.VersionTLS12,
+		MinVersion:   tls.VersionTLS13,
 		Certificates: []tls.Certificate{certificate},
 		ClientCAs:    clientCAs,
 		ClientAuth:   tls.RequireAndVerifyClientCert,

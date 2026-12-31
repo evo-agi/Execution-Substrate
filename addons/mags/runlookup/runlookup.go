@@ -128,7 +128,7 @@ func New(service string, settings Settings) (*Client, error) {
 			// ended, so each step has a limit of its own.
 			DialContext:            (&net.Dialer{Timeout: settings.Timeout}).DialContext,
 			TLSHandshakeTimeout:    settings.Timeout,
-			TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: settings.ServerName, Certificates: []tls.Certificate{certificate}},
+			TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, ServerName: settings.ServerName, Certificates: []tls.Certificate{certificate}},
 			MaxIdleConnsPerHost:    maxIdle,
 			IdleConnTimeout:        idleTimeout,
 			MaxResponseHeaderBytes: maxAnswerHeaderBytes,

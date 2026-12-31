@@ -214,6 +214,11 @@ func TestEachSideChecksTheOther(t *testing.T) {
 	if _, err := client(t, wrong).Ask(t.Context(), "token", 0); !errors.As(err, new(x509.UnknownAuthorityError)) {
 		t.Errorf("a server of another CA: %v", err)
 	}
+	old, settings12 := platform(t, says(active))
+	old.TLS.MaxVersion = tls.VersionTLS12
+	if _, err := client(t, settings12).Ask(t.Context(), "token", 0); err == nil || !strings.Contains(err.Error(), "protocol version") {
+		t.Errorf("a server with TLS 1.2 only: %v", err)
+	}
 	// The error of a refused client certificate comes with the first read.
 	server.TLS.ClientCAs = x509.NewCertPool()
 	if _, err := client(t, settings).Ask(t.Context(), "token", 0); err == nil {
