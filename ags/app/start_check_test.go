@@ -86,18 +86,23 @@ func TestAGSCheckSaysWhatAStartSays(t *testing.T) {
 		})
 	}
 
-	for name, args := range map[string][]string{
-		"no configuration":        {},
-		"a file that is missing":  {"-config", filepath.Join(t.TempDir(), "missing.json")},
-		"a file that is no JSON":  {"-config", file(t, "no JSON")},
-		"a word after the option": {"-config", file(t, "{}"), "check"},
-		"an option that is none":  {"-other"},
+	for name, row := range map[string]struct {
+		args []string
+		want string
+		code int
+	}{
+		"no configuration":        {nil, "-config is required\n", 2},
+		"a file that is missing":  {[]string{"-config", filepath.Join(t.TempDir(), "missing.json")}, "load config: ", 1},
+		"a file that is no JSON":  {[]string{"-config", file(t, "no JSON")}, "load config: ", 1},
+		"a word after the option": {[]string{"-config", file(t, "{}"), "check"}, "unexpected argument \"check\"; usage: ags [check] -config <ags.json>\n", 2},
+		"an option that is none":  {[]string{"-other"}, "flag provided but not defined: -other\n", 2},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, started, startCode := StartRulesRunCommand(t, bin, args...)
-			stdout, checked, code := StartRulesRunCommand(t, bin, append([]string{"check"}, args...)...)
-			if startCode == 0 || code != startCode || stdout != "" || checked != started {
-				t.Fatalf("check: exit %d stdout %q stderr %q, want exit %d and what a start says: %q", code, stdout, checked, startCode, started)
+			for _, word := range [][]string{nil, {"check"}} {
+				args := append(word, row.args...)
+				if stdout, stderr, code := StartRulesRunCommand(t, bin, args...); code != row.code || stdout != "" || !strings.HasPrefix(stderr, row.want) {
+					t.Errorf("ags %q: exit %d stdout %q stderr %q, want exit %d and %q", args, code, stdout, stderr, row.code, row.want)
+				}
 			}
 		})
 	}
