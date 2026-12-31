@@ -698,12 +698,15 @@ func TestARunThatMayNotGoOnIsCutOff(t *testing.T) {
 					test.cut(f)
 				}()
 				start := time.Now()
-				_, _, body, err := f.do(f.request(strings.NewReader(smallBody)))
+				// Without the cut-off, the run would hang up here.
+				limited, hangUp := context.WithTimeout(t.Context(), 12*time.Second)
+				defer hangUp()
+				_, _, body, err := f.do(f.request(strings.NewReader(smallBody)).WithContext(limited))
 				if err == nil || body != first {
 					t.Errorf("%q, %v", body, err)
 				}
 				<-gone
-				if took := time.Since(start); took < test.atLeast || took > 20*time.Second {
+				if took := time.Since(start); took < test.atLeast || took > 8*time.Second {
 					t.Errorf("the request took %v", took)
 				}
 				if got := f.last(1); got.ChargedUSD != reserved || got.Refusal != "" || (first == "") != (got.Status == 0) {
