@@ -5625,13 +5625,15 @@ is new or not and whatever the caller's umask is.
 Two more tools take the same look at the units that they start: the [host
 firewall](#remote-alpha-host-firewall) at its own unit and those of its
 rollback timer, and `scripts/70_linux_setup.sh` at `nomad.service`. They look
-before they change anything of the unit, and again after each reload of systemd
-before they start it. Both also enable their unit, on the same two conditions
-as the three helpers: its files have nothing below `[Install]` but `WantedBy=`
-with targets, and no link on the way to the unit file ends in another name.
-They write the unit file anew, so the old one may be anyone's and say anything,
-but not be such a link. For a timer, the look has `.timer` where it has
-`.service` for a service. Neither looks for a second unit.
+before they change anything of the unit, and once more after systemd has loaded
+the new unit file, before they enable and start the unit. They enable it on the
+same two conditions as the three helpers: its files have nothing below
+`[Install]` but `WantedBy=` with targets, and no link on the way to the unit
+file ends in another name. Both write the unit file anew. The setup never puts
+the old one back, so that one may be anyone's and say anything, but not be such
+a link. The firewall's `--confirm` puts it back when it fails, so there the old
+one has to pass the look like any other file. For a timer, the look has `.timer`
+where it has `.service` for a service. Neither looks for a second unit.
 
 A wide umask of the caller's does not let a group or others write to what the
 hardening helpers and the Vault migration make. These four leave the right to
@@ -8405,8 +8407,11 @@ Modes:
 - `--confirm`: only from an SSH connection opened after `--apply` and with
   the same settings; looks once more at who can change what systemd runs,
   installs the ruleset and unit, keeps the drop-in and cancels the timer. After
-  systemd has read the new unit it looks again before it starts it, and restores
-  the state from before `--apply` when the look finds something. Every file it
+  systemd has read the new unit it looks again before it enables and starts it.
+  When this look finds something, or a step of the install fails, it puts the
+  old files back and restores the tables and sshd's settings from before
+  `--apply`. The unit is enabled then only when it was enabled before, and can
+  stay active until the host restarts. Every file it
   installs (and the drop-in `--apply` installs) is written to a temporary file,
   flushed to disk, renamed into place, and its directory flushed, so a crash or
   power cut leaves the old file or the new one, never an empty one. The new connection must come from an address inside

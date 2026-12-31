@@ -362,11 +362,15 @@ func TestLinuxSetupInstallsNomadsUnitOnlyWhereOnlyRootCanChangeIt(t *testing.T) 
 		"another name once it is enabled":                  {setup: named, path: "more/nomad.service.d/a b.conf", says: alias},
 		"another name that comes with the reload":          {setup: ":", atReload: named, path: "more/nomad.service.d/a b.conf", says: alias},
 		"a folder for drop-ins that comes with the reload": {setup: ":", atReload: changed, path: "more/nomad.service.d", says: dropIns},
+		"a folder of what starts with it":                  {setup: "mkdir -m 755 more; mkdir more/nomad.service.wants; chmod 775 more/nomad.service.wants", path: "more/nomad.service.wants", says: loose + "looks there for what nomad.service runs; "},
+		"another name in the new unit file":                {setup: ":", atReload: "printf '\\n[Install]\\nAlias = x.service\\n' >>units/nomad.service", path: "units/nomad.service", says: alias},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
 			functions := nomadReleaseBlock(t) + linuxSetupFunction(t, "install_nomad_release") + linuxSetupFunction(t, "nomad_unit_files_are_roots") + linuxSetupFunction(t, "nomad_binary_is_roots") +
 				"NOMAD_BINARY=\"$ROOT/local/nomad\"\nNOMAD_UNIT_PATH=\"$ROOT/units/nomad.service\"\nPATH=\"$ROOT/local:$PATH\"\n" +
+				// Only root can look everywhere and write there.
+				"for tool in python3 install; do eval \"$tool() { [[ \\${FUNCNAME[1]} == sudo ]] && command $tool \\\"\\$@\\\"; }\"; done\n" +
 				"umask 022\nmkdir local units\nprintf '#!/bin/bash\\necho Nomad v2.1.1\\n' >local/nomad\nchmod 755 local local/nomad\n"
 			output, err := setupHarness(t, root, functions, test.setup+"\ninstall_nomad_release\necho went on\n", "MACHINE=x86_64", "DIGEST="+nomadAMD64Digest, "ARCHIVE_VERSION=2.1.1", "AT_RELOAD="+test.atReload)
 			if left, _ := os.ReadDir(filepath.Join(root, "tmp")); len(left) != 0 {

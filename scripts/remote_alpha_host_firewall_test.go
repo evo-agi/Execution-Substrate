@@ -1568,7 +1568,7 @@ case "$1" in
     esac ;;
   daemon-reload) eval "${FAKE_AT_RELOAD:-}" ;;
   stop) [[ -n "${FAKE_SYSTEMCTL_STOP_FAIL:-}" ]] && exit 1; echo dead >"$state/timer" ;;
-  is-enabled) if [[ "$*" == *nftables.service* ]]; then [[ -n "${FAKE_SYSTEMCTL_NFTABLES_ENABLED:-}" ]]; else [[ "$*" == *es-host-firewall.service* && -f "$state/enabled" ]]; fi ;;
+  is-enabled) if [[ "$*" == *nftables.service* ]]; then [[ -n "${FAKE_SYSTEMCTL_NFTABLES_ENABLED:-}" ]]; else [[ "$*" == *es-host-firewall.service* && -f "$state/enabled" ]] && { [[ "$*" == *--quiet* ]] || echo enabled; }; fi ;;
   enable) touch "$state/enabled" ;;
   disable) rm -f "$state/enabled" ;;
   restart)
@@ -3343,7 +3343,7 @@ case "$1" in
       *) cat "$state/timer" 2>/dev/null || echo dead ;;
     esac ;;
   stop) echo dead >"$state/timer" ;;
-  is-enabled) [[ "$*" == *es-host-firewall.service* && -f "$state/enabled" ]] ;;
+  is-enabled) [[ "$*" == *es-host-firewall.service* && -f "$state/enabled" ]] && { [[ "$*" == *--quiet* ]] || echo enabled; } ;;
   enable) touch "$state/enabled" ;;
   disable) rm -f "$state/enabled" ;;
   restart)
@@ -3548,7 +3548,7 @@ func TestRemoteAlphaHostFirewallDocsContract(t *testing.T) {
 		"whether both tables are loaded at all (an empty installed ruleset or listing counts as not installed)",
 		"Exit 0 only when both tables are loaded, the installed ruleset is not empty and is unchanged, and these three host checks pass",
 		"every newly blocked listener is accepted, only root can change what systemd runs for the firewall's unit and the rollback timer ([the look](#how-root-writes-a-services-config-and-tls-files)), the sshd checks,",
-		"looks once more at who can change what systemd runs, installs the ruleset and unit, keeps the drop-in and cancels the timer. After systemd has read the new unit it looks again before it starts it, and restores the state from before `--apply` when the look finds something.",
+		"looks once more at who can change what systemd runs, installs the ruleset and unit, keeps the drop-in and cancels the timer. After systemd has read the new unit it looks again before it enables and starts it. When this look finds something, or a step of the install fails, it puts the old files back and restores the tables and sshd's settings from before `--apply`. The unit is enabled then only when it was enabled before, and can stay active until the host restarts.",
 		"whether only root can change what systemd runs for the firewall, the source Vault sees for the box and the counters.",
 		"whether every bridge is still a container interface and no container interface has a global or unique-local IPv6 address (so a bridge or an IPv6 network added after `--apply` shows up here, not only at the next `--apply`)",
 		"a bridge created after `--apply` that is not a container interface (for example a libvirt bridge) loses every frame between its ports",

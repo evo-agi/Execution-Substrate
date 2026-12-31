@@ -13,18 +13,23 @@ import (
 
 const hostFirewallUnitFilesPass, hostFirewallUnitFilesFail = "the files that systemd reads for the firewall: pass\n", "the files that systemd reads for the firewall: FAIL\n  "
 
+// hostFirewallLooseUnitFile is what the look says of a unit file that another
+// account can write.
+const hostFirewallLooseUnitFile = " belongs to another account than root, or can be written by others, and systemd runs what it says as root; "
+
 func hostFirewallInstallRefusal(path string) string {
 	return serviceInstallRefusal("es-host-firewall.service", path, "Alias = x.service") + "\n"
 }
 
-// hostFirewallLooseUnitFolders are folders of another account's reach, below
-// the folder where systemd looks for units besides that of the unit file, and
-// what the look says of each.
+// hostFirewallLooseUnitFolders are folders that another account can write to,
+// and what the look says of each: some below the folder where systemd looks for
+// units besides that of the unit file, and this folder itself.
 var hostFirewallLooseUnitFolders = []struct{ folder, says string }{
 	{"es-host-firewall.service.d", " is a link, belongs to another account than root, or can be written by others, and systemd runs what the files in it say as root; "},
 	{"es-host-firewall.service.wants", " belongs to another account than root, or can be written by others, and systemd looks there for what es-host-firewall.service runs; "},
 	{"es-host-firewall-rollback.service.d", " is a link, belongs to another account than root, or can be written by others, and systemd runs what the files in it say as root; "},
 	{"es-host-firewall-rollback.timer.requires", " belongs to another account than root, or can be written by others, and systemd looks there for what es-host-firewall-rollback.timer runs; "},
+	{".", " belongs to another account than root, or can be written by others, and systemd looks there for what es-host-firewall.service runs; "},
 }
 
 func makeLooseFolder(t *testing.T, path string) {
@@ -116,18 +121,21 @@ func TestRemoteAlphaHostFirewallPlanAndApplyLookAtTheUnitFiles(t *testing.T) {
 		}
 		assertContainsNone(t, "calls", readCalls(t, state), "nft -f", "systemd-run", "systemctl reload")
 	})
-	// The confirm writes the unit file anew.
+	// A confirm that fails puts the old unit file back.
 	t.Run("a unit file that others can write", func(t *testing.T) {
 		t.Parallel()
-		env, _, _ := start(t)
+		env, state, _ := start(t)
 		unitPath := hostFirewallEnvValue(t, env, "REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH")
 		writeFile(t, unitPath, []byte("[Service]\n"), 0o644)
 		if err := os.Chmod(unitPath, 0o666); err != nil {
 			t.Fatal(err)
 		}
-		if stdout, stderr, code := runHostFirewall(t, env, "--plan"); code != 0 || !strings.Contains(stdout, hostFirewallUnitFilesPass) {
-			t.Fatalf("plan: exit %d\n%s\n%s", code, stdout, stderr)
+		for _, mode := range []string{"--plan", "--apply"} {
+			if stdout, _, code := runHostFirewall(t, env, mode); code != 1 || !strings.Contains(stdout, hostFirewallUnitFilesFail+unitPath+hostFirewallLooseUnitFile) {
+				t.Fatalf("%s: exit %d\n%s", mode, code, stdout)
+			}
 		}
+		assertContainsNone(t, "calls", readCalls(t, state), "nft -f", "systemd-run", "systemctl reload")
 	})
 }
 
@@ -179,41 +187,82 @@ func TestRemoteAlphaHostFirewallConfirmLooksAtTheUnitFiles(t *testing.T) {
 			assertContainsNone(t, "calls", readCalls(t, state), "systemctl stop", "systemctl daemon-reload", "systemctl enable", "systemctl restart")
 		})
 	}
-	// The confirm writes the unit file anew.
-	t.Run("a unit file that others can write", func(t *testing.T) {
+	// A confirm that fails puts the old unit file back.
+	t.Run("before the install, a unit file that others can write", func(t *testing.T) {
 		t.Parallel()
-		env, _, _, _ := appliedHostFirewallFakes(t)
+		env, state, _, _ := appliedHostFirewallFakes(t)
 		unitPath := hostFirewallEnvValue(t, env, "REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH")
 		writeFile(t, unitPath, []byte("[Service]\n"), 0o644)
 		if err := os.Chmod(unitPath, 0o666); err != nil {
 			t.Fatal(err)
 		}
-		hostFirewallRun(t, env, "--confirm")
-		if info, err := os.Stat(unitPath); err != nil || info.Mode().Perm() != 0o644 {
-			t.Fatalf("the unit file is %v (%v)", info, err)
+		_, stderr, code := runHostFirewall(t, env, "--confirm")
+		if code != 1 || !strings.HasPrefix(stderr, "  "+unitPath+hostFirewallLooseUnitFile) || mustRead(t, unitPath) != "[Service]\n" {
+			t.Fatalf("confirm: exit %d\n%s", code, stderr)
 		}
+		assertContainsNone(t, "calls", readCalls(t, state), "systemctl stop", "systemctl daemon-reload", "systemctl enable", "systemctl restart")
 	})
 	// systemd knows only after a reload what changed on disk since the last one.
 	for name, tc := range map[string]struct {
 		command string
-		says    func(folder string) string
+		says    func(folder, unitPath string) string
 	}{
-		"a loose folder": {"chmod 775 '%[1]s'", func(folder string) string { return folder + hostFirewallLooseUnitFolders[0].says }},
-		"another name":   {"printf '[Install]\\nAlias = x.service\\n' >'%[1]s/50.conf'", func(folder string) string { return hostFirewallInstallRefusal(folder + "/50.conf") }},
+		"a loose folder": {"chmod 775 '%[1]s'", func(folder, _ string) string { return folder + hostFirewallLooseUnitFolders[0].says }},
+		"another name":   {"printf '[Install]\\nAlias = x.service\\n' >'%[1]s/50.conf'", func(folder, _ string) string { return hostFirewallInstallRefusal(folder + "/50.conf") }},
+		// systemd also reloads when the confirm has removed the file again.
+		"another name in the new unit file": {"[[ ! -e '%[2]s' ]] || printf '[Install]\\nAlias = x.service\\n' >>'%[2]s'", func(_, unitPath string) string { return hostFirewallInstallRefusal(unitPath) }},
 	} {
 		t.Run("after the reload, "+name, func(t *testing.T) {
 			t.Parallel()
 			env, state, ruleset, listing := appliedHostFirewallFakes(t)
 			env, more := loosened(t, env)
 			folder := filepath.Join(more, "es-host-firewall.service.d")
-			env = append(env, fmt.Sprintf("FAKE_AT_RELOAD=mkdir -p '%[1]s'; "+tc.command, folder))
+			unitPath := hostFirewallEnvValue(t, env, "REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH")
+			env = append(env, "FAKE_AT_RELOAD="+fmt.Sprintf("mkdir -p '%[1]s'; : '%[2]s'; "+tc.command, folder, unitPath))
 			_, stderr, code := runHostFirewall(t, env, "--confirm")
-			if code != 1 || !strings.HasPrefix(stderr, "  "+tc.says(folder)) || !strings.HasSuffix(stderr, "install failed; restoring the previous files and the state from before --apply\n") {
+			if code != 1 || !strings.HasPrefix(stderr, "  "+tc.says(folder, unitPath)) || !strings.HasSuffix(stderr, "install failed; restoring the previous files and the state from before --apply\n") {
 				t.Fatalf("confirm: exit %d\n%s", code, stderr)
 			}
 			nothingInstalled(t, env, ruleset, listing)
 			assertContainsNone(t, "calls", readCalls(t, state), "systemctl enable", "systemctl restart")
 		})
+	}
+}
+
+// A confirm that fails after it has enabled the unit leaves the unit file as it
+// was, and the unit enabled only when it was enabled before.
+func TestRemoteAlphaHostFirewallFailedConfirmLeavesTheUnitAsItWas(t *testing.T) {
+	t.Parallel()
+	const old = "[Service]\nExecStart=/old\n"
+	for _, failure := range []string{"FAKE_SYSTEMCTL_RESTART_FAIL=1", "FAKE_SYSTEMCTL_RESTART_DRIFT=1"} {
+		for name, before := range map[string]struct{ file, enabled bool }{
+			"no unit":             {},
+			"a unit":              {file: true},
+			"a unit, and enabled": {file: true, enabled: true},
+		} {
+			t.Run(name+", "+failure, func(t *testing.T) {
+				t.Parallel()
+				env, state, _, _ := appliedHostFirewallFakes(t)
+				unitPath, enabled := hostFirewallEnvValue(t, env, "REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH"), filepath.Join(state, "enabled")
+				if before.file {
+					writeFile(t, unitPath, []byte(old), 0o644)
+				}
+				if before.enabled {
+					writeFile(t, enabled, nil, 0o644)
+				}
+				_, stderr, code := runHostFirewall(t, hostFirewallEnvWith(env, failure), "--confirm")
+				if code != 1 || !strings.HasSuffix(stderr, "install failed; restoring the previous files and the state from before --apply\n") {
+					t.Fatalf("confirm: exit %d\n%s", code, stderr)
+				}
+				assertContainsAll(t, "calls", readCalls(t, state), "systemctl enable", "systemctl restart")
+				if _, err := os.Lstat(unitPath); (err == nil) != before.file || before.file && mustRead(t, unitPath) != old {
+					t.Errorf("the unit file is not as it was (%v)", err)
+				}
+				if _, err := os.Lstat(enabled); (err == nil) != before.enabled {
+					t.Errorf("enabled is %t, and was %t", err == nil, before.enabled)
+				}
+			})
+		}
 	}
 }
 
@@ -240,7 +289,7 @@ func TestRemoteAlphaHostFirewallStatusLooksAtTheUnitFiles(t *testing.T) {
 	if err := os.Chmod(unitPath, 0o664); err != nil {
 		t.Fatal(err)
 	}
-	if stdout, _, code := runHostFirewall(t, env, "--status"); code != 1 || !strings.Contains(stdout, hostFirewallUnitFilesFail+unitPath+" belongs to another account than root, or can be written by others, and systemd runs what it says as root; ") {
+	if stdout, _, code := runHostFirewall(t, env, "--status"); code != 1 || !strings.Contains(stdout, hostFirewallUnitFilesFail+unitPath+hostFirewallLooseUnitFile) {
 		t.Fatalf("status with a loose unit file: exit %d\n%s", code, stdout)
 	}
 }

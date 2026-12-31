@@ -392,17 +392,17 @@ remote_alpha_host_firewall_rollback_pending() {
 # Prints what is wrong with the files that systemd reads for the firewall's
 # unit and the rollback timer, and fails then: another account than root could
 # change what systemd runs as root, or enabling the firewall's unit would do
-# more than start it with a target. $1 is the unit file that the caller
-# replaces, if it does.
+# more than start it with a target. The unit file has to pass also when
+# --confirm is about to replace it, because a failed one puts it back.
 remote_alpha_host_firewall_unit_files() {
-  local own_file=${1:-} enable="enable" unit searched shown
+  local enable="enable" unit searched shown
   for unit in "${remote_alpha_host_firewall_unit}" "${remote_alpha_host_firewall_rollback_unit}.service" "${remote_alpha_host_firewall_rollback_unit}.timer"; do
     if ! shown=$(systemctl show "${unit}" -p Names -p FragmentPath -p DropInPaths) \
       || ! searched=$(systemctl show -p UnitPath --value); then
       printf '  cannot ask systemd for the files of %s\n' "${unit}"
       return 1
     fi
-    remote_alpha_host_firewall_py unit-file "${unit}" "${shown}" "${searched}" "${own_file}" "${enable}" || return 1
+    remote_alpha_host_firewall_py unit-file "${unit}" "${shown}" "${searched}" "${enable}" || return 1
     # Only the firewall's unit, the first one, is ever enabled.
     enable=""
   done
@@ -616,7 +616,7 @@ remote_alpha_host_firewall_checks() {
   fi
   rm -f "${candidate}.ipv6"
 
-  if remote_alpha_host_firewall_unit_files "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}" >"${candidate}.unit-files"; then
+  if remote_alpha_host_firewall_unit_files >"${candidate}.unit-files"; then
     printf 'the files that systemd reads for the firewall: pass\n'
   else
     printf 'the files that systemd reads for the firewall: FAIL\n'
@@ -845,7 +845,7 @@ remote_alpha_host_firewall_install_file() {
 }
 
 remote_alpha_host_firewall_confirm() {
-  local run_dir candidate rollback applied peers rendered work ruleset_path listing_path backup_dir nft_path sshd_candidate
+  local run_dir candidate rollback applied peers rendered work ruleset_path listing_path backup_dir nft_path sshd_candidate was_enabled=""
   remote_alpha_host_firewall_require_root || return 1
   remote_alpha_host_firewall_require_commands nft ss systemctl python3 install sshd sync || return 1
   run_dir="${REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR}"
@@ -882,7 +882,7 @@ remote_alpha_host_firewall_confirm() {
     remote_alpha_host_firewall_die "confirm needs an SSH connection opened after --apply, to prove SSH still works; nothing was changed"
     return 1
   fi
-  if ! remote_alpha_host_firewall_unit_files "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}" >&2; then
+  if ! remote_alpha_host_firewall_unit_files >&2; then
     rm -rf "${work}"
     remote_alpha_host_firewall_die "the files that systemd reads for the firewall are not in order; nothing was installed, and the rollback timer goes on"
     return 1
@@ -916,6 +916,7 @@ remote_alpha_host_firewall_confirm() {
   if [[ -f "${ruleset_path}" ]]; then cp -p "${ruleset_path}" "${backup_dir}/ruleset"; fi
   if [[ -f "${listing_path}" ]]; then cp -p "${listing_path}" "${backup_dir}/listing"; fi
   if [[ -f "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}" ]]; then cp -p "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}" "${backup_dir}/unit"; fi
+  if [[ "$(systemctl is-enabled "${remote_alpha_host_firewall_unit}" 2>/dev/null)" == enabled ]]; then was_enabled=1; fi
 
   nft_path=$(command -v nft)
   if ! {
@@ -933,10 +934,10 @@ remote_alpha_host_firewall_confirm() {
     printf 'install failed; restoring the previous files and the state from before --apply\n' >&2
     if [[ -f "${backup_dir}/ruleset" ]]; then cp -p "${backup_dir}/ruleset" "${ruleset_path}"; else rm -f "${ruleset_path}"; fi
     if [[ -f "${backup_dir}/listing" ]]; then cp -p "${backup_dir}/listing" "${listing_path}"; else rm -f "${listing_path}"; fi
+    if [[ -z "${was_enabled}" ]]; then systemctl disable --quiet "${remote_alpha_host_firewall_unit}" >/dev/null 2>&1 || true; fi
     if [[ -f "${backup_dir}/unit" ]]; then
       cp -p "${backup_dir}/unit" "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}"
     else
-      systemctl disable --quiet "${remote_alpha_host_firewall_unit}" >/dev/null 2>&1 || true
       rm -f "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}"
     fi
     systemctl daemon-reload >/dev/null 2>&1 || true

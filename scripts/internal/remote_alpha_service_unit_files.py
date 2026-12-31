@@ -219,7 +219,8 @@ def unit_file_problem(unit, shown, searched, own_folder="", own_file="", or_remo
     shown is what systemctl show prints for Names, FragmentPath and DropInPaths
     of the unit, and searched for the UnitPath of systemd itself. own_folder is
     where the tool writes its drop-in, and own_file the unit file that it
-    replaces with a new one, so that this one may be anyone's and say anything.
+    replaces with a new one and never puts back, so that this one may be
+    anyone's and say anything.
 
     enables says that the tool enables the unit. systemctl enable does what the
     unit's files say below [Install]. Alias= gives the unit another name there,
