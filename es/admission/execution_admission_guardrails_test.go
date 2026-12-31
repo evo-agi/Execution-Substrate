@@ -2700,7 +2700,7 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			fieldName:  "trustSequence",
 			want: map[string]int{
 				"es/admission/service.go:NewService|zero-initializer":   1,
-				"es/admission/trust_floor.go:Service.confirmTrustFloor": 2,
+				"es/admission/trust_floor.go:Service.confirmTrustFloor": 4,
 				"es/admission/trust_floor.go:Service.holdTrustFloor":    7,
 				"es/admission/trust_floor.go:Service.setTrustFloor":     1,
 			},

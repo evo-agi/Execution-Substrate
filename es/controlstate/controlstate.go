@@ -54,23 +54,25 @@ type Floor struct {
 type Store interface {
 	// Installation returns the stored installation.
 	Installation(ctx context.Context) (Installation, error)
-	// Floor returns the stored floor of that name.
+	// Floor returns the stored floor of that name, or ErrNoFloor when the
+	// database has no floor of that name.
 	Floor(ctx context.Context, name FloorName) (Floor, error)
 	// RaiseFloor stores value and digest as the floor of that name, only if
 	// the floor's revision is still expectedRevision and value is higher
-	// than the stored value. It returns the floor as stored. ErrStale says
-	// the revision moved, ErrNotHigher that the value is not higher, and
-	// ErrCommitUnknown that the write may or may not have been stored: the
-	// caller reads the floor again before it trusts any copy of it.
+	// than the stored value. It returns the floor as stored. ErrNoFloor says
+	// the name has no floor, ErrStale that the revision moved, ErrNotHigher
+	// that the value is not higher, and ErrCommitUnknown that the write may
+	// or may not have been stored: the caller reads the floor again before it
+	// trusts any copy of it.
 	RaiseFloor(ctx context.Context, name FloorName, expectedRevision, value int64, digest [32]byte) (Floor, error)
 	// ConfirmFloor writes the stored floor of that name again, with its
 	// value and digest unchanged and its revision one higher, only if the
 	// revision is still expectedRevision, and returns the floor as stored.
 	// Once it returns nil, the value and digest this process read are on the
 	// disk, whatever an earlier write of unknown outcome left there: ES
-	// confirms the floor this way at start, before it trusts it. ErrStale
-	// says the revision moved, and ErrCommitUnknown that the write may or may
-	// not have been stored.
+	// confirms the floor this way at start, before it trusts it. ErrNoFloor
+	// says the name has no floor, ErrStale that the revision moved, and
+	// ErrCommitUnknown that the write may or may not have been stored.
 	ConfirmFloor(ctx context.Context, name FloorName, expectedRevision int64) (Floor, error)
 	// Close releases the database and its lock.
 	Close() error
@@ -84,6 +86,8 @@ var (
 	ErrExists = errors.New("the installation database already exists")
 	// ErrHeld: another process has the installation database open.
 	ErrHeld = errors.New("another process has the installation database open")
+	// ErrNoFloor: the database has no floor of that name.
+	ErrNoFloor = errors.New("the installation database has no such floor")
 	// ErrStale: the floor's revision is not the one the caller expected.
 	ErrStale = errors.New("the floor changed since it was read")
 	// ErrNotHigher: the value is not higher than the stored floor.

@@ -449,6 +449,8 @@ func (s *sqliteStore) RaiseFloor(ctx context.Context, name FloorName, expectedRe
 		return Floor{}, mapError(err)
 	}
 	if affected != 1 {
+		// Reading the row in this transaction distinguishes a missing floor
+		// from one that changed between statements.
 		stored, loadErr := loadFloorTx(ctx, tx, name)
 		_ = tx.Rollback()
 		switch {
@@ -497,6 +499,8 @@ func (s *sqliteStore) ConfirmFloor(ctx context.Context, name FloorName, expected
 			return err
 		}
 		if affected != 1 {
+			// Reading the row in this transaction distinguishes a missing floor
+			// from one that changed between statements.
 			if _, err := loadFloorTx(ctx, tx, name); err != nil {
 				return err
 			}
@@ -756,6 +760,10 @@ func (s *sqliteStore) verifyLocked(ctx context.Context, format int64, objects []
 		return err
 	}
 	floor, err := loadFloor(ctx, s.conn, FloorTrustSequence)
+	if errors.Is(err, ErrNoFloor) {
+		return fmt.Errorf("%w: no %s floor: the database is damaged or was made by another program; "+
+			"follow the restore rule (.docs/system_overview/configuration.md, \"state\")", ErrCorrupt, FloorTrustSequence)
+	}
 	if err != nil {
 		return err
 	}
@@ -896,7 +904,7 @@ func loadFloor(ctx context.Context, q queryer, name FloorName) (Floor, error) {
 	var floor Floor
 	if err := q.QueryRowContext(ctx, loadFloorSQL, string(name)).Scan(&floor.Value, &digest, &floor.Revision, &floor.Epoch); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return Floor{}, fmt.Errorf("%w: no %s floor", ErrCorrupt, name)
+			return Floor{}, fmt.Errorf("%w: no %s floor", ErrNoFloor, name)
 		}
 		return Floor{}, mapError(err)
 	}
@@ -1183,7 +1191,7 @@ func syncFolder(dir string) error {
 
 func isOwnError(err error) bool {
 	for _, own := range []error{
-		ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown,
+		ErrNotFound, ErrExists, ErrHeld, ErrNoFloor, ErrStale, ErrNotHigher, ErrCommitUnknown,
 		ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed,
 		ErrRecordFull, ErrCallerRoomUsed, ErrDecisionTooLong, ErrNotInRecord,
 		ErrNoRunRecord, ErrRunRecorded, ErrHandoffKnown,

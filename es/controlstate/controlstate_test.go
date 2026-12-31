@@ -1078,8 +1078,13 @@ func TestOpenRefusesADatabaseOfAnotherKindFormatOrSchema(t *testing.T) {
 		if err := rawExec(t, dir, `DROP TRIGGER es_floor_kept; DELETE FROM es_floor; `+kept); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Open(ctx, dir); !errors.Is(err, ErrCorrupt) {
-			t.Fatalf("open with no floor row: %v, want ErrCorrupt", err)
+		_, err := Open(ctx, dir)
+		t.Logf("open with no floor row: %v", err)
+		if !errors.Is(err, ErrCorrupt) || errors.Is(err, ErrNoFloor) ||
+			!strings.Contains(err.Error(), "no "+string(FloorTrustSequence)+" floor") ||
+			!strings.Contains(err.Error(), "damaged or was made by another program") ||
+			!strings.Contains(err.Error(), "restore rule") {
+			t.Fatalf("open with no floor row: %v, want ErrCorrupt naming the missing floor and the restore rule", err)
 		}
 	})
 	t.Run("a failed open releases the database", func(t *testing.T) {
@@ -1196,12 +1201,127 @@ func TestAFloorOfAnotherNameIsNotReadOrChanged(t *testing.T) {
 	} {
 		got, err := test.call()
 		t.Logf("%s of another name: %+v, %v", test.name, got, err)
-		if got != (Floor{}) || !errors.Is(err, ErrCorrupt) || err.Error() != ErrCorrupt.Error()+": no other floor" {
-			t.Fatalf("%s of another name: %+v, %v, want zero floor and ErrCorrupt naming the missing floor", test.name, got, err)
+		if got != (Floor{}) || !errors.Is(err, ErrNoFloor) || errors.Is(err, ErrStale) ||
+			err.Error() != ErrNoFloor.Error()+": no other floor" {
+			t.Fatalf("%s of another name: %+v, %v, want zero floor and ErrNoFloor naming the missing floor", test.name, got, err)
 		}
 	}
 	if got := floorOf(t, store); got != (Floor{Revision: 1, Epoch: 1}) {
 		t.Fatalf("writes to another floor name left the trust floor %+v", got)
+	}
+}
+
+// A floor with another revision than the caller expects is stale, not
+// missing: RaiseFloor and ConfirmFloor answer ErrStale and never ErrNoFloor.
+func TestAFloorWithAnotherRevisionIsStaleNotMissing(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	store := openAt(t, dir)
+	digest := digestOf(5)
+	if _, err := store.RaiseFloor(ctx, FloorTrustSequence, 1, 5, digest); err != nil {
+		t.Fatal(err)
+	}
+	want := Floor{Value: 5, Digest: digest, DigestKnown: true, Revision: 2, Epoch: 1}
+	for _, test := range []struct {
+		name      string
+		call      func() (Floor, error)
+		wantFloor Floor
+	}{
+		{"RaiseFloor", func() (Floor, error) {
+			return store.RaiseFloor(ctx, FloorTrustSequence, 1, 9, digestOf(9))
+		}, want},
+		{"ConfirmFloor", func() (Floor, error) {
+			return store.ConfirmFloor(ctx, FloorTrustSequence, 1)
+		}, Floor{}},
+	} {
+		got, err := test.call()
+		t.Logf("%s at another revision: %+v, %v", test.name, got, err)
+		if got != test.wantFloor || !errors.Is(err, ErrStale) || errors.Is(err, ErrNoFloor) {
+			t.Fatalf("%s at another revision: %+v, %v, want %+v and ErrStale only", test.name, got, err, test.wantFloor)
+		}
+	}
+	if got := floorOf(t, store); got != want {
+		t.Fatalf("a stale write left the floor %+v, want %+v", got, want)
+	}
+}
+
+// openUnlockedStore opens the database in dir on one connection without
+// SQLite's exclusive locking mode, so that a second connection can remove a
+// row after the store read it.
+func openUnlockedStore(t *testing.T, dir string) *sqliteStore {
+	t.Helper()
+	ctx := context.Background()
+	path := filepath.Join(dir, FileName)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	identity, err := pathIdentityOf(path)
+	if err != nil {
+		_ = conn.Close()
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	store := &sqliteStore{dir: dir, db: db, conn: conn, identity: identity}
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
+// A floor removed by a second connection after the store read it is missing,
+// not changed: Floor, RaiseFloor and ConfirmFloor all answer ErrNoFloor, and
+// none answers ErrStale or ErrCorrupt.
+func TestAFloorRemovedAfterTheStoreReadItIsMissing(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	store := openUnlockedStore(t, dir)
+	read, err := store.Floor(ctx, FloorTrustSequence)
+	if err != nil || read != (Floor{Revision: 1, Epoch: 1}) {
+		t.Fatalf("the floor before its removal: %+v, %v, want revision 1 at epoch 1", read, err)
+	}
+	second, err := sql.Open("sqlite", filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const dropKept = `DROP TRIGGER es_floor_kept`
+	if _, err := second.Exec(dropKept); err != nil {
+		_ = second.Close()
+		t.Fatal(err)
+	}
+	if _, err := second.Exec(`DELETE FROM es_floor`); err != nil {
+		_ = second.Close()
+		t.Fatal(err)
+	}
+	if _, err := second.Exec(schemaSQL(t, "es_floor_kept")); err != nil {
+		_ = second.Close()
+		t.Fatal(err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name string
+		call func() (Floor, error)
+	}{
+		{"Floor", func() (Floor, error) { return store.Floor(ctx, FloorTrustSequence) }},
+		{"RaiseFloor", func() (Floor, error) {
+			return store.RaiseFloor(ctx, FloorTrustSequence, 1, 5, digestOf(5))
+		}},
+		{"ConfirmFloor", func() (Floor, error) { return store.ConfirmFloor(ctx, FloorTrustSequence, 1) }},
+	} {
+		got, err := test.call()
+		t.Logf("%s after the row was removed: %+v, %v", test.name, got, err)
+		if got != (Floor{}) || !errors.Is(err, ErrNoFloor) || errors.Is(err, ErrStale) || errors.Is(err, ErrCorrupt) {
+			t.Fatalf("%s after the row was removed: %+v, %v, want zero floor and ErrNoFloor only", test.name, got, err)
+		}
 	}
 }
 
@@ -3342,7 +3462,7 @@ func TestMapErrorGivesEachFailureItsKind(t *testing.T) {
 	if got := mapError(nil); got != nil {
 		t.Fatalf("mapError(nil) = %v, want nil", got)
 	}
-	for _, own := range []error{ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown,
+	for _, own := range []error{ErrNotFound, ErrExists, ErrHeld, ErrNoFloor, ErrStale, ErrNotHigher, ErrCommitUnknown,
 		ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed} {
 		if got := mapError(fmt.Errorf("wrapped: %w", own)); !errors.Is(got, own) {
 			t.Errorf("mapError of %v = %v, want its kind kept", own, got)

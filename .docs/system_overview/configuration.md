@@ -998,6 +998,10 @@ installation is to join this database rather than a second store.
   a crash right after such a write. When that write fails, ES logs
   `ES could not write its trust floor, sequence <n>, again at start` and
   refuses the same.
+- When the installation database has no row for its trust floor, the database
+  is damaged or was made by another program: ES names the missing floor and
+  points to the restore rule below, not to reading the floor again or
+  restarting ES.
 - ES never creates the database itself: a database made again after a loss
   would start at the lowest floor and accept trust ES had already left
   behind. On a new host, run once, before ES first starts:
