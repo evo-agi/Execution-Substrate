@@ -62,6 +62,9 @@ func (s *sqliteStore) AdmitRun(ctx context.Context, admit Decision, opening RunO
 	if s.closed {
 		return StoredDecision{}, DecisionRoom{}, ErrClosed
 	}
+	if err := s.checkPath(); err != nil {
+		return StoredDecision{}, DecisionRoom{}, err
+	}
 	if err := s.decisionsStopped(); err != nil {
 		return StoredDecision{}, DecisionRoom{}, err
 	}
@@ -120,6 +123,9 @@ func (s *sqliteStore) SetHandoff(ctx context.Context, runID string, handoff RunH
 	defer s.mu.Unlock()
 	if s.closed {
 		return ErrClosed
+	}
+	if err := s.checkPath(); err != nil {
+		return err
 	}
 	if err := s.decisionsStopped(); err != nil {
 		return err
