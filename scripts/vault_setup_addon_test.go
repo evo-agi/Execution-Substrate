@@ -67,8 +67,18 @@ func TestVaultSetupKeepsTheSecretsOfAnAddOn(t *testing.T) {
 		}
 	})
 	// Later runs know the add-on without its name, and give it back its policy.
+	// They also say when it has to read Vault's CA again, like every service.
 	h.run(t, "check").requireFailure(t, "mags can do its work in Vault, and nothing else that was tried: ")
-	h.run(t, "configure", pastesKey).requireGood(t)
+	if err := os.Remove(h.path("etc/vault/server.pem")); err != nil {
+		t.Fatal(err)
+	}
+	repaired := h.run(t, "configure", pastesKey)
+	repaired.requireGood(t)
+	if !strings.Contains(repaired.output, "restart mags if it runs: ") {
+		t.Errorf("Vault has another certificate, and nobody restarts the add-on:\n%s", repaired.output)
+	}
+	mags = h.store(t, "mags")
+	reads("")
 
 	const first, second = "sk-ant-api03-FIRST-value", "sk-ant-api03-second value"
 	asksForSecret := "Secret mags/agent-runs (not shown while you type or paste): "
@@ -208,6 +218,14 @@ func TestVaultSetupRefusesNamesForAddOnsAndSecrets(t *testing.T) {
 		out, _ := command.CombinedOutput()
 		if last := arguments[len(arguments)-1]; command.ProcessState.ExitCode() != 2 || !strings.Contains(string(out), "lower-case letters") {
 			t.Errorf("%q: %v\n%s", last, command.ProcessState, out)
+		}
+	}
+	// Only an add-on that this host has can go, and not one that the same run names.
+	for _, arguments := range [][]string{{"--remove-addon", "mags"}, {"--addon", "mags", "--remove-addon", "mags"}} {
+		command := h.command(t, h.layout, nil, append([]string{"configure"}, arguments...)...)
+		out, _ := command.CombinedOutput()
+		if command.ProcessState.ExitCode() != 2 || !strings.Contains(string(out), "--remove-addon mags: this host has the add-ons (none)") {
+			t.Errorf("%q: %v\n%s", arguments, command.ProcessState, out)
 		}
 	}
 	// These are fine: what is missing then is the terminal.
