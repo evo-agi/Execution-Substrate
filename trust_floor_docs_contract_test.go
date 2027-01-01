@@ -124,7 +124,7 @@ func TestDurableTrustFloorIsDocumented(t *testing.T) {
 // page says how far it looks and what an older ES needs.
 func TestDeploymentLooksForTheInstallationDatabaseIsDocumented(t *testing.T) {
 	assertContainsAll(t, "deployment of the ES binaries", compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")),
-		"The old ES can also refuse an `es.json` that was changed for the new ES. So copy `es.json` before that change (`cp -p`): to go back, undo only that change in the current `es.json`, and the copy shows what it was. Do not put the copy itself back.",
+		"The old ES can also miss a setting that was taken out of `es.json` for the new ES, so copy `es.json` before you change it (`cp -p`), to look such a setting up. Do not put the copy itself back. To go back, change the current `es.json`, and only as the rollback notes in apply's summary say.",
 		"(`scripts/internal/esconfigcheck`, `agsconfigcheck`, `egsconfigcheck`), run as root and without the unit's environment. A config that it refuses, such as one still on the repository's published signing keys (`.docs/system_overview/contracts.md`, section 3B), is the blocker `es_config_check`, `ags_config_check` or `egs_config_check`, and apply then installs nothing and restarts nothing.",
 		"`esconfigcheck` accepts an `es.json` without `state.dir`, and does not look for the installation database, but ES does not start when either is missing. "+
 			"So check-only and apply also look for the file `es-state.sqlite3` in the folder that `state.dir` names. "+

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -750,16 +751,7 @@ remote_alpha_deploy_es_binaries_main --apply --summary-path %q
 	if _, err := os.Stat(filepath.Join(backupPath, "es-runtime-support.pre-apply")); err != nil {
 		t.Fatalf("expected pre-apply runtime-support backup: %v", err)
 	}
-	rollbackNotes, ok := backup["rollback_notes"].([]any)
-	if !ok || len(rollbackNotes) == 0 {
-		t.Fatalf("expected rollback notes, got %+v", backup["rollback_notes"])
-	}
-	// The old ES can refuse a database that the new one has used, so the notes
-	// say what to do before the restart.
-	const database = `If the old ES refuses the format of the installation database, stop es.service, keep the state.dir folder elsewhere for its record, put the copy of it made before the deployment in its place, and run es state restore with the old ES before you start it (.docs/system_overview/configuration.md, ES, "state").`
-	if last := len(rollbackNotes) - 1; last < 1 || rollbackNotes[last-1] != any(database) || !strings.HasPrefix(fmt.Sprint(rollbackNotes[last]), "Restart ") {
-		t.Fatalf("the rollback notes do not say what to do about the installation database before the restart: %q", rollbackNotes)
-	}
+	requireESBinaryDeploymentBackup(t, payload, fixture)
 
 	liveESBytes, err := os.ReadFile(fixture.LiveESBinaryPath)
 	if err != nil {
@@ -866,6 +858,42 @@ remote_alpha_deploy_es_binaries_main --apply --summary-path %q
 	}
 }
 
+// esBinaryDeploymentRevocationRunbook holds the rule that the first rollback
+// note names.
+const esBinaryDeploymentRevocationRunbook = ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"
+
+// requireESBinaryDeploymentBackup compares what the summary of an apply says
+// about its backup, word for word, however the apply ended: what it kept and
+// its rollback notes, or that it made no backup. The notes are a way back for
+// ES alone. None may send anyone to an older es.json, egs.json or ags.json, or
+// give back what was limited or taken away.
+func requireESBinaryDeploymentBackup(t *testing.T, summary map[string]any, fixture esBinaryDeploymentFixture) {
+	t.Helper()
+	backup := nestedMap(t, summary, "backup")
+	want := map[string]any{"status": "not_created", "path": "", "rollback_notes": []any{}}
+	if path, _ := backup["path"].(string); path != "" {
+		es, runtimeSupport := filepath.Join(path, "es.pre-apply"), filepath.Join(path, "es-runtime-support.pre-apply")
+		want = map[string]any{
+			"status":                         "created",
+			"path":                           path,
+			"pre_apply_snapshot":             filepath.Join(path, "pre-apply-snapshot.json"),
+			"pre_apply_es_binary_copy":       es,
+			"pre_apply_runtime_support_copy": runtimeSupport,
+			"rollback_notes": []any{
+				"These notes put back ES alone. They may not be enough when EGS, AGS, egs.json or ags.json changed too. Never put an older egs.json or ags.json back (" + esBinaryDeploymentRevocationRunbook + ").",
+				"Install " + es + " back to " + fixture.LiveESBinaryPath + " as root:root mode 0755.",
+				"Install " + runtimeSupport + " back to " + fixture.LiveRuntimePath + " as root:root mode 0755.",
+				"If the old ES refuses the current es.json, its log names what it refuses: take only that out, with whatever it limits, such as a caller, a grant or a client CA, and put nothing in its place. If the file does not have what the log names, add only that: a copy of es.json from before it was changed for the new ES shows it. Do not put that copy itself back. Nobody may be allowed more than the current es.json allows: where that is not possible, keep the new ES.",
+				"If the old ES refuses the format of the installation database, stop es.service, keep the state.dir folder elsewhere for its record, put the copy of it made before the deployment in its place, and run es state restore with the old ES before you start it (.docs/system_overview/configuration.md, ES, \"state\").",
+				"Restart es.service once after restoring the old binaries. Run systemctl reset-failed es.service first: systemd can refuse a start after too many failed ones.",
+			},
+		}
+	}
+	if !reflect.DeepEqual(backup, want) {
+		t.Fatalf("the summary's backup is\n%q\nwant\n%q", backup, want)
+	}
+}
+
 // esBinaryDeploymentApplyRun is what one apply did: its fixture, its summary
 // path and backup root, its summary (nil when it wrote none), the call log of
 // systemctl and curl in order, and the helper's output and error.
@@ -947,6 +975,7 @@ func runESBinaryDeploymentApplyWith(t *testing.T, o esBinaryDeploymentApplyOptio
 			t.Fatal(readErr)
 		}
 		run.summary = parseESBinaryDeploymentOutput(t, data)
+		requireESBinaryDeploymentBackup(t, run.summary, fixture)
 	}
 	// The wrapper on another machine saves the summary only when apply names
 	// it last on stdout, so apply does that for one it wrote and no other.

@@ -1075,7 +1075,7 @@ def create_backup(summary):
             "These notes put back ES alone. They may not be enough when EGS, AGS, egs.json or ags.json changed too. Never put an older egs.json or ags.json back (.runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md).",
             f"Install {backup_dir / 'es.pre-apply'} back to {BINARY_PATH} as root:root mode 0755.",
             f"Install {backup_dir / 'es-runtime-support.pre-apply'} back to {RUNTIME_SUPPORT_PATH} as root:root mode 0755.",
-            "If the old ES refuses an es.json that was changed for the new ES, undo only that change in the current es.json and keep everything changed since. A copy from before the change shows what it was. Do not put the copy itself back.",
+            "If the old ES refuses the current es.json, its log names what it refuses: take only that out, with whatever it limits, such as a caller, a grant or a client CA, and put nothing in its place. If the file does not have what the log names, add only that: a copy of es.json from before it was changed for the new ES shows it. Do not put that copy itself back. Nobody may be allowed more than the current es.json allows: where that is not possible, keep the new ES.",
             f"If the old ES refuses the format of the installation database, stop {service_unit}, keep the state.dir folder elsewhere for its record, put the copy of it made before the deployment in its place, and run es state restore with the old ES before you start it (.docs/system_overview/configuration.md, ES, \"state\").",
             f"Restart {service_unit} once after restoring the old binaries. Run systemctl reset-failed {service_unit} first: systemd can refuse a start after too many failed ones.",
         ],

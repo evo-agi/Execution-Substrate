@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 )
@@ -75,6 +74,7 @@ func DeployESRulesRunApply(
 			t.Fatal(readErr)
 		}
 		run.summary = parseESBinaryDeploymentOutput(t, data)
+		requireESBinaryDeploymentBackup(t, run.summary, fixture)
 	}
 	return run
 }
@@ -1173,23 +1173,8 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesApplyWritesModesAndPreApplySn
 	if contract["classification"] != "pass" || contract["response"] != `{"schema_version":"execution-substrate.producer-contract/v1"}` {
 		t.Fatalf("contract probe status is %v, want the raw body", contract)
 	}
-	notes, _ := backup["rollback_notes"].([]any)
-	// The notes are this list, word for word. They are a way back for ES alone,
-	// and no note may send anyone to an older es.json, egs.json or ags.json.
-	const runbook = ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"
-	want := []any{
-		"These notes put back ES alone. They may not be enough when EGS, AGS, egs.json or ags.json changed too. Never put an older egs.json or ags.json back (" + runbook + ").",
-		"Install " + filepath.Join(backupPath, "es.pre-apply") + " back to " + run.fixture.LiveESBinaryPath + " as root:root mode 0755.",
-		"Install " + filepath.Join(backupPath, "es-runtime-support.pre-apply") + " back to " + run.fixture.LiveRuntimePath + " as root:root mode 0755.",
-		"If the old ES refuses an es.json that was changed for the new ES, undo only that change in the current es.json and keep everything changed since. A copy from before the change shows what it was. Do not put the copy itself back.",
-		"If the old ES refuses the format of the installation database, stop es.service, keep the state.dir folder elsewhere for its record, put the copy of it made before the deployment in its place, and run es state restore with the old ES before you start it (.docs/system_overview/configuration.md, ES, \"state\").",
-		"Restart es.service once after restoring the old binaries. Run systemctl reset-failed es.service first: systemd can refuse a start after too many failed ones.",
-	}
-	if !reflect.DeepEqual(notes, want) {
-		t.Fatalf("the rollback notes are\n%q\nwant\n%q", notes, want)
-	}
 	for _, rule := range []string{"Never restore EGS to an older configuration", "Putting back any older `ags.json` by hand"} {
-		if !strings.Contains(mustRead(t, runbook), rule) {
+		if !strings.Contains(mustRead(t, esBinaryDeploymentRevocationRunbook), rule) {
 			t.Fatalf("the runbook that the rollback notes name does not say %q", rule)
 		}
 	}
