@@ -450,7 +450,7 @@ F1 - Named Workload Identities And Workload Grants:
 - Lanes: on 2026-12-22 the owner decided that the first lanes lead only to the
   Model Access Governance Service (MAGS), and that there is no general-purpose
   proxy. This replaces the earlier plan of a pinned Envoy proxy as the only
-  exit. The contract, `.docs/system_overview/egress_lanes.md`, names the two
+  way out. The contract, `.docs/system_overview/egress_lanes.md`, names the two
   events that bring the question of such a proxy back to the owner.
 - Add-ons: on 2026-12-23 the owner decided that MAGS is an optional add-on, that
   ES signs nothing for it, and that ES's code names no add-on. So ES hands MAGS
