@@ -673,6 +673,7 @@ const wantDependencyClient = `func newDependencyClient(cfg esconfig.DependencyCo
 	transport := &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
 		TLSHandshakeTimeout: timeout,
+		ReadBufferSize:      observability.ClientReadBufferBytes,
 		TLSClientConfig:     tlsConfig,
 	}
 
@@ -712,6 +713,7 @@ const wantServedRevocations = `func servedRevocations(d esconfig.DependencyConfi
 	transport := &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
 		TLSHandshakeTimeout: timeout,
+		ReadBufferSize:      observability.ClientReadBufferBytes,
 		TLSClientConfig: &tls.Config{
 			MinVersion:   tls.VersionTLS12,
 			RootCAs:      rootCAs,

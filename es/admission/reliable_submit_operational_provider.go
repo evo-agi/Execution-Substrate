@@ -25,6 +25,7 @@ import (
 
 	"execution-substrate/es/admission/internal/grantcaller"
 	"execution-substrate/es/admission/internal/reliablesubmit"
+	"execution-substrate/internal/observability"
 )
 
 const operationalCorrelation = "es_operational_correlation_v1"
@@ -511,7 +512,8 @@ func (p *operationalProvider) prepareExchange(ctx context.Context, method, path 
 	dialer := net.Dialer{Timeout: time.Second}
 	transport := &http.Transport{
 		DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 16384, TLSHandshakeTimeout: 2 * time.Second,
-		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
+		ReadBufferSize: observability.ClientReadBufferBytes,
+		TLSNextProto:   map[string]func(string, *tls.Conn) http.RoundTripper{},
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			if network != "tcp" || addr != u.Host {
 				return nil, errOperationalEvidence

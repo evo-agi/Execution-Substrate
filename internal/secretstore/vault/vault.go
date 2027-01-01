@@ -133,6 +133,7 @@ func New(settings Settings) (*Store, error) {
 				TLSHandshakeTimeout: settings.Timeout,
 				IdleConnTimeout:     90 * time.Second,
 				MaxIdleConnsPerHost: 4,
+				ReadBufferSize:      observability.ClientReadBufferBytes,
 			}),
 		},
 	}, nil

@@ -18,6 +18,15 @@ import (
 
 const TraceParentHeader = "traceparent"
 
+// ClientReadBufferBytes is the size of the read buffer of each HTTP client in
+// this repository. When a server sends something that no request asked for,
+// Go's client writes what the buffer holds to the standard log, quoted, which
+// makes up to four bytes of one. That line has to stay below 16 KiB: Docker
+// cuts a longer one, and a journal makes an entry of each part. Go's client
+// also takes this size as its limit for the line before each chunk of an
+// answer's body and for the trailer after the last one.
+const ClientReadBufferBytes = 2048
+
 type TraceContext struct {
 	TraceID   string
 	RequestID string
@@ -114,7 +123,9 @@ func WrapHandler(service string, next http.Handler) http.Handler {
 
 func WrapRoundTripper(service string, dependency string, propagateTrace bool, base http.RoundTripper) http.RoundTripper {
 	if base == nil {
-		base = http.DefaultTransport
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.ReadBufferSize = ClientReadBufferBytes
+		base = transport
 	}
 	return &loggingRoundTripper{
 		service:          service,

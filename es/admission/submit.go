@@ -415,6 +415,7 @@ func newNomadTransport(tlsConfig *tls.Config) *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.TLSClientConfig = tlsConfig
+	transport.ReadBufferSize = observability.ClientReadBufferBytes
 	return transport
 }
 

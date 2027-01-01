@@ -565,6 +565,7 @@ func servedRevocations(d esconfig.DependencyConfig) ([]string, error) {
 	transport := &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
 		TLSHandshakeTimeout: timeout,
+		ReadBufferSize:      observability.ClientReadBufferBytes,
 		TLSClientConfig: &tls.Config{
 			MinVersion:   tls.VersionTLS12,
 			RootCAs:      rootCAs,

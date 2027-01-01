@@ -1614,6 +1614,7 @@ func newDependencyClient(cfg esconfig.DependencyConfig, dependencyName string) (
 	transport := &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
 		TLSHandshakeTimeout: timeout,
+		ReadBufferSize:      observability.ClientReadBufferBytes,
 		TLSClientConfig:     tlsConfig,
 	}
 

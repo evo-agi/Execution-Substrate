@@ -110,6 +110,8 @@ ARS logs one plain line outside this event model when a sync of a file or direct
 
 ES logs one plain line outside this event model for each entry of its record of admission decisions (`.docs/execution_lifecycle/contracts.md`, section 5C): `es decision: entry <n>, <hash>: <operation>, <outcome>, trace <trace ID>`. When it cannot store an entry it logs `es decision: ES could not record a decision (<operation>, <outcome>, trace <trace ID>): <error>`, and once the record has little room left, in all or for one caller, it logs how much, every 1,000 entries. When a check for `GET /health` finds that the record takes no entry, it logs `es health: the record of admission decisions takes no entry: <error>`. The line about one caller's room, and the error once that caller has none left, name the caller by its SPIFFE ID. The lines carry nothing else of the request or the decision: the record is where the decision is kept, and a log line is no decision.
 
+Go's HTTP client writes to a service's log too, when a server sends something that no request asked for: `Unsolicited response received on idle HTTP channel starting with ...`, with what the client's read buffer holds as a quoted text. Every HTTP client of a service has a read buffer of 2,048 bytes (`ClientReadBufferBytes` in `internal/observability`), so that this line stays below 16 KiB, where Docker cuts long lines. Go writes it past `LogText`: letters outside ASCII stay as they are in it, and it can have about 8,300 bytes.
+
 The minimal status classification for observability events is:
 
 - `success`
