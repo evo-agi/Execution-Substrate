@@ -127,6 +127,22 @@ func TestEgressLanesRefuseWrongSettings(t *testing.T) {
 	}
 }
 
+// The script that the owner runs finds the tool from any folder, and hands on
+// what it is told.
+func TestEgressLanesStartScript(t *testing.T) {
+	t.Parallel()
+	for argument, want := range map[string]struct {
+		code int
+		text string
+	}{"--help": {0, "usage: egress_lanes.sh [-h] {apply,check,remove}"}, "enable": {2, "invalid choice: 'enable'"}} {
+		command := exec.Command("/usr/bin/env", "bash", filepath.Join(executionSubstrateRepoRoot, "scripts/egress_lanes.sh"), argument)
+		command.Dir = t.TempDir()
+		if output, err := command.CombinedOutput(); command.ProcessState == nil || command.ProcessState.ExitCode() != want.code || !strings.Contains(string(output), want.text) {
+			t.Errorf("%s: %v\n%s", argument, err, output)
+		}
+	}
+}
+
 // Each of these is a part of the wall, so a network that differs in only one of
 // them is not in place.
 func TestEgressLanesKnowTheirNetwork(t *testing.T) {
