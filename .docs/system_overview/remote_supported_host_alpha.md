@@ -8907,8 +8907,8 @@ from a copy too, also as ES's user: that user can write the files beside a
 database, and SQLite does what they say, so root only copies them. Only when
 the restore step succeeds does it rename the folder in use to
 `<state.dir>.replaced-<UTC time>`, which keeps its record of admission
-decisions, and the new one to `state.dir`. It changes neither the copy nor
-`es.json`. It prints the kept folder and what ES said: set
+decisions and its run records, and the new one to `state.dir`. It changes
+neither the copy nor `es.json`. It prints the kept folder and what ES said: set
 `publication.update_revision` in the current `egs.json` above the trust floor in
 it, and restart EGS before you start ES. It starts and restarts nothing. To go
 back to the newer ES, install that one and run it again with `--from` the kept
