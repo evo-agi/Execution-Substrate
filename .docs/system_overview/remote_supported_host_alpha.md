@@ -10132,17 +10132,17 @@ info block word for word. It runs the deployment's build with the real
 
 ## How The Scripts Judge A Folder
 
-The checks listed here look at a folder before a script builds from it, writes
-to it, installs from it or restores from it. Each looks at the folder twice, and
-both looks must pass: at its name, and then from inside, at its entry `.`, as its
-user finds it. The two differ where a file system is mounted only once someone
-goes in (an automount): by its name such a folder can be root's while what is
-mounted there belongs to another account. So the account that runs the script
-must be able to enter the folder. One that cannot be entered does not pass:
-repair or end what mounts a file system there, and run the script again. Keep a
-payload and a backup in a folder in which no other account can write, and which
-lies below no folder in which one can. Of these two, only a payload's folder may
-lie in a sticky folder of root's, such as `/tmp`.
+The checks listed here judge folders that a script builds from, writes to,
+installs from or restores from. A folder has to pass two looks: one at its name,
+and one from inside, at its entry `.`, as its user finds it. The two can differ
+where a file system is mounted only once someone goes in (an automount): by its
+name such a folder can be root's while what is mounted there belongs to another
+account. So the account that runs the script must be able to enter the folder.
+One that cannot be entered does not pass: repair or end what mounts a file system
+there, and run the script again. Keep a payload and a backup in a folder in which
+no other account can write, and which lies below no folder in which one can. Of
+these two, only a payload's folder may lie in a sticky folder of root's, such as
+`/tmp`.
 
 The list names the main folders of these tools, not every folder that they look
 at twice.
@@ -10150,7 +10150,7 @@ at twice.
 - The `build` of the ES upgrade, of the service upgrade and of the ES binary
   deployment: the folders below `/` that lead to Go, to `GOROOT`, to `git`, to
   `/usr/bin` and `/bin`, to the temporary folder, to the checkout's `.git` and to
-  the payload folder, and every folder in `GOROOT` and in that `.git`.
+  the payload folder, and the folders in `GOROOT` and in that `.git`.
 - The ES upgrade: its payload folder, `/var/backups/execution-substrate-es-upgrade`
   and the backup that a rollback restores.
 - The service upgrade and the signing key rotation. `check` and `apply`: the
@@ -10160,7 +10160,7 @@ at twice.
   that it restores or removes.
 - The SPIRE agent helper: the folders of the copy that its refresh timer runs.
 - The user identity helper: the folder of `es.json` and `ags.json`.
-- The client helpers: the output folder and each folder above it.
+- The client helpers: the output folder and the folders above it.
 
 ## Host Updates
 
@@ -10185,8 +10185,8 @@ Operator interface, each `sudo scripts/remote_alpha_host_updates.sh <command>`
 from a clone that root owns:
 
 - `check` changes nothing. It prints lines that start `ok` or `attention`, and
-  exits 1 if any needs attention. It looks, in this order, at: each difference
-  between the host and the one layout that this tool works on (below); an
+  exits 1 if any needs attention. It looks at: differences between the host
+  and the one layout that this tool works on (below); an
   upgrade, a rollback or a window that did not end, with the command that
   finishes it; whether containerd, Docker and Nomad run, and ES, AGS, ARS, EGS,
   Vault and SPIRE where the host has them, whether ES is ready, and whether
@@ -10197,8 +10197,8 @@ from a clone that root owns:
   window last succeeded (3 and 8 days are too long ago), and whether apt's daily
   updates are on; services that still run files an update replaced; whether dpkg
   was cut off, and packages that no automatic update covers; and a pending
-  reboot. A part that it cannot look at is one more line that asks for
-  attention, and the other parts are reported all the same
+  reboot. A part that ends with an error is one more line that asks for
+  attention, and `check` goes on with the next part
 - `upgrade-nomad` moves Nomad to the pinned release
 - `rollback-nomad --backup-dir <dir>` puts the Nomad of one backup back
 - `install-window` installs or refreshes the update window, and
@@ -10238,7 +10238,7 @@ a backup that a killed upgrade had not finished.
 
 Root runs Nomad and the window, and a rollback must be able to put back what an
 upgrade replaced. The tool gets both from one layout of the host, the one that
-`scripts/70_linux_setup.sh` makes, and handles no other:
+`scripts/70_linux_setup.sh` makes, and is made for no other:
 
 - Nomad's program is `/usr/local/bin/nomad`. Its unit is
   `/etc/systemd/system/nomad.service`, which starts with the setup's line
@@ -10273,10 +10273,9 @@ What a host lacks is no difference: Nomad may not be installed yet, and a
 rollback makes a file or a state folder that is gone.
 
 `upgrade-nomad`, `rollback-nomad`, `install-window` and `run-window` refuse a
-host that differs, before they stop or change anything, and the output says how.
-`check` names each difference. The upgrade looks once more when ES and Nomad are
-stopped, just before it copies. The tool changes no such host itself; what to do
-depends on the difference:
+host on which they find a difference, and the output says how it differs. The
+upgrade looks once more when ES and Nomad are stopped. The tool does not repair a
+difference itself; what to do depends on it:
 
 - a link, a mount, an entry that does not belong there, a mask, settings beside
   the unit or an attribute: undo it as the line says;
@@ -10303,9 +10302,9 @@ this repository, restarts Nomad whenever apt upgrades it, and gives
 `/etc/nomad.d` to another account each time
 ([configuration.md](configuration.md#nomad-requirements)).
 
-`upgrade-nomad` refuses, before it changes anything, when
+`upgrade-nomad` refuses when
 
-- the host has another layout (the section above), or no Nomad;
+- it finds another layout on the host (the section above), or no Nomad;
 - the Nomad that runs is another program than the one its next start runs,
   because someone replaced the file. A restart would then give Nomad's state to
   the other program without a backup, so `run-window` refuses too, and `check`
@@ -10347,8 +10346,8 @@ on it, ES is not ready, or Nomad ends while ES starts, ES is started all the
 same, the command fails and says what is wrong, and repeating the rollback would
 not help.
 
-A rollback first compares the backup with its manifest, and refuses a damaged
-one, as it refuses another layout, before it stops anything. It can be repeated
+A rollback compares the backup with its manifest, and refuses a damaged one
+before it stops anything. It can be repeated
 as often as needed, also after it was cut off. It puts back Nomad's state, the
 program, the unit and `nomad.hcl`, and is complete only when the Nomad that runs
 is that program, with the old version and with its state in Nomad's data folder.

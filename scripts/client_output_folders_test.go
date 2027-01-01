@@ -345,9 +345,9 @@ exec(compile(code, "check", "exec"))
 	}
 }
 
-// The check resolves the path once and then looks at each folder on it, from /
-// down: once at its name, which is what is counted here, and once from inside.
-// When a folder is gone at the first look, the helper stops.
+// The check resolves the path once and then looks at the folders on it, from /
+// down. Counted here are its looks at their names, not those from inside. When a
+// folder is gone at the first look, the helper stops.
 func TestClientOutputFolderCheckLooksAtEachFolderOnceFromTheRootDown(t *testing.T) {
 	const python = `#!/bin/sh
 PATH=${PATH#*:}

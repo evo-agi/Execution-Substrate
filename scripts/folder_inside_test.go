@@ -66,12 +66,12 @@ func insideTree(t *testing.T) (base string) {
 	return base
 }
 
-// The checks of the scripts judge a folder from inside, by its entry ".", as
-// its user finds it. Here whoever goes into way/auto comes into the folder
-// "open" or "sticky", into one of another account, or gets an error. "mounted"
-// is "open" on another file system, where it has way/auto's inode number. For
-// "down", whatever goes through way/auto gets another error. Last, way/auto
-// itself is another account's, and what is inside is not.
+// The checks asked here judge a folder from inside, by its entry ".", as its
+// user finds it. Who goes into way/auto comes into the folder "open" or
+// "sticky", into one of another account, or gets an error. "mounted" is "open"
+// on another file system, where it has way/auto's inode number. For "down",
+// looks below way/auto get another error. Last, way/auto itself is another
+// account's, and what is inside is not.
 func TestScriptsJudgeAFolderFromInside(t *testing.T) {
 	t.Parallel()
 
@@ -268,10 +268,10 @@ open(base + "/way/file", "w").close()
 	}
 }
 
-// Only a folder that went away is "nothing there" for entry_problem of the host
-// updates. It names one that is there and cannot be entered, also when the look
-// that asks whether it went away fails too ("down"), or already the first look
-// at it ("dead").
+// Where the layout has a folder, entry_problem of the host updates names one
+// that cannot be entered, also when the look that asks whether it went away
+// fails too ("down"), or already the first look at it ("dead"). One that went
+// away is "nothing there".
 func TestHostUpdatesNameAFolderThatCannotBeEntered(t *testing.T) {
 	t.Parallel()
 
@@ -313,8 +313,8 @@ os.stat, os.lstat = go_in, look
 	}
 }
 
-// failingAt has the tool answer as on a host where whatever goes through folder
-// fails with code, and with itself also the look at the folder's name.
+// failingAt has the tool answer as on a host where looks below folder fail with
+// code, and with itself also the look at the folder's name.
 const failingAt = `
 import errno, importlib.util, os, sys
 spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
@@ -330,10 +330,9 @@ def failing(ask, itself):
 real = {name: getattr(os, name) for name in ("stat", "lstat", "listdir", "open")}
 `
 
-// Each command names each of these folders when it cannot be entered, never one
-// below it, on a host that has the layout otherwise. Whatever goes through the
-// folder fails, and for ENOTCONN, as at a dead FUSE mount, also the look at its
-// name.
+// run-window and check name the one of these folders that cannot be entered, and
+// none below it, on a host that has the layout otherwise. Looks below the folder
+// fail, and for ENOTCONN, as at a dead FUSE mount, also the look at its name.
 func TestHostUpdatesStopAtAFolderThatCannotBeEntered(t *testing.T) {
 	t.Parallel()
 	h := newInstalledHost(t)
