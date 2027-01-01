@@ -1848,12 +1848,12 @@ func TestWritesRefuseWhenAnotherFileTakesTheDatabasePath(t *testing.T) {
 	}
 }
 
-// TestInitRefusesWhenTheDatabaseChangesWhileItOpens swaps a copy of the new
-// database file over its path, or changes the mode of the file or its folder,
-// while Init asks its context questions, at every question in turn. Init
-// refuses with ErrUnsafe.
+// TestInitRefusesWhenTheDatabaseChangesWhileItOpens swaps another file over the
+// path of the new database, removes the new database, or changes the mode of the
+// file or its folder, while Init asks its context questions, at every question in
+// turn. Init refuses with ErrUnsafe.
 func TestInitRefusesWhenTheDatabaseChangesWhileItOpens(t *testing.T) {
-	for _, mode := range []string{"file copy", "file mode", "folder mode"} {
+	for _, mode := range []string{"file copy", "file removed", "file mode", "folder mode"} {
 		t.Run(mode, func(t *testing.T) {
 			refused := 0
 			for ask := int64(1); ; ask++ {
@@ -1874,6 +1874,8 @@ func TestInitRefusesWhenTheDatabaseChangesWhileItOpens(t *testing.T) {
 					switch mode {
 					case "file copy":
 						swapped = os.Rename(copyPath, dbPath) == nil
+					case "file removed":
+						swapped = os.Remove(dbPath) == nil
 					case "file mode":
 						swapped = os.Chmod(dbPath, 0o640) == nil
 					case "folder mode":
@@ -2226,6 +2228,32 @@ func TestThePathCheckComparesTheFileKind(t *testing.T) {
 	want := replacementRefusal(dbPath)
 	if !errors.Is(err, ErrUnsafe) || err.Error() != want {
 		t.Fatalf("RaiseFloor with another noted kind: %v, want %q", err, want)
+	}
+}
+
+// TestThePathCheckComparesTheDevice checks that a database file or folder on
+// another device than the noted one is refused even when the inode number
+// agrees.
+func TestThePathCheckComparesTheDevice(t *testing.T) {
+	ctx := context.Background()
+	for _, other := range []string{"file", "folder"} {
+		t.Run(other, func(t *testing.T) {
+			dir := newFolder(t)
+			initAt(t, dir, 0)
+			store := openAt(t, dir).(*sqliteStore)
+			changed := dir
+			if other == "file" {
+				changed = filepath.Join(dir, FileName)
+				store.identity.file.dev++
+			} else {
+				store.identity.folder.dev++
+			}
+			_, err := store.RaiseFloor(ctx, FloorTrustSequence, 1, 1, digestOf(1))
+			want := replacementRefusal(changed)
+			if !errors.Is(err, ErrUnsafe) || err.Error() != want {
+				t.Fatalf("RaiseFloor with another noted device of the %s: %v, want %q", other, err, want)
+			}
+		})
 	}
 }
 
