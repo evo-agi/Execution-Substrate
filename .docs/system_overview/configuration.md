@@ -1256,9 +1256,10 @@ more. While one more would not fit, MAGS says that it is not ready. For example,
   more after a restart of MAGS.
 - After a restart or a failed write MAGS writes a run's ledger anew before it
   goes on, so for a moment that ledger is there twice. Leave that room on the
-  disk. A crash in that moment leaves the second one behind, as
-  `<run ID>.jsonl.new`, until the run calls again. If it is still there when you
-  remove the ledger, remove it too.
+  disk. Without it MAGS refuses the requests of that run. A crash in that moment
+  leaves the second one behind, as `<run ID>.jsonl.new`. MAGS removes it when it
+  next writes the ledger anew. If it is still there when you remove the ledger,
+  remove it too.
 
 ## Nomad And Docker
 

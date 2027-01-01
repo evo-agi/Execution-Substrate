@@ -1118,7 +1118,7 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 	f.crash()
 	f.hasEnded("after a crash")
 	f.hasEnded("again")
-	says("mags: the budget of " + runID + " ends: MAGS stopped before it could record the end of 1 request(s)")
+	says("mags: the budget of " + runID + " ends: the end of 1 request(s) is not in the ledger")
 }
 
 func TestVendorTextThatIsNotPlainIsLeftOut(t *testing.T) {

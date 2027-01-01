@@ -48,13 +48,13 @@ var magsConfigurationText = []string{
 	"### How much `state.max_bytes` must allow",
 	"A run may write a ledger of up to 40 MiB, so MAGS counts that much for each run whose `expires_at` has not passed. It counts the real size for each other run. It begins no new ledger, and refuses that run with `spend_record_unavailable`, when the total would pass `state.max_bytes` or the disk has no room for 40 MiB more. While one more would not fit, MAGS says that it is not ready. For example, 4 GiB is room for about 100 runs at the same time.",
 	"- MAGS deletes no ledger. Remove the file `<state.dir>/<run ID>.jsonl` only after the `expires_at` in its first line. Without it, the run can get its cap once more after a restart of MAGS.",
-	"- After a restart or a failed write MAGS writes a run's ledger anew before it goes on, so for a moment that ledger is there twice. Leave that room on the disk. A crash in that moment leaves the second one behind, as `<run ID>.jsonl.new`, until the run calls again. If it is still there when you remove the ledger, remove it too.",
+	"- After a restart or a failed write MAGS writes a run's ledger anew before it goes on, so for a moment that ledger is there twice. Leave that room on the disk. Without it MAGS refuses the requests of that run. A crash in that moment leaves the second one behind, as `<run ID>.jsonl.new`. MAGS removes it when it next writes the ledger anew. If it is still there when you remove the ledger, remove it too.",
 }
 
 var magsBoundaryText = []string{
 	"## 10A. MAGS boundary",
 	"**Purpose**",
-	"Be the only way from a run on an egress lane to a model API, so that a run never holds a vendor key and never spends more than its cap. MAGS is an optional add-on in `addons/mags`. ES does not depend on it: a run that calls no model needs no MAGS, and nothing outside `addons/mags` may import from it. MAGS's code names no platform either. The contract is `model_access_governance.md`.",
+	"Be the only way from a run on an egress lane to a model API, so that a run never holds a vendor key and is stopped at its cap. MAGS is an optional add-on in `addons/mags`. ES does not depend on it: a run that calls no model needs no MAGS, and nothing outside `addons/mags` may import from it. MAGS's code names no platform either. The contract is `model_access_governance.md`.",
 	"**Current ownership**",
 	"- What a scope means: the models of its runs, the vendor key, and the most that one run may spend",
 	"- The closed list of requests, headers, and answer headers of each model API",

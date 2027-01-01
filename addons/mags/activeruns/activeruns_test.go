@@ -765,8 +765,10 @@ func TestARunHasQuestionsAboutTwoIdentitiesAtATime(t *testing.T) {
 			t.Errorf("%d and %d questions about the third identity, want 1", asked, p.about["third"])
 		}
 
-		// The last question about another one makes room with its end.
+		// The last question about another one makes room with its end. The end of
+		// the last request does not, because its question is still waiting.
 		first.End()
+		refuses(t, runs, "third", coding, ErrTooManyIdentities)
 		time.Sleep(runlookup.MaxWait + moment)
 		start("third").End()
 		second.End()

@@ -16,23 +16,32 @@ func ReplaceFile(path string, content []byte) error {
 	next := path + ".new"
 	// A crash can leave one behind. One that stays makes the next step fail.
 	_ = os.Remove(next)
+	// A try that does not fit would take the last room from all other files
+	// for as long as it lasts, so it does not begin.
+	if fits, err := hasRoom(filepath.Dir(path), int64(len(content))); err == nil && !fits {
+		return &os.PathError{Op: "write", Path: next, Err: syscall.ENOSPC}
+	}
 	file, err := os.OpenFile(next, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
 	_, err = file.Write(content)
-	err = errors.Join(err, syncFile(file), file.Close())
+	if err == nil {
+		err = syncFile(file)
+	}
+	err = errors.Join(err, file.Close())
 	if err == nil {
 		err = os.Rename(next, path)
 	}
 	if err != nil {
-		// On a full disk, what this try wrote would take the last room from
-		// all other files.
-		_ = os.Remove(next)
+		_ = os.Remove(next) // at once, because others can need its room
 		return err
 	}
 	return syncFolder(filepath.Dir(path))
 }
+
+// hasRoom is HasSpace. A test replaces it to fill the disk.
+var hasRoom = HasSpace
 
 // syncFile puts what was written to a file, or the names in a folder, on
 // disk. A test replaces it to see when it is called.
