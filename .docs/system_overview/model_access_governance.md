@@ -411,8 +411,9 @@ run identity or a key.
   `expires_at` has passed.
 
 A ledger that is missing looks like a run that never called. So whoever deletes
-the ledger of a run in progress gives that run its cap once more. MAGS makes
-this harder in one way: it does not start when its folder of ledgers is
+the ledger of a run in progress gives that run its cap once more. The address
+that the run is held to goes with it, so the next address that shows the run's
+identity counts as the run's. MAGS makes this harder in one way: it does not start when its folder of ledgers is
 missing, and never makes that folder itself.
 
 Every ledger names its format in a `schema` object
