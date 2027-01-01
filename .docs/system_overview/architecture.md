@@ -65,7 +65,7 @@ Top-level interaction notes:
 
 - AGS is the write-time publication boundary. It publishes artifacts through ARS rather than owning storage itself.
 - ES is the main composition boundary. It consumes ARS, EGS, and startup-owned runtime-config inputs to admit and submit work.
-- MAGS is an optional add-on that runs as a service of its own. ES and every run that calls no model work without it. No run reaches it yet: ES gives a run a lane with an exit only when the later changes of `.docs/system_overview/runtime_identity_handoff.md`, section 11.10, land. The contract is `.docs/system_overview/model_access_governance.md`.
+- MAGS is an optional add-on that runs as a service of its own. ES and every run that calls no model work without it. No run reaches it yet: ES gives a run a lane with an endpoint only when the later changes of `.docs/system_overview/runtime_identity_handoff.md`, section 11.10, land. The contract is `.docs/system_overview/model_access_governance.md`.
 - Nomad is the execution backend and lifecycle authority for submitted work.
 - ES status exposes a bounded `lifecycle_projection` fact derived from Nomad observation so consumers can compare status reads without inferring scheduler identifiers or ES-owned run persistence.
 - ES submit/status expose a bounded non-secret `authority_handoff` fact when ES can state the submitted runtime authority path from facts it selected and handed off. This is not live credential state or scheduler identity.

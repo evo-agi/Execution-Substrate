@@ -27,6 +27,7 @@ import (
 	"execution-substrate/addons/mags/spend"
 	"execution-substrate/addons/mags/vendorclient"
 	"execution-substrate/addons/mags/vendorkeys"
+	"execution-substrate/internal/observability"
 )
 
 // modelAPIs are the model APIs that MAGS knows.
@@ -106,7 +107,7 @@ func newApp(cfg config.Config, from outside) (*App, error) {
 	for _, scope := range scopes {
 		scopeDoor := app.doors.Door(scope)
 		server := door.NewServer(scopeDoor)
-		server.ErrorLog = log.New(os.Stderr, "mags-scope-"+scope.Name+": ", log.LstdFlags)
+		server.ErrorLog = observability.NewServerErrorLog("mags-scope-" + scope.Name + ": ")
 		app.scopes = append(app.scopes, server)
 		health = append(health, api.Scope{Name: scope.Name, RefusedRunIdentities: scopeDoor.RefusedRunIdentities})
 	}
@@ -117,7 +118,7 @@ func newApp(cfg config.Config, from outside) (*App, error) {
 		}).Handler(),
 		ReadTimeout:  cfg.ReadTimeout(),
 		WriteTimeout: cfg.WriteTimeout(),
-		ErrorLog:     log.New(os.Stderr, "mags-http: ", log.LstdFlags),
+		ErrorLog:     observability.NewServerErrorLog("mags-http: "),
 	}
 	return app, nil
 }

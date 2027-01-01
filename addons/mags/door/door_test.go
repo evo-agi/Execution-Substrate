@@ -1795,7 +1795,7 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 				connection.Close()
 			})
 			hello(f)
-		}, []string{"request to anthropic-messages: the vendor's answer breaks the rules of HTTP"}},
+		}, []string{"request to anthropic-messages: the server's answer cannot be read"}},
 		{"a count with a strange name", func(f *fixture) {
 			f.answerWith(streams(startEvent + strings.Replace(deltaEvent, "output_tokens", vendorKey, 1) + stopEvent))
 			hello(f)
@@ -1807,7 +1807,7 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 				panic(http.ErrAbortHandler)
 			})
 			hello(f)
-		}, []string{"a request of " + runID + " is charged in full: the answer broke off", "an answer of anthropic-messages did not pass whole: unexpected EOF"}},
+		}, []string{"a request of " + runID + " is charged in full: the answer broke off", "an answer of anthropic-messages did not pass whole: the connection ended before the whole answer was there"}},
 		{"an unknown price", func(f *fixture) {
 			f.answerWith(streams(strings.Replace(startEvent, model, "claude-opus-5-6", 1) + deltaEvent + stopEvent))
 			hello(f)

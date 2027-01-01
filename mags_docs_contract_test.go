@@ -89,7 +89,7 @@ func TestTheSectionsAboutMAGSAreDocumented(t *testing.T) {
 	assertContainsAll(t, "architecture MAGS", compactText(mustRead(t, ".docs/system_overview/architecture.md")),
 		"| MAGS | Optional add-on in `addons/mags`: the way from a run to a model API, with the vendor keys, models, and spending cap. Implemented, and not yet in use by ES |",
 		"With the optional add-on MAGS, once ES gives runs a lane: ```text run -> MAGS -> model API MAGS -> ES ```",
-		"- MAGS is an optional add-on that runs as a service of its own. ES and every run that calls no model work without it. No run reaches it yet: ES gives a run a lane with an exit only when the later changes of `.docs/system_overview/runtime_identity_handoff.md`, section 11.10, land. The contract is `.docs/system_overview/model_access_governance.md`.",
+		"- MAGS is an optional add-on that runs as a service of its own. ES and every run that calls no model work without it. No run reaches it yet: ES gives a run a lane with an endpoint only when the later changes of `.docs/system_overview/runtime_identity_handoff.md`, section 11.10, land. The contract is `.docs/system_overview/model_access_governance.md`.",
 		"- `internal/exactkeys` is the cross-cutting check that a config file repeats no key and spells every key exactly, used by ES and MAGS.",
 	)
 	assertContainsAll(t, "boundaries MAGS", compactText(mustRead(t, boundaries)),
@@ -110,6 +110,19 @@ func TestTheSectionsAboutMAGSAreDocumented(t *testing.T) {
 	assertContainsAll(t, "example configs MAGS", compactText(mustRead(t, ".examples/config/README.md")),
 		"`mags.json` is the template of MAGS, the Model Access Governance Service. ES does not use MAGS yet. The file holds no vendor key: the operator puts the key into the secret store (`.docs/system_overview/configuration.md`, \"MAGS\"). The network of its scope, `10.0.0.0/24`, is a placeholder.",
 	)
+}
+
+// What Go says about a refused connection can quote the client, so both kinds
+// of servers of MAGS log it as those of the other services do.
+func TestTheServersOfMAGSLogTheirErrorsAsEveryService(t *testing.T) {
+	t.Parallel()
+
+	const app = "addons/mags/app/app.go"
+	testutil.ContainsAll(t, app, testutil.Read(t, app),
+		`observability.NewServerErrorLog("mags-http: ")`,
+		`observability.NewServerErrorLog("mags-scope-" + scope.Name + ": ")`,
+	)
+	testutil.ContainsNone(t, app, testutil.Read(t, app), "log.New(")
 }
 
 // The pages say that the setup of Vault makes no role for MAGS. The change that

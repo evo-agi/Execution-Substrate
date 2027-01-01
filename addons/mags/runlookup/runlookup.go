@@ -140,7 +140,8 @@ func New(service string, settings Settings) (*Client, error) {
 // Ask asks about the run that identity stands for. With a wait, which is a
 // whole number of seconds up to MaxWait, the platform holds back the answer
 // that the run is still active. An error says that there is no answer, and
-// never that the run is active or not. It does not hold the identity.
+// never that the run is active or not. It quotes nothing that the platform sent,
+// which can be the identity.
 func (c *Client) Ask(ctx context.Context, identity string, wait time.Duration) (Answer, error) {
 	ctx, cancel := context.WithTimeout(ctx, wait+c.timeout)
 	defer cancel()
@@ -159,12 +160,12 @@ func (c *Client) Ask(ctx context.Context, identity string, wait time.Duration) (
 	request.Header["Idempotency-Key"] = nil
 	response, err := c.transport.RoundTrip(request)
 	if err != nil {
-		return Answer{}, err
+		return Answer{}, observability.WithoutServerText(err)
 	}
 	defer response.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxAnswerBytes+1))
 	if err != nil {
-		return Answer{}, fmt.Errorf("read the answer: %w", err)
+		return Answer{}, fmt.Errorf("read the answer: %w", observability.WithoutServerText(err))
 	}
 	if response.StatusCode != http.StatusOK {
 		return Answer{}, fmt.Errorf("the answer has status %d", response.StatusCode)

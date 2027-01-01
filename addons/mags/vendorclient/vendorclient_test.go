@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"io/fs"
@@ -101,7 +102,8 @@ func TestNothingIsSentWithoutAVerifiedConnection(t *testing.T) {
 	never := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("a request arrived") })
 	right := standin.Start(t, standin.Host, never)
 	other := standin.Start(t, standin.Host, never)
-	wrongName := standin.Start(t, "api.example.com", never)
+	// The name on a certificate can be the key too.
+	wrongName := standin.Start(t, "the-key.example.com", never)
 	closed, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -150,7 +152,7 @@ func TestTheEnvironmentAddsNoIssuer(t *testing.T) {
 			answer.Body.Close()
 			t.Fatal("the environment added an issuer")
 		}
-		if !notSent(err) || !strings.Contains(err.Error(), "unknown authority") {
+		if !notSent(err) || !errors.As(err, new(x509.UnknownAuthorityError)) {
 			t.Fatal(err)
 		}
 		return
@@ -203,7 +205,7 @@ func TestNoErrorQuotesTheVendor(t *testing.T) {
 	t.Parallel()
 
 	const key = "sk-ant-api00-stand-in-key"
-	const broken, short, late = "the vendor's answer breaks the rules of HTTP", "unexpected EOF", "the vendor gave no answer in time"
+	const broken, short, late = "the server's answer cannot be read", "the connection ended before the whole answer was there", "there was no answer in time"
 	for _, test := range []struct{ name, sends, want string }{
 		{"the first line", key + "\r\n\r\n", broken},
 		{"the status", "HTTP/1.1 " + key + " OK\r\n\r\n", broken},
