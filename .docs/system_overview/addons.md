@@ -106,6 +106,8 @@ nothing and makes no token (`.docs/system_overview/architecture.md`, section
 - Only ES reads it. An add-on treats it as text without a meaning and asks ES.
   So another runtime can bring an identity in another form, and no add-on
   changes.
+- ES accepts it only as the runtime wrote it. The same value in another
+  spelling is none, so one identity is one text, and an add-on can count by it.
 - ES takes the signature algorithm from its own list, which the code keeps in
   one place, and never from the identity alone. A new algorithm is one more
   entry, and an old one is taken out the same way, without a change to this
@@ -232,8 +234,10 @@ add-on tests them.
 5. When it gets no answer about a run, it goes on only for a run that ES has
    already called active, and only for a time that the owner has set. It
    refuses a run that it does not know.
-6. It limits how many questions one scope and one address can cause. A value
-   that is too long or cannot be an identity causes none.
+6. It limits how many questions one run, one scope and one address can cause,
+   because all its runs share the 256 questions of section 6. A run that shows
+   several identities is one run. A value that is too long or cannot be an
+   identity causes no question.
 7. It counts and records under the `run.id` that ES named, never under
    something that the run says about itself.
 8. It serves a run at one network address only: the one of the first request

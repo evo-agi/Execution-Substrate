@@ -110,10 +110,12 @@ in progress too, and what they have spent stays spent.
 - It asks ES before a request when it has no answer about the run or the last
   one is older than 15 seconds. While it does something for a run, it keeps one
   question open that ES answers when the run ends. An add-on can have 256
-  questions open, so MAGS can work for that many runs at the same time. As soon
-  as ES says that the run is not active, or its `expires_at` passes, MAGS cuts
-  the vendor's request off, also when the connection from the run stays open.
-  Section 6 says what the request then costs.
+  questions open, so MAGS can work for that many runs at the same time. It
+  works for at most two identities of one run at a time, so that no run takes
+  the questions of the others. As soon as ES says that the run is not active,
+  or its `expires_at` passes, MAGS cuts the vendor's request off, also when the
+  connection from the run stays open. Section 6 says what the request then
+  costs.
 - MAGS serves a run at one address only, the one of the request that began its
   ledger. The first line of the ledger keeps it. A request with the same
   identity from another address gets `403` with `run_identity_refused`. MAGS
@@ -252,6 +254,7 @@ Every limit is always on:
 | Requests at the same time for one run | 8 |
 | Bodies that MAGS checks at the same time, over all runs | 4. More wait |
 | Connections at the same time for one scope | 64, of which one address has at most 16 |
+| Identities of one run that MAGS works for at the same time | 2 |
 | Questions to ES about identities that MAGS does not know, open or begun in the last second | 8 for one scope, of which one address has at most 2 |
 | Requests of one run in total, refused ones included | 10,000, then its budget ends |
 | One line of a ledger | 2 KiB |
@@ -391,13 +394,12 @@ run identity or a key.
 - MAGS begins a ledger at the first request of a run that ES calls active, and
   never for anyone else. A request that MAGS refuses because of its identity,
   or because ES gives no answer, leaves no line. MAGS counts it for the scope,
-  as it does one that it refuses because too many questions are under way.
-  `GET /health` shows the count as `refused_run_identities`. MAGS's own log does
-  not get a line for each of them either: it gets one for each run about
+  as it does one that it refuses because of too many identities or questions.
+  `GET /health` shows the count as `refused_run_identities`. MAGS's own log
+  does not get a line for each of them either: it gets one for each run about
   another address (section 4), and at most one in a second about missing
-  answers. A
-  request that MAGS refuses because it cannot read or write the ledger leaves
-  no line either, only one in MAGS's own log.
+  answers. A request that MAGS refuses because it cannot read or write the
+  ledger leaves no line either, only one in MAGS's own log.
 - The request that ends a budget by being the 10,000th is the last one with a
   line. A later request of that run leaves none.
 - A line has no `status` when the run hung up or was cut off, or MAGS stopped,
@@ -442,7 +444,7 @@ what to do next.
 | `spend_limit_reached` | `403` | The reservation does not fit under the cap, or the run's budget has ended |
 | `request_not_supported` | `400` | The request is not on the closed list, is not one clean JSON object, or asks for more output than the model can write |
 | `request_too_large` | `413` | The body is over its limit |
-| `too_many_requests` | `429` | Too many requests of the run, or too many questions about unknown identities, at the same time |
+| `too_many_requests` | `429` | Too many requests or identities of the run, or too many questions about unknown identities, at the same time |
 | `vendor_unreachable` | `502` | No verified connection to the vendor, no answer in time, or one that MAGS cannot read |
 | `spend_record_unavailable` | `503`, or `403` when it will not change | The ledger cannot be read or begun, or the reservation cannot be written. It will not change when a ledger is damaged, in a format that MAGS does not know, or of another scope, or when MAGS could not read or begin it 10,000 times |
 
