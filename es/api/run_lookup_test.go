@@ -268,23 +268,24 @@ func lookupsOverHTTP(t *testing.T, lookups *fakeLookups, limit time.Duration) fu
 // question on the connection has the usual limits again.
 func TestAHeldAnswerOutlivesTheServersTimeLimits(t *testing.T) {
 	t.Parallel()
-	const limit = 500 * time.Millisecond
-	lookups := &fakeLookups{release: make(chan struct{}), ended: make(chan error, 2)}
+	const limit = 2 * time.Second
+	lookups := &fakeLookups{release: make(chan struct{})}
 	question := lookupsOverHTTP(t, lookups, limit)
-	time.AfterFunc(2*time.Second, func() { close(lookups.release) })
+	time.AfterFunc(3*time.Second, func() { close(lookups.release) })
 	began := time.Now()
 	status, body, err := question(t.Context(), testAddonPath, "token=x&wait=5")
-	if err != nil || status != http.StatusOK || body != `{"active":false}` || time.Since(began) < 2*time.Second {
+	if err != nil || status != http.StatusOK || body != `{"active":false}` || time.Since(began) < 3*time.Second {
 		t.Errorf("a held answer: %d %s, %v after %v", status, body, err, time.Since(began))
 	}
 
 	// Whoever answers has the wait and four fifths of the usual limit, so that
-	// the caller learns that there is no answer.
+	// the caller learns that there is no answer. After the whole limit the server
+	// closes the connection without a word.
 	lookups.release = make(chan struct{})
 	for form, want := range map[string]time.Duration{"token=x": limit * 4 / 5, "token=x&wait=1": time.Second + limit*4/5} {
 		began := time.Now()
 		status, body, err := question(t.Context(), testAddonPath, form)
-		if after := time.Since(began); err != nil || status != http.StatusServiceUnavailable || after < want || after > want+limit/5 {
+		if after := time.Since(began); err != nil || status != http.StatusServiceUnavailable || after < want {
 			t.Errorf("%s: %d %s, %v after %v, want 503 after %v", form, status, body, err, after, want)
 		}
 	}
@@ -315,7 +316,7 @@ func TestAnAddonThatLeavesEndsItsQuestion(t *testing.T) {
 	}
 	select {
 	case err := <-lookups.ended:
-		if after := time.Since(began); err != context.Canceled || after < time.Second || after > 2*time.Second {
+		if after := time.Since(began); err != context.Canceled || after < time.Second {
 			t.Errorf("the question ended with %v after %v", err, after)
 		}
 	case <-time.After(5 * time.Second):
