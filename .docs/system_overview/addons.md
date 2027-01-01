@@ -98,7 +98,7 @@ A run shows an add-on who it is with a value that its runtime signed. ES signs
 nothing and makes no token (`.docs/system_overview/architecture.md`, section
 7), and holds no list of the identities that it has seen.
 
-- Only a run whose lane has a variable with `"value_from": "run_identity"`
+- Only a run whose lane has a variable with a `reference` to `run_identity`
   gets one.
 - It names exactly one run, and an audience that only ES's lookup accepts. A
   scheduler signs it when it starts the run, with a key that no run can read.
