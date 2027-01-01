@@ -83,7 +83,8 @@ func cloneUserIdentityBox(t *testing.T, src *userIdentityBox) *userIdentityBox {
 			return err
 		}
 		base := filepath.Base(rel)
-		if base == "systemctl.log" || strings.HasSuffix(base, ".pid") || strings.HasSuffix(base, ".lock") {
+		if base == "systemctl.log" || strings.HasSuffix(base, ".pid") || strings.HasSuffix(base, ".lock") ||
+			strings.HasSuffix(base, ".starts") {
 			return nil
 		}
 		target := filepath.Join(dstRoot, rel)

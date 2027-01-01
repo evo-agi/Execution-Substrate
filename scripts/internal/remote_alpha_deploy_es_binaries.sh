@@ -597,7 +597,8 @@ def running_binary_status(main_pid, payload_sha256):
     if fields["sha256"] != payload_sha256:
         return make_status(
             "blocker",
-            "es.service still runs another binary than the payload's es: restart es.service, then run apply again",
+            "es.service still runs another binary than the payload's es: run `systemctl reset-failed es.service`, "
+            "then `systemctl restart es.service`, then run apply again",
             **fields,
         )
     return make_status("pass", "es.service runs the payload's es", **fields)
@@ -999,6 +1000,7 @@ def install_binary(source_path, dest_path):
 def create_backup(summary):
     backup_dir = pathlib.Path(BACKUP_ROOT_DIR) / ("es-binary-deployment-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
     backup_dir.mkdir(parents=True, exist_ok=False)
+    unit_name = SERVICE_NAME if SERVICE_NAME.endswith(".service") else SERVICE_NAME + ".service"
     pre_apply = {
         "created_at": utc_now(),
         "service": summary["validation"]["es_service_posture"],
@@ -1018,7 +1020,7 @@ def create_backup(summary):
             f"Install {backup_dir / 'es.pre-apply'} back to {BINARY_PATH} as root:root mode 0755.",
             f"Install {backup_dir / 'es-runtime-support.pre-apply'} back to {RUNTIME_SUPPORT_PATH} as root:root mode 0755.",
             "If the old ES refuses the format of the installation database, put back the copy of the state.dir folder made before the deployment and run es state restore with the old ES before you start it (.docs/system_overview/configuration.md, ES, \"state\").",
-            f"Restart {SERVICE_NAME if SERVICE_NAME.endswith('.service') else SERVICE_NAME + '.service'} once after restoring the old binaries.",
+            f"Run `systemctl reset-failed {unit_name}`, then `systemctl restart {unit_name}`, once after restoring the old binaries.",
         ],
     }
 
@@ -1054,6 +1056,10 @@ def run_apply():
         install_binary(payload["es_path"], BINARY_PATH)
         install_binary(payload["runtime_path"], RUNTIME_SUPPORT_PATH)
         unit_name = SERVICE_NAME if SERVICE_NAME.endswith(".service") else SERVICE_NAME + ".service"
+        # systemd refuses to start a unit that started too often in a short
+        # time; forget its earlier starts first. A unit it has not loaded
+        # refuses this, which is ignored.
+        run_command(["systemctl", "reset-failed", unit_name])
         restart_proc = run_command(["systemctl", "restart", unit_name])
         if restart_proc.returncode != 0:
             summary["blockers"] = summary.get("blockers", []) + [

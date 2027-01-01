@@ -1584,6 +1584,33 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 			)
 		}
 	})
+	t.Run("modprobe policy second folder counts when first and third are missing", func(t *testing.T) {
+		t.Parallel()
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "lib/modprobe.d/algif.conf", "blacklist algif_aead\n")
+		secondPath := filepath.Join(dataDir, "lib", "modprobe.d", "algif.conf")
+		payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
+		algif := mustJSONMapField(t, mustJSONMapField(t, payload, "cve_readiness"), "algif_aead")
+		checked := jsonStringSlice(t, algif["algif_aead_policy_checked_sources"])
+		missingEtc := filepath.Join(dataDir, "etc", "modprobe.d") + ":not_present"
+		missingUsrLib := filepath.Join(dataDir, "usr", "lib", "modprobe.d") + ":not_present"
+		if algif["algif_aead_autoload_blocked"] != true ||
+			algif["algif_aead_mitigation_verified"] != true ||
+			!strings.HasPrefix(fmt.Sprint(algif["algif_aead_blocking_policy_source"]), secondPath+":1:") ||
+			len(checked) != 5 ||
+			checked[0] != missingEtc ||
+			checked[1] != secondPath ||
+			checked[2] != missingUsrLib {
+			t.Fatalf(
+				"second folder policy: algif=%v checked=%v, want blocked from %q after missing first and third folders",
+				algif,
+				checked,
+				secondPath,
+			)
+		}
+	})
 	t.Run("modprobe policy read failure continues to next file", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)

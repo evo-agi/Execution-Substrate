@@ -154,6 +154,57 @@ if sys.argv[2] == "--with-fault":
 if sys.argv[2] == "--dump-layout":
     print(json.dumps(dataclasses.asdict(mod.Layout()), sort_keys=True))
     sys.exit(0)
+if sys.argv[2] == "--restart-probe":
+    layout = mod.Layout(**json.load(open(sys.argv[3])))
+    runner = mod.Runner(layout)
+    mod.restart_and_confirm(runner, sys.argv[4])
+    sys.exit(0)
+if sys.argv[2] == "--allow-refusal-probe":
+    layout = mod.Layout(**json.load(open(sys.argv[3])))
+    class FakeCA:
+        retired = False
+        cert = {"sha256": "ab" * 32, "not_after": mod.utc_now() + 3600}
+        def exists(self):
+            return True
+        def load(self):
+            return None
+        def entry(self, name):
+            return {"state": "active"}
+        def unexpired(self, name):
+            return True
+        def pending_revocations(self):
+            return []
+    class FakeConfig:
+        label = "ES"
+        def covering(self, prefix):
+            return None
+        def binding_problem(self, namespace, sha):
+            return "binds 'user' to another CA"
+    class FakeFile:
+        path = "/tmp/fake-client-ca.pem"
+    class FakeBox:
+        ags = FakeConfig()
+        es = FakeConfig()
+        files = {"ags_ca": FakeFile(), "es_ca": FakeFile()}
+        def require_topology(self):
+            return None
+        def strays(self):
+            return []
+        def ca_state(self):
+            return "installed"
+    real_ca = mod.UserCA
+    real_box = mod.Box
+    mod.UserCA = lambda layout: FakeCA()
+    mod.Box = lambda layout, ca: FakeBox()
+    try:
+        mod.mode_allow(mod.Runner(layout), mod.Report("allow", False), False, "claude")
+    except mod.Refusal as exc:
+        print(str(exc))
+        sys.exit(0)
+    finally:
+        mod.UserCA = real_ca
+        mod.Box = real_box
+    sys.exit(1)
 if sys.argv[2] == "--render-with-key":
     # A report that would carry private key text, rendered as text and as
     # JSON. No mode puts a key in a report; this reaches the last guard.
@@ -193,7 +244,9 @@ sys.exit(mod.main(sys.argv[3:], mod.Layout(**json.load(open(sys.argv[2])))))
 // show after it report active/reload with a main PID, once;
 // <unit>.block-after-next-restart, which holds a path, lets the next restart
 // succeed and then moves that file to <path>.aside and puts a directory in its
-// place, once, so that a later rename onto the path fails.
+// place, once, so that a later rename onto the path fails. Starts of a unit are
+// counted in <unit>.starts and the sixth refuses until reset-failed clears the
+// count; <unit>.reset-failed-fails makes reset-failed fail with a sentinel.
 const userIdentityFakeSystemctl = `#!/usr/bin/python3
 import json, os, sys
 STATE = os.path.dirname(os.path.abspath(__file__))
@@ -214,7 +267,31 @@ def write_pid(value):
     with open(new, "w") as fh:
         fh.write(value)
     os.replace(new, pidfile)
+starts_file = os.path.join(STATE, unit + ".starts")
+def read_starts():
+    if not os.path.exists(starts_file):
+        return 0
+    return int(open(starts_file).read())
+def write_starts(value):
+    new = starts_file + ".new"
+    with open(new, "w") as fh:
+        fh.write(str(value))
+    os.replace(new, starts_file)
+if cmd == "reset-failed":
+    if os.path.exists(marker("reset-failed-fails")):
+        print("reset-failed sentinel: Unit %s not loaded." % unit)
+        print("reset-failed sentinel: Unit %s not loaded." % unit, file=sys.stderr)
+        sys.exit(1)
+    if os.path.exists(starts_file):
+        os.unlink(starts_file)
+    sys.exit(0)
 if cmd == "restart":
+    count = read_starts()
+    if count >= 5:
+        write_pid("0")
+        print("Job for %s failed because start of the service was attempted too often." % unit, file=sys.stderr)
+        sys.exit(1)
+    write_starts(count + 1)
     if take("fail-next-restart") or os.path.exists(marker("fail-restarts")):
         write_pid("0")
         sys.exit(1)
@@ -588,6 +665,32 @@ func (b *userIdentityBox) restarts() []string {
 
 func (b *userIdentityBox) clearSystemctlLog() {
 	_ = os.Remove(filepath.Join(b.units, "systemctl.log"))
+}
+
+func (b *userIdentityBox) seedStartCount(unit string, count int) {
+	b.t.Helper()
+	writeUserIdentityFile(b.t, filepath.Join(b.units, unit+".starts"), []byte(strconv.Itoa(count)), 0o644)
+}
+
+// requireResetFailedDirectlyBeforeRestarts checks that every restart call is
+// directly preceded by reset-failed for the same unit.
+func (b *userIdentityBox) requireResetFailedDirectlyBeforeRestarts() {
+	b.t.Helper()
+	calls := b.systemctlCalls()
+	restarts := 0
+	for i, call := range calls {
+		fields := strings.Fields(call)
+		if len(fields) != 2 || fields[0] != "restart" {
+			continue
+		}
+		restarts++
+		if i == 0 || calls[i-1] != "reset-failed "+fields[1] {
+			b.t.Fatalf("restart %q was not directly preceded by reset-failed for its unit: %v", call, calls)
+		}
+	}
+	if restarts == 0 {
+		b.t.Fatalf("the run made no restart calls: %v", calls)
+	}
 }
 
 func (b *userIdentityBox) marker(unit, name string) {
@@ -1474,6 +1577,166 @@ func TestUserIdentityApplyRollsBackToTheExactBytes(t *testing.T) {
 			t.Fatalf("allow after revoke: %s", again)
 		}
 	})
+}
+
+func TestUserIdentityRestartsAfterUsedUpStartLimit(t *testing.T) {
+	t.Parallel()
+	requireUserIdentityOpenSSL3(t)
+	t.Run("rollback after five starts", func(t *testing.T) {
+		t.Parallel()
+		b := newUserIdentityBox(t)
+		b.mint("claude")
+		before := b.snapshot()
+		b.clearSystemctlLog()
+		// The forward restarts are the fifth starts of the units; the
+		// rollback's restarts would be their sixth without reset-failed.
+		b.seedStartCount("ags.service", 4)
+		b.seedStartCount("es.service", 4)
+		b.blockRegistryAfterRestart("es.service")
+		run := b.box("allow", "--name", "claude", "--apply")
+		if run.code != 1 || run.result() != "failed" || !strings.Contains(run.message(), "could not save") ||
+			!strings.Contains(run.message(), "rolled back") {
+			t.Fatalf("allow whose registry save fails: %s", run)
+		}
+		t.Logf("refusal: %s", strings.TrimSpace(run.message()))
+		if got := strings.Join(b.restarts(), ","); got != "ags.service,es.service,ags.service,es.service" {
+			t.Fatalf("restarts %q, want both units restarted again by the rollback", got)
+		}
+		b.requireResetFailedDirectlyBeforeRestarts()
+		b.unblockRegistry()
+		requireSameUserIdentitySnapshot(t, withoutUserIdentityBackups(before), withoutUserIdentityBackups(b.snapshot()),
+			"an allow whose rollback restarted after five starts")
+	})
+	t.Run("failing reset-failed is ignored", func(t *testing.T) {
+		t.Parallel()
+		b := newUserIdentityBox(t)
+		b.mint("claude")
+		b.clearSystemctlLog()
+		b.marker("ags.service", "reset-failed-fails")
+		b.marker("es.service", "reset-failed-fails")
+		run := b.box("allow", "--name", "claude", "--apply")
+		b.mustOK(run, "allow with reset-failed failing")
+		if strings.Contains(run.stdout+run.stderr, "reset-failed sentinel") {
+			t.Fatalf("allow printed reset-failed's own error:\n%s", run)
+		}
+		if got := strings.Join(b.restarts(), ","); got != "ags.service,es.service" {
+			t.Fatalf("restarts %q, want ags.service then es.service", got)
+		}
+		b.requireResetFailedDirectlyBeforeRestarts()
+	})
+}
+
+func userIdentityProbeLayout(t *testing.T, dir, systemctl string) string {
+	t.Helper()
+	data, err := json.Marshal(map[string]any{"systemctl_bin": systemctl, "settle_seconds": 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "layout.json")
+	writeUserIdentityFile(t, path, data, 0o600)
+	return path
+}
+
+func runUserIdentityRestartProbe(t *testing.T, dir, layout, unit string) ([]byte, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-B", "-c", userIdentityDriver,
+		userIdentityModule, "--restart-probe", layout, unit)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("restart probe timed out: %v\n%s", ctx.Err(), out)
+	}
+	return out, err
+}
+
+func requireUserIdentityProbeResetBeforeRestart(t *testing.T, dir, unit string) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, "systemctl.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls [][]string
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		var argv []string
+		if err := json.Unmarshal([]byte(line), &argv); err != nil {
+			t.Fatal(err)
+		}
+		calls = append(calls, argv)
+	}
+	for i := 0; i+1 < len(calls); i++ {
+		if len(calls[i]) == 2 && calls[i][0] == "reset-failed" && calls[i][1] == unit &&
+			len(calls[i+1]) == 2 && calls[i+1][0] == "restart" && calls[i+1][1] == unit {
+			return
+		}
+	}
+	t.Fatalf("restart of %s was not directly preceded by reset-failed for it: %v", unit, calls)
+}
+
+func TestUserIdentityRestartProbesResetFailed(t *testing.T) {
+	t.Parallel()
+	t.Run("restart after five starts", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		systemctl := filepath.Join(dir, "systemctl")
+		writeUserIdentityFile(t, systemctl, []byte(userIdentityFakeSystemctl), 0o755)
+		writeUserIdentityFile(t, filepath.Join(dir, "ags.service.starts"), []byte("5"), 0o644)
+		layout := userIdentityProbeLayout(t, dir, systemctl)
+		out, err := runUserIdentityRestartProbe(t, dir, layout, "ags.service")
+		if err != nil {
+			t.Fatalf("restart after five starts failed: %v\n%s", err, out)
+		}
+		requireUserIdentityProbeResetBeforeRestart(t, dir, "ags.service")
+	})
+	t.Run("failing reset-failed is ignored", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		systemctl := filepath.Join(dir, "systemctl")
+		writeUserIdentityFile(t, systemctl, []byte(userIdentityFakeSystemctl), 0o755)
+		writeUserIdentityFile(t, filepath.Join(dir, "ags.service.reset-failed-fails"), nil, 0o644)
+		layout := userIdentityProbeLayout(t, dir, systemctl)
+		out, err := runUserIdentityRestartProbe(t, dir, layout, "ags.service")
+		if err != nil {
+			t.Fatalf("restart with reset-failed failing failed: %v\n%s", err, out)
+		}
+		if strings.Contains(string(out), "reset-failed sentinel") {
+			t.Fatalf("restart printed reset-failed's own error:\n%s", out)
+		}
+		requireUserIdentityProbeResetBeforeRestart(t, dir, "ags.service")
+	})
+}
+
+func TestUserIdentityAllowBindingRefusalNamesRestartCommands(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	layoutPath := filepath.Join(dir, "layout.json")
+	writeUserIdentityFile(t, layoutPath, []byte("{}"), 0o600)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-B", "-c", userIdentityDriver,
+		userIdentityModule, "--allow-refusal-probe", layoutPath)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("refusal probe timed out: %v\n%s", ctx.Err(), out)
+	}
+	if err != nil {
+		t.Fatalf("refusal probe failed: %v\n%s", err, out)
+	}
+	message := string(out)
+	for _, want := range []string{
+		"binds 'user' to another CA",
+		"systemctl reset-failed ags.service es.service",
+		"then `systemctl restart ags.service`, then `systemctl restart es.service`, and run allow again",
+	} {
+		if !strings.Contains(message, want) {
+			t.Fatalf("allow binding refusal %q does not contain %q", message, want)
+		}
+	}
 }
 
 // TestUserIdentityRefusesAndChangesNothing covers every refusal: each leaves
