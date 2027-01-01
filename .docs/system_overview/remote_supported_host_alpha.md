@@ -10136,6 +10136,13 @@ binary deployment's build carry the build inputs block and the go build
 info block word for word. It runs the deployment's build with the real
 `go` the same way.
 
+## How The Scripts Judge A Folder
+
+The scripts on this page look at some folders twice: by name, and from inside, at
+the entry `.`. The two can differ where a file system is mounted only once someone
+goes in (an automount): by its name such a folder can be root's while what is
+mounted there belongs to another account.
+
 ## Host Updates
 
 `Bounded slice rule`: how the software around ES on a host is updated: Nomad
@@ -10159,8 +10166,7 @@ Operator interface, each `sudo scripts/remote_alpha_host_updates.sh <command>`
 from a clone that root owns:
 
 - `check` changes nothing. It prints lines that start `ok` or `attention`, and
-  exits 1 if any needs attention. It looks, in this order, at: each difference
-  between the host and the one layout that this tool works on (below); an
+  exits 1 if any needs attention. It looks at: the host's layout (below); an
   upgrade, a rollback or a window that did not end, with the command that
   finishes it; whether containerd, Docker and Nomad run, and ES, AGS, ARS, EGS,
   Vault and SPIRE where the host has them, whether ES is ready, and whether
@@ -10171,8 +10177,7 @@ from a clone that root owns:
   window last succeeded (3 and 8 days are too long ago), and whether apt's daily
   updates are on; services that still run files an update replaced; whether dpkg
   was cut off, and packages that no automatic update covers; and a pending
-  reboot. A part that it cannot look at is one more line that asks for
-  attention, and the other parts are reported all the same
+  reboot
 - `upgrade-nomad` moves Nomad to the pinned release
 - `rollback-nomad --backup-dir <dir>` puts the Nomad of one backup back
 - `install-window` installs or refreshes the update window, and
@@ -10200,6 +10205,9 @@ stays. ES is started again after a step fails, and if it was ready before, the
 tool waits until it is ready again. A run that fails after it stopped a service
 ends with one line for each: whether it runs again, whether ES is ready, or how
 to start it; while an upgrade is cut off, only its rollback is the way back.
+When the folder of the backups fails during an upgrade or a rollback, as when its
+disk or its mount breaks, ES and Nomad can stay stopped, and these lines can be
+missing. Run `check` once that folder works again.
 "Refused, nothing was changed" means that no service was stopped either.
 
 A file is written whole or not at all: the tool writes it under a temporary
@@ -10212,7 +10220,7 @@ a backup that a killed upgrade had not finished.
 
 Root runs Nomad and the window, and a rollback must be able to put back what an
 upgrade replaced. The tool gets both from one layout of the host, the one that
-`scripts/70_linux_setup.sh` makes, and handles no other:
+`scripts/70_linux_setup.sh` makes:
 
 - Nomad's program is `/usr/local/bin/nomad`. Its unit is
   `/etc/systemd/system/nomad.service`, which starts with the setup's line
@@ -10246,14 +10254,13 @@ upgrade replaced. The tool gets both from one layout of the host, the one that
 What a host lacks is no difference: Nomad may not be installed yet, and a
 rollback makes a file or a state folder that is gone.
 
-`upgrade-nomad`, `rollback-nomad`, `install-window` and `run-window` refuse a
-host that differs, before they stop or change anything, and the output says how.
-`check` names each difference. The upgrade looks once more when ES and Nomad are
-stopped, just before it copies. The tool changes no such host itself; what to do
-depends on the difference:
+`upgrade-nomad`, `rollback-nomad`, `install-window` and `run-window` stop when
+they find a difference. What to do depends on it:
 
 - a link, a mount, an entry that does not belong there, a mask, settings beside
-  the unit or an attribute: undo it as the line says;
+  the unit or an attribute: undo it;
+- a folder that cannot be entered: repair or end what mounts a file system there,
+  then run `check` again: until then its other lines may be incomplete or wrong;
 - something that another account can change: look at what it holds, and make it
   root's alone. That does not undo what the account did before. If you do not
   trust every account that could change it, set the host up again;
@@ -10274,9 +10281,9 @@ this repository, restarts Nomad whenever apt upgrades it, and gives
 `/etc/nomad.d` to another account each time
 ([configuration.md](configuration.md#nomad-requirements)).
 
-`upgrade-nomad` refuses, before it changes anything, when
+`upgrade-nomad` does not upgrade when
 
-- the host has another layout (the section above), or no Nomad;
+- it finds another layout on the host (the section above), or no Nomad;
 - the Nomad that runs is another program than the one its next start runs,
   because someone replaced the file. A restart would then give Nomad's state to
   the other program without a backup, so `run-window` refuses too, and `check`
@@ -10310,7 +10317,8 @@ to. It then
 
 If a step fails before the backup is complete, or a signal ends the command
 before it stops ES, it removes the unfinished backup and starts what it
-stopped. If anything fails after step 2, it puts the old Nomad back from the
+stopped (section "Host Updates" says what can happen when the folder of the
+backups fails). If anything fails after step 2, it puts the old Nomad back from the
 backup and says so. If that fails too, the output names the `rollback-nomad`
 command that repeats it, and no later upgrade starts before it has succeeded.
 Once the old Nomad runs again, it is back: if ES's jobs still cannot be placed
@@ -10318,11 +10326,10 @@ on it, ES is not ready, or Nomad ends while ES starts, ES is started all the
 same, the command fails and says what is wrong, and repeating the rollback would
 not help.
 
-A rollback first compares the backup with its manifest, and refuses a damaged
-one, as it refuses another layout, before it stops anything. It can be repeated
-as often as needed, also after it was cut off. It puts back Nomad's state, the
-program, the unit and `nomad.hcl`, and is complete only when the Nomad that runs
-is that program, with the old version and with its state in Nomad's data folder.
+A rollback compares the backup with its manifest before it stops anything. It can
+be repeated as often as needed, also after it was cut off. It puts back Nomad's
+state, the program, the unit and `nomad.hcl`, and is complete only when the Nomad
+that runs is that program, with the old version and with its state in Nomad's data folder.
 It restores the state as it was, since an older Nomad cannot read the state of a
 newer one, and makes a data folder that is missing. So it forgets every job
 since the upgrade, and every token: after a rotation (`nomad_acl_setup.sh
