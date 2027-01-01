@@ -1178,7 +1178,8 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesApplyWritesModesAndPreApplySn
 	}
 	joined := fmt.Sprint(notes)
 	wantNotes := []string{
-		"Only if the old ES still gave runs the shared workload identity (this deployment came right after drop-retired-settings): with that ES every run on the default profile has that identity again, whoever submits it.",
+		"Only if the old ES still gave runs the shared workload identity (this deployment came right after drop-retired-settings): with that ES every run on the default profile has that identity again, whoever submits it,",
+		"This step is the one exception to the rule that nobody, and no run, may get more than under the new ES, also where a note after this one gives that rule.",
 		"Then put the settings of that identity back into es.json",
 		filepath.Join(backupPath, "es.pre-apply"),
 		filepath.Join(backupPath, "es-runtime-support.pre-apply"),

@@ -187,6 +187,8 @@ var retirementSentences = map[string][]string{
 		"It keeps the file's owner, group and mode, and it restarts nothing.",
 		"It makes no backup: `drop-retired-settings` takes the settings out again.",
 		"With that older ES every run on `static-script/default` has the shared identity again, whoever submits it.",
+		"One whose network reaches the workload-zone Vault can log in there and read whatever any other such run can.",
+		"This is the one exception to the rule that going back gives nobody, and no run, more than they have now.",
 		"So whoever was let in since goes out of `es.json` first.",
 		"The command refuses while `es.json` has an allowlist entry, a workload grant or an egress lane that the older file does not have exactly so, and names it.",
 		"One that was only made narrower counts too.",
