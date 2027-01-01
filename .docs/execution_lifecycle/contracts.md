@@ -2871,8 +2871,8 @@ runtime. This section says what the lookup is with Nomad.
 - A run is active only while its job is not stopped and the allocation that the
   identity names is still running and meant to run.
 - `expires_at` is the creation time of that allocation plus the
-  `max_run_duration` of its task group. A run without that limit is not active,
-  because nothing says when it ends.
+  `max_run_duration` of its task group, rounded down to a whole second. A run
+  without that limit is not active, because nothing says when it ends.
 - After a cancel that Nomad accepted, ES answers every waiting question about
   the run at once, without waiting for Nomad to report it.
 - All waiting questions share one list that Nomad gives of everything that
