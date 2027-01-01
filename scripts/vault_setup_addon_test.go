@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -101,7 +102,7 @@ func TestVaultSetupKeepsTheSecretsOfAnAddOn(t *testing.T) {
 		replaced := h.run(t, "put-secret mags/agent-runs", [2]string{asksForSecret, "\n"}, [2]string{asksForSecret, "kéy\n"}, [2]string{asksForSecret, strings.Repeat("x", 2049) + "\n"},
 			[2]string{asksForSecret, " " + first + "\n"}, [2]string{asksForSecret, first + " \n"}, [2]string{asksForSecret, first + "\n" + first + "\n"}, [2]string{asksForSecret, first + "\nan unfinished line"},
 			[2]string{asksForSecret, second + "\n"}, pastesKey)
-		if replaced.code != 0 || !strings.Contains(replaced.output, "the secret mags/agent-runs is stored, 25 characters\n") || !strings.HasSuffix(replaced.output, "\nVault gives out no value from before any more\n") {
+		if replaced.code != 0 || !strings.Contains(replaced.output, "the secret mags/agent-runs is stored, 25 characters\n") || !strings.HasSuffix(replaced.output, "\nthe value from before is deleted\n") {
 			t.Errorf("exit status %d:\n%s", replaced.code, replaced.output)
 		}
 		reads(second)
@@ -362,15 +363,30 @@ func TestVaultSetupTakesAStolenLoginKeyOfAnAddOnBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.run(t, "check").requireFailure(t, "mags's login certificate: "+h.path("etc/secret-store/mags.pem")+" is missing: run configure")
-	h.run(t, "put-secret mags/agent-runs").requireFailure(t, h.path("etc/secret-store/mags.pem")+" is missing: run this script's action configure")
+	certificate := h.path("etc/secret-store/mags.pem")
+	const repair = ": run this script's action configure"
+	h.run(t, "put-secret mags/agent-runs").requireFailure(t, certificate+" is missing"+repair)
 	// Once the host has the new certificate, Vault still takes the old one
 	// until its role is written. The roles are those of AGS, EGS, ES and MAGS.
 	prefix := h.prefix
-	h.prefix = []string{"/usr/bin/env", "CUT_OFF=before ensure_role 4"}
-	if cut := h.run(t, "configure", pastesKey); cut.code == 0 {
-		t.Fatalf("the run was not cut off:\n%s", cut.output)
+	cutOff := func(at string) {
+		t.Helper()
+		h.prefix = []string{"/usr/bin/env", "CUT_OFF=" + at}
+		if cut := h.run(t, "configure", pastesKey); cut.code == 0 {
+			t.Fatalf("the run was not cut off:\n%s", cut.output)
+		}
+		h.prefix = prefix
 	}
-	h.prefix = prefix
+	// A run that is cut off can leave files that do not belong together. Then
+	// they do not say what Vault takes, and put-secret does not even ask.
+	old := h.read(t, "run/mags.pem")
+	cutOff("after write_file mags-key.pem")
+	h.run(t, "put-secret mags/agent-runs").requireFailure(t, certificate+" is missing"+repair)
+	h.write(t, "etc/secret-store/mags.pem", old)
+	h.run(t, "put-secret mags/agent-runs").requireFailure(t, h.path("etc/secret-store/mags-key.pem")+" is not the key of "+certificate+repair)
+	cutOff("after write_file mags.pem")
+	h.run(t, "put-secret mags/agent-runs").requireFailure(t, certificate+" is not valid under "+h.path("etc/secret-store/mags-ca.pem")+repair)
+	cutOff("before ensure_role 4")
 	replaces := [][2]string{{asksForModelKey, "sk-ant-api03-REPLACED\n"}, pastesKey}
 	h.run(t, "put-secret mags/agent-runs", replaces...).requireFailure(t, "Vault has another login for mags than this host, and whoever has that one could read the secret, so it was not stored: run this script's action configure")
 	if err := thief(); err != nil {
@@ -408,14 +424,17 @@ func TestVaultSetupTakesAStolenLoginKeyOfAnAddOnBack(t *testing.T) {
 		ended <- ""
 	}()
 	delete(h.layout, "old_login_seconds")
-	run := h.run(t, "put-secret mags/agent-runs", replaces...)
+	// What is pasted before the question is not taken, and it does not show.
+	h.oneWindow = true
+	run := h.run(t, "put-secret mags/agent-runs", append([][2]string{{"is good any more", "sk-ant-api03-TOO-EARLY\n"}}, replaces...)...)
+	h.oneWindow = false
 	time.Sleep(time.Second)
 	stop()
 	if body := <-ended; body != "" {
 		t.Errorf("a login from before the new certificate read the new secret: %s", body)
 	}
-	if run.code != 0 || !strings.HasPrefix(run.output, "mags got its login a moment ago. This waits ") {
-		t.Errorf("exit status %d:\n%s", run.code, run.output)
+	if run.code != 0 || !strings.HasPrefix(run.terminal, "mags got its login a moment ago. This waits ") || strings.Contains(run.terminal, "sk-ant-") {
+		t.Errorf("exit status %d:\n%s", run.code, run.terminal)
 	}
 	if value, err := h.store(t, "mags").Read(t.Context(), "agent-runs"); err != nil || value != "sk-ant-api03-REPLACED" {
 		t.Errorf("the add-on reads %q, %v", value, err)
@@ -485,14 +504,39 @@ func TestVaultSetupOpensVaultWithoutTheUserOfAnAddOn(t *testing.T) {
 	}
 }
 
-func TestVaultSetupTakesTheLongestNameOfAnAddOn(t *testing.T) {
+// One command can name two add-ons, and a name can have 63 characters.
+func TestVaultSetupTakesTwoAddOnsAtOnce(t *testing.T) {
 	t.Parallel()
 	h := newVaultHost(t)
 	h.init(t)
 	name := strings.Repeat("m", 63)
-	h.accounts[name] = h.accounts["mags"]
-	h.addons = []string{name}
-	h.run(t, "configure --addon "+name, [2]string{"paste): ", h.key + "\n"}).requireGood(t)
+	// As root, each needs a user of its own, and a service may run as root.
+	current, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.accounts[name] = current.Username
+	h.addons = []string{name, "mags"}
+	pastesKey := [2]string{"paste): ", h.key + "\n"}
+	h.run(t, "configure --addon "+name+" --addon mags", pastesKey).requireGood(t)
+	for _, addon := range h.addons {
+		h.login(t, addon)
+	}
+	// The same run cannot keep one and take it away.
+	out, _ := h.command(t, h.layout, nil, "configure", "--addon", "mags", "--remove-addon", "mags").CombinedOutput()
+	if !strings.Contains(string(out), "--remove-addon mags: this host has the add-ons mags, "+name) {
+		t.Errorf("%s", out)
+	}
+	h.addons = nil
+	h.run(t, "configure --remove-addon "+name+" --remove-addon mags", pastesKey).requireGood(t)
+	for path := range filesBelow(t, h.path("etc/secret-store")) {
+		if strings.Contains(path, "mmm") || strings.Contains(path, "mags") {
+			t.Errorf("%s is still there", path)
+		}
+	}
+	if roles := h.root(t).names(t, "auth/cert/certs"); !slices.Equal(roles, []string{"ags", "egs", "es"}) {
+		t.Errorf("Vault has the roles %q", roles)
+	}
 }
 
 // Somebody with a root token can have stored secrets under names that put-secret
@@ -536,6 +580,12 @@ func TestVaultSetupReplacesASecretForGood(t *testing.T) {
 			t.Fatal(run.output)
 		}
 		return run
+	}
+	// The longest one that it takes.
+	longest := strings.Repeat("LEAKED. ", 255) + "LEAKED.."
+	put(longest)
+	if value, err := h.store(t, "mags").Read(t.Context(), "agent-runs"); err != nil || value != longest {
+		t.Errorf("the add-on reads %d characters, want %d: %v", len(value), len(longest), err)
 	}
 	gone := func(when string) {
 		t.Helper()
@@ -601,10 +651,13 @@ func TestVaultSetupReplacesASecretForGood(t *testing.T) {
 	}
 
 	run := put("REPLACED")
-	if !strings.HasSuffix(run.output, "\nVault gives out no value from before any more\n") {
+	if !strings.HasSuffix(run.output, "\nthe value from before is deleted\n") {
 		t.Errorf("the output:\n%s", run.output)
 	}
 	gone("after put-secret")
+	if own := h.root(t).call(t, http.MethodGet, "secrets/metadata/mags/agent-runs", nil)["data"].(map[string]any); own["delete_version_after"] != "0s" {
+		t.Errorf("Vault forgets the secret after %v", own["delete_version_after"])
+	}
 	if answer := after(); !strings.Contains(answer, "wrapping token is not valid or does not exist") {
 		t.Errorf("the wrapped copy of the value from before is still there: %s", answer)
 	}
@@ -744,7 +797,7 @@ func TestVaultSetupGoesOnWhileOthersHaveAnswersWrapped(t *testing.T) {
 
 	run := h.run(t, "configure --new-signing-key ags", pastesKey)
 	run.requireGood(t)
-	if !strings.Contains(run.output, " answers of Vault were wrapped during this run, the first of ") || !strings.Contains(run.output, ". Nobody can open them any more\n") {
+	if !strings.Contains(run.output, "\nanswers of Vault that were wrapped during this run, now revoked: ") || !strings.Contains(run.output, ", the first of ") {
 		t.Errorf("the operator does not hear of it:\n%s", run.output)
 	}
 	if keys := len(h.settings(t, "ags").SigningKeys); keys != 2 {
@@ -764,35 +817,144 @@ func TestVaultSetupGoesOnWhileOthersHaveAnswersWrapped(t *testing.T) {
 	gone("after --remove-addon", "sk-ant-api03-")
 }
 
-// Vault can refuse a question about a token that it still has. Then the script
-// asks again, a few times, and never about one that has gone or that is new.
-func TestVaultSetupAsksAgainAboutATokenThatVaultStillHas(t *testing.T) {
+// An entry of Vault's list of tokens can have no token behind it. Vault 2.2
+// leaves one when a wrapped answer gets too large. Nobody can open anything
+// with it, and Vault does not revoke it. It holds nothing up, and is no
+// stranger's token.
+func TestVaultSetupGoesOnWithAnEntryWithoutAToken(t *testing.T) {
 	t.Parallel()
+	h, pastesKey := addOnHost(t)
+	nobody := vaultLogin{h.client(t)}
+	token, err := nobody.wrap(t.Context(), "sys/internal/ui/mounts", "1h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each answer holds the one before, with more characters around it.
+	for nobody.token = token; err == nil; {
+		token, err = nobody.wrap(t.Context(), "cubbyhole/response", "1h")
+		if err == nil {
+			nobody.token = token
+		}
+	}
+	root := h.root(t)
+	empty := 0
+	for _, accessor := range root.names(t, "auth/token/accessors") {
+		if status, _ := root.request(t, http.MethodPost, "auth/token/lookup-accessor", map[string]any{"accessor": accessor}); status == http.StatusForbidden {
+			empty++
+		}
+	}
+	if empty != 1 {
+		t.Fatalf("Vault lists %d entries without a token, want one: %v", empty, err)
+	}
+	if run := h.run(t, "put-secret mags/agent-runs", [2]string{asksForModelKey, "sk-ant-api03-MODEL\n"}, pastesKey); run.code != 0 {
+		t.Errorf("exit status %d:\n%s", run.code, run.output)
+	}
+	h.run(t, "configure", pastesKey).requireGood(t)
+	if left := h.root(t).names(t, "auth/token/accessors"); len(left) != 2 {
+		t.Errorf("Vault lists %d tokens, want the test's own and the entry without one: then this shows something", len(left))
+	}
+}
+
+// vaultSetupSays runs a few lines of Python in which tool is the script.
+func vaultSetupSays(t *testing.T, lines string) string {
+	t.Helper()
 	needsLinuxHost(t)
-	command := exec.Command("/usr/bin/python3", "-I", "-c", `
-import collections, importlib.util, sys
+	command := exec.Command("/usr/bin/python3", "-I", "-B", "-c", `
+import collections, importlib.util, os, sys
 spec = importlib.util.spec_from_file_location("vault_setup", sys.argv[1])
 sys.modules["vault_setup"] = tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
-tool.time.sleep = lambda _: None
-asked = collections.Counter()
-class Vault:
-    def request(self, method, path, body):
-        token = body["accessor"]
-        asked[token] += 1
-        good = {"good": 1, "slow": 3}.get(token, 99)
-        return (200, {"token": token}) if asked[token] >= good else (400, {})
-    def call(self, method, path):
-        return {"data": {"accessor": "own"}}
-    def names(self, path):
-        return ["own", "new", "refused", "slow"]
-print(*tool.ask_about_tokens(Vault(), "lookup-accessor", ["gone", "slow", "good", "refused"]), sorted(asked.items()))
-`, filepath.Join(executionSubstrateRepoRoot, "scripts/internal/vault_setup.py"))
+`+lines, filepath.Join(executionSubstrateRepoRoot, "scripts/internal/vault_setup.py"))
 	command.Dir = t.TempDir()
 	output, err := command.CombinedOutput()
-	const want = "[{'token': 'good'}, {'token': 'slow'}] 1 [('gone', 1), ('good', 1), ('refused', 5), ('slow', 3)]\n"
-	if err != nil || string(output) != want {
-		t.Errorf("%v: %s\nwant %s", err, output, want)
+	if err != nil {
+		t.Fatalf("%v: %s", err, output)
+	}
+	return string(output)
+}
+
+// Vault can refuse a question about a token that it still has. Then the script
+// asks again, a few times, and never about one that has gone or that is new.
+// What Vault says about its list then counts only while the script's own token
+// is good: without it, Vault refuses every question in the same way.
+func TestVaultSetupAsksAgainAboutATokenThatVaultStillHas(t *testing.T) {
+	t.Parallel()
+	const want = `[{'token': 'good'}, {'token': 'slow'}] 1 [('empty', 1), ('gone', 1), ('good', 1), ('refused', 5), ('slow', 3)]
+(1, [])
+(2, ['secrets/data/mags/agent-runs'])
+the own token is gone
+`
+	if got := vaultSetupSays(t, `
+tool.time.sleep = lambda _: None
+class Vault:
+    own = True
+    def __init__(self, *names, **answers):
+        self.list, self.answers, self.asked = ["own", *names], answers, collections.Counter()
+    def request(self, method, path, body):
+        token = body["accessor"]
+        if path == "auth/token/lookup-accessor":
+            if token == "empty" or not self.own:
+                return 403, {}
+            return (200, self.answers[token]) if token in self.answers else (400, {})
+        self.asked[token] += 1
+        good = {"good": 1, "wrapped": 1, "slow": 3}.get(token, 99)
+        return (200, {"token": token}) if self.asked[token] >= good else (400, {})
+    def call(self, method, path):
+        if not self.own:
+            raise tool.Failure("the own token is gone")
+        return {"data": {"accessor": "own"}}
+    def names(self, path):
+        return self.list
+vault = Vault("new", "refused", "slow", "empty")
+print(*tool.ask_about_tokens(vault, "revoke-accessor", ["gone", "slow", "good", "refused", "empty"]), sorted(vault.asked.items()))
+print(tool.new_tokens(Vault("refused", "empty")))
+wrapped = {"data": {"accessor": "wrapped", "policies": ["response-wrapping"], "path": "secrets/data/mags/agent-runs"}}
+print(tool.new_tokens(Vault("refused", "empty", "wrapped", "stranger", wrapped=wrapped, stranger={"data": {"policies": ["root"]}})))
+vault = Vault("old")
+vault.own = False
+try:
+    print(tool.ask_about_tokens(vault, "revoke-accessor", ["old"]))
+except tool.Failure as exc:
+    print(exc)
+`); got != want {
+		t.Errorf("it says:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// put-secret waits for the last login that the role from before can have given.
+// So the time is there before the role changes, for a run that is cut off right
+// after that, and again after it. A clock that was set back makes nobody wait
+// longer than such a login lasts.
+func TestVaultSetupNotesTheTimeOfANewLogin(t *testing.T) {
+	t.Parallel()
+	const want = "['the time', 'DELETE', 'POST', 'the time']\n65 seconds\n"
+	if got := vaultSetupSays(t, `
+events = []
+class Vault:
+    def call(self, method, path, body=None, missing_ok=False):
+        if method != "GET":
+            events.append(method)
+        return {}
+L = tool.Layout(services_dir=os.getcwd())
+service = next(each for each in L.services if each.name == "es")
+for path in tool.login_files(L, service):
+    open(path, "w").close()
+utime, tool.say = os.utime, lambda text: None
+os.utime = lambda *arguments: events.append("the time")
+tool.ensure_role(L, Vault(), service)
+print(events)
+waited = []
+certificate = tool.login_files(L, service)[1]
+utime(certificate, (tool.time.time() + 86400,) * 2)
+tool.certificate_problem, now = lambda *arguments: "", [0]
+tool.time.monotonic = lambda: now[0]
+def sleep(seconds):
+    now[0] += seconds
+tool.time.sleep = sleep
+tool.wait_for_old_logins(L, service)
+print(round(now[0]), "seconds")
+`); got != want {
+		t.Errorf("it says:\n%s\nwant:\n%s", got, want)
 	}
 }
 
@@ -817,6 +979,7 @@ func TestVaultSetupRefusesNamesForAddOnsAndSecrets(t *testing.T) {
 	for _, arguments := range [][]string{
 		{"configure", "--addon", ""}, {"configure", "--addon", "Mags"}, {"configure", "--addon", "1mags"}, {"configure", "--addon", "mags-"}, {"configure", "--addon", "a--b"},
 		{"configure", "--addon", "../es"}, {"configure", "--addon", strings.Repeat("m", 64)}, {"configure", "--addon", "mags\n"},
+		{"configure", "--addon", "mags", "--addon", "Mags"},
 		// Their files or their policy would be those of somebody else.
 		{"configure", "--addon", "ags"}, {"configure", "--addon", "es"}, {"configure", "--addon", "vault"}, {"configure", "--addon", "root"}, {"configure", "--addon", "default"},
 		{"configure", "--addon", "default-ceiling"}, {"configure", "--addon", "vault-ca"}, {"configure", "--addon", "ags-key"},

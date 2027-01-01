@@ -436,24 +436,34 @@ class Terminal:
             line += chunk
         return line.decode("utf-8", "replace").rstrip("\r\n")
 
-    def ask_hidden(self, question: str) -> str:
-        """The line that was typed or pasted, and none when it was several."""
+    @contextlib.contextmanager
+    def hidden(self):
+        """Show nothing of what is typed or pasted in here. What came before is
+        thrown away, and so is what nobody has read at the end."""
         with self.needed():
             before = termios.tcgetattr(self.fd)
-            hidden = termios.tcgetattr(self.fd)
-            hidden[3] &= ~termios.ECHO
-            termios.tcsetattr(self.fd, termios.TCSAFLUSH, hidden)
+            settings = termios.tcgetattr(self.fd)
+            settings[3] &= ~termios.ECHO
+            termios.tcsetattr(self.fd, termios.TCSAFLUSH, settings)
         try:
-            line = self.ask(question)
-            with self.needed():
-                # A terminal that hands over whole lines hides an unfinished one.
-                hidden[3] &= ~termios.ICANON
-                termios.tcsetattr(self.fd, termios.TCSANOW, hidden)
-                return "" if select.select([self.fd], [], [], 0.2)[0] else line
+            yield settings
         finally:
             with contextlib.suppress(Failure), self.needed():
                 termios.tcsetattr(self.fd, termios.TCSAFLUSH, before)
-                self.write("\n")
+
+    def ask_hidden(self, question: str) -> str:
+        """The line that was typed or pasted, and none when it was several."""
+        with self.hidden() as settings:
+            try:
+                line = self.ask(question)
+                with self.needed():
+                    # A terminal that hands over whole lines hides an unfinished one.
+                    settings[3] &= ~termios.ICANON
+                    termios.tcsetattr(self.fd, termios.TCSANOW, settings)
+                    return "" if select.select([self.fd], [], [], 0.2)[0] else line
+            finally:
+                with contextlib.suppress(Failure):
+                    self.write("\n")
 
     def ask_unseal_key(self) -> str:
         while True:
@@ -1462,10 +1472,14 @@ def wait_for_old_logins(L: Layout, service: Service) -> None:
     """Whoever had the service's login key before its role was written can have
     logged in just then. Nobody can revoke that login, and it reads what is
     stored while it is good."""
-    certificate = login_files(L, service)[1]
-    if not os.path.exists(certificate):
-        raise Failure(f"{certificate} is missing: run this script's action configure")
-    left = min(math.ceil(os.stat(certificate).st_mtime + L.old_login_seconds - time.time()), L.old_login_seconds)
+    files = login_files(L, service)
+    # A run of configure that was cut off can have left files that do not belong
+    # together. Vault's role is compared with one of them, which then says
+    # nothing about the others.
+    problem = certificate_problem(L, files, login_san(service))
+    if problem:
+        raise Failure(f"{problem}: run this script's action configure")
+    left = min(math.ceil(os.stat(files[1]).st_mtime + L.old_login_seconds - time.time()), L.old_login_seconds)
     if left <= 0:
         return
     say(f"{service.name} got its login a moment ago. This waits {left} seconds, until no login from before is good any more")
@@ -1554,7 +1568,8 @@ def ask_about_tokens(vault: Vault, path: str, accessors: list[str]) -> tuple[lis
     """Ask Vault's auth/token/<path> about each token. Returns the answers, and
     how many tokens Vault still has without having answered for them. A token
     can end, or be used up, before its turn comes: every user of the host can
-    have Vault make such tokens all the time. Vault then refuses the question."""
+    have Vault make such tokens all the time. And an entry of Vault's list can
+    have no token behind it. Vault then refuses the question."""
     answers = []
     for attempt in range(5):
         refused = []
@@ -1564,7 +1579,10 @@ def ask_about_tokens(vault: Vault, path: str, accessors: list[str]) -> tuple[lis
                 answers.append(document)
             else:
                 refused.append(accessor)
-        accessors = sorted({*refused}.intersection(other_tokens(vault))) if refused else []
+        # HTTP 403 says that there is no such token. Vault also gives it when
+        # the script's own token has gone, and then other_tokens fails.
+        there = {each for each in refused if vault.request("POST", "auth/token/lookup-accessor", {"accessor": each})[0] != 403}
+        accessors = sorted(there.intersection(other_tokens(vault))) if refused else []
         if not accessors:
             break
         time.sleep(0.2)
@@ -1613,7 +1631,7 @@ def strangers(L: Layout, vault: Vault, keys: set[str]) -> list[str]:
     ]
     tokens, wrapped = new_tokens(vault)
     if wrapped:
-        say(f"{len(wrapped)} answers of Vault were wrapped during this run, the first of {wrapped[0]}. Nobody can open them any more")
+        say(f"answers of Vault that were wrapped during this run, now revoked: {len(wrapped)}, the first of {wrapped[0]}")
     return [*([f"{tokens} new token{'s' if tokens > 1 else ''}"] if tokens else []),
             *(f"{kind} {name.rstrip('/')}" for kind, names, known in found for name in sorted(names) if name not in known)]
 
@@ -1957,10 +1975,13 @@ def change_secret(L: Layout, terminal: Terminal, name: str, store: bool) -> None
     vault, service = vault_as_set_up(L), next(each for each in L.services if each.name == name.partition("/")[0])
     if not (vault.is_the_units_own() and vault.answers()) or vault.call("GET", "sys/seal-status")["sealed"]:
         raise Failure("Vault is not open: run this script's action unseal")
+    value = ""
     if store:
-        wait_for_old_logins(L, service)
-    # Before the root token, which then does not wait for somebody to type.
-    value = terminal.ask_secret(name) if store else ""
+        # What is pasted before the question shows on no screen either.
+        with terminal.hidden():
+            wait_for_old_logins(L, service)
+            # Before the root token, which then does not wait for somebody to type.
+            value = terminal.ask_secret(name)
     key, token = open_with_key(vault, terminal)
     with root_access(vault, token):
         if value == key:
@@ -1993,7 +2014,7 @@ def change_secret(L: Layout, terminal: Terminal, name: str, store: bool) -> None
         # for that outlives the value. A run that was cut off can have left one.
         revoke_other_tokens(vault)
         if store and there:
-            say("Vault gives out no value from before any more")
+            say("the value from before is deleted")
         elif not store and not there:
             raise Failure(f"there is no secret {name}")
 
