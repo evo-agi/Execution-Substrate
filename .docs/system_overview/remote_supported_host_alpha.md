@@ -5051,8 +5051,8 @@ deeply for the check to read, or whose `tls.client_ca_file` is not a clean
 absolute path (ES reads a relative one from its own working directory). A
 current config the check cannot read, one that is not JSON at all included,
 blocks `rollback` and `restore` until it is fixed by hand; a missing one
-reads as empty. `apply`, `rollback`, `restore` and `drop-retired-settings`
-hold the helper's lock
+reads as empty. `apply`, `rollback`, `restore`, `drop-retired-settings` and
+`put-back-identity-settings` hold the helper's lock
 (`/run/execution-substrate-remote-alpha-user-identity.lock`) from their first
 read of these files to their last write, so no `allow` or `revoke` lands in
 between; while a run of the helper holds it, they refuse and change nothing,
@@ -6747,11 +6747,11 @@ The required operator flow for this binary-deployment surface is:
    pass that was not observed. Either way the installed binaries stay in
    place, and the summary of an apply that installed them holds the backup
    path and rollback notes. When the deployment came right after
-   `drop-retired-settings`, the way back starts with that command's
-   `restore --backup-dir <dir>` ("The retired settings" below), because the
-   ES before it does not start on the new `es.json`. The rollback notes say so
-   first, and for which case. After any later deployment, leave that step out:
-   the ES before it refuses the old file.
+   `drop-retired-settings`, the way back starts with
+   `put-back-identity-settings --backup-dir <dir>` ("The retired settings"
+   below), because the ES before it does not start without those settings. The
+   rollback notes say so first, and for which case. After any later
+   deployment, leave that step out: the ES before it refuses those settings.
    Apply also reads the program that the main process of `es.service` runs,
    from `/proc/<MainPID>/exe`, since a file can change on disk while the old
    program keeps running. When that program is not the payload's `es`, or
@@ -8559,10 +8559,14 @@ Operator interface:
 - `sudo scripts/remote_alpha_upgrade_es.sh rollback --backup-dir <dir>`
   puts a backup back.
 - `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes the
-  settings that current ES refuses out of the installed `es.json`: those of
-  the retired runtime profile `control-plane-normal-shell/v1` and of the
+  settings of what current ES no longer has out of the installed `es.json`:
+  those of the retired runtime profile `control-plane-normal-shell/v1` and of the
   shared workload identity ("The retired settings" below). With
   `--dry-run` it only prints what it would take out.
+- `sudo scripts/remote_alpha_upgrade_es.sh put-back-identity-settings --backup-dir <dir>`
+  puts the settings of the shared workload identity, and nothing else, back
+  into the installed `es.json` from a backup of `drop-retired-settings`, for an
+  older ES that does not start without them ("The retired settings" below).
 
 Hand the clone and the payload to root before `check` (`chown -R root:root`)
 so that no other account can change them between the check and the run;
@@ -8746,8 +8750,8 @@ five of them and then the number of the others. Before it stops anything,
 namespace to a CA that ES's client CA file holds, or the user CA to `user`,
 or that would put back a `user/` allowlist entry `es.json` no longer lists;
 no backup may hold the client CA file, so the user identity helper's binding and its CA
-must not come apart. `apply`, `rollback`, `restore` and
-`drop-retired-settings` hold the helper's lock throughout ("ES upgrade
+must not come apart. `apply`, `rollback`, `restore`, `drop-retired-settings`
+and `put-back-identity-settings` hold the helper's lock throughout ("ES upgrade
 rollback interaction" in the user identity section). It refuses a backup of ES PR #54's upgrade
 (schema v1), which the script at `16cbf739` restores. Output that can no
 longer be written never stops either one: a terminal that hangs up sends
@@ -8799,8 +8803,9 @@ a current ES; the deployment's config check stops it otherwise. An ES that
 still gives runs that identity does not start on the result, so do not restart
 ES between this command and the deployment. Copying the folder that `state.dir`
 names takes a restart (step 3 of the ES binary deployment), so make that copy
-before this command. To go back to such an ES, put the old file back first
-(`restore --backup-dir <dir>`), then the old binaries.
+before this command. To go back to such an ES, put the settings of that
+identity back first (`put-back-identity-settings --backup-dir <dir>`), then the
+old binaries.
 
 `drop-retired-settings` takes out that block, also when it is disabled, every
 grant whose `runtime_profile` is `control-plane-normal-shell/v1`, and those
@@ -8819,14 +8824,21 @@ write, copies `es.json` into a new folder
 (root, 0700), replaces `es.json` in one rename, and prints what it took out
 and the folder. When there is nothing to take out it writes nothing and prints
 no folder. It refuses an `es.json` that is a link, that is not JSON, or that
-Go could read otherwise than it does. It restarts nothing. `restore` puts the
-old file back, which current ES refuses; `rollback` refuses that folder,
-because it does not hold what `apply` backs up. `restore` puts the whole file
-back, whatever changed in `es.json` since. What it refuses to bring back, such
-as a revoked user name, is under "ES upgrade rollback interaction" above.
-Anything else that was taken out in the meantime, such as a workload grant or
-a caller outside a bound namespace, is there again and counts as soon as ES
-restarts. So take it out again before you restart ES.
+Go could read otherwise than it does. It restarts nothing. `restore` and
+`rollback` refuse that folder by its name: the older `es.json` in it may lack a
+limit that the owner has set since, or allow what the owner has taken away
+since, so it does not go back whole.
+
+`put-back-identity-settings --backup-dir <that folder>` puts the settings of
+the shared identity that the older file has into `es.json`, and nothing else of
+that file: not the retired runtime profile, nor a grant for it. Whatever
+`es.json` has now stays as it is, also a setting of that identity that is there
+already. Current ES refuses the result. The command refuses a backup without
+any of these settings, and an `es.json` that `drop-retired-settings` refuses. It
+keeps the file's owner, group and mode, and it restarts nothing. It makes no
+backup: `drop-retired-settings` takes the settings out again. If the older ES
+then does not start because of a setting it does not know, take that one out by
+hand, and only once you know what it limits.
 
 `migrate-config`, the step of `apply` that writes the grants, changes nothing
 in an `es.json` that already reaches Nomad over HTTPS: it refuses one that
@@ -8857,7 +8869,9 @@ commit or a modified build. They run
 `drop-retired-settings` on an `es.json` with and without grants of its own and
 hold the whole file to the old one without the retired settings, ES's own
 `config.Load` to the result, the file's owner and mode, the backup, the lock
-and each refusal.
+and each refusal. They run `put-back-identity-settings` on an `es.json` that the
+owner has changed since, and hold the whole file to the changed one with the
+settings of the identity.
 `TestRemoteAlphaUpgradeESMovesARealNomadToHTTPS` runs `check`, `apply`, the
 in-place check and `rollback` against a real Nomad agent started on the
 box's own `nomad.hcl` (with a data folder, free ports and the TLS paths under

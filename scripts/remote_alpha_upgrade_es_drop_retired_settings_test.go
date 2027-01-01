@@ -16,6 +16,8 @@ const (
 	dropSettingsLock     = "run/execution-substrate-remote-alpha-user-identity.lock"
 	droppedConfig        = "execution.runtime_profiles.control_plane_normal_shell (removed)"
 	droppedGrants        = "admission_policy.workload_grants.rules (grants for the retired profile removed)"
+	droppedBackupRefusal = "this backup of drop-retired-settings holds an older es.json, which does not go back whole; " +
+		"put-back-identity-settings takes the settings an older ES needs from it; nothing was changed"
 )
 
 // httpsBoxESConfig is an es.json as a box that is on HTTPS has it once the
@@ -72,9 +74,9 @@ func dropSettings(t *testing.T, h *upgradeHost, args ...string) dropSettingsRepo
 // The ES that reads a box's es.json over HTTPS enforces workload grants, so a
 // grant that is not in the file is one the owner did not give. The command
 // takes out the retired profile's config, the grants for that profile and the
-// settings of the workload identity that all runs shared. It adds nothing, and
-// every other grant stays, also one that current ES refuses: that one is the
-// owner's to change.
+// settings of the workload identity that all runs on the default profile
+// shared. It adds nothing, and every other grant stays, also one that current ES
+// refuses: that one is the owner's to change.
 func TestRemoteAlphaUpgradeESDropRetiredSettingsOnlyRemoves(t *testing.T) {
 	helper := buildESConfigCheck(t)
 	rulesOf := func(doc map[string]any) map[string]any {
@@ -217,9 +219,7 @@ func TestRemoteAlphaUpgradeESDropRetiredSettingsOnlyRemoves(t *testing.T) {
 				t.Errorf("the second run changed the host: before %v, after %v", done, after)
 			}
 
-			// The backup holds the old file, and restore puts all of it back:
-			// also the grants and the callers outside a bound namespace that
-			// the owner has taken out since.
+			// The backup holds the old file, which does not go back whole.
 			if dirs := backupDirs(t, h); len(dirs) != 1 || dirs[0] != report.BackupDir || !strings.HasSuffix(dirs[0], "-drop-retired-settings") {
 				t.Fatalf("backups %v, reported %q", dirs, report.BackupDir)
 			}
@@ -228,21 +228,18 @@ func TestRemoteAlphaUpgradeESDropRetiredSettingsOnlyRemoves(t *testing.T) {
 					t.Errorf("%s is %04o, want 0700", dir, mode)
 				}
 			}
-			var since map[string]any
-			if err := json.Unmarshal([]byte(want), &since); err != nil {
-				t.Fatal(err)
+			if got := mustRead(t, filepath.Join(report.BackupDir, "files", "00-es.json")); got != old {
+				t.Errorf("the backup holds\n%s\nwant\n%s", got, old)
 			}
-			delete(since, "admission_policy")
-			since["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"user/claude"}}
-			if err := os.WriteFile(h.path(dropSettingsESConfig), []byte(jsonText(t, since)), 0o640); err != nil {
-				t.Fatal(err)
+			for _, command := range []string{"restore", "rollback"} {
+				for _, dir := range []string{report.BackupDir, report.BackupDir + "/"} {
+					_, stderr, code := h.run(command, "--backup-dir", dir)
+					if code != 1 || !strings.Contains(stderr, droppedBackupRefusal) {
+						t.Errorf("%s of %s: exit %d, %q, want a refusal with %q", command, dir, code, stderr, droppedBackupRefusal)
+					}
+				}
 			}
-			if _, stderr, code := h.run("restore", "--backup-dir", report.BackupDir); code != 0 {
-				t.Fatalf("restore exited %d: %s", code, stderr)
-			}
-			if got := mustRead(t, h.path(dropSettingsESConfig)); got != old {
-				t.Errorf("es.json after the restore:\n%s\nwant\n%s", got, old)
-			}
+			assertRestored(t, done, h.snapshot())
 		})
 	}
 }
@@ -326,19 +323,25 @@ func TestRemoteAlphaUpgradeESDropRetiredSettingsKeepsTheOwnerAsRoot(t *testing.T
 		t.Skip("only root can give a file to another account")
 	}
 	doc := httpsBoxESConfig(t)
-	addRetiredRuntimeProfile(doc)
+	addWorkloadIdentitySettings(doc)
 	h := dropSettingsHost(t, jsonText(t, doc))
 	if err := os.Chown(h.path(dropSettingsESConfig), 1, 2); err != nil {
 		t.Fatal(err)
 	}
-	dropSettings(t, h)
-	info, err := os.Lstat(h.path(dropSettingsESConfig))
-	if err != nil {
-		t.Fatal(err)
+	keepsOwner := func(command string) {
+		t.Helper()
+		info, err := os.Lstat(h.path(dropSettingsESConfig))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st := info.Sys().(*syscall.Stat_t); st.Uid != 1 || st.Gid != 2 || info.Mode() != 0o640 {
+			t.Fatalf("es.json is %d:%d %v after %s, want 1:2 0640", st.Uid, st.Gid, info.Mode(), command)
+		}
 	}
-	if st := info.Sys().(*syscall.Stat_t); st.Uid != 1 || st.Gid != 2 || info.Mode() != 0o640 {
-		t.Fatalf("es.json is %d:%d %v after the command, want 1:2 0640", st.Uid, st.Gid, info.Mode())
-	}
+	report := dropSettings(t, h)
+	keepsOwner("drop-retired-settings")
+	putBackIdentitySettings(t, h, report.BackupDir)
+	keepsOwner("put-back-identity-settings")
 }
 
 func TestRemoteAlphaUpgradeESDropRetiredSettingsRefusals(t *testing.T) {
@@ -390,6 +393,210 @@ func TestRemoteAlphaUpgradeESDropRetiredSettingsRefusals(t *testing.T) {
 	}
 }
 
+// putBackIdentitySettings runs the command and returns what it put back.
+func putBackIdentitySettings(t *testing.T, h *upgradeHost, backupDir string) []string {
+	t.Helper()
+	stdout, stderr, code := h.run("put-back-identity-settings", "--backup-dir", backupDir)
+	if code != 0 || stderr != "" {
+		t.Fatalf("put-back-identity-settings exited %d: %s", code, stderr)
+	}
+	var report dropSettingsReport
+	if err := json.Unmarshal([]byte(stdout), &report); err != nil {
+		t.Fatalf("put-back-identity-settings printed %q: %v", stdout, err)
+	}
+	return report.Changes
+}
+
+func parsedJSON(t *testing.T, text string) map[string]any {
+	t.Helper()
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(text), &doc); err != nil {
+		t.Fatalf("%v: %s", err, text)
+	}
+	return doc
+}
+
+// An older ES does not start without the settings of the identity that it gave
+// every run on the default profile. They go back without the rest of the older
+// file: a limit the owner has set since stays, and an access the owner has
+// taken away since stays away.
+func TestRemoteAlphaUpgradeESPutBackIdentitySettingsKeepsWhatChangedSince(t *testing.T) {
+	const runtimeConfig, vaultAuth, spireSocket, tmpfsSize = "runtime_config (put back)", "workload_vault_auth (put back)",
+		"execution.spire_workload_api_socket_path (put back)", "execution.runtime_identity_tmpfs_size (put back)"
+	all := []string{runtimeConfig, vaultAuth, spireSocket}
+	for _, c := range []struct {
+		name string
+		// older is what the older file has besides the identity settings.
+		older func(map[string]any)
+		// identity is the identity settings of the older file.
+		identity func(map[string]any)
+		// since is what the owner changes after drop-retired-settings.
+		since   func(map[string]any)
+		changes []string
+	}{
+		{"nothing changed", nil, addWorkloadIdentitySettings, nil, all},
+		{"limits set since", func(doc map[string]any) {
+			delete(doc["security"].(map[string]any), "namespace_issuers")
+			addAgentRuntimeProfile(doc)
+		}, addWorkloadIdentitySettings, func(doc map[string]any) {
+			doc["security"].(map[string]any)["namespace_issuers"] = []any{map[string]any{"path_prefix": "operator", "issuer_certificate_sha256": strings.Repeat("d", 64)}}
+			doc["execution"].(map[string]any)["runtime_profiles"].(map[string]any)["agent"].(map[string]any)["max_cpu"] = 100
+			doc["a_later_limit"] = map[string]any{"enabled": true}
+		}, all},
+		{"access taken away since", func(doc map[string]any) {
+			doc["admission_policy"] = exampleWorkloadGrantsFor(t, "operator/local", "user/claude")
+		}, addWorkloadIdentitySettings, func(doc map[string]any) {
+			doc["admission_policy"] = exampleWorkloadGrantsFor(t, "operator/local")
+			doc["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"operator/local"}}
+		}, all},
+		{"the retired runtime profile and its grant", func(doc map[string]any) {
+			addRetiredRuntimeProfile(doc)
+			doc["admission_policy"] = exampleWorkloadGrantsFor(t, "operator/local")
+			grants := doc["admission_policy"].(map[string]any)["workload_grants"].(map[string]any)
+			grants["rules"] = append(grants["rules"].([]any), retiredProfileGrant(grants["rules"].([]any)[0].(map[string]any)))
+		}, addWorkloadIdentitySettings, nil, all},
+		{"the setting that an older ES can do without", nil, func(doc map[string]any) {
+			addWorkloadIdentitySettings(doc)
+			doc["execution"].(map[string]any)["runtime_identity_tmpfs_size"] = 1 << 20
+		}, nil, append(all[:3:3], tmpfsSize)},
+		{"settings that are there already", nil, addWorkloadIdentitySettings, func(doc map[string]any) {
+			doc["workload_vault_auth"] = map[string]any{"default_mode": "another"}
+			doc["execution"].(map[string]any)["spire_workload_api_socket_path"] = "/run/another.sock"
+		}, []string{runtimeConfig}},
+		{"an identity setting that is null", nil, func(doc map[string]any) { doc["workload_vault_auth"] = nil }, nil, []string{vaultAuth}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc := httpsBoxESConfig(t)
+			if c.older != nil {
+				c.older(doc)
+			}
+			c.identity(doc)
+			h := dropSettingsHost(t, jsonText(t, doc))
+			backupDir := dropSettings(t, h).BackupDir
+
+			now := parsedJSON(t, mustRead(t, h.path(dropSettingsESConfig)))
+			if c.since != nil {
+				c.since(now)
+			}
+			h.write(dropSettingsESConfig, jsonText(t, now), 0o640)
+			want := parsedJSON(t, jsonText(t, now))
+			for _, key := range []string{"runtime_config", "workload_vault_auth"} {
+				if value, ok := doc[key]; ok && !hasKey(want, key) {
+					want[key] = value
+				}
+			}
+			for _, key := range []string{"spire_workload_api_socket_path", "runtime_identity_tmpfs_size"} {
+				execution := want["execution"].(map[string]any)
+				if value, ok := doc["execution"].(map[string]any)[key]; ok && !hasKey(execution, key) {
+					execution[key] = value
+				}
+			}
+
+			if got := putBackIdentitySettings(t, h, backupDir); strings.Join(got, "\n") != strings.Join(c.changes, "\n") {
+				t.Errorf("reported %q, want %q", got, c.changes)
+			}
+			text := mustRead(t, h.path(dropSettingsESConfig))
+			if got := jsonText(t, parsedJSON(t, text)); got != jsonText(t, want) {
+				t.Errorf("es.json after the command:\n%s\nwant\n%s", got, jsonText(t, want))
+			}
+			if mode := modeOf(t, h.path(dropSettingsESConfig)); mode != 0o640 {
+				t.Errorf("es.json is %04o after the command, want the 0640 it had", mode)
+			}
+			if dirs := backupDirs(t, h); len(dirs) != 1 {
+				t.Errorf("backups %v, want only the one drop-retired-settings made", dirs)
+			}
+
+			// A second run finds nothing to put back and writes nothing.
+			done := h.snapshot()
+			file, err := os.Lstat(h.path(dropSettingsESConfig))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := putBackIdentitySettings(t, h, backupDir); len(got) != 0 {
+				t.Errorf("the second run put back %q", got)
+			}
+			assertRestored(t, done, h.snapshot())
+			if after, err := os.Lstat(h.path(dropSettingsESConfig)); err != nil || !os.SameFile(file, after) {
+				t.Errorf("the second run replaced es.json (%v)", err)
+			}
+		})
+	}
+}
+
+func hasKey(doc map[string]any, key string) bool {
+	_, ok := doc[key]
+	return ok
+}
+
+func TestRemoteAlphaUpgradeESPutBackIdentitySettingsRefusals(t *testing.T) {
+	withIdentity := func(t *testing.T) string {
+		doc := httpsBoxESConfig(t)
+		addWorkloadIdentitySettings(doc)
+		return jsonText(t, doc)
+	}
+	for _, c := range []struct {
+		name, older string
+		edit        func(t *testing.T, h *upgradeHost, backupDir string)
+		want        string
+	}{
+		{"a backup without an identity setting", func() string {
+			doc := httpsBoxESConfig(t)
+			addRetiredRuntimeProfile(doc)
+			return jsonText(t, doc)
+		}(), nil, "the backup's es.json has no setting of the shared workload identity; nothing was changed"},
+		{"a backup without es.json", withIdentity(t), func(t *testing.T, h *upgradeHost, backupDir string) {
+			if err := os.RemoveAll(backupDir); err != nil {
+				t.Fatal(err)
+			}
+			h.write("etc/other.json", "{}\n", 0o640)
+			if _, stderr, code := h.run("backup", "--backup-dir", backupDir, "--path", h.path("etc/other.json")); code != 0 {
+				t.Fatalf("backup exited %d: %s", code, stderr)
+			}
+		}, "the backup does not hold /etc/execution-substrate/es.json once; nothing was changed"},
+		{"a damaged backup", withIdentity(t), func(t *testing.T, _ *upgradeHost, backupDir string) {
+			if err := os.WriteFile(filepath.Join(backupDir, "files", "00-es.json"), []byte("{}\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, "does not match its manifest"},
+		{"an older file with a repeated key", strings.Replace(withIdentity(t), "{\n", "{\n  \"http\": {},\n", 1), nil,
+			"cannot read the backup's es.json (the key 'http' is repeated); nothing was changed"},
+		{"an es.json with a repeated key", withIdentity(t), func(t *testing.T, h *upgradeHost, _ string) {
+			h.write(dropSettingsESConfig, strings.Replace(mustRead(t, h.path(dropSettingsESConfig)), "{\n", "{\n  \"http\": {},\n", 1), 0o640)
+		}, "cannot read /etc/execution-substrate/es.json (the key 'http' is repeated); nothing was changed"},
+		{"no execution section", withIdentity(t), func(t *testing.T, h *upgradeHost, _ string) {
+			doc := parsedJSON(t, mustRead(t, h.path(dropSettingsESConfig)))
+			delete(doc, "execution")
+			h.write(dropSettingsESConfig, jsonText(t, doc), 0o640)
+		}, "es.json has no execution section to put the identity settings in; nothing was changed"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var h *upgradeHost
+			var backupDir string
+			if strings.HasPrefix(c.name, "an older file") {
+				// drop-retired-settings refuses such a file, so backup copies it.
+				h = dropSettingsHost(t, c.older)
+				backupDir = h.path("var/backups/by-hand")
+				if _, stderr, code := h.run("backup", "--backup-dir", backupDir, "--path", h.path(dropSettingsESConfig)); code != 0 {
+					t.Fatalf("backup exited %d: %s", code, stderr)
+				}
+				h.write(dropSettingsESConfig, jsonText(t, httpsBoxESConfig(t)), 0o640)
+			} else {
+				h = dropSettingsHost(t, c.older)
+				backupDir = dropSettings(t, h).BackupDir
+			}
+			if c.edit != nil {
+				c.edit(t, h, backupDir)
+			}
+			before := h.snapshot()
+			stdout, stderr, code := h.run("put-back-identity-settings", "--backup-dir", backupDir)
+			if code != 1 || stdout != "" || !strings.Contains(stderr, "remote alpha ES upgrade refused: ") || !strings.Contains(stderr, c.want) {
+				t.Fatalf("exit %d, stdout %q, stderr %q, want a refusal with %q", code, stdout, stderr, c.want)
+			}
+			assertRestored(t, before, h.snapshot())
+		})
+	}
+}
+
 // The user identity helper writes es.json too. Without its lock, a name it
 // revoked between this command's read and its write would be admitted again.
 func TestRemoteAlphaUpgradeESDropRetiredSettingsHoldsTheUserIdentityLock(t *testing.T) {
@@ -433,23 +640,60 @@ func TestRemoteAlphaUpgradeESDropRetiredSettingsHoldsTheUserIdentityLock(t *test
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("the driver failed: %v\n%s", err, output)
 		}
-		want := `{"code": 0, "seen": [["the profile's first read", "held"], ["the profile's first write", "held"], ` +
-			`["the profile's last write", "held"], ["the end of the run", "held"]]}`
+		want := `{"code": 0, "seen": [["es.json's first read", "held"], ["es.json's first write", "held"], ` +
+			`["es.json's last write", "held"], ["the end of the run", "held"]]}`
 		if got := mustRead(t, out); got != want {
 			t.Fatalf("the driver saw\n%s\nwant\n%s", got, want)
 		}
 	})
 }
 
-// rollback stops ES and Nomad, for a backup apply wrote. This command's backup
-// holds only es.json, so rollback refuses it before it stops anything.
+// Without the lock, a name that the helper revoked between this command's read
+// and its write would be admitted again.
+func TestRemoteAlphaUpgradeESPutBackIdentitySettingsHoldsTheUserIdentityLock(t *testing.T) {
+	doc := httpsBoxESConfig(t)
+	addWorkloadIdentitySettings(doc)
+	h := dropSettingsHost(t, jsonText(t, doc))
+	backupDir := dropSettings(t, h).BackupDir
+
+	fd, err := syscall.Open(h.path(dropSettingsLock), syscall.O_RDWR|syscall.O_CREAT, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(fd, syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	before := h.snapshot()
+	_, stderr, code := h.run("put-back-identity-settings", "--backup-dir", backupDir)
+	_ = syscall.Close(fd)
+	if code != 1 || !strings.Contains(stderr, "holds /"+dropSettingsLock+"; nothing was changed") {
+		t.Errorf("held by another run: exit %d, stderr %q, want a refusal that names the lock", code, stderr)
+	}
+	assertRestored(t, before, h.snapshot())
+
+	out := filepath.Join(t.TempDir(), "span.json")
+	cmd := exec.Command("python3", "-I", "-c", lockSpanDriver, repoPath(upgradeESPython), h.path(dropSettingsLock), out,
+		"--host-root", h.root, "put-back-identity-settings", "--backup-dir", backupDir)
+	cmd.Dir, cmd.Env = h.state, h.environ()
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("the driver failed: %v\n%s", err, output)
+	}
+	want := `{"code": 0, "seen": [["es.json's first read", "held"], ["es.json's first read", "held"], ` +
+		`["es.json's first write", "held"], ["es.json's last write", "held"], ["the end of the run", "held"]]}`
+	if got := mustRead(t, out); got != want {
+		t.Fatalf("the driver saw\n%s\nwant\n%s", got, want)
+	}
+}
+
+// rollback stops ES and Nomad, for a backup apply wrote. It refuses this
+// command's backup before it stops anything.
 func TestRemoteAlphaUpgradeESRollbackRefusesADropRetiredSettingsBackup(t *testing.T) {
 	h := newUpgradeHost(t, buildESConfigCheck(t))
 	report := dropSettings(t, h)
 	h.clearCalls()
 	before := h.snapshot()
 	_, stderr, code := h.run("rollback", "--backup-dir", report.BackupDir)
-	if code != 1 || !strings.Contains(stderr, "remote alpha ES upgrade refused: the backup has no created.json, so apply did not write it; restore puts its files back") {
+	if code != 1 || !strings.Contains(stderr, "remote alpha ES upgrade refused: "+droppedBackupRefusal) {
 		t.Fatalf("exit %d, stderr %q", code, stderr)
 	}
 	onlyReads(t, h, "a refused rollback")

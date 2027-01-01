@@ -10,6 +10,7 @@ import "testing"
 // the document together.
 var noIdentitySentences = map[string][]string{
 	".docs/execution_lifecycle/contracts.md": {
+		"There is no plan-level applicability flag.",
 		"It does not promise atomic concurrent configuration capture, a snapshot of earlier admission/trust/policy reads, or lifetime consistency for later Status/Logs/Result calls.",
 		"No run has a workload identity today (section 14); these boundaries bind whatever gives a run one.",
 		"| `static-script/default` | `Bounded slice rule` | The current default runtime name, used in producer declarations, submit metadata, and `authority_handoff`. It is selected by omitting the annotation or leaving it empty; current source does not treat a non-empty annotation value of `static-script/default` as a separate opt-in selector. | Not the final package model and not a promise that the explicit annotation value is accepted unless a future ES-owned migration documents that change. |",
@@ -31,6 +32,9 @@ var noIdentitySentences = map[string][]string{
 		"Runtime identity stays limited to platform-controlled non-root workloads with no privilege-escalation path.",
 	},
 	".docs/execution_lifecycle/design.md": {
+		"- returns bounded preflight success",
+		"- enforces reserved-path exclusions",
+		"The selected operational failures emit only `derive execution host context failed`, `derive execution platform state owner failed`, or `execution submission failed`; underlying causes and Nomad bodies do not become public or ordinary-log diagnostics.",
 		"| Before submission | ES | ES validates the request, composes ARS and EGS inputs, and returns a bounded preflight result. ARS is authoritative for runtime-facing artifact discovery, and evidence and payload blob reads. ES verifies the bytes of every blob it reads by digest and does not verify the discovery record (contracts section 5A). Descriptor/manifest support data remain secondary publication detail rather than current ES hot-path admission inputs. EGS is authoritative for runtime-trust publication. |",
 		"| At submission | ES hands off to Nomad | ES reuses preparation, stages the payload and runtime mounts, builds one Nomad batch job, and submits it. Nomad becomes the execution backend for the submitted run. |",
 		"| Runtime identity handoff | ES owns the handoff boundary only | ES hands no run an identity today, reserves the paths a handoff needs, and says so in the bounded non-secret `authority_handoff` fact. It does not populate token material, implement the workload-side endpoint, or mint runtime credentials. |",
@@ -46,6 +50,8 @@ var noIdentitySentences = map[string][]string{
 		"Every run, with or without an identity, starts its workload as a fixed non-root process.",
 	},
 	".docs/execution_lifecycle/es_execution_admission_model.md": {
+		"The selected public operational-cause messages are exactly `derive execution host context failed`, `derive execution platform state owner failed`, and `execution submission failed`; routes,",
+		"Its reviewed mutation graph is exactly `executionPackageLayout.stagePayload`, `executionPackageLayout.stageCapturedRuntimeSupportBinary`, `materializeValidatedRuntimeMounts`, `materializeValidatedMountEntries`, `stagingCustody.ensureDirectory`, and `stagingCustody.writeFile`.",
 		"It changes current Submit internals only: one admission-owned mutable request feeds one snapshotted, effectful pre-freeze resolver.",
 		"Its private plan is admitted semantic truth only and owns admitted semantic facts, including distinct payload identity and one typed command.",
 		"Separate material owns payload/runtime-support/mount bytes; separate captured host context contains only the cleaned absolute staging root, qualified numeric owner, and trimmed non-empty datacenter.",
@@ -88,7 +94,7 @@ var noIdentitySentences = map[string][]string{
 		"The selected operational-cause families expose only `derive execution host context failed`, `derive execution platform state owner failed`, or `execution submission failed`, while preserving their routes, HTTP statuses, codes, DTO fields, precedence, and successful behavior.",
 		"Submit-time staging, mount staging, retained-result expectations, and internal `EXEC_PLATFORM_STATE_OWNER_*` injection now require `execution.staging_root_dir` and `execution.results_root_dir` to resolve to the same target owner UID:GID before ES will submit the run.",
 		"The `authority_handoff` returned by submit is assembled from submit-time facts only: the runtime profile, and that the run has no identity.",
-		"Recover `authority_handoff` from the submitted runtime spec when it shows the internal ES handoff metadata and holds nothing of the identity that runs of an older ES had (contracts section 7).",
+		"Recover `authority_handoff` from the submitted runtime spec when it shows the internal ES handoff metadata and holds nothing of the identity that an older ES gave its runs on the default profile (contracts section 7).",
 		"Defines two names of the runtime identity helper that stay reserved, although no run gets the helper: the variable `EXEC_WORKLOAD_IDENTITY_ENDPOINT` and the folder `/run/es-runtime-identity`.",
 		"Enforces overlap checks with `ValidateReservedRuntimePaths`: a caller mount may overlap neither that folder nor `/execution/staged` or `/execution/run`.",
 		"Supervisor start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, and reserved-path surfaces are bounded or compatibility-heavy implementation surfaces, not final generalized architecture.",
@@ -174,6 +180,7 @@ var noIdentitySentences = map[string][]string{
 		"It is a current fixture for examples and proofs, not authority over ES admission, lifecycle, runtime-profile, runtime-identity, retained-result, or readiness contracts.",
 	},
 	".docs/system_overview/boundaries.md": {
+		"The selected fixed messages are `derive execution host context failed`, `derive execution platform state owner failed`, and `execution submission failed`; neither an underlying cause nor a Nomad body is a public or ordinary-log diagnostic.",
 		"It consumes ARS artifact evidence/records and blobs, and EGS trust policy during admission and submission.",
 		"That snapshot feeds one immutable submit/config snapshot.",
 		"It may use `context.Context` and the existing Nomad client for the one provider call, but it must not reread the request, prepared admission, service config, runtime-profile maps, admission trust model, ARS, runtime support source, mount sources, owner state, or datacenter.",
@@ -193,7 +200,8 @@ var noIdentitySentences = map[string][]string{
 		"ES runtime path conventions under `/execution/staged`, `/execution/run`, and the reserved `/run/es-runtime-identity` are active today but should be treated as conventions under review.",
 	},
 	".docs/system_overview/capability_probing.md": {
-		"No run has a workload identity today, so of these checks only those that every run needs are left:",
+		"- the configured host SPIRE Workload API path refers to a local Unix socket before submit-ready is claimed",
+		"No run has a workload identity today. These checks hold for every run:",
 		"static validation proves that caller mounts do not overlap the reserved runtime-identity path and that the configured runtime-support binary path is absolute and readable",
 		"the workload launch drops to the fixed non-root UID/GID with no supplemental groups and no privilege-escalation path, or the run fails",
 		"The change that gives a run an identity again (`named_workload_identities.md`, section 6) also has to prove, by behavior:",
@@ -227,6 +235,7 @@ var noIdentitySentences = map[string][]string{
 		"Root workloads and arbitrary image-user execution are out of scope for this slice.",
 	},
 	".docs/system_overview/contracts.md": {
+		"The exact fixed messages are `derive execution host context failed`, `derive execution platform state owner failed`, and `execution submission failed`.",
 		"`ES` consumes ARS for runtime-facing discovery and for evidence and payload blob reads.",
 		"Compose ARS and EGS into governed admission and one bounded execution submit path, then project lifecycle state from Nomad.",
 		"No run has a workload identity today (section 10); these boundaries bind whatever gives a run one.",
@@ -304,9 +313,12 @@ var noIdentitySentences = map[string][]string{
 		"**2026-12-23:** no run has an identity: bring-up, its checks and `scripts/72_supported_local_setup.sh` use neither SPIRE nor a workload-zone Vault, so the data assumptions, `prepare-ready`, step 2's separate ARS read client (`ARS_READ_CERT`, `ARS_READ_KEY`), `VERIFY_RUNTIME_CONFIG` and the failure class `runtime-config reference or blob failure` are gone.",
 		"Step 6 runs the static-script example, and the runbooks of the two workloads that used an identity were removed.",
 	},
+	".runbooks/execution/Governed Execution ES Submit Static Script Workload.md": {
+		"`TestPublishScriptCategorizesAuthorizationFailure`, `TestSubmitScriptCategorizesSubstrateFailure` and `TestLifecycleScriptCategorizesExecutionFailure` check the failure reports that step 7 describes.",
+	},
 	"PLANS.md": {
 		"Runtime identity handoff should be redesigned after ES and policy responsibilities are clear.",
-		"No run has a workload identity: ES hands a run no identity endpoint, no SPIRE channel and no workload-zone Vault setting, and a host that runs ES needs no SPIRE.",
+		"No run has a workload identity: ES hands a run no identity endpoint, no SPIRE channel and no workload-zone Vault setting, and ES itself needs no SPIRE.",
 		"Before, all runs on the default profile shared one identity and one Vault role, so any of them that reached Vault could read there whatever any other could.",
 		"The runtime helper of slice `1A` and slice `1B`, which delivered that identity, stays in `es/runtimehelper` with its tests, and no run starts it.",
 		"Named workload identities bring it back for the runs that a grant names (Workstream F slice F1).",

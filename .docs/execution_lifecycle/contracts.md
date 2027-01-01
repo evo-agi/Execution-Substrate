@@ -1488,8 +1488,8 @@ machine the owner controls. It is an overlay on the current `static-script`
 package path: the artifact, the supervisor, the staging tree, the workload user
 `10000:10000` and `/execution/run/result` are those of every run. What differs
 is the container and its limits. Of the settings
-under "Container" below, the job of a run on `static-script/default` has only
-`no-new-privileges` and a memory limit.
+under "Container" below, ES gives the job of a run on `static-script/default`
+only `no-new-privileges` and a memory limit.
 
 Selection. A request selects the profile with the runtime-profile annotation.
 ES refuses it with `400 unsupported_runtime_profile` when

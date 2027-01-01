@@ -366,11 +366,11 @@ operator are in the runbook
   configuration is deleted. A service that signs through it cannot sign any
   more, and does not start.
 - **Runs of an older ES lose their Vault.** An older ES, whose `es.json` still
-  has the setting `workload_vault_auth`, gives its runs a login for the earlier
-  Vault. The new one has no login method, role or secret for runs, and no run
-  can reach `127.0.0.1` of the host. So a run of such an ES that reads a secret
-  from Vault fails. The rollback of an upgrade can bring such an ES back later:
-  it starts and answers as ready, and only those runs fail.
+  has the setting `workload_vault_auth`, gives its runs on the default profile a
+  login for the earlier Vault. The new one has no login method, role or secret
+  for runs, and no run can reach `127.0.0.1` of the host. So a run that needs
+  that login fails. The rollback of an upgrade can bring such an ES back later:
+  it starts and answers as ready, while those runs fail.
 - **Two Vaults, two sets of scripts.** The older scripts for the Vault of
   Remote Alpha (`scripts/remote_alpha_reset_disposable_vault.sh` and
   `scripts/remote_alpha_vault_workload_auth_bootstrap.sh`) are for that Vault

@@ -1015,7 +1015,7 @@ def create_backup(summary):
         "pre_apply_es_binary_copy": os.fspath(backup_dir / "es.pre-apply"),
         "pre_apply_runtime_support_copy": os.fspath(backup_dir / "es-runtime-support.pre-apply"),
         "rollback_notes": [
-            "Only if the old ES still gave runs the shared workload identity (this deployment came right after drop-retired-settings): first put its es.json back: sudo scripts/remote_alpha_upgrade_es.sh restore --backup-dir <the folder it printed>. That ES does not start without those settings, and every later ES refuses them. The whole old file comes back, with everything taken out of es.json after drop-retired-settings, such as a network grant: take that out again before you restart ES.",
+            "Only if the old ES still gave runs the shared workload identity (this deployment came right after drop-retired-settings): first put the settings of that identity back into es.json: sudo scripts/remote_alpha_upgrade_es.sh put-back-identity-settings --backup-dir <the folder it printed>. That ES does not start without them, and every later ES refuses them. Everything else in es.json stays as it is now. Do not put the older es.json itself back: that would undo what was limited or taken away since.",
             f"Install {backup_dir / 'es.pre-apply'} back to {BINARY_PATH} as root:root mode 0755.",
             f"Install {backup_dir / 'es-runtime-support.pre-apply'} back to {RUNTIME_SUPPORT_PATH} as root:root mode 0755.",
             "If the old ES refuses the format of the installation database, put back the copy of the state.dir folder made before the deployment and run es state restore with the old ES before you start it (.docs/system_overview/configuration.md, ES, \"state\").",

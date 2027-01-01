@@ -176,7 +176,7 @@ The declaration is intentionally not a health check, readiness proof, artifact-s
 
 `POST /v1/executions:prepare` is a live public surface in the current repo.
 
-At a design level, it currently does four things:
+At a design level, it currently:
 
 - validates the incoming execution request and runtime constraints
 - requires the registered runtime-facing artifact discovery record from ARS and follows it to aggregate evidence for admission

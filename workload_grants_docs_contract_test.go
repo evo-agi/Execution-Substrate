@@ -86,7 +86,7 @@ func TestWorkstreamFF1NamedWorkloadIdentityDecisionIsDocumented(t *testing.T) {
 		"SPIRE issues JWT-SVIDs and Vault issues tokens, secrets and leases. ES brokers none of them.",
 		"The ES public execution request DTO, the response DTOs apart from their `authority_handoff` field, `GET /v1/executions:contract`, `outcome_evidence`, and M6 support-bundle inputs keep their shapes.",
 		"`authority_handoff` stays non-secret evidence, and F1 changes its shape.",
-		"so they change only with a documented replacement handoff vocabulary and an explicit compatibility and versioning plan, for clients and IM alike.",
+		"WI-3b took the fields and labels of the shared identity out without a transition (`.docs/system_overview/named_workload_identities.md`, section 3). The field names that are left are a temporary compatibility edge for clients (`.docs/execution_lifecycle/es_execution_admission_model.md`, section 4C), so they change only with a documented replacement handoff vocabulary and an explicit compatibility and versioning plan.",
 		"For a run without an identity, which today is every run, `authority_path` and `identity_handoff.mode` are `none`, and no field describes an endpoint or a Vault login. This part is implemented: WI-3b landed it (`.docs/execution_lifecycle/contracts.md`, section 7).",
 		"For a run with an identity WI-3e brings back the fields that describe the endpoint and the Vault login: `workload_vault.auth_role` names that name's `workload-<name>` role, and `identity_handoff` gains the non-secret fields `workload_identity` (the name) and `spiffe_id` (the expected ID string). It records the exact shape, including `authority_path`, in `.docs/execution_lifecycle/contracts.md` before it changes code.",
 	)

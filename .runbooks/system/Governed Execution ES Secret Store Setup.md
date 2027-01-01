@@ -219,7 +219,7 @@ The rotation goes on when the connection is lost. Then wait a minute and run the
 
 ## Rolling ES back
 
-The rollback of an ES upgrade (`scripts/remote_alpha_upgrade_es.sh rollback`) can bring back an older ES that gives its runs a login for Vault. That ES starts and answers as ready, and neither the rollback nor a health check says that its runs can no longer read a secret from Vault. So look first, in the folder that you are about to give to `--backup-dir`:
+The rollback of an ES upgrade (`scripts/remote_alpha_upgrade_es.sh rollback`) can bring back an older ES that gives its runs on the default profile a login for Vault. That ES starts and answers as ready, and neither the rollback nor a health check says that those runs can no longer read a secret from Vault. So look first, in the folder that you are about to give to `--backup-dir`:
 
 ```bash
 ssh "$BOX_SSH" "sudo grep -rlI '\"workload_vault_auth\"' '<backup folder>/files'"

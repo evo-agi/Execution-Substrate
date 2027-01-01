@@ -418,8 +418,9 @@ print("FOUND " + json.dumps({
 	if found.NoNewPrivs != "1" || !slices.Equal(found.Capabilities, []string{"0000000000000000"}) {
 		t.Errorf("no_new_privs %q, capability sets %v; want 1 and only empty sets", found.NoNewPrivs, found.Capabilities)
 	}
-	if len(found.Sockets) != 0 {
-		t.Errorf("sockets in the container: %v", found.Sockets)
+	// Nomad's own API socket (contracts.md, section 6) is there on some hosts.
+	if sockets := slices.DeleteFunc(found.Sockets, func(path string) bool { return path == "/secrets/api.sock" }); len(sockets) != 0 {
+		t.Errorf("sockets in the container: %v", sockets)
 	}
 	for _, mount := range found.Mounts {
 		if strings.HasPrefix(mount, "/run/") || strings.HasPrefix(mount, "/var/run/") {

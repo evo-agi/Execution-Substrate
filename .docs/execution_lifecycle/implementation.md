@@ -583,7 +583,7 @@ Status path:
 - Fetch job summary and check the run submitter.
 - Build a minimal `ExecutionStatusResult` with `lifecycle_projection.source = "nomad"` and an opaque same-run read-coordination `lifecycle_projection.revision`.
 - Add `outcome_evidence` with `source = "nomad"`, the current observation label (`nomad_job_projection`, `nomad_projected_allocation`, or `nomad_task_state_projection`), the same lifecycle projection token, and whether provider terminal state was observed.
-- Recover `authority_handoff` from the submitted runtime spec when it shows the internal ES handoff metadata and holds nothing of the identity that runs of an older ES had (contracts section 7).
+- Recover `authority_handoff` from the submitted runtime spec when it shows the internal ES handoff metadata and holds nothing of the identity that an older ES gave its runs on the default profile (contracts section 7).
 - Resolve the currently projected allocation if present.
 - Map the current Nomad-backed path into public `status` values:
   - `submitted`

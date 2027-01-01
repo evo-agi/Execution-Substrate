@@ -200,8 +200,9 @@ refuses an `es.json` that still has `runtime_config`, `workload_vault_auth`,
 `execution.spire_workload_api_socket_path` or
 `execution.runtime_identity_tmpfs_size`: the settings of the earlier shared
 identity. `sudo scripts/remote_alpha_upgrade_es.sh
-drop-retired-settings` takes them out of a Remote Alpha box's `es.json`. A
-host that runs ES needs no SPIRE.
+drop-retired-settings` takes them out of a Remote Alpha box's `es.json`. ES
+itself needs no SPIRE. On the Remote Alpha box the ES service and the ES upgrade
+still need SPIRE to be running.
 
 Workstream F slice F1, recorded in section 11 of the same document, gives each
 named workload an identity of its own, picked by owner grants in

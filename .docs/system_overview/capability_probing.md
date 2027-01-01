@@ -261,7 +261,7 @@ reclamation policy or a runtime read probe.
 
 ## Example: Runtime Identity
 
-No run has a workload identity today, so of these checks only those that every run needs are left:
+No run has a workload identity today. These checks hold for every run:
 
 - static validation proves that caller mounts do not overlap the reserved
   runtime-identity path and that the configured runtime-support binary path is

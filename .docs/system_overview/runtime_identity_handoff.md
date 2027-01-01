@@ -17,8 +17,9 @@ on implemented behavior.
 
 No run has a workload identity today: the shared one is gone
 (section 11.5). Sections 2 to 10 say who owns what in the handoff to a run
-that has one. The code they describe stays in `es/runtimehelper`, with its
-tests, and WI-3e puts it back to use for named identities
+that has one. Of the code they describe, the helper's stays in
+`es/runtimehelper`, with its tests. ES's own part is gone but for the reserved
+paths. WI-3e brings it back for named identities
 (`.docs/system_overview/named_workload_identities.md`).
 
 ## 2. Decision summary
@@ -595,10 +596,12 @@ open.
   Admission gains two refusal reason codes, `network_access_not_granted` and
   `workload_identity_not_granted`, in the existing redacted error envelope.
 - `authority_handoff` stays non-secret evidence, and F1 changes its shape.
-  Its field names are a temporary compatibility edge that clients and IM consume
+  WI-3b took the fields and labels of the shared identity out without a
+  transition (`.docs/system_overview/named_workload_identities.md`, section 3).
+  The field names that are left are a temporary compatibility edge for clients
   (`.docs/execution_lifecycle/es_execution_admission_model.md`, section 4C),
   so they change only with a documented replacement handoff vocabulary and an
-  explicit compatibility and versioning plan, for clients and IM alike. For a
+  explicit compatibility and versioning plan. For a
   run without an identity, which today is every run, `authority_path` and
   `identity_handoff.mode` are `none`, and no field describes an endpoint or a
   Vault login. This part is implemented: WI-3b landed it

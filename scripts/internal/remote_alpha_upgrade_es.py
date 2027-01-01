@@ -32,8 +32,12 @@ host steps:
                   settings, which current ES refuses, out of it, and nothing
                   else: the retired runtime profile, with the workload grants
                   for it, and the settings of the workload identity that all
-                  runs shared; an ES that still has that identity does not
-                  start on the result
+                  runs on the default profile shared; an ES that still
+                  has that identity does not start on the result
+  put-back-identity-settings
+                  (root) before such an ES comes back: take the settings of
+                  that identity, and nothing else, from a backup of
+                  drop-retired-settings into the installed es.json
 
 and the host-independent pieces they are built on:
 
@@ -47,11 +51,12 @@ and the host-independent pieces they are built on:
   backup          copy named files, with owner, mode and SHA-256, into a
                   new root-only backup directory
   restore         put every file of such a backup back exactly, with the
-                  same refusal as rollback
+                  same refusals as rollback; both refuse a backup of
+                  drop-retired-settings, which holds an older es.json alone
 
-apply, rollback, restore and drop-retired-settings hold the user identity
-helper's lock from their first read of es.json to their last write, and refuse
-while another run holds it.
+apply, rollback, restore, drop-retired-settings and put-back-identity-settings
+hold the user identity helper's lock from their first read of es.json to their
+last write, and refuse while another run holds it.
 
 Everything refuses what it does not recognise rather than guess. Nothing
 prints key or token material.
@@ -230,7 +235,7 @@ def migrate_config(doc, spki_sha256, expected_source_paths=None):
 def drop_retired_settings(doc):
     """Return (new_doc, changes): doc without the retired settings, those of
     something current ES no longer has: the retired runtime profile, and the
-    workload identity that all runs shared."""
+    workload identity that all runs on the default profile shared."""
     changes = []
     for step in (drop_retired_runtime_profile, drop_workload_identity_settings):
         doc, made = step(doc)
@@ -238,9 +243,10 @@ def drop_retired_settings(doc):
     return doc, changes
 
 
-# The settings of the workload identity that all runs shared. Current ES gives
-# no run an identity and refuses an es.json that still has one of them. An ES
-# that still has the identity does not start without all but the last.
+# The settings of the workload identity that all runs on the default profile
+# shared. Current ES gives no run an identity and refuses an es.json that still
+# has one of them. An ES that still has the identity does not start without all
+# but the last.
 WORKLOAD_IDENTITY_SETTINGS = ("runtime_config", "workload_vault_auth")
 WORKLOAD_IDENTITY_EXECUTION_SETTINGS = ("spire_workload_api_socket_path", "runtime_identity_tmpfs_size")
 
@@ -254,6 +260,27 @@ def drop_workload_identity_settings(doc):
     if isinstance(execution, dict):
         changes += [f"execution.{key} (removed)" for key in WORKLOAD_IDENTITY_EXECUTION_SETTINGS if key in execution]
         doc["execution"] = {key: value for key, value in execution.items() if key not in WORKLOAD_IDENTITY_EXECUTION_SETTINGS}
+    return doc, changes
+
+
+def put_back_identity_settings(doc, old):
+    """Return (new_doc, changes): doc with the settings of the shared workload
+    identity that old has and doc lacks. Everything doc has stays as it is:
+    old is an earlier es.json, and may lack a limit the owner has set since or
+    allow what the owner has taken away since."""
+    old_execution = old.get("execution") if isinstance(old.get("execution"), dict) else {}
+    settings = {key: old[key] for key in WORKLOAD_IDENTITY_SETTINGS if key in old}
+    execution_settings = {key: old_execution[key] for key in WORKLOAD_IDENTITY_EXECUTION_SETTINGS if key in old_execution}
+    if not settings and not execution_settings:
+        raise Refusal("the backup's es.json has no setting of the shared workload identity; nothing was changed")
+    changes = [f"{key} (put back)" for key in settings if key not in doc]
+    doc = {**settings, **doc}
+    if execution_settings:
+        execution = doc.get("execution")
+        if not isinstance(execution, dict):
+            raise Refusal("es.json has no execution section to put the identity settings in; nothing was changed")
+        changes += [f"execution.{key} (put back)" for key in execution_settings if key not in execution]
+        doc["execution"] = {**execution_settings, **execution}
     return doc, changes
 
 
@@ -768,8 +795,8 @@ def take_user_identity_lock():
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(fd)
-        raise Refusal(f"another apply, rollback, restore or drop-retired-settings of this upgrade, a run of the user "
-                      f"identity helper "
+        raise Refusal(f"another apply, rollback, restore, drop-retired-settings or put-back-identity-settings of this "
+                      f"upgrade, a run of the user identity helper "
                       f"(scripts/remote_alpha_user_identity.sh), of the signing key rotation "
                       f"(scripts/remote_alpha_rotate_signing_keys.sh), of the service upgrade "
                       f"(scripts/remote_alpha_upgrade_service.sh), of the host updates "
@@ -881,7 +908,21 @@ def cmd_backup(args):
     print(json.dumps({"backup_dir": args.backup_dir, "files": len(manifest["files"])}))
 
 
+# How the name of drop-retired-settings' backup folder ends.
+DROPPED_BACKUP = "-drop-retired-settings"
+
+
+def refuse_dropped_backup(backup_dir):
+    """Refuse to put a backup of drop-retired-settings back whole. It holds an
+    older es.json and no ES binary to go with it, so whatever the owner has
+    limited or taken away in es.json since would be undone."""
+    if os.path.basename(os.path.realpath(backup_dir)).endswith(DROPPED_BACKUP):
+        raise Refusal("this backup of drop-retired-settings holds an older es.json, which does not go back whole; "
+                      "put-back-identity-settings takes the settings an older ES needs from it; nothing was changed")
+
+
 def cmd_restore(args):
+    refuse_dropped_backup(args.backup_dir)
     take_user_identity_lock()
     refuse_split_trust(load_backup(args.backup_dir), args.backup_dir)
     result = restore_files(args.backup_dir)
@@ -2265,6 +2306,7 @@ def cmd_apply(args):
 def cmd_rollback(args):
     # A terminal that hangs up must not break off a restore halfway.
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    refuse_dropped_backup(args.backup_dir)
     # Held to the end, so no allow or revoke lands between the check below and
     # the restore's writes.
     take_user_identity_lock()
@@ -2287,6 +2329,17 @@ def cmd_rollback(args):
         raise Refusal(f"{state_problem(after)}, after the rollback")
 
 
+def read_es_config(path, name):
+    """(document, stat) of an es.json. Refuses what Go could read otherwise
+    than json.loads does."""
+    try:
+        data, st = read_regular_file(path)
+        trust_view(data)
+    except (OSError, ValueError) as exc:
+        raise Refusal(f"cannot read {name} ({exc}); nothing was changed")
+    return json.loads(data), st
+
+
 def cmd_drop_retired_settings(args):
     """Take the retired settings, and nothing else, out of the installed
     es.json. The running ES keeps the config it started with: this restarts
@@ -2294,20 +2347,32 @@ def cmd_drop_retired_settings(args):
     if not args.dry_run:
         take_user_identity_lock()
     path = host(ES_CONFIG)
-    try:
-        data, st = read_regular_file(path)
-        # Refuses what Go could read otherwise than json.loads does.
-        trust_view(data)
-    except (OSError, ValueError) as exc:
-        raise Refusal(f"cannot read {ES_CONFIG} ({exc}); nothing was changed")
-    new_doc, changes = drop_retired_settings(json.loads(data))
+    doc, st = read_es_config(path, ES_CONFIG)
+    new_doc, changes = drop_retired_settings(doc)
     report = {"changes": changes}
     if changes and not args.dry_run:
         report["backup_dir"] = os.path.join(backup_root_ready(),
-                                            time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-drop-retired-settings")
+                                            time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + DROPPED_BACKUP)
         backup_files(report["backup_dir"], [path])
         atomic_replace(path, render_json(new_doc).encode(), st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
     say(json.dumps(report))
+
+
+def cmd_put_back_identity_settings(args):
+    """Put the settings of the shared workload identity from a backup's
+    es.json into the installed one, which otherwise stays as it is. It makes no
+    backup: drop-retired-settings takes them out again. It restarts nothing."""
+    take_user_identity_lock()
+    path = host(ES_CONFIG)
+    copies = [e["copy"] for e in load_backup(args.backup_dir)["files"] if e["exists"] and e["path"] == path]
+    if len(copies) != 1:
+        raise Refusal(f"the backup does not hold {ES_CONFIG} once; nothing was changed")
+    old, _ = read_es_config(os.path.join(args.backup_dir, "files", copies[0]), "the backup's es.json")
+    doc, st = read_es_config(path, ES_CONFIG)
+    new_doc, changes = put_back_identity_settings(doc, old)
+    if changes:
+        atomic_replace(path, render_json(new_doc).encode(), st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
+    say(json.dumps({"changes": changes}))
 
 
 # --- go build info ---
@@ -3323,6 +3388,10 @@ def main(argv):
     ds = sub.add_parser("drop-retired-settings")
     ds.add_argument("--dry-run", action="store_true")
     ds.set_defaults(func=cmd_drop_retired_settings)
+
+    pb = sub.add_parser("put-back-identity-settings")
+    pb.add_argument("--backup-dir", required=True)
+    pb.set_defaults(func=cmd_put_back_identity_settings)
 
     bd = sub.add_parser("build")
     bd.add_argument("--out", required=True)

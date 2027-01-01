@@ -18,9 +18,9 @@ pages above, to current behavior in the same change.
 
 ## 2. Take away first, then add
 
-Before WI-3b every run on the default profile got the same identity and could
-log in to Vault with the same role. So such a run, when it reached Vault, could
-read whatever any other could read there.
+Before WI-3b every run on the default profile got the same identity. One that
+reached Vault could log in there with the same role as any other, and so read
+whatever any other could read.
 
 Giving each workload its own identity closes that gap. So does giving no
 identity to a run that has no use for one, and this is far less work: it needs
@@ -35,8 +35,10 @@ no new service, no change to Vault and no key from the owner. It comes first.
 | WI-3f | The cut-off of one named workload, with its tests and runbook (section 7) | Audit, red-team and the merge gate, over WI-3d to WI-3f as a whole |
 | WI-3g | Named identities on the Remote Supported Host Alpha box | A box run with scripted rollback, and the rehearsal of the cut-off |
 
-Since WI-3b ES gives no run anything of SPIRE or Vault, so a host that runs ES
-needs no SPIRE. Vault stays, for the secrets of the services themselves
+Since WI-3b ES gives no run anything of SPIRE or Vault, so ES itself needs no
+SPIRE. On the Remote Alpha box the ES service and the ES upgrade still need
+SPIRE to be running (`.docs/system_overview/remote_supported_host_alpha.md`),
+so do not stop it there. Vault stays, for the secrets of the services themselves
 (section 5).
 
 WI-3b does not open the network to code the owner does not trust. A run that
@@ -102,8 +104,9 @@ What goes with it:
   `execution.spire_workload_api_socket_path` and
   `execution.runtime_identity_tmpfs_size`. `sudo
   scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes them out of a
-  Remote Alpha box's configuration, and `restore` puts the old file back. WI-3e
-  brings them back, required exactly when the configuration lists an identity.
+  Remote Alpha box's configuration, and `put-back-identity-settings` puts them
+  back for an older ES. WI-3e brings them back, required exactly when the
+  configuration lists an identity.
 - The stored formats of reliable submit have no field for an identity. They
   hold no live state yet, so no old record has to be read. WI-3e adds the
   fields it needs.
@@ -395,9 +398,9 @@ page adds how the steps get their access and their limits:
 | The unseal key is lost | Set Vault up from empty and enter every secret again | Vault goes on until its next restart and then stays sealed. Until then names can be cut off, but none can be added |
 
 Changing an existing Vault instead would take its unseal key once. Starting
-from empty is better: no run needs anything that an older Vault
-holds, and SPIRE does not have to go through every version between the old one
-and the new one.
+from empty is better: ES gives no run a login for the older Vault any more, and
+SPIRE does not have to go through every version between the old one and the new
+one.
 
 ## 9. What was tried
 

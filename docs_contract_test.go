@@ -7179,7 +7179,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 	)
 
 	assertContainsAll(t, "runtime-identity ownership decision summary", decision,
-		"No run has a workload identity today: the shared one is gone (section 11.5). Sections 2 to 10 say who owns what in the handoff to a run that has one. The code they describe stays in `es/runtimehelper`, with its tests, and WI-3e puts it back to use for named identities (`.docs/system_overview/named_workload_identities.md`).",
+		"No run has a workload identity today: the shared one is gone (section 11.5). Sections 2 to 10 say who owns what in the handoff to a run that has one. Of the code they describe, the helper's stays in `es/runtimehelper`, with its tests. ES's own part is gone but for the reserved paths. WI-3e brings it back for named identities (`.docs/system_overview/named_workload_identities.md`).",
 		"F0 documents the current ownership model before any behavior-changing Workstream F implementation.",
 		"Runtime identity handoff is ES-selected and platform-delivered.",
 		"ES owns handoff selection, environment injection, reserved path layout, mounts, and Nomad job construction.",
@@ -7303,7 +7303,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 
 	assertContainsAll(t, "configuration runtime-identity F0 alignment", configuration,
 		"The Workstream F F0 ownership decision is recorded in `.docs/system_overview/runtime_identity_handoff.md`.",
-		"No run has a workload identity, and no service has a setting for one. ES refuses an `es.json` that still has `runtime_config`, `workload_vault_auth`, `execution.spire_workload_api_socket_path` or `execution.runtime_identity_tmpfs_size`: the settings of the earlier shared identity. `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes them out of a Remote Alpha box's `es.json`. A host that runs ES needs no SPIRE.",
+		"No run has a workload identity, and no service has a setting for one. ES refuses an `es.json` that still has `runtime_config`, `workload_vault_auth`, `execution.spire_workload_api_socket_path` or `execution.runtime_identity_tmpfs_size`: the settings of the earlier shared identity. `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes them out of a Remote Alpha box's `es.json`. ES itself needs no SPIRE. On the Remote Alpha box the ES service and the ES upgrade still need SPIRE to be running.",
 	)
 
 	assertContainsAll(t, "admission model runtime-identity F0 alignment", admissionModel,
@@ -12548,9 +12548,9 @@ func TestRemoteSupportedHostAlphaESBinaryDeploymentOperatorFlowIsDocumented(t *t
 		"When ES is not ready in time, `health` is a blocker that gives ES's last answer, `contract` is a blocker that says the probe was skipped, and apply exits 1.",
 		"When `healthcheck.env` or the address in `es.json` no longer lets apply probe ES, both are blockers too, never a pass that was not observed.",
 		"Either way the installed binaries stay in place, and the summary of an apply that installed them holds the backup path and rollback notes.",
-		"When the deployment came right after `drop-retired-settings`, the way back starts with that command's `restore --backup-dir <dir>` (\"The retired settings\" below), because the ES before it does not start on the new `es.json`.",
+		"When the deployment came right after `drop-retired-settings`, the way back starts with `put-back-identity-settings --backup-dir <dir>` (\"The retired settings\" below), because the ES before it does not start without those settings.",
 		"The rollback notes say so first, and for which case.",
-		"After any later deployment, leave that step out: the ES before it refuses the old file.",
+		"After any later deployment, leave that step out: the ES before it refuses those settings.",
 		"`scripts/remote_alpha_deploy_es_binaries_test.go` holds the wait, the tool's own 60-second limit, each kind of answer ES's rule refuses, the order of the calls, the blockers, and the refusal of a test's wait over 60 seconds before anything is installed.",
 		"Root writes the apply summary as mode `0644`, whatever its umask, to `es-binary-deployment-summary.json` in the run's artifact folder, `/tmp/execution-substrate-es-binary-deployment-artifacts-<run-id>/`, which the SSH user makes `0700`, so the SSH user can read it, unless `--remote-summary-path` names another file; the wrapper then fetches it to `es-binary-deployment-apply-summary.json`.",
 		"Root refuses to write the summary through a symbolic link, and then names the backup path in its error instead.",

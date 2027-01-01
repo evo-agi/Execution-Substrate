@@ -109,8 +109,20 @@ func TestNoRunIsHandedAnIdentityOrAVault(t *testing.T) {
 					t.Errorf("the job holds %q", value)
 				}
 			}
-			if arguments := config["args"].([]any); !slices.Contains(arguments, any("--no-identity")) {
-				t.Errorf("the supervisor is started with %q, without --no-identity", arguments)
+			// What follows "--" is the workload's own command line, and the last
+			// of two equal flags counts.
+			arguments := config["args"].([]any)
+			var identityFlags []any
+			for _, argument := range arguments {
+				if argument == "--" {
+					break
+				}
+				if text, _ := argument.(string); strings.Contains(text, "no-identity") {
+					identityFlags = append(identityFlags, argument)
+				}
+			}
+			if !slices.Equal(identityFlags, []any{"--no-identity"}) {
+				t.Errorf("the supervisor is started with %q, want --no-identity once before the workload's command line", arguments)
 			}
 
 			root := filepath.Join(run.stagingRoot, result.RunID)
