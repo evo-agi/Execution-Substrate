@@ -13,6 +13,8 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,10 +26,13 @@ import (
 // own. "open" makes networks without Docker's own walls, so that only the rules
 // of the host are left.
 const egressLanesDriver = `
-import importlib.util, json, sys
+import importlib.util, json, sys, types
 spec = importlib.util.spec_from_file_location("egress_lanes", sys.argv[1])
 sys.modules["egress_lanes"] = tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
+# An account that no system has.
+known = tool.pwd.getpwnam
+tool.pwd = types.SimpleNamespace(getpwnam=lambda name: types.SimpleNamespace(pw_uid=300000) if name == "second-service" else known(name))
 places = json.loads(sys.argv[2]) or {}
 if places.pop("open", False):
     run, tool.network_problem = tool.run, lambda L, endpoint: ""
@@ -81,7 +86,8 @@ const egressLanesEndpoints = `[
     {"address": "10.231.1.1", "port": 8081, "subnet": "10.231.1.0/24"}]`
 
 const egressLanesSettings = `{"schema": {"name": "execution-substrate.egress-lanes", "version": "v1"}, "services": [
-  {"account": "daemon", "local_ports": [8445, 8200], "endpoints": ` + egressLanesEndpoints + `}]}`
+  {"account": "daemon", "local_ports": [8445, 8200], "endpoints": ` + egressLanesEndpoints + `},
+  {"account": "second-service", "local_ports": [], "endpoints": [{"address": "10.231.2.1", "port": 8082, "subnet": "10.231.2.0/24"}]}]}`
 
 func TestEgressLanesFiles(t *testing.T) {
 	t.Parallel()
@@ -122,8 +128,8 @@ func TestEgressLanesRefuseWrongSettings(t *testing.T) {
 	for _, test := range []struct{ name, old, new, want string }{
 		{"no JSON", `{"schema"`, `"schema"`, "the settings are not JSON"},
 		{"another version", `"v1"`, `"v2"`, "schema must be"},
-		{"an unknown field", `"local_ports"`, `"ports"`, "services[0] must have exactly these fields"},
-		{"one field more", `"local_ports"`, `"note": "", "local_ports"`, "services[0] must have exactly these fields"},
+		{"an unknown field", `"local_ports": [8445`, `"ports": [8445`, "services[0] must have exactly these fields"},
+		{"one field more", `"local_ports": [8445`, `"note": "", "local_ports": [8445`, "services[0] must have exactly these fields"},
 		{"an unknown account", `"daemon"`, `"no-such-account"`, `services[0].account: there is no account 'no-such-account'; create it first`},
 		{"an account that is no text", `"daemon"`, `1`, "services[0].account: there is no account 1"},
 		{"root", `"daemon"`, `"root"`, "services[0].account must not be root"},
@@ -137,7 +143,7 @@ func TestEgressLanesRefuseWrongSettings(t *testing.T) {
 		{"a network with an address in it", `"10.231.1.0/24"`, `"10.231.1.1/24"`, "has host bits set"},
 		{"an address of another network", `"10.231.1.1"`, `"10.231.2.1"`, "services[0].endpoints[1].address must be an address of a host in 10.231.1.0/24"},
 		{"the address of the network", `"10.231.1.1"`, `"10.231.1.0"`, "must be an address of a host"},
-		{"two services of one account", `"10.231.1.0/24"}]}`, `"10.231.1.0/24"}]}, {"account": "daemon", "local_ports": [], "endpoints": [{"address": "10.231.2.1", "port": 8080, "subnet": "10.231.2.0/24"}]}`, "two services have the same account"},
+		{"two services of one account", `"second-service"`, `"daemon"`, "two services have the same account"},
 		{"no service", egressLanesSettings[strings.Index(egressLanesSettings, "[") : len(egressLanesSettings)-1], `[]`, "services must name at least one service"},
 		{"services that are no list", egressLanesSettings[strings.Index(egressLanesSettings, "[") : len(egressLanesSettings)-1], `{"account": "daemon"}`, "services must name at least one service"},
 		{"no endpoint", egressLanesEndpoints, `[]`, "services[0].endpoints must name at least one endpoint"},
@@ -479,7 +485,8 @@ for blocked in map(ipaddress.ip_network, firewall.BLOCKED_V6):
 }
 
 // egressLab is a host with three lanes: a service listens at the endpoints of
-// the first and the last one, and a stranger at that of the second one.
+// the first and the last one. The second one is for another service, and a
+// stranger listens there.
 type egressLab struct {
 	t                *testing.T
 	places           map[string]any
@@ -496,6 +503,7 @@ type egressLab struct {
 	python           string // without links, which a run may not have
 	six              bool   // the host has IPv6
 	service, another uint32
+	second           uint32 // the account of the other service
 }
 
 // egressServer answers every connection and every packet with its name, and the
@@ -535,12 +543,27 @@ with socket.create_server((address, port), family=family, backlog=0 if name == b
 
 // egressProbe says what it got from there, "open" when it got a connection and
 // nothing else, "refused", or "cut". The first try can fill the queue of a
-// stranger. By "arp" it says 0x2 when it learned the hardware address there.
+// stranger. By "arp" it says 0x2 when it learned the hardware address there, by
+// "ping" it says "answer", and by "many" it only sends 50 packets. Each ping has
+// a number of its own: the kernel lets one go on that was answered before.
 const egressProbe = `
-import socket, sys
+import os, socket, struct, sys
 kind, address, port = sys.argv[1:]
 got = "cut"
-for _ in range(1 if kind == "udp" else 3):
+if kind == "ping":
+    try: s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)
+    except PermissionError: s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+    s.settimeout(2)
+    try:
+        s.connect((address, 0))
+        number = os.getpid() % 0xf000
+        s.send(struct.pack("!HHHH", 0x0800, 0xf7fe - number, number, 1))
+        if s.recv(64): got = "answer"
+    except OSError: pass
+if kind == "many":
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        for _ in range(50): s.sendto(b"x", (address, int(port)))
+for _ in range({"ping": 0, "many": 0, "udp": 1}.get(kind, 3)):
     s = socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_DGRAM if kind == "udp" else socket.SOCK_STREAM)
     s.settimeout(1)
     try:
@@ -712,7 +735,7 @@ func newEgressLab(t *testing.T) *egressLab {
 	}
 	number := os.Getpid()
 	l := &egressLab{
-		t: t, id: fmt.Sprintf("egl%d", number), docker: "/usr/bin/docker", service: 1, another: 2,
+		t: t, id: fmt.Sprintf("egl%d", number), docker: "/usr/bin/docker", service: 1, another: 2, second: 300000,
 		hostPort: fmt.Sprint(20000 + number%5000), local: fmt.Sprint(25000 + number%5000), health: fmt.Sprint(30000 + number%2000),
 		asked: filepath.Join(folder, "asked"), rules: filepath.Join(folder, "rules.nft"),
 	}
@@ -734,8 +757,8 @@ func newEgressLab(t *testing.T) *egressLab {
 	resolvers := filepath.Join(folder, "resolv.conf")
 	writeFile(t, resolvers, []byte("nameserver "+egressInternet+"\n"), 0o600)
 	settings := filepath.Join(folder, "settings.json")
-	writeFile(t, settings, []byte(strings.NewReplacer("10.231.0", l.lanes[0], "10.231.1", l.lanes[1], "8081", "8080", "[8445, 8200]", "["+l.local+"]",
-		`}]}]}`, `}, {"address": "`+l.lanes[2]+`.1", "port": 8080, "subnet": "`+l.lanes[2]+`.0/24"}]}]}`).Replace(egressLanesSettings)), 0o600)
+	writeFile(t, settings, []byte(strings.NewReplacer("10.231.0", l.lanes[0], "10.231.1", l.lanes[2], "10.231.2", l.lanes[1],
+		"8081", "8080", "8082", "8080", "[8445, 8200]", "["+l.local+"]", "[]", "["+l.hostPort+"]").Replace(egressLanesSettings)), 0o600)
 	l.places = map[string]any{
 		"settings": settings, "rules": l.rules, "with_host": filepath.Join(folder, "with-host.nft"), "host_rules": hostRules, "unit_dir": folder, "resolvers": resolvers, "systemctl": systemctl,
 		"lock": filepath.Join(folder, "lock"), "tool": filepath.Join(folder, "libexec/egress_lanes.py"), "table": "es_" + l.id, "bridge": fmt.Sprintf("e%x", number%0xffff), "network": l.id + "-",
@@ -879,14 +902,22 @@ func (l *egressLab) left() string {
 	return string(left)
 }
 
+// pings is the account of the service, with the right to ping on every host.
+func (l *egressLab) pings() []string {
+	uid := fmt.Sprint(l.service)
+	return []string{"setpriv", "--reuid", uid, "--regid", uid, "--clear-groups", "--inh-caps", "+net_raw", "--ambient-caps", "+net_raw"}
+}
+
 // holds tries what a lane has to guarantee.
 func (l *egressLab) holds(when string) {
 	l.t.Helper()
 	endpoint, strange := l.lanes[0]+".1", l.lanes[1]+".1"
+	pings := l.pings()
 	all := []egressTry{
 		{"a run reaches its endpoint", l.runs[0], "tcp", endpoint, "8080", "service"},
 		{"another port of the host at the endpoint", l.runs[0], "tcp", endpoint, l.hostPort, "cut"},
 		{"the same port by UDP", l.runs[0], "udp", endpoint, l.hostPort, "cut"},
+		{"a ping of the endpoint", l.runs[0], "ping", endpoint, "", "cut"},
 		{"another address of the host", l.runs[0], "tcp", egressHost, l.hostPort, "cut"},
 		{"another address of the host, past the routes", l.runs[0], "bound", egressHost, l.hostPort, "cut"},
 		{"the internet", l.runs[0], "tcp", egressInternet, "443", "cut"},
@@ -920,7 +951,18 @@ func (l *egressLab) holds(when string) {
 		{"the service to its local port", l.service, "tcp", "127.0.0.1", l.local, "local"},
 		{"the service to another port of the internet", l.service, "tcp", egressInternet, "80", "cut"},
 		{"the service to another local port", l.service, "tcp", "127.0.0.1", l.hostPort, "cut"},
+		{"the service to its local port at another address", l.service, "tcp", egressHost, l.local, "cut"},
+		{"the service to another resolver", l.service, "udp", egressHost, "53", "cut"},
+		{"the service to another resolver by TCP", l.service, "tcp", egressHost, "53", "cut"},
+		{"the service to the internet by UDP", l.service, "udp", egressInternet, "443", "cut"},
+		{"the service to another port of the internet by UDP", l.service, "udp", egressInternet, "80", "cut"},
+		{"a ping of the service", pings, "ping", egressInternet, "", "cut"},
 		{"the service to a neighbour", l.service, "tcp", egressNeighbour, "443", "cut"},
+		{"the other service to the internet", l.second, "tcp", egressInternet, "443", "internet"},
+		{"the other service to another port of the internet", l.second, "tcp", egressInternet, "80", "cut"},
+		{"the other service to its local port", l.second, "tcp", "127.0.0.1", l.hostPort, "host"},
+		{"the other service to the local port of the first", l.second, "tcp", "127.0.0.1", l.local, "cut"},
+		{"the other service to the endpoint of the first", l.second, "tcp", endpoint, "8080", "cut"},
 		{"another program of the host to a neighbour", l.another, "tcp", egressNeighbour, "443", "neighbour"},
 	}
 	if l.six {
@@ -973,6 +1015,65 @@ func (l *egressLab) holds(when string) {
 	}
 }
 
+// records looks for what the host keeps about packets that a run sent to
+// something else than its endpoint: a line in the log of the kernel, and a
+// count. To an address outside of its network no packet leaves the run.
+func (l *egressLab) records() {
+	t := l.t
+	t.Helper()
+	kernel, err := os.OpenFile("/dev/kmsg", os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kernel.Close()
+	if _, err := kernel.Seek(0, io.SeekEnd); err != nil {
+		t.Fatal(err)
+	}
+	l.run("/usr/sbin/nft", "-f", l.rules) // the limit and the count begin anew
+	endpoint, from, to := l.lanes[0]+".1", "SRC="+l.address[0], "DST="
+	for _, test := range []struct {
+		kind, address, port string
+		least, most         int
+		want                []string
+	}{
+		{"udp", egressInternet, "53", 0, 0, []string{from, to + egressInternet}},
+		{"udp", endpoint, l.hostPort, 1, 1, []string{from, to + endpoint, "PROTO=UDP", "DPT=" + l.hostPort}},
+		{"tcp", endpoint, l.hostPort, 1, 9, []string{from, to + endpoint, "PROTO=TCP", "DPT=" + l.hostPort}},
+		// Nobody tells the run the hardware address there, so it gets no further.
+		{"tcp", l.address[1], "7000", 1, 9, []string{"ARP", "IP" + from, "IP" + to + l.address[1]}},
+		{"bound", egressInternet, "443", 1, 9, []string{"ARP", "IP" + from, "IP" + to + egressInternet}},
+		{"many", endpoint, l.hostPort, 10, 21, []string{from, to + endpoint, "PROTO=UDP", "DPT=" + l.hostPort}},
+	} {
+		l.ask(l.runs[0], test.kind, test.address, test.port)
+		if err := kernel.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		lines, record := 0, make([]byte, 8192) // one line for each read
+		for {
+			n, err := kernel.Read(record)
+			if err != nil {
+				break
+			}
+			_, line, ours := strings.Cut(string(record[:n]), ";egress lane refused: ")
+			said := strings.Fields(line)
+			// The run also sends late answers to what others asked it before.
+			if ours && !slices.ContainsFunc(test.want, func(want string) bool { return !slices.Contains(said, want) }) {
+				lines++
+			}
+		}
+		if lines < test.least || lines > test.most {
+			t.Errorf("a run sent something to %s (%s): %d lines, want %d to %d", test.address, test.kind, lines, test.least, test.most)
+		}
+	}
+	counted := regexp.MustCompile(`iifname "\S+" counter packets ([0-9]+) `).FindStringSubmatch(l.run("/usr/sbin/nft", "list", "chain", "inet", l.places["table"].(string), "input"))
+	if counted == nil {
+		t.Fatal("the host counts nothing")
+	}
+	if packets, err := strconv.Atoi(counted[1]); err != nil || packets < 52 {
+		t.Errorf("a run sent more than 51 packets, and the host counted %d, %v", packets, err)
+	}
+}
+
 // What a lane guarantees, .docs/system_overview/egress_lanes.md, section 4.
 func TestEgressLanesHoldAsRoot(t *testing.T) {
 	l := newEgressLab(t)
@@ -982,6 +1083,7 @@ func TestEgressLanesHoldAsRoot(t *testing.T) {
 	l.serve(l.service, nil, l.lanes[2]+".1", "8080", "service")
 	stop := l.serve(l.another, nil, l.lanes[1]+".1", "8080", "stranger", l.asked)
 	l.holds("with both walls")
+	l.records()
 
 	// A new process has no capability to change the lane.
 	change := hostCommand(l.docker, "exec", l.runs[0], l.python, "-I", "-c", `
@@ -1023,6 +1125,11 @@ fcntl.ioctl(socket.socket(), 0x8916, struct.pack("16sH2s4s8x", b"eth0", socket.A
 		}
 	}
 	l.places["open"] = true
+	// No network comes up before its rules are there.
+	writeFile(t, l.places["systemctl"].(string)+".restart", nil, 0o600)
+	if stdout, stderr, code := l.tool("apply"); code != 1 || l.hasNetwork(0) {
+		t.Errorf("apply, when the rules do not load: exit %d\n%s%s", code, stdout, stderr)
+	}
 	l.apply()
 	l.start()
 	// The servers at the endpoints still listen: a new network with the same
@@ -1043,27 +1150,39 @@ fcntl.ioctl(socket.socket(), 0x8916, struct.pack("16sH2s4s8x", b"eth0", socket.A
 	type without struct {
 		rule string // a regular expression
 		egressTry
+		by string // what stands there then
 	}
+	tcpOrUDP := " meta l4proto { tcp, udp } drop\n"
 	all := []without{
-		{`(?m)^\t\tiifname \{.*\} drop\n`, egressTry{"", l.runs[0], "tcp", l.lanes[0] + ".1", l.hostPort, "host"}},
-		{`(?m)^\t\tiifname \{.*\} drop\n`, egressTry{"", l.runs[0], "bound", egressHost, l.hostPort, "host"}},
-		{`(?m)^\t\t[io]ifname \{.*\} drop\n`, egressTry{"", l.runs[0], "tcp", egressInternet, "443", "internet"}},
-		{`(?m)^\t\tip daddr \. tcp dport .* drop\n`, egressTry{"", uint32(0), "tcp", l.lanes[0] + ".1", "8080", "service"}},
-		{`(?m)^\t\tip daddr \. tcp dport .* drop\n`, egressTry{"", l.plain, "tcp", l.lanes[0] + ".1", "8080", "service"}},
-		{`(?m)^\t\tip daddr \. tcp dport .* drop\n`, egressTry{"", l.machine, "tcp", l.lanes[0] + ".1", "8080", "service"}},
+		{`(?m)^\t\tiifname "\S+" counter drop\n`, egressTry{"", l.runs[0], "tcp", l.lanes[0] + ".1", l.hostPort, "host"}, ""},
+		{`(?m)^\t\tiifname "\S+" counter drop\n`, egressTry{"", l.runs[0], "bound", egressHost, l.hostPort, "host"}, ""},
+		{`(?m)^\t\t[io]ifname "\S+" (?:counter )?drop\n`, egressTry{"", l.runs[0], "tcp", egressInternet, "443", "internet"}, ""},
+		{`(?m)^\t\tip daddr \S+ tcp dport [0-9]+ drop\n`, egressTry{"", uint32(0), "tcp", l.lanes[0] + ".1", "8080", "service"}, ""},
+		{`(?m)^\t\tip daddr \S+ tcp dport [0-9]+ drop\n`, egressTry{"", l.plain, "tcp", l.lanes[0] + ".1", "8080", "service"}, ""},
+		{`(?m)^\t\tip daddr \S+ tcp dport [0-9]+ drop\n`, egressTry{"", l.machine, "tcp", l.lanes[0] + ".1", "8080", "service"}, ""},
 		// Without the address of the endpoint in the two rules for its bridge.
-		{`(?m) ip daddr [0-9.]+ `, egressTry{"", l.runs[0], "tcp", l.lanes[2] + ".1", "8080", "service"}},
-		{`(?m)^\t\tip daddr \{.*\} drop\n`, egressTry{"", l.service, "tcp", egressNeighbour, "443", "neighbour"}},
-		{`(?m)^\t\tdrop\n`, egressTry{"", l.service, "tcp", egressInternet, "80", "internet"}},
-		{`(?m)^\t\tct state \{ established, related \} accept\n`, egressTry{"", l.another, "tcp", "127.0.0.1", l.health, "cut"}},
-		{`(?m)^\t\tmeta ibrname .* drop\n`, egressTry{"", l.runs[0], "arp", l.address[1], "7000", "0x2"}},
+		{`(?m) ip daddr [0-9.]+ `, egressTry{"", l.runs[0], "tcp", l.lanes[2] + ".1", "8080", "service"}, ""},
+		{`(?m)^\t\tip daddr \S+/[0-9]+ drop\n`, egressTry{"", l.service, "tcp", egressNeighbour, "443", "neighbour"}, ""},
+		{`(?m)^\t\tdrop\n`, egressTry{"", l.service, "tcp", egressInternet, "80", "internet"}, ""},
+		{`(?m)^\t\tct state \{ established, related \} accept\n`, egressTry{"", l.another, "tcp", "127.0.0.1", l.health, "cut"}, ""},
+		{`(?m)^\t\tmeta ibrname .* drop\n`, egressTry{"", l.runs[0], "arp", l.address[1], "7000", "0x2"}, ""},
 		// Where the kernel shows the frames of a bridge to the other rules too,
 		// those of the table inet also hold this one.
-		{`(?m)^\t\t(?:meta ibrname .*|[io]ifname \{.*\}) drop\n`, egressTry{"", l.runs[0], "tcp", l.address[1], "7000", "run"}},
+		{`(?m)^\t\t(?:meta ibrname|[io]ifname) "\S+" (?:counter )?drop\n`, egressTry{"", l.runs[0], "tcp", l.address[1], "7000", "run"}, ""},
+		// Where it does not show them, that one holds it alone.
+		{`(?m)^\t\t[io]ifname "\S+" (?:counter )?drop\n`, egressTry{"", l.runs[0], "tcp", l.address[1], "7000", "cut"}, ""},
+		{`(?m)^\t\t[io]ifname "\S+" (?:counter )?drop\n`, egressTry{"", l.runs[0], "udp", l.address[1], "7000", "cut"}, ""},
+		// With a rule that says less, something gets through too.
+		{`(?m)^(\t\tiifname "\S+") counter drop\n`, egressTry{"", l.runs[0], "ping", l.lanes[0] + ".1", "", "answer"}, "$1" + tcpOrUDP},
+		{`ip daddr 127\.0\.0\.1 (tcp dport)`, egressTry{"", l.service, "tcp", egressHost, l.local, "refused"}, "$1"},
+		{`ip daddr \S+ (meta l4proto \{ tcp, udp \} th dport 53)`, egressTry{"", l.service, "tcp", egressHost, "53", "resolver"}, "$1"},
+		{`tcp dport 443`, egressTry{"", l.service, "udp", egressInternet, "443", "internet"}, "th dport 443"},
+		{`(?m)^\t\tdrop\n`, egressTry{"", l.service, "udp", egressInternet, "80", "internet"}, "\t\tmeta l4proto tcp drop\n"},
+		{`(?m)^\t\tdrop\n`, egressTry{"", l.pings(), "ping", egressInternet, "", "answer"}, "\t" + "\t" + tcpOrUDP[1:]},
 	}
 	if l.six {
-		all = append(all, without{`(?m)^\t\tip6 daddr != .* drop\n`, egressTry{"", l.service, "tcp", egressNeighbour6, "443", "neighbour"}},
-			without{`(?m)^\t\tip6 daddr \{.*\} drop\n`, egressTry{"", l.service, "tcp", egressTunnel6, "443", "neighbour"}})
+		all = append(all, without{`(?m)^\t\tip6 daddr != .* drop\n`, egressTry{"", l.service, "tcp", egressNeighbour6, "443", "neighbour"}, ""},
+			without{`(?m)^\t\tip6 daddr \S+/[0-9]+ drop\n`, egressTry{"", l.service, "tcp", egressTunnel6, "443", "neighbour"}, ""})
 	}
 	for _, without := range all {
 		rule := regexp.MustCompile(without.rule)
@@ -1071,32 +1190,53 @@ fcntl.ioctl(socket.socket(), 0x8916, struct.pack("16sH2s4s8x", b"eth0", socket.A
 			t.Errorf("no rule is like %s", without.rule)
 			continue
 		}
-		load(rule.ReplaceAll(whole, nil))
+		load(rule.ReplaceAll(whole, []byte(without.by)))
 		if got := l.ask(without.from, without.kind, without.address, without.port); got != without.want {
-			t.Errorf("without %s: %s, want %s", without.rule, got, without.want)
+			t.Errorf("%q in place of %s: %s, want %s", without.by, without.rule, got, without.want)
 		}
 	}
 	if left := l.left(); left != "" {
 		t.Errorf("a stranger got something: %q", left)
 	}
 	// A packet can leave a lane, or reach a run, although no answer comes back.
-	load(bytes.ReplaceAll(whole, []byte("\t\tiifname {"), []byte("\t\t# iifname {")))
+	load(regexp.MustCompile(`(?m)^\t\tiifname "\S+" counter drop\n`).ReplaceAll(whole, nil))
 	l.ask(l.runs[0], "udp", egressNeighbour, "443")
 	if left := l.left(); left != "x" {
 		t.Errorf("without the rule for what leaves a lane, this leaves it: %q", left)
 	}
-	load(bytes.ReplaceAll(whole, []byte("\t\toifname {"), []byte("\t\t# oifname {")))
+	load(regexp.MustCompile(`(?m)^\t\toifname "\S+" drop\n`).ReplaceAll(whole, nil))
 	l.ask(l.machine, "udp", l.address[0], "7000")
 	if logged := l.run(l.docker, "logs", l.runs[0]); logged != "ready\ngot b'x'" {
 		t.Errorf("without the rule for what is forwarded to a lane, the run got this: %s", logged)
 	}
 
-	// While the service is down and nobody listens, a run is refused at once.
+	// An older connection with the same ports leaves its mark, and it opens nothing.
+	marks := "table inet " + l.places["table"].(string) + "_marks"
+	l.run("/usr/sbin/nft", fmt.Sprintf("%s { chain c { type filter hook prerouting priority -150; ip daddr %s.1 tcp dport 8080 ct mark set %d; }; }", marks, l.lanes[1], l.second))
+	t.Cleanup(func() { _ = hostCommand("/usr/sbin/nft", marks+"; delete "+marks).Run() })
+	for rules, want := range map[string]string{string(whole): "cut", strings.ReplaceAll(string(whole), " tcp flags & syn == 0 ct mark", " ct mark"): "stranger"} {
+		load([]byte(rules))
+		if got := l.ask(l.runs[2], "tcp", l.lanes[1]+".1", "8080"); got != want {
+			t.Errorf("a stranger and the mark of an older connection: %s, want %s", got, want)
+		}
+	}
+	l.run("/usr/sbin/nft", "delete "+marks)
+
+	// While the service is down and nobody listens, a run is refused at once, and
+	// the other service cannot stand in for it.
 	stop()
 	load(whole)
-	refused := egressTry{"", l.runs[2], "tcp", l.lanes[1] + ".1", "8080", "refused"}
-	if got := l.ask(refused.from, refused.kind, refused.address, refused.port); got != refused.want {
-		t.Errorf("an endpoint where nobody listens: %s, want %s", got, refused.want)
+	for _, test := range []struct {
+		listens uint32
+		want    string
+	}{{0, "refused"}, {l.service, "cut"}, {l.second, "service"}} {
+		if stop = func() {}; test.listens != 0 {
+			stop = l.serve(test.listens, nil, l.lanes[1]+".1", "8080", "service")
+		}
+		if got := l.ask(l.runs[2], "tcp", l.lanes[1]+".1", "8080"); got != test.want {
+			t.Errorf("an endpoint where the account %d listens: %s, want %s", test.listens, got, test.want)
+		}
+		stop()
 	}
 
 	// Somebody can take the rules away by hand. What began meanwhile at an endpoint
@@ -1234,6 +1374,10 @@ func (l *egressLab) says(when, shared, last string) {
 	}
 }
 
+func (l *egressLab) hasNetwork(lane int) bool {
+	return hostCommand(l.docker, "network", "inspect", l.id+"-"+l.lanes[lane]+".1").Run() == nil
+}
+
 // seesWhatIsWrong changes one thing after another behind the tool's back.
 func (l *egressLab) seesWhatIsWrong() {
 	t := l.t
@@ -1315,6 +1459,27 @@ func (l *egressLab) seesWhatIsWrong() {
 	l.says("a network is gone", "", "the network "+l.id+"-"+l.lanes[2]+".1 is missing")
 	l.apply()
 
+	// Rules that do not load leave those that are there.
+	resolvers, loaded := l.places["resolvers"].(string), l.run("cat", l.rules)
+	writeFile(t, resolvers, []byte("nameserver fe80::1%1\n"), 0o600)
+	if stdout, stderr, code := l.tool("apply"); code != 1 || l.run("cat", l.rules) != loaded {
+		t.Errorf("apply, with rules that do not load: exit %d\n%s%s", code, stdout, stderr)
+	}
+	writeFile(t, resolvers, []byte("nameserver "+egressInternet+"\n"), 0o600)
+
+	// A network that is not in the settings any more goes.
+	gone := regexp.MustCompile(`,\s*\{"address": "` + regexp.QuoteMeta(l.lanes[2]) + `[^}]*\}`)
+	writeFile(t, settings, gone.ReplaceAll(original, nil), 0o600)
+	said := "problem: the network " + l.id + "-" + l.lanes[2] + ".1 is not in the settings\n"
+	if stdout, _, code := l.tool("check"); code != 1 || !strings.Contains(stdout, said) {
+		t.Errorf("one network too many: exit %d\n%s", code, stdout)
+	}
+	if stdout, stderr, code := l.tool("apply"); code != 0 || l.hasNetwork(2) {
+		t.Errorf("apply, with one network too many: exit %d\n%s%s", code, stdout, stderr)
+	}
+	writeFile(t, settings, original, 0o600)
+	l.apply()
+
 	// On a host without nftables.service nothing else loads rules.
 	known, err := os.ReadFile(systemctl)
 	if err != nil {
@@ -1343,24 +1508,44 @@ func (l *egressLab) seesWhatIsWrong() {
 	}
 }
 
-// egressHammer opens connections as fast as it can until it is told to stop, and
-// says how many opened.
+// egressHammer begins connections, or sends packets, as fast as it can until it
+// is told to stop.
 const egressHammer = `
 import select, socket, sys
+kind, to = sys.argv[1], (sys.argv[2], int(sys.argv[3]))
+one = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 print("ready", flush=True)
-opened = 0
 while not select.select([sys.stdin], [], [], 0)[0]:
-    with socket.socket() as s:
-        s.setblocking(False)
-        try: s.connect((sys.argv[1], int(sys.argv[2])))
-        except BlockingIOError: pass
-        if select.select([], [s], [], 0.002)[1] and not s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR): opened += 1
-print(opened)
+    for _ in range(50):
+        try:
+            if kind == "udp": one.sendto(b"x", to)
+            else:
+                with socket.socket() as s:
+                    s.setblocking(False)
+                    s.connect(to)
+        except OSError: pass
+print("done")
+`
+
+// egressCounter says how many packets came to an address until it is asked. It
+// loses some when there are many.
+const egressCounter = `
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind((sys.argv[1], int(sys.argv[2])))
+s.setblocking(False)
+print("ready", flush=True)
+sys.stdin.readline()
+count = 0
+try:
+    while s.recv(1): count += 1
+except BlockingIOError: print(count)
 `
 
 // nftables.service empties all tables of the host each time that it starts,
-// reloads or stops. Nothing gets through meanwhile. This takes place in network
-// namespaces of its own, because it empties all tables there too.
+// reloads or stops. Nothing gets through meanwhile, on any way that the rules
+// close. This takes place in network namespaces of its own, because it empties
+// all tables there too.
 func TestEgressLanesHoldWhileNftablesLoadsAsRoot(t *testing.T) {
 	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
 		t.Skip("needs root on Linux, with nftables")
@@ -1385,61 +1570,132 @@ func TestEgressLanesHoldWhileNftablesLoadsAsRoot(t *testing.T) {
 	rules := render("rules.nft")
 	writeFile(t, file["rules"], []byte(rules), 0o600)
 	writeFile(t, file["with_host"], []byte(render("with-host.nft")), 0o600)
-	commands := regexp.MustCompile(`(?m)^Exec(?:Start|Reload|Stop)=(.+)$`).FindAllStringSubmatch(render("execution-substrate-egress-lanes.conf"), -1)
+	// What systemd runs at a start, a reload and a stop, with the addition.
+	commands := map[string]string{}
+	for line := range strings.Lines(strings.ReplaceAll(egressHostUnit, "/etc/nftables.conf", file["host_rules"]) + render("execution-substrate-egress-lanes.conf")) {
+		when, command, _ := strings.Cut(strings.TrimSpace(line), "=")
+		if when = strings.TrimSuffix(when, "Post"); command == "" || commands[when] == "" {
+			commands[when] = command
+		} else {
+			commands[when] += " && " + command
+		}
+	}
 	bridge := regexp.MustCompile(`iifname "(\S+)" ip saddr 10\.231\.0\.0/24`).FindStringSubmatch(rules)
-	if len(commands) != 3 || bridge == nil {
-		t.Fatalf("%d commands, and the bridge %q", len(commands), bridge)
+	if bridge == nil {
+		t.Fatal("the rules name no bridge for 10.231.0.0/24")
 	}
 
 	l := &egressLab{t: t, id: fmt.Sprintf("egm%d", os.Getpid())}
-	other := l.id + "b"
-	for _, space := range []string{l.id, other} {
-		l.run("ip", "netns", "add", space)
-		t.Cleanup(func() { _ = hostCommand("ip", "netns", "delete", space).Run() })
-		l.run("ip", "-n", space, "link", "set", "lo", "up")
+	host, machine := []string{"ip", "netns", "exec", l.id}, []string{"ip", "netns", "exec", l.id + "b"}
+	run, otherRun := []string{"ip", "netns", "exec", l.id + "c"}, []string{"ip", "netns", "exec", l.id + "d"}
+	for _, space := range [][]string{host, machine, run, otherRun} {
+		l.run("ip", "netns", "add", space[3])
+		t.Cleanup(func() { _ = hostCommand("ip", "netns", "delete", space[3]).Run() })
+		l.run("ip", "-n", space[3], "link", "set", "lo", "up")
 	}
-	for _, arguments := range []string{
-		"-n " + l.id + " link add uplink type veth peer name uplink netns " + other,
-		"-n " + l.id + " link add " + bridge[1] + " type bridge",
-		"-n " + l.id + " address add 10.231.0.1/24 dev " + bridge[1],
-		"-n " + l.id + " address add 10.251.213.1/30 dev uplink",
-		"-n " + other + " address add " + egressNeighbour + "/30 dev uplink",
-		"-n " + l.id + " link set " + bridge[1] + " up", "-n " + l.id + " link set uplink up", "-n " + other + " link set uplink up",
-		"-n " + other + " route add default via 10.251.213.1",
+	l.run("ip", "-n", l.id, "link", "add", bridge[1], "type", "bridge")
+	l.run("ip", "-n", l.id, "address", "add", "10.231.0.1/24", "dev", bridge[1])
+	l.run("ip", "-n", l.id, "link", "set", bridge[1], "up")
+	for _, link := range []struct {
+		to                      []string
+		name, here, there, past string
+	}{
+		{machine, "uplink", "address add 10.251.213.1/30 dev uplink", egressNeighbour + "/30", "10.251.213.1"},
+		{run, "run", "link set run master " + bridge[1], "10.231.0.2/24", "10.231.0.1"},
+		{otherRun, "other", "link set other master " + bridge[1], "10.231.0.3/24", "10.231.0.1"},
 	} {
-		l.run("ip", strings.Fields(arguments)...)
+		l.run("ip", "-n", l.id, "link", "add", link.name, "type", "veth", "peer", "name", "eth0", "netns", link.to[3])
+		l.run("ip", append([]string{"-n", l.id}, strings.Fields(link.here)...)...)
+		l.run("ip", "-n", l.id, "link", "set", link.name, "up")
+		l.run("ip", "-n", link.to[3], "address", "add", link.there, "dev", "eth0")
+		l.run("ip", "-n", link.to[3], "link", "set", "eth0", "up")
+		l.run("ip", "-n", link.to[3], "route", "add", "default", "via", link.past)
 	}
-	host, machine := []string{"ip", "netns", "exec", l.id}, []string{"ip", "netns", "exec", other}
+	// The rules drop the question for a hardware address too. So the run knows
+	// the one of the other.
+	l.run("ip", "-n", otherRun[3], "link", "set", "eth0", "address", "02:00:00:00:00:03")
+	l.run("ip", "-n", run[3], "neighbour", "add", "10.231.0.3", "lladdr", "02:00:00:00:00:03", "dev", "eth0")
+	// The host would forward, and its rules for IP packets do not see what one
+	// run sends to another. So each way meets one chain.
+	l.run(host[0], append(host[1:4:4], "/bin/sh", "-c", `echo 1 >/proc/sys/net/ipv4/ip_forward
+for f in /proc/sys/net/bridge/bridge-nf-call-*; do [ ! -e "$f" ] || echo 0 >"$f"; done`)...)
 	service := append(host[:4:4], "setpriv", "--reuid", "1", "--regid", "1", "--clear-groups")
 	l.serve(0, service, "10.231.0.1", "8080", "service")
-	l.serve(0, machine, egressNeighbour, "443", "neighbour")
 
-	// tries says how many connections opened while the commands ran five times.
-	tries := func(commands ...string) (ofService, toEndpoint string) {
+	ways := []struct {
+		name          string
+		from, to      []string
+		address, port string
+	}{
+		{"a run to a neighbour", run, machine, egressNeighbour, "9000"},
+		{"a run to the host", run, host, "10.231.0.1", "9000"},
+		{"a run to another", run, otherRun, "10.231.0.3", "9000"},
+	}
+	names := []string{}
+	for _, way := range ways {
+		names = append(names, way.name)
+	}
+	// On these two ways, connections are begun. So the first one gets as far as
+	// the rules for the addresses that are not public: the service may use port
+	// 443 of the others.
+	names = append(names, "the service to a neighbour", "the endpoint to another machine")
+	// through says how many packets went each of these ways while the script ran.
+	through := func(script string) (counts []string) {
 		t.Helper()
-		first := l.talk(service, "ready", egressHammer, egressNeighbour, "443")
-		second := l.talk(machine, "ready", egressHammer, "10.231.0.1", "8080")
-		for range 5 {
-			for _, command := range commands {
-				time.Sleep(20 * time.Millisecond)
-				l.run(host[0], append(host[1:4:4], "/bin/sh", "-c", command)...)
+		l.run(machine[0], append(machine[1:4:4], "/usr/sbin/nft", "flush ruleset; table inet t { chain c { type filter hook prerouting priority 0; tcp dport 443 counter; tcp sport 8080 counter; }; }")...)
+		var counters, hammers []func() string
+		for _, way := range ways {
+			counters = append(counters, l.talk(way.to, "ready", egressCounter, way.address, way.port))
+			hammers = append(hammers, l.talk(way.from, "ready", egressHammer, "udp", way.address, way.port))
+		}
+		hammers = append(hammers, l.talk(service, "ready", egressHammer, "tcp", egressNeighbour, "443"), l.talk(machine, "ready", egressHammer, "tcp", "10.231.0.1", "8080"))
+		l.run(host[0], append(host[1:4:4], "/bin/sh", "-ec", script)...)
+		for _, stop := range hammers {
+			stop()
+		}
+		for _, count := range counters {
+			counts = append(counts, count())
+		}
+		counted := regexp.MustCompile(`packets ([0-9]+)`).FindAllStringSubmatch(l.run(machine[0], append(machine[1:4:4], "/usr/sbin/nft", "list", "ruleset")...), -1)
+		return append(counts, counted[0][1], counted[1][1])
+	}
+	again := func(commands ...string) string {
+		return "end=$(($(date +%s) + 4)); while [ $(date +%s) -lt $end ]; do\n" + strings.Join(commands, "\n") + "\ndone"
+	}
+	// Another program's chains at the same place, in which a packet spends most
+	// of its time. Made anew after each load, they stand between the chains of
+	// the lanes and the new ones of the next load.
+	other := &strings.Builder{}
+	for _, chain := range []string{"inet input", "inet forward", "inet output", "bridge forward"} {
+		family, hook, _ := strings.Cut(chain, " ")
+		fmt.Fprintf(other, "table %s other_%s {\n\tchain long {\n%s\t}\n\tchain c {\n\t\ttype filter hook %[2]s priority filter - 20; policy accept;\n%[4]s\t}\n}\n",
+			family, hook, strings.Repeat("\t\tmeta mark 1 accept\n", 200), strings.Repeat("\t\tjump long\n", 200))
+	}
+	writeFile(t, filepath.Join(folder, "other.nft"), []byte(other.String()), 0o600)
+	between := "/usr/sbin/nft -f " + filepath.Join(folder, "other.nft")
+
+	start, reload, stop := commands["ExecStart"], commands["ExecReload"], commands["ExecStop"]
+	l.run(host[0], append(host[1:4:4], "/bin/sh", "-c", start)...)
+	for _, round := range []struct{ name, script string }{
+		{"nftables loaded its rules", again(start, reload, stop)},
+		{"nftables loaded its rules, with another program's chains between", again(start, between, reload, between, stop, between)},
+	} {
+		for i, count := range through(round.script) {
+			if count != "0" {
+				t.Errorf("while %s, %s packets went from %s", round.name, count, names[i])
 			}
 		}
-		return first(), second()
-	}
-	start, reload, stop := commands[0][1], commands[1][1], commands[2][1]
-	l.run(host[0], append(host[1:4:4], "/bin/sh", "-c", start)...)
-	if ofService, toEndpoint := tries(start, reload, stop); ofService != "0" || toEndpoint != "0" {
-		t.Errorf("while nftables loaded its rules, the service opened %s connections to a neighbour, and another machine %s to the endpoint", ofService, toEndpoint)
 	}
 	for _, table := range []string{"inet filter", "inet es_egress_lanes", "bridge es_egress_lanes"} {
 		if tables := l.run(host[0], append(host[1:4:4], "/usr/sbin/nft", "list", "tables")...); strings.Contains(tables, "table "+table) == (table == "inet filter") {
 			t.Errorf("after the stop: %s", tables)
 		}
 	}
-	// One after the other, they let connections through. So this test can see it.
-	if ofService, toEndpoint := tries("/usr/sbin/nft -f " + file["host_rules"] + "; /usr/sbin/nft -f " + file["rules"]); ofService == "0" || toEndpoint == "0" {
-		t.Errorf("with two steps in place of one, the service opened %s connections, and another machine %s", ofService, toEndpoint)
+	// One after the other, they let packets through. So this test can see it.
+	for i, count := range through(again("/usr/sbin/nft -f "+file["host_rules"], "/usr/sbin/nft -f "+file["rules"])) {
+		if count == "0" {
+			t.Errorf("with two steps in place of one, no packet went from %s, so this test shows nothing", names[i])
+		}
 	}
 	// The host keeps its own rules when those of the lanes do not load.
 	writeFile(t, file["rules"], []byte("broken {"), 0o600)
