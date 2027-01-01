@@ -48,7 +48,7 @@ func claimInDatabaseFile(t *testing.T, path string) (revision int64, marker bool
 	}
 	defer db.Close()
 	var check string
-	if err := db.QueryRow("PRAGMA quick_check").Scan(&check); err != nil || check != "ok" {
+	if err := db.QueryRow("PRAGMA integrity_check").Scan(&check); err != nil || check != "ok" {
 		t.Fatalf("the database file alone is not whole: %q %v", check, err)
 	}
 	err = db.QueryRow("SELECT revision, dispatch_ref IS NOT NULL FROM reliable_submit_claims").Scan(&revision, &marker)
@@ -172,7 +172,7 @@ func TestSQLiteClaimStoreGoesOnAfterAFailedCommit(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := errors.Join(beginImmediate(context.Background(), conn), sqliteQuickCheck(context.Background(), conn),
+				if err := errors.Join(beginImmediate(context.Background(), conn), sqliteIntegrityCheck(context.Background(), conn),
 					rollbackNow(conn), conn.Close()); err != nil {
 					t.Fatalf("%s with files of at most %d bytes: the next write: %v", cut.name, size, err)
 				}
@@ -432,7 +432,7 @@ func TestSQLiteClaimStoreEmptiesALeftoverJournal(t *testing.T) {
 		if err := os.WriteFile(journal, make([]byte, 1<<20), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := sqliteQuickCheck(ctx, conn); err != nil || size() != 1<<20 {
+		if err := sqliteIntegrityCheck(ctx, conn); err != nil || size() != 1<<20 {
 			t.Fatalf("control: SQLite did something to a journal of zeros: %d bytes left, %v", size(), err)
 		}
 	}

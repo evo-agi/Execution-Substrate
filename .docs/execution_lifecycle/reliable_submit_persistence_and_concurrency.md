@@ -1395,7 +1395,7 @@ authenticated opening version. A known COMMIT yields complete schema 3,
 subject to postcommit shape check. Unconfirmed COMMIT may leave complete old
 or complete new state; close the uncertain handle and use a fresh NONMIGRATING
 verifier of application_id, user_version, ordered ledger/source hashes,
-tables/columns/STRICT/indexes/FKs/CHECKs/triggers, quick/foreign-key checks
+tables/columns/STRICT/indexes/FKs/CHECKs/triggers, integrity/foreign-key checks
 and legacy row shape/preservation evidence. Classify recovered-old or
 recovered-new, not a known direct COMMIT response. A complete old state may
 undergo a separately initiated ordinary upgrade. Mixed or unverifiable
@@ -1917,7 +1917,7 @@ published. Preserve private file/database authority and size checks.
 | Unsupported app/version/shape/ledger, downgrade, nonempty version 0, or corrupt/foreign state | Refuse before writes. No automatic repair/adoption. |
 | Pre-COMMIT failure and confirmed rollback | Preserve exact opening schema/data, no handle or authority. |
 | Known COMMIT | Accept exact new head after all checks. |
-| Lost COMMIT response or unconfirmed pre-COMMIT rollback eligible for pool disposition | Check closure of the original unpublished pool, then classify one fresh checked nonmigrating open. Exact authenticated current shape/ledger/app/FKs with quick check accepts the observed current head. Exact authenticated recorded old shape (or pristine empty 0) returns recovered-old refusal and closes the observation pool. Intermediate, unreadable, malformed, canceled, close failure, or any other version returns unavailable. Recovery issues no migration retry. |
+| Lost COMMIT response or unconfirmed pre-COMMIT rollback eligible for pool disposition | Check closure of the original unpublished pool, then classify one fresh checked nonmigrating open. Exact authenticated current shape/ledger/app/FKs with integrity check accepts the observed current head. Exact authenticated recorded old shape (or pristine empty 0) returns recovered-old refusal and closes the observation pool. Intermediate, unreadable, malformed, canceled, close failure, or any other version returns unavailable. Recovery issues no migration retry. |
 
 Older binaries' refusals remain distinct. The historical PB1/schema-2
 `TestSQLiteV3OldBinaryRefusesWithoutMutation` keeps its purpose and uses

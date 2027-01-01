@@ -29,7 +29,9 @@ type claimStore interface {
 	// the operation reports errClaimStoreCommitUnknown when the uncertain
 	// transaction was discarded, or errClaimStoreUnavailable when it could
 	// not be discarded; in either case the caller must reload the claim
-	// rather than assume the insert did or did not commit.
+	// rather than assume the insert did or did not commit. A failed
+	// pre-commit cleanup reports errClaimStoreCommitUnknown after a confirmed
+	// discard and errClaimStoreUnavailable otherwise.
 	establishClaim(ctx context.Context, cmd establishClaimCommand) (establishClaimStoreResult, error)
 
 	// loadClaim returns the claim for query.claim from one consistent read
@@ -49,8 +51,7 @@ type claimStore interface {
 	// uncertain transaction was discarded, or errClaimStoreUnavailable when
 	// it could not be discarded; the caller must reload and compare the
 	// complete expected record in either case. A failed pre-commit cleanup
-	// likewise reports errClaimStoreCommitUnknown after a confirmed discard
-	// and errClaimStoreUnavailable otherwise.
+	// always reports errClaimStoreUnavailable, even after a confirmed discard.
 	compareAndSwapClaim(ctx context.Context, cmd compareAndSwapClaimCommand) (compareAndSwapClaimStoreResult, error)
 
 	// loadClaimFresh reads query.claim through an independent read observation
@@ -94,7 +95,7 @@ type claimStore interface {
 	// seal-use reservation bounds and commits one increment of the envelope
 	// key's grant count. In that same transaction a missing key is inserted
 	// active; an existing key must match its purpose and fingerprint and must
-	// be active (a missing, mismatched, retired or revoked key fails before
+	// be active (a mismatched, retired or revoked key fails before
 	// any grant commits). Only a known successful commit returns a one-use
 	// permit bound to this store value. Each failure returns no permit; a
 	// failed pre-commit cleanup reports errClaimStoreCommitUnknown after a
@@ -125,9 +126,12 @@ type claimStore interface {
 	// check reports errClaimStoreUnavailable and never authorizes publication.
 	consumeReplaySealPermit(ctx context.Context, keys PrivateReplayKeys, frozenDigest [32]byte, permit *privateSealPermit) error
 
-	// transitionReplayKeyState atomically moves the registered key keyID to
-	// target, which is retired or revoked. An invalid key identifier or target
-	// reports errClaimStoreUnsupported. A missing key or a write matched by
+	// transitionReplayKeyState atomically changes the state of the registered
+	// key keyID to target, which is retired or revoked. An active key may
+	// become retired or revoked, a retired key may become revoked, and a
+	// revoked key stays revoked; a repeated change to the same state is
+	// refused. An invalid key identifier or target reports
+	// errClaimStoreUnsupported. A missing key or a write matched by
 	// anything other than one row reports errClaimStoreUnavailable, while a
 	// failed read or write returns its store error classification. When a
 	// commit outcome is unknown or the commit returns an error, a confirmed
@@ -159,9 +163,11 @@ type claimStore interface {
 	// report errClaimStoreUnsupported. The key check, read, revision decision,
 	// update and readback commit in one writer transaction. A changed revision
 	// returns occupied=true with the current record and writes nothing. A
-	// stored record not equal to before, a non-unit update result or a
-	// readback mismatch reports errClaimStoreCorrupt; a failed key read or
-	// write returns its store error classification. An unknown commit outcome
+	// missing claim, a failed claim read or a claim of another progress
+	// original reports errClaimStoreUnavailable and writes nothing. A stored
+	// record of the same original not equal to before, a non-unit update
+	// result or a readback mismatch reports errClaimStoreCorrupt; a failed key
+	// read or write returns its store error classification. An unknown commit outcome
 	// has the same reply and error guarantees as establishProgressRow.
 	compareAndSwapProgress(ctx context.Context, before, next durableClaimRecord, keys PrivateReplayKeys) (progressWriteReply, error)
 

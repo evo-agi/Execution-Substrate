@@ -576,7 +576,7 @@ func (s *sqliteClaimStore) openGate(ctx context.Context, clock claimClock) error
 }
 
 func verifySQLiteOpening(ctx context.Context, conn *sql.Conn) (int, error) {
-	if err := sqliteQuickCheck(ctx, conn); err != nil {
+	if err := sqliteIntegrityCheck(ctx, conn); err != nil {
 		return 0, err
 	}
 	applicationID, err := pragmaInt(ctx, conn, "application_id")
@@ -610,7 +610,12 @@ func verifySQLiteOpening(ctx context.Context, conn *sql.Conn) (int, error) {
 }
 
 func verifySQLiteStoreCurrent(ctx context.Context, conn *sql.Conn) error {
-	if err := sqliteQuickCheck(ctx, conn); err != nil {
+	return verifySQLiteStoreCurrentWithIntegrityCheck(ctx, conn, sqliteIntegrityCheck)
+}
+
+func verifySQLiteStoreCurrentWithIntegrityCheck(ctx context.Context, conn *sql.Conn,
+	integrityCheck func(context.Context, *sql.Conn) error) error {
+	if err := integrityCheck(ctx, conn); err != nil {
 		return err
 	}
 	appID, err := pragmaInt(ctx, conn, "application_id")
@@ -639,7 +644,7 @@ func (s *sqliteClaimStore) verifyMigrationRecovery(ctx context.Context) error {
 		return errClaimStoreUnavailable
 	}
 	defer conn.Close()
-	if err := sqliteQuickCheck(ctx, conn); err != nil {
+	if err := sqliteIntegrityCheck(ctx, conn); err != nil {
 		return errClaimStoreUnavailable
 	}
 	appID, err := pragmaInt(ctx, conn, "application_id")
@@ -933,13 +938,21 @@ func applyAndVerifySQLiteConnectionPragmas(ctx context.Context, conn *sql.Conn) 
 	return nil
 }
 
-func sqliteQuickCheck(ctx context.Context, conn *sql.Conn) error {
+// sqliteIntegrityRefusal reports that PRAGMA integrity_check ran and found the
+// database damaged. A check that could not run returns its own error instead.
+type sqliteIntegrityRefusal struct{}
+
+func (sqliteIntegrityRefusal) Error() string { return errClaimStoreCorrupt.Error() }
+
+func (sqliteIntegrityRefusal) Unwrap() error { return errClaimStoreCorrupt }
+
+func sqliteIntegrityCheck(ctx context.Context, conn *sql.Conn) error {
 	var result string
-	if err := conn.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&result); err != nil {
+	if err := conn.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&result); err != nil {
 		return mapSQLiteError(err)
 	}
 	if result != "ok" {
-		return errClaimStoreCorrupt
+		return sqliteIntegrityRefusal{}
 	}
 	return nil
 }

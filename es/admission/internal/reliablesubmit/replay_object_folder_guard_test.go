@@ -28,20 +28,21 @@ import (
 // and then the guard fails until it is deleted.
 
 // replayStateOpeners are the functions that create or read state naming
-// objects/v1/: the custody openers, which open a custody root, the two
-// SQLite claim store openers, whose schema checks envelope refs against
+// objects/v1/: the custody openers, which open a custody root, the SQLite
+// claim store openers, whose schema checks envelope refs against
 // objects/v1/, openGate, the store method that runs those migrations, and
 // migrateSQLite, the method that applies them, which openGate calls.
 var replayStateOpeners = map[string]bool{
-	"openReplayCustody":                 true,
-	"OpenPrivateReplayCustody":          true,
-	"OpenPrivateReplayProgressCustody":  true,
-	"OpenProvisionedOperationalCustody": true,
-	"openReplayClaimStore":              true,
-	"openSQLiteClaimStore":              true,
-	"openProvisionedOperationalSQLite":  true,
-	"openGate":                          true,
-	"migrateSQLite":                     true,
+	"openReplayCustody":                                  true,
+	"OpenPrivateReplayCustody":                           true,
+	"OpenPrivateReplayProgressCustody":                   true,
+	"OpenProvisionedOperationalCustody":                  true,
+	"openReplayClaimStore":                               true,
+	"openSQLiteClaimStore":                               true,
+	"openProvisionedOperationalSQLite":                   true,
+	"openProvisionedOperationalSQLiteWithIntegrityCheck": true,
+	"openGate":      true,
+	"migrateSQLite": true,
 }
 
 // allowedReplayStateOpenerUses are the uses outside tests today: the openers
@@ -53,6 +54,7 @@ var allowedReplayStateOpenerUses = []string{
 	"es/admission/internal/reliablesubmit/replay_custody_file.go:openReplayCustody uses openReplayClaimStore",
 	"es/admission/internal/reliablesubmit/sqlite_replay_allocation.go:openReplayClaimStore uses openProvisionedOperationalSQLite",
 	"es/admission/internal/reliablesubmit/sqlite_replay_allocation.go:openReplayClaimStore uses openSQLiteClaimStore",
+	"es/admission/internal/reliablesubmit/sqlite_operational_turn.go:openProvisionedOperationalSQLite uses openProvisionedOperationalSQLiteWithIntegrityCheck",
 	"es/admission/internal/reliablesubmit/sqlite_store.go:openGate uses migrateSQLite",
 	"es/admission/internal/reliablesubmit/sqlite_store.go:openSQLiteClaimStore uses openGate",
 }
