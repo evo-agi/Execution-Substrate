@@ -619,6 +619,19 @@ func newEgressLab(t *testing.T) *egressLab {
 	l.serve(l.another, nil, "0.0.0.0", l.hostPort, "host")
 	l.serve(l.another, nil, "127.0.0.1", l.local, "local")
 
+	// Most tries cross the link to the other host, and it is new.
+	for _, try := range []struct {
+		from    any
+		address string
+		port    string
+	}{{uint32(0), egressInternet, "443"}, {uint32(0), egressNeighbour, "443"}, {l.machine, egressHost, l.hostPort}} {
+		for began := time.Now(); l.ask(try.from, "tcp", try.address, try.port) == "cut"; {
+			if time.Since(began) > 20*time.Second {
+				t.Fatalf("nothing reaches %s:%s, without any rule of a lane", try.address, try.port)
+			}
+		}
+	}
+
 	// A run has the programs of this host and nothing else.
 	importing := hostCommand(l.docker, "import", "-", l.id)
 	importing.Stdin = bytes.NewReader(make([]byte, 1024)) // a tar archive without files
