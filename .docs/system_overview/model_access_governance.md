@@ -82,11 +82,12 @@ section 4.
   store.
 - `models` lists the exact model names a run may ask for, each once. There is
   no pattern and no default.
-- `max_run_spend_usd` is the most that one run may spend, over all model APIs
-  of the scope. It is an amount in US dollars, written as a string with two
-  decimals, more than zero and at most `1000000.00`. The unit is part of the
-  name, as in `timeout_seconds`. A cap in another currency is a change to this
-  contract, which would make the amount an object that names its currency.
+- `max_run_spend_usd` is the most that may be spent in the name of one run,
+  over all model APIs of the scope. It is an amount in US dollars, written as a
+  string with two decimals, more than zero and at most `1000000.00`. The unit is
+  part of the name, as in `timeout_seconds`. A cap in another currency is a
+  change to this contract, which would make the amount an object that names its
+  currency.
 - `max_answer_age_seconds` is how long a run that ES has called active may go
   on while ES does not answer: 0 to 604800, and 300 when it is left out. With 0
   a run stops at the first question that gets no answer. A very high value lets
@@ -117,9 +118,10 @@ in progress too, and what they have spent stays spent.
 - MAGS serves a run at one address only, the one that its first request came
   from. The first line of the ledger keeps it. A request with the same identity
   from another address gets `403` with `run_identity_refused`. It counts neither
-  as a request of the run nor against its cap, leaves no line in the ledger, and
-  MAGS writes one line about it into its log. When the address of the run itself
-  changes, the same happens: the run has to be started anew. Until MAGS has read
+  as a request of the run nor against its cap, and leaves no line in the ledger.
+  For the first such request of each run since its start, MAGS writes one line
+  into its own log. When the address of the run itself changes, the same
+  happens: the run has to be started anew. Until MAGS has read
   the ledger once after its start, it cannot tell the addresses apart. It then
   refuses, and counts, every request.
 - When ES gives no answer, a run that ES has called active goes on until its
@@ -337,8 +339,8 @@ comes from an address outside the scope's own network.
   that the table lacks. A dated version of the model asked for is that model.
   Requests already sent run to their end and are charged.
 - **One run, one budget.** The ledger goes by the run ID that ES names, so a
-  run has one budget however many identities it shows. A budget that has ended
-  stays ended.
+  run has one budget however many identities of its own it shows. A budget that
+  has ended stays ended.
 - **Restart.** After a restart, open reservations count as spent. A last line
   that a crash cut off is dropped. If it was a reservation, nothing was sent
   for it. If it was the end of a request, the reservation stays open and
@@ -386,9 +388,12 @@ run identity or a key.
 
 - MAGS begins a ledger at the first request of a run that ES calls active, and
   never for anyone else. A request that MAGS refuses because of its identity,
-  or because ES gives no answer, leaves no line, and MAGS only counts it for
-  the scope, as it does one that it refuses because too many questions are
-  under way. `GET /health` shows the count as `refused_run_identities`. A
+  or because ES gives no answer, leaves no line. MAGS counts it for the scope,
+  as it does one that it refuses because too many questions are under way.
+  `GET /health` shows the count as `refused_run_identities`. MAGS's own log does
+  not get a line for each of them either: it gets one for each run about
+  another address (section 4), and at most one in a second about missing
+  answers. A
   request that MAGS refuses because it cannot read or write the ledger leaves
   no line either, only one in MAGS's own log.
 - The request that ends a budget by being the 10,000th is the last one with a
@@ -451,6 +456,8 @@ body.
 ## 9. What MAGS does not stop
 
 - A run can spend its whole cap, and many runs can each spend theirs.
+- A run that gets the identity of another run can spend that run's cap beside
+  its own, in the cases of `.docs/system_overview/addons.md`, section 9.
 - A run can write anything it can read into a request to the model API.
 - Runs that share a vendor key share its limits at the vendor, so a busy run
   can slow another. They also share the vendor's prompt cache: the cache counts
