@@ -670,7 +670,7 @@ def state_database_status():
     except (OSError, ValueError):
         # load_runtime_config reports this one.
         return make_status("not_observed", "ES config could not be read, so its state.dir was not looked at", **fields)
-    state = config.get("state") if isinstance(config, dict) else None
+    state = config.get("state")
     state_dir = state.get("dir") if isinstance(state, dict) else None
     if not isinstance(state_dir, str) or not state_dir:
         return make_status(
