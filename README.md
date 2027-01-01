@@ -220,6 +220,7 @@ Supporting references:
 - [.docs/execution_lifecycle/run_record.md](.docs/execution_lifecycle/run_record.md) for the planned run record: what ES itself is to keep about each run it admits
 - [.docs/system_overview/configuration.md](.docs/system_overview/configuration.md) for current config requirements
 - [.docs/system_overview/egress_lanes.md](.docs/system_overview/egress_lanes.md) for the planned egress lanes: what a run may reach over the network
+- [.docs/system_overview/egress_lanes_on_a_host.md](.docs/system_overview/egress_lanes_on_a_host.md) for the closed networks and firewall rules of egress lanes on a Linux host, and the tool that makes them
 - [.docs/system_overview/addons.md](.docs/system_overview/addons.md) for the planned add-ons: optional services that give runs something, and what ES and an add-on ask each other
 - [.docs/system_overview/model_access_governance.md](.docs/system_overview/model_access_governance.md) for the planned first add-on, MAGS: the service that holds the model keys and stops a run at its spending cap
 - [.docs/system_overview/secret_store.md](.docs/system_overview/secret_store.md) for how the services get their secrets and signatures from a secret store

@@ -215,7 +215,7 @@ func (l *egressLab) ask(from any, kind, address, port string) string {
 const (
 	egressInternet  = "198.51.100.2" // on no list of addresses that are not public
 	egressHost      = "198.51.100.1" // the host as the internet sees it
-	egressNeighbour = "192.168.214.2"
+	egressNeighbour = "10.0.0.2"
 )
 
 func newEgressLab(t *testing.T) *egressLab {
@@ -264,7 +264,7 @@ func newEgressLab(t *testing.T) *egressLab {
 	l.run("ip", "netns", "add", l.id)
 	l.run("ip", "link", "add", l.id, "type", "veth", "peer", "name", "uplink", "netns", l.id)
 	l.run("ip", "address", "add", egressHost+"/30", "dev", l.id)
-	l.run("ip", "address", "add", "192.168.214.1/30", "dev", l.id)
+	l.run("ip", "address", "add", "10.0.0.1/30", "dev", l.id)
 	l.run("ip", "link", "set", l.id, "up")
 	inside := []string{"ip", "netns", "exec", l.id}
 	l.run("ip", "-n", l.id, "address", "add", egressInternet+"/30", "dev", "uplink")

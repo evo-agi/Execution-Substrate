@@ -1,0 +1,87 @@
+# Egress Lanes on a Host
+
+This page says how `scripts/egress_lanes.sh` keeps what
+`.docs/system_overview/egress_lanes.md`, section 4, asks of a runtime, items 1
+to 6, on a Linux host with Docker. That page is the contract; this one names
+the products. ES does not use the lanes yet (WI-4d), and the tool is not part of
+the setup of the Remote Alpha box yet (WI-4e).
+
+## 1. Two walls
+
+**The network.** For each exit there is one Docker network without a way out.
+The exit is the host's own address on it. Lanes with the same exit share the
+network. Docker lets no run on it connect to another one, and answers no lookup
+of a name outside it.
+
+That alone is not enough. On such a network a run reaches every port that the
+host serves at the exit's address, and every program of the host reaches the
+exit.
+
+**The rules.** One nftables table, `es_egress_lanes`, comes before the rules of
+Docker and of every other firewall. A packet that it drops is gone, whatever the
+others say. It keeps these, also without Docker's own walls:
+
+- From the bridge of an exit, only connections to that exit come in. Everything
+  else that arrives there is dropped, and nothing is forwarded from or to it.
+- Nothing connects to an exit from anywhere else, a program of the host
+  included, and root too.
+- No frame passes from one run to another.
+- An answer from an exit goes out only when it comes from the account of its
+  service. So no other program can wait there in its place, for example while
+  the service is down, and collect what the runs send.
+- The account of the service opens connections only to the host's name
+  resolvers, to port 443 of public addresses, and to the ports at `127.0.0.1`
+  that its settings name.
+
+A table can drop what another one accepts, but not the other way round. A host
+firewall that drops what comes in from unknown bridges has to let these bridges
+through, and may leave the decision to this table.
+
+## 2. Settings
+
+`/etc/execution-substrate/egress-lanes.json` belongs to root:
+
+```json
+{
+  "schema": {"name": "execution-substrate.egress-lanes", "version": "v1"},
+  "services": [
+    {
+      "account": "mags",
+      "exits": [{"address": "10.231.0.1", "port": 8080, "subnet": "10.231.0.0/24"}],
+      "local_ports": [8200, 8445]
+    }
+  ]
+}
+```
+
+- `account` is the user that the service runs as. It has to exist, cannot be
+  root, and runs nothing else, because the rules know the service by it.
+- `exits` are the addresses where the service listens for runs. Each has a
+  private network of its own, from `/16` to `/29`, which nothing else on the
+  host or around it uses.
+- `local_ports` are the ports at `127.0.0.1` that the service may reach, such as
+  the one of ES where it asks about a run and the one of its secret store.
+
+## 3. Commands
+
+- `apply` brings the host to the settings and can be repeated. It loads the
+  rules first and makes the networks after them. It changes no network that a
+  run uses: it says so and stops, before it has changed anything else.
+- `check` changes nothing. It compares the rules in the kernel with what the
+  kernel makes of the settings, and each network with its settings.
+- `remove` takes the networks, the rules and the unit away again.
+
+The unit `execution-substrate-egress-lanes.service` loads the rules when the
+host starts, before Docker and Nomad. Whoever starts, restarts or reloads
+`nftables.service` empties every table of the host. The unit then loads the
+rules again.
+
+## 4. What it relies on
+
+- A run has neither `NET_ADMIN` nor `NET_RAW`. ES gives neither to any run. With
+  `NET_ADMIN` a run could take the address of another run on its network. What
+  it can reach would stay the same.
+- The host's resolvers are those in `/etc/resolv.conf` at the time of `apply`.
+  When they change, the service can look up no name until `apply` runs again,
+  and `check` says that the rules differ.
+- Who is root on the host can take everything here away.

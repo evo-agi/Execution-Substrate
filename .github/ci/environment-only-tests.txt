@@ -216,6 +216,13 @@ skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallRealKernelAp
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallRealKernelBridgeIsolation
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallSSHDDropInWithRealSSHD
 
+# Scripts package: the closed networks of egress lanes and their firewall
+# rules have to hold for real connections of runs, of the service at an exit and
+# of every other program of the host (scripts/internal/egress_lanes.py). The
+# test makes Docker networks and loads nftables, which needs root, so it skips
+# itself in the step "Test".
+skips-itself execution-substrate/scripts TestEgressLanesHoldAsRoot
+
 # Scripts package: the SPIRE agent helper's pin must refuse a copy directory
 # for its refresh timer that another account owns, as root on the box
 # (scripts/internal/remote_alpha_spire_agent.py, helper_copy_dirs). Giving a
