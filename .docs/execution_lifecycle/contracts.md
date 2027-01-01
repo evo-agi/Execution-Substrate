@@ -846,8 +846,8 @@ Grants live in ES deployment configuration at
 - No setting turns grants off. A configuration without `workload_grants`, or
   with no rules, admits only runs that request no network and whose runtime
   profile needs no credential, and those runs receive no identity. No
-  runtime profile needs a credential today, so such a configuration admits
-  every run that requests no network.
+  runtime profile needs a credential today, so a run that requests no network
+  needs no grant.
 - Until WI-3e, ES startup refuses `workload_identities` and a rule's
   `workload_identity` as unknown keys, so no configuration can name an
   identity that ES would not give.
@@ -945,7 +945,8 @@ Grants live in ES deployment configuration at
   `execution.runtime_profiles.agent.enabled` is set. An agent run may go
   before named workload identities only because it is cut off from the
   workload-zone Vault: it has no identity and no route to Vault. This refusal
-  is what keeps it without the route.
+  keeps it without the route, and so does the refusal of its network under
+  "Evaluation" below.
 
   Before WI-4 the only lane is `unrestricted`, which reaches Vault, so a rule
   for `agent/v1` can grant no lane at all. A rule that names `agent/v1`
@@ -1486,8 +1487,9 @@ bounded receipt, and Nomad submission through ES.
 machine the owner controls. It is an overlay on the current `static-script`
 package path: the artifact, the supervisor, the staging tree, the workload user
 `10000:10000` and `/execution/run/result` are those of every run. What differs
-is the container and its limits. The job of a run on `static-script/default`
-holds none of these settings.
+is the container and its limits. Of the settings
+under "Container" below, the job of a run on `static-script/default` has only
+`no-new-privileges` and a memory limit.
 
 Selection. A request selects the profile with the runtime-profile annotation.
 ES refuses it with `400 unsupported_runtime_profile` when
@@ -2166,7 +2168,7 @@ It says that the run has no workload identity, as no run has one (section 14).
 There are no other fields.
 
 ES recovers it for `status` from the submitted job. An ES from before runs
-lost the identity they all shared gave every run on the default profile an
+lost their shared identity gave every run on the default profile an
 identity endpoint and workload-zone Vault values, and recorded a digest of the
 workload-zone Vault config in the job. ES reports no `authority_handoff` for a
 job that holds any of these, because `none` would be false for that run.
@@ -2887,18 +2889,20 @@ Successful response is `200` JSON with these fields:
 
 - The Workstream F F0 ownership decision lives in
   `.docs/system_overview/runtime_identity_handoff.md`.
-- No run has a workload identity, whatever its runtime profile. Its
-  environment, its Nomad job, its mounts and its staging tree hold no
-  `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, no `VAULT_ADDR`, `VAULT_CACERT` or
-  `SSL_CERT_FILE`, no variable whose name starts with `EXEC_WORKLOAD_VAULT_`
-  or `EXEC_CODEX_`, no memory-backed folder for identity tokens, no SPIRE
-  socket or its folder, no CA certificate for the workload-zone Vault and no
+- No run has a workload identity, whatever its runtime profile. ES puts none
+  of these into a run's environment, Nomad job, mounts or staging tree:
+  `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, `VAULT_ADDR`, `VAULT_CACERT` or
+  `SSL_CERT_FILE`, a variable whose name starts with `EXEC_WORKLOAD_VAULT_`
+  or `EXEC_CODEX_`, a memory-backed folder for identity tokens, the SPIRE
+  socket or its folder, a CA certificate for the workload-zone Vault, or a
   digest of its configuration.
 - The supervisor starts no identity helper. ES tells it so with the argument
   `--no-identity`, never by leaving a variable out. With that argument the
   supervisor refuses to start a workload when
   `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, or a variable whose name starts with
   `EXEC_WORKLOAD_VAULT_` or `VAULT_`, is present, for example from the image.
+  It does not refuse other variables of the image, such as an `SSL_CERT_FILE`
+  for the image's own certificates.
 - ES configuration has no setting for an identity. ES startup refuses
   `runtime_config`, `workload_vault_auth`,
   `execution.spire_workload_api_socket_path` and

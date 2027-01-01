@@ -319,7 +319,7 @@ Its owner and its versions are decided there. These rules of E0 bind it:
 
 ## Workstream F decision record
 
-No run has a workload identity today: the one that all runs shared is gone
+No run has a workload identity today: the shared one is gone
 (F1 below, WI-3b). The runtime helper, its endpoint and the decisions on them
 in this record are what WI-3e builds on.
 
@@ -403,7 +403,7 @@ F1 - Named Workload Identities And Workload Grants:
 
 - F1 is the next behavior-changing Workstream F slice, approved by the project
   owner. Its caller refusal (WI-3a), its network grants (WI-2)
-  and the end of the identity all runs shared (WI-3b) are implemented; the
+  and the end of the shared identity (WI-3b) are implemented; the
   rest is not yet implemented. The decision is section 11 of
   `.docs/system_overview/runtime_identity_handoff.md`; the workload grants it
   adds to C6 are section 5B of `.docs/execution_lifecycle/contracts.md`.

@@ -7179,7 +7179,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 	)
 
 	assertContainsAll(t, "runtime-identity ownership decision summary", decision,
-		"No run has a workload identity today: the one that all runs shared is gone (section 11.5). Sections 2 to 10 say who owns what in the handoff to a run that has one. The code they describe stays in `es/runtimehelper`, with its tests, and WI-3e puts it back to use for named identities (`.docs/system_overview/named_workload_identities.md`).",
+		"No run has a workload identity today: the shared one is gone (section 11.5). Sections 2 to 10 say who owns what in the handoff to a run that has one. The code they describe stays in `es/runtimehelper`, with its tests, and WI-3e puts it back to use for named identities (`.docs/system_overview/named_workload_identities.md`).",
 		"F0 documents the current ownership model before any behavior-changing Workstream F implementation.",
 		"Runtime identity handoff is ES-selected and platform-delivered.",
 		"ES owns handoff selection, environment injection, reserved path layout, mounts, and Nomad job construction.",
@@ -7204,7 +7204,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"| `EXEC_WORKLOAD_IDENTITY_ENDPOINT` | `Current invariant`, `Bounded slice rule` |",
 		"| Raw SPIRE Workload API socket | `Security-sensitive secret-bearing surface`, `Temporary compatibility edge` |",
 		"| Runtime supervisor/helper endpoint implementation | `Bounded slice rule`, `Implementation detail`, `Workstream F stop line` |",
-		"| Helper and supervisor start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, no supplemental groups | `Temporary compatibility edge`, `Bounded slice rule` | These are current compatibility-heavy runtime boundaries needed by the landed slice. Every run has them, with or without an identity.",
+		"| Helper and supervisor start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, no supplemental groups | `Temporary compatibility edge`, `Bounded slice rule` | These are current compatibility-heavy runtime boundaries needed by the landed slice. Every run has them but the helper, with or without an identity.",
 		"| `Temporary compatibility edge`, `Reopened redesign seam` | No run has these paths today. `/run/es-runtime-identity` stays reserved, so no caller mount overlaps it, but the path layout remains reopened. |",
 		"| A configuration of the workload-zone Vault and a reference to it | `Workstream F stop line` | None exists today. WI-3e brings one back under the rules of the Workstream E record. It is not runtime-identity or credential authority. |",
 		"| SPIRE JWT-SVID issuance | `Current invariant`, `Security-sensitive secret-bearing surface` |",
@@ -7261,7 +7261,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"No run has a workload identity today.",
 		"`ES` tells the runtime supervisor that the run has no identity, with the argument `--no-identity`.",
 		"The platform-owned runtime supervisor starts the workload without the identity helper.",
-		"No service, run or helper calls SPIRE or the workload-zone Vault today.",
+		"No service and no helper calls SPIRE or the workload-zone Vault today, and ES gives no run what it needs to log in to either.",
 		"No run gets the SPIRE agent's socket or the folder that holds it, whatever its runtime profile.",
 		"ES reserves `/run/es-runtime-identity`, the place of the endpoint of a run with an identity, and refuses a caller mount that overlaps it.",
 		"ES owns handoff selection, env injection, reserved path layout, mounts, and Nomad job construction.",
@@ -7303,7 +7303,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 
 	assertContainsAll(t, "configuration runtime-identity F0 alignment", configuration,
 		"The Workstream F F0 ownership decision is recorded in `.docs/system_overview/runtime_identity_handoff.md`.",
-		"No run has a workload identity, and no service has a setting for one. ES refuses an `es.json` that still has `runtime_config`, `workload_vault_auth`, `execution.spire_workload_api_socket_path` or `execution.runtime_identity_tmpfs_size`: the settings of the identity that all runs shared before. `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes them out of a Remote Alpha box's `es.json`. A host that runs ES needs no SPIRE.",
+		"No run has a workload identity, and no service has a setting for one. ES refuses an `es.json` that still has `runtime_config`, `workload_vault_auth`, `execution.spire_workload_api_socket_path` or `execution.runtime_identity_tmpfs_size`: the settings of the earlier shared identity. `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes them out of a Remote Alpha box's `es.json`. A host that runs ES needs no SPIRE.",
 	)
 
 	assertContainsAll(t, "admission model runtime-identity F0 alignment", admissionModel,
@@ -7739,12 +7739,12 @@ func TestMilestone1BoundaryPostureMatrixIsDocumented(t *testing.T) {
 		"Milestone 1 does not claim a rootless Nomad client or full Nomad least-privilege closeout.",
 		"SPIRE raw-socket traversal and selector posture",
 		"`accepted MVP compatibility edge`",
-		"No run has a workload identity, so no run gets the SPIRE Workload API socket. The broad root selector scope matters only on a host that still has the SPIRE entry all runs shared.",
+		"No run has a workload identity, so no run gets the SPIRE Workload API socket. The broad root selector scope matters only on a host that still has the shared SPIRE entry.",
 		"`TestNoRunIsHandedAnIdentityOrAVault` in `es/admission` finds no mount from outside a run's own folder in any kind of run. Retired existing-host migration artifacts are historical evidence only and are not current boundary proof.",
 		"The last step of WI-3b deletes the shared entry on such a host. WI-3d registers one entry per name instead, for one container label, and keeps the raw SPIRE path private to the helper.",
 		"Workloads do not receive the raw SPIRE Workload API socket, and this milestone does not claim final SPIRE selector least privilege.",
 		"Vault workload-side auth / workload-zone handoff",
-		"No run logs in to Vault today. For a run with an identity, the least-privilege direction is workload-side credential acquisition without ES token brokerage.",
+		"ES gives no run a login for Vault today. For a run with an identity, the least-privilege direction is workload-side credential acquisition without ES token brokerage.",
 		"the intended direction is a dedicated unprivileged Vault service account rather than root",
 		"`authority_handoff` reports that the run has no identity",
 		"ES runtime supervisor and helper",

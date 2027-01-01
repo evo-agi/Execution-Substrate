@@ -198,8 +198,8 @@ The Workstream F F0 ownership decision is recorded in
 No run has a workload identity, and no service has a setting for one. ES
 refuses an `es.json` that still has `runtime_config`, `workload_vault_auth`,
 `execution.spire_workload_api_socket_path` or
-`execution.runtime_identity_tmpfs_size`: the settings of the identity that all
-runs shared before. `sudo scripts/remote_alpha_upgrade_es.sh
+`execution.runtime_identity_tmpfs_size`: the settings of the earlier shared
+identity. `sudo scripts/remote_alpha_upgrade_es.sh
 drop-retired-settings` takes them out of a Remote Alpha box's `es.json`. A
 host that runs ES needs no SPIRE.
 
@@ -828,7 +828,7 @@ they were not passed or waived.
 - ES `/health` does not include Nomad readiness in the current slice; Nomad availability is verified separately during bring-up and submit/lifecycle checks
 - The primary bring-up/check path distinguishes:
   - service health: ARS, EGS, AGS, and ES public health surfaces
-  - prepare-ready: service health, since `:prepare` needs nothing that service health does not cover
+  - prepare-ready: service health. It does not show that ARS lets ES read artifacts, which `:prepare` needs too: ARS answers `/health` before it checks who asks
   - submit-ready: prepare-ready plus ES submit config present (including a `nomad.token_file` that is a regular 0400/0600 file), Nomad presenting the pinned certificate over TLS 1.3 with at least 14 days of validity left, Docker available, the image of an enabled `agent/v1` profile present and protected from Nomad's image cleanup, Nomad leader present, Nomad enforcing ACLs with no anonymous policy (read with the observer token named by `NOMAD_TOKEN_FILE`), and exactly one ready Nomad client node that exposes positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
 
 ### state
@@ -1010,9 +1010,10 @@ of the installation is to join this database rather than a second store.
 With submit configured, two folders of the host are open to runs:
 `execution.staging_root_dir` and `execution.results_root_dir`, which hold what
 runs read and write. ES refuses a config in which `state.dir` or any file of
-"Paths a service trusts" lies inside one of the two, or one of the two inside
-it: a run could read a key there, or replace it. The refusal names the field
-and the folder's field.
+"Paths a service trusts", except the config file itself, lies inside one of
+the two, or one of the two inside it: a run could read a key there, or replace
+it. The refusal names the field and the folder's field. ES does not check where
+its config file lies, so keep that out of both folders yourself.
 
 ### Retired Remote Alpha existing-host ES helpers
 
@@ -1400,7 +1401,7 @@ Readiness does **not** prove that a workload can use a credential: no run has a 
 
 The runtime supervisor starts as `0:0` and launches the workload as fixed UID:GID `10000:10000` with no supplemental groups and no privilege-escalation path. Root workloads and arbitrary image-user execution are out of scope for this slice.
 
-A Remote Supported-Host Alpha box still has the SPIRE entry of the identity all runs shared, `spiffe://execution.internal/workload` with the selectors `unix:uid:0` plus `unix:gid:0`, and scripts for that box still check it. That selector set is broad across root-owned processes. No run uses the entry anymore, and it must be deleted before a run gets an identity again. Workstream F slice F1 replaces it (`.docs/system_overview/runtime_identity_handoff.md`, section 11): one entry per named workload with the selectors `docker:label:execution-substrate.workload-identity:<name>` and `unix:uid:0`, and no entry that matches every root process.
+A Remote Supported-Host Alpha box from before WI-3b still has the SPIRE entry of the shared identity, `spiffe://execution.internal/workload` with the selectors `unix:uid:0` plus `unix:gid:0`, and scripts for that box still check it. That selector set is broad across root-owned processes. Current ES uses the entry for no run, and it must be deleted before a run gets an identity again. Workstream F slice F1 replaces it (`.docs/system_overview/runtime_identity_handoff.md`, section 11): one entry per named workload with the selectors `docker:label:execution-substrate.workload-identity:<name>` and `unix:uid:0`, and no entry that matches every root process.
 
 For the current Remote Supported-Host Alpha service hardening tranche, scoped
 honestly as `AGS sealed + ARS de-root + EGS de-root`:

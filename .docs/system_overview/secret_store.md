@@ -20,8 +20,8 @@ this paragraph. `scripts/vault_setup.sh` sets Vault up for this contract
 (section 7).
 
 This contract is about the secrets of the services. It is not about workloads:
-a run never reaches this store, and no run gets anything from a Vault until it
-has an identity of its own
+a run never reaches this store, and ES gives no run a login for any Vault until
+it has an identity of its own
 ([named workload identities](named_workload_identities.md)).
 
 ## 2. What belongs in the store

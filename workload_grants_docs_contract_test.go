@@ -121,7 +121,7 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 	assertContainsAll(t, "workload grants configuration", grants,
 		"`admission_policy.workload_grants`",
 		"Requests cannot carry grants, CP does not define or supply them, and IM remains readiness, provenance and diagnostics only.",
-		"No setting turns grants off. A configuration without `workload_grants`, or with no rules, admits only runs that request no network and whose runtime profile needs no credential, and those runs receive no identity. No runtime profile needs a credential today, so such a configuration admits every run that requests no network.",
+		"No setting turns grants off. A configuration without `workload_grants`, or with no rules, admits only runs that request no network and whose runtime profile needs no credential, and those runs receive no identity. No runtime profile needs a credential today, so a run that requests no network needs no grant.",
 		"A name is 1 to 63 characters from `a-z`, `0-9` and `-`, starting with a letter or a digit.",
 		"Until WI-4, the only accepted lane is `unrestricted` with `reaches_workload_vault=true`, realized as the current `bridge` network mode. On the Remote Supported Host Alpha box that network sits under the host firewall",
 		"Supported-local hosts have no host firewall, so there `unrestricted` is the full `bridge` network, which reaches the local network and host services.",
@@ -200,7 +200,7 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 		"[`"+standingWorkstreamsPath+"` § Workstream F decision record]("+standingWorkstreamsPath+"#workstream-f-decision-record)",
 	)
 	assertContainsAll(t, "Workstream F record F1", f1,
-		"F1 is the next behavior-changing Workstream F slice, approved by the project owner. Its caller refusal (WI-3a), its network grants (WI-2) and the end of the identity all runs shared (WI-3b) are implemented; the rest is not yet implemented. The decision is section 11 of `.docs/system_overview/runtime_identity_handoff.md`; the workload grants it adds to C6 are section 5B of `.docs/execution_lifecycle/contracts.md`.",
+		"F1 is the next behavior-changing Workstream F slice, approved by the project owner. Its caller refusal (WI-3a), its network grants (WI-2) and the end of the shared identity (WI-3b) are implemented; the rest is not yet implemented. The decision is section 11 of `.docs/system_overview/runtime_identity_handoff.md`; the workload grants it adds to C6 are section 5B of `.docs/execution_lifecycle/contracts.md`.",
 		"It closes two gaps that existed before F1: every workload run shared one SPIFFE ID and one Vault role, so any workload could read any other workload's secrets; and the publisher's signed `network_access` alone decided network access.",
 		"`spiffe://execution.internal/workload/<name>`, with its own SPIRE entry (Docker label selector plus `unix:uid:0`) and its own Vault role and policy.",
 		"The entry that gives `spiffe://execution.internal/workload` to every root process on the host is removed. ES picks the name from owner grant rules and holds no SPIRE or Vault administrative access; publishers request no name.",
@@ -215,7 +215,7 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 		"The C6 workload-grant follow-up is part of Workstream F slice F1: two built-in policies read exact-match owner grants from ES deployment/admin configuration, keep every absence listed for the configurable-input follow-up, and cannot be turned off. The network policy is implemented; the identity policy is not yet implemented.",
 	)
 	assertContainsAll(t, "hardening tranche F1 edges", hostRuntimeSection(t, raHardeningHeading),
-		"The root-start runtime supervisor and Nomad task `User: \"0:0\"` remain bounded compatibility edges. No run has a workload identity, so no run uses the SPIRE Workload API socket or the workload-zone Vault. On a host that still has the SPIRE entry all runs shared, the broad root selector posture remains until the last step of WI-3b deletes the entry (`.docs/system_overview/named_workload_identities.md`, section 3).",
+		"The root-start runtime supervisor and Nomad task `User: \"0:0\"` remain bounded compatibility edges. No run has a workload identity, so ES gives no run the SPIRE Workload API socket or a login for the workload-zone Vault. On a host that still has the shared SPIRE entry, the broad root selector posture remains until the last step of WI-3b deletes the entry (`.docs/system_overview/named_workload_identities.md`, section 3).",
 		"ES has no setting for the SPIRE Workload API socket and mounts neither the socket nor its folder into a run.",
 	)
 	assertContainsAll(t, "host network slice F1 firewall", hostRuntimeSection(t, raHostNetworkHeading),
@@ -296,7 +296,7 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 		"A rule's `signer_key_id` must be `verification.provenance.key_id`, the only key ES admits artifact evidence from, and its `runtime_profile` must be `static-script/default` or `agent/v1`.",
 		"Today's grants, written by the example configurations, `scripts/72_supported_local_setup.sh` and the Remote Alpha ES upgrade (`scripts/internal/remote_alpha_upgrade_es.py migrate-config`), give the lane `unrestricted` to `static-script` runs on `static-script/default`, and none to runs on `agent/v1`, for each `<prefix>` in `authorization.allowed_spiffe_path_prefixes`, where `spiffe://execution.internal/<prefix>` is both the publisher and the caller, signed with the provenance key.",
 		"While any rule grants the lane `unrestricted`, readiness reports `workload_egress_unrestricted=true`: `scripts/10_health_check.sh` prints that line in its \"workload grants\" section.",
-		"A Remote Supported-Host Alpha box still has the SPIRE entry of the identity all runs shared, `spiffe://execution.internal/workload` with the selectors `unix:uid:0` plus `unix:gid:0`, and scripts for that box still check it. That selector set is broad across root-owned processes. No run uses the entry anymore, and it must be deleted before a run gets an identity again. Workstream F slice F1 replaces it (`.docs/system_overview/runtime_identity_handoff.md`, section 11): one entry per named workload with the selectors `docker:label:execution-substrate.workload-identity:<name>` and `unix:uid:0`, and no entry that matches every root process.",
+		"A Remote Supported-Host Alpha box from before WI-3b still has the SPIRE entry of the shared identity, `spiffe://execution.internal/workload` with the selectors `unix:uid:0` plus `unix:gid:0`, and scripts for that box still check it. That selector set is broad across root-owned processes. Current ES uses the entry for no run, and it must be deleted before a run gets an identity again. Workstream F slice F1 replaces it (`.docs/system_overview/runtime_identity_handoff.md`, section 11): one entry per named workload with the selectors `docker:label:execution-substrate.workload-identity:<name>` and `unix:uid:0`, and no entry that matches every root process.",
 	)
 
 	remoteAlpha := compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"))
@@ -336,7 +336,7 @@ var f1StatusSentences = []struct {
 }{
 	{standingWorkstreamsPath, "The network policy is implemented; the identity policy is not yet implemented.",
 		[]string{"identity grants (WI-3e)"}},
-	{standingWorkstreamsPath, "Its caller refusal (WI-3a), its network grants (WI-2) and the end of the identity all runs shared (WI-3b) are implemented; the rest is not yet implemented.",
+	{standingWorkstreamsPath, "Its caller refusal (WI-3a), its network grants (WI-2) and the end of the shared identity (WI-3b) are implemented; the rest is not yet implemented.",
 		[]string{"identity grants (WI-3e)"}},
 	{standingWorkstreamsPath, "Until the others land, ES refuses a configuration that names an identity.",
 		[]string{"identity grants (WI-3e)"}},
@@ -352,7 +352,7 @@ var f1StatusSentences = []struct {
 		[]string{"identity grants (WI-3e)"}},
 	{".docs/execution_lifecycle/contracts.md", "Until then no run has a workload identity, whatever its runtime profile (section 14).",
 		[]string{"identity grants (WI-3e)"}},
-	{".docs/execution_lifecycle/contracts.md", "No runtime profile needs a credential today, so such a configuration admits every run that requests no network.",
+	{".docs/execution_lifecycle/contracts.md", "No runtime profile needs a credential today, so a run that requests no network needs no grant.",
 		[]string{"identity grants (WI-3e)"}},
 	{".docs/execution_lifecycle/contracts.md", "- Until WI-3f, ES startup refuses every rule whose `runtime_profile` is `agent/v1` and whose `egress_lane` names a lane with `reaches_workload_vault=true`, whether or not `execution.runtime_profiles.agent.enabled` is set.",
 		[]string{"identity grants (WI-3e)"}},
@@ -560,12 +560,13 @@ var noRunHasAnIdentity = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\bno run has (?:a workload |an )?identity\b`),
 	regexp.MustCompile(`(?i)\bno run has (?:one|these paths|today)\b`),
 	regexp.MustCompile(`(?i)\bno run (?:gets|uses) the (?:raw )?(?:SPIRE|helper)\b`),
-	regexp.MustCompile(`(?i)\bno run (?:starts|logs in)\b`),
+	regexp.MustCompile(`(?i)\bno run starts\b`),
 	regexp.MustCompile(`(?i)\bhands no run an identity\b`),
+	regexp.MustCompile(`(?i)\bES gives no run\b`),
 	regexp.MustCompile(`(?i)\btoday is every run\b`),
 	regexp.MustCompile(`(?i)\bholds for every run today\b`),
 	regexp.MustCompile(`(?i)\bthe run has no (?:workload )?identity\b`),
-	regexp.MustCompile(`(?i)\bno service, run or helper calls SPIRE\b`),
+	regexp.MustCompile(`(?i)\bno service and no helper calls SPIRE\b`),
 	regexp.MustCompile(`(?i)\bA run gets no identity\b`),
 }
 

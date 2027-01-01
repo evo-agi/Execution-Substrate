@@ -45,7 +45,7 @@ now keeps a record of what it admits and refuses (B12).
 | A2 | ES is not an AI agent. It decides whether an agent's package may run. | `can say now` | No real coding agent has been run through ES yet (G-06). | [README § Components](../../README.md#components) and [§ Current status](../../README.md#current-status) |
 | A3 | ES is for teams that let agents or other automation work on machines they run themselves. | `unproven` | "Our first buyer hypothesis". | [First buyer hypothesis](first-buyer-and-failure-mode.md#3-first-buyer-hypothesis) |
 | A4 | Agents can act faster than the controls, logs and approvals around them. | `unproven` | "The problem we want to test". | [Failure mode hypothesis](first-buyer-and-failure-mode.md#4-failure-mode-hypothesis) |
-| A6 | ES works with other tools and does not replace them: Nomad schedules, Docker runs the container, and Vault keeps the keys that AGS and EGS sign with. | `can say now` | These three are what ES works with today. No run uses Vault (D6). | [README § Components](../../README.md#components); [boundaries § 8](../system_overview/boundaries.md#8-es-boundary); [Secret store § 1](../system_overview/secret_store.md#1-purpose-and-status) |
+| A6 | ES works with other tools and does not replace them: Nomad schedules, Docker runs the container, and Vault keeps the keys that AGS and EGS sign with. | `can say now` | These three are what ES works with today. ES gives no run a login for Vault (D6). | [README § Components](../../README.md#components); [boundaries § 8](../system_overview/boundaries.md#8-es-boundary); [Secret store § 1](../system_overview/secret_store.md#1-purpose-and-status) |
 
 ### Admission
 

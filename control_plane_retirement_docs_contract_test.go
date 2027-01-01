@@ -165,7 +165,7 @@ var retirementSentences = map[string][]string{
 	},
 	".docs/system_overview/remote_supported_host_alpha.md": {
 		"The tests (`scripts/remote_alpha_upgrade_es_test.go`, `scripts/remote_alpha_upgrade_es_host_test.go`, `scripts/remote_alpha_upgrade_es_drop_retired_settings_test.go`, `scripts/remote_alpha_upgrade_es_rollback_report_test.go`, `scripts/remote_alpha_upgrade_es_restore_outcome_test.go`, `scripts/remote_alpha_upgrade_es_signal_start_test.go` and `scripts/remote_alpha_upgrade_es_config_check_test.go`) run `check`,",
-		"Current ES refuses an `es.json` that still has a setting of something ES no longer has. A box that an earlier upgrade moved to HTTPS still has two kinds: - the retired runtime profile: the block `execution.runtime_profiles.control_plane_normal_shell`, and a workload grant for the profile where someone wrote one; - the workload identity that all runs shared: `runtime_config`, `workload_vault_auth`, `execution.spire_workload_api_socket_path` and, where someone set it, `execution.runtime_identity_tmpfs_size`.",
+		"Current ES refuses an `es.json` that still has a setting of something ES no longer has. A box that an earlier upgrade moved to HTTPS still has two kinds: - the retired runtime profile: the block `execution.runtime_profiles.control_plane_normal_shell`, and a workload grant for the profile where someone wrote one; - the shared workload identity: `runtime_config`, `workload_vault_auth`, `execution.spire_workload_api_socket_path` and, where someone set it, `execution.runtime_identity_tmpfs_size`.",
 		"So `drop-retired-settings` has to run before the ES binary deployment brings a current ES; the deployment's config check stops it otherwise.",
 		"An ES that still gives runs that identity does not start on the result, so do not restart ES between this command and the deployment.",
 		"Copying the folder that `state.dir` names takes a restart (step 3 of the ES binary deployment), so make that copy before this command.",
@@ -185,7 +185,7 @@ var retirementSentences = map[string][]string{
 		"Anything else that was taken out in the meantime, such as a workload grant or a caller outside a bound namespace, is there again and counts as soon as ES restarts.",
 		"So take it out again before you restart ES.",
 		"`migrate-config`, the step of `apply` that writes the grants, changes nothing in an `es.json` that already reaches Nomad over HTTPS: it refuses one that still has a retired setting or has no workload grants.",
-		"- `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes the settings that current ES refuses out of the installed `es.json`: those of the retired runtime profile `control-plane-normal-shell/v1` and of the workload identity that all runs shared (\"The retired settings\" below).",
+		"- `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes the settings that current ES refuses out of the installed `es.json`: those of the retired runtime profile `control-plane-normal-shell/v1` and of the shared workload identity (\"The retired settings\" below).",
 		"With `--dry-run` it only prints what it would take out.",
 		"They run `drop-retired-settings` on an `es.json` with and without grants of its own and hold the whole file to the old one without the retired settings, ES's own `config.Load` to the result, the file's owner and mode, the backup, the lock and each refusal.",
 		"A client may consume runtime identity/Vault handoff evidence, but does not own credential acquisition, Vault tokens, SPIRE identity issuance, or ES runtime handoff boundaries.",
@@ -328,7 +328,7 @@ var retiredNameMentions = map[string][]string{
 		"\"control_plane_uri\": \"spiffe://execution.internal/service/control-plane\",",
 	},
 	".docs/system_overview/remote_supported_host_alpha.md": {
-		"those of the retired runtime profile `control-plane-normal-shell/v1` and of the workload identity that all runs shared",
+		"those of the retired runtime profile `control-plane-normal-shell/v1` and of the shared workload identity",
 		"- the retired runtime profile: the block `execution.runtime_profiles.control_plane_normal_shell`,",
 		"takes out that block, also when it is disabled, every grant whose `runtime_profile` is `control-plane-normal-shell/v1`,",
 		"It does not take the caller `service/control-plane` out of an allowlist,",

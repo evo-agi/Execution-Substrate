@@ -691,7 +691,7 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 			"Treat EGS `publication.version` as service-owned publication metadata, not transport/schema/API versioning.",
 		}},
 		{standingWorkstreamsPath, "Workstream F planning direction", []string{
-			"## Workstream F decision record No run has a workload identity today: the one that all runs shared is gone (F1 below, WI-3b). The runtime helper, its endpoint and the decisions on them in this record are what WI-3e builds on.",
+			"## Workstream F decision record No run has a workload identity today: the shared one is gone (F1 below, WI-3b). The runtime helper, its endpoint and the decisions on them in this record are what WI-3e builds on.",
 			"Current bounded planning direction: - Preserve",
 			"Preserve `EXEC_WORKLOAD_IDENTITY_ENDPOINT` as the workload-visible discovery contract unless a later stop-condition justifies reopening it explicitly.",
 			"Prefer a platform-owned runtime identity companion/bridge injected with the workload allocation over direct workload access to SPIRE internals or ES-owned runtime token minting.",

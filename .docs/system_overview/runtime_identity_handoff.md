@@ -15,7 +15,7 @@ inputs, or support-bundle input shapes.
 Workstream F continues only once this document matches current code and tests
 on implemented behavior.
 
-No run has a workload identity today: the one that all runs shared is gone
+No run has a workload identity today: the shared one is gone
 (section 11.5). Sections 2 to 10 say who owns what in the handoff to a run
 that has one. The code they describe stays in `es/runtimehelper`, with its
 tests, and WI-3e puts it back to use for named identities
@@ -77,7 +77,7 @@ tests, and WI-3e puts it back to use for named identities
 | `EXEC_WORKLOAD_IDENTITY_ENDPOINT` | `Current invariant`, `Bounded slice rule` | The env var is the bounded workload-visible discovery contract. It names the platform-owned endpoint URI. |
 | Raw SPIRE Workload API socket | `Security-sensitive secret-bearing surface`, `Temporary compatibility edge` | Raw SPIRE access is helper-private and must not be exposed to workload env, workload mounts, workload-authored code, `authority_handoff`, logs, reports, support bundles, or `.out` artifacts. |
 | Runtime supervisor/helper endpoint implementation | `Bounded slice rule`, `Implementation detail`, `Workstream F stop line` | The supervisor/helper owns in-task endpoint serving, helper-private SPIRE traversal, readiness-before-workload, helper death task-fatal behavior, and root-to-workload boundary enforcement. |
-| Helper and supervisor start as `0:0`, Nomad task `User: "0:0"`, fixed workload `10000:10000`, no supplemental groups | `Temporary compatibility edge`, `Bounded slice rule` | These are current compatibility-heavy runtime boundaries needed by the landed slice. Every run has them, with or without an identity. They are not a claim of rootless helper startup, rootless Nomad client, arbitrary image-user execution, or final runtime de-root. |
+| Helper and supervisor start as `0:0`, Nomad task `User: "0:0"`, fixed workload `10000:10000`, no supplemental groups | `Temporary compatibility edge`, `Bounded slice rule` | These are current compatibility-heavy runtime boundaries needed by the landed slice. Every run has them but the helper, with or without an identity. They are not a claim of rootless helper startup, rootless Nomad client, arbitrary image-user execution, or final runtime de-root. |
 | `/run/es-runtime-identity/<run_id>/endpoint` and helper-private `internal/spire-agent.sock` | `Temporary compatibility edge`, `Reopened redesign seam` | No run has these paths today. `/run/es-runtime-identity` stays reserved, so no caller mount overlaps it, but the path layout remains reopened. |
 | `/execution/staged`, `/execution/run`, `/execution/run/result`, `/execution/run/platform`, and `/execution/run/work` | `Temporary compatibility edge`, `Reopened redesign seam` | Current runtime package and reserved-path conventions are active today and must be intentionally retained or replaced later. |
 | SPIRE JWT-SVID issuance | `Current invariant`, `Security-sensitive secret-bearing surface` | SPIRE owns JWT-SVID issuance. ES does not mint, sign, broker, validate, store, or expose JWT-SVID payloads. |

@@ -261,7 +261,7 @@ reclamation policy or a runtime read probe.
 
 ## Example: Runtime Identity
 
-No run has a workload identity today, so ES checks only what every run needs:
+No run has a workload identity today, so of these checks only those that every run needs are left:
 
 - static validation proves that caller mounts do not overlap the reserved
   runtime-identity path and that the configured runtime-support binary path is

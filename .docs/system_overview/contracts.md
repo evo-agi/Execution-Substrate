@@ -1437,7 +1437,8 @@ current behavior.
   identity helper.
 - Nomad and Docker carry the task and mounts, but they do not own the handoff semantics.
 
-No service, run or helper calls SPIRE or the workload-zone Vault today.
+No service and no helper calls SPIRE or the workload-zone Vault today, and ES
+gives no run what it needs to log in to either.
 
 ### Public surface
 
@@ -1451,7 +1452,7 @@ Current ES read handoff surface:
 - `authority_handoff.authority_path = "none"`
 - `authority_handoff.runtime_profile.name`
 - `authority_handoff.identity_handoff.mode = "none"`
-- `authority_handoff.evidence` labels whether each fact came from the submitted runtime spec or submitted runtime metadata.
+- `authority_handoff.evidence` names where the facts come from: `submitted_runtime_spec` for the handoff as a whole, `es_selected_runtime_profile` for the runtime profile, and `submitted_runtime_environment` for the absence of an identity.
 
 This surface is intentionally non-secret and read-only.
 

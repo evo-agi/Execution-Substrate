@@ -124,7 +124,7 @@ func TestSecretStoreDocsSayWhichServicesUseIt(t *testing.T) {
 // secretStoreRules are the sentences and table rows of the contract that the
 // code, the setup of a store or a service has to follow, in their order.
 var secretStoreRules = []string{
-	"This contract is about the secrets of the services. It is not about workloads: a run never reaches this store, and no run gets anything from a Vault until it has an identity of its own ([named workload identities](named_workload_identities.md)).",
+	"This contract is about the secrets of the services. It is not about workloads: a run never reaches this store, and ES gives no run a login for any Vault until it has an identity of its own ([named workload identities](named_workload_identities.md)).",
 	"- The private keys that a service signs with. They are made inside the store, and no service can read one out of it. Whoever has full rights in the store can (section 6).",
 	"- The values a service presents to another system or uses itself, such as a token or a symmetric key. The service reads them.",
 	"- the private keys of TLS certificates, the one for the login to the store included.",

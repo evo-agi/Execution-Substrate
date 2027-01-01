@@ -23,7 +23,7 @@ The lower-level `scripts/02_start_*.sh` through `scripts/06_start_nomad.sh` help
 The readiness vocabulary for that primary path is now:
 
 - `service health`: the public health surfaces for ARS, EGS, AGS, and ES are up and reporting ready
-- `prepare-ready`: service health; ES needs nothing else to answer `:prepare`
+- `prepare-ready`: service health. It does not show that ARS lets ES read artifacts, which `:prepare` needs too: ARS answers `/health` before it checks who asks
 - `submit-ready`: prepare-ready plus ES submit config present, Docker available, the image of an enabled `agent/v1` profile present and protected from Nomad's image cleanup, Nomad leader present, and exactly one ready Nomad client node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
 - `submit-ready` also requires Nomad to enable only the Docker driver, with its Docker plugin refusing privileged containers and allowing only ES's runtime-helper capabilities
 
