@@ -2935,7 +2935,6 @@ Successful response is `200` JSON with these fields:
 - Current helper/root/Nomad task user/SPIRE traversal/reserved-path surfaces
   are bounded or compatibility-heavy, not final generalized architecture.
 - EGS `publication.version`, EGS unsigned publication metadata, AGS
-
   `policy_decisions`, retained bundles, `outcome_evidence`,
   `authority_handoff`, IM profiles, support bundles, logs, traces, reports,
   `.out` artifacts, and CP review/approval/checkpoint/finalization state are

@@ -434,7 +434,6 @@ evidence.
   section 14). F0 records who owns what for a run that has one: runtime
   identity handoff is ES-selected and platform-delivered. ES owns handoff
   selection, env injection,
-
   reserved path layout, mounts, and Nomad job construction; the runtime
   supervisor/helper owns in-task endpoint implementation, helper-private SPIRE
   traversal, readiness-before-workload, and root-to-workload privilege

@@ -608,6 +608,18 @@ func TestRemoteAlphaUpgradeESPutBackIdentitySettingsRefusals(t *testing.T) {
 				authorization["allowed_spiffe_path_prefixes"] = append(authorization["allowed_spiffe_path_prefixes"].([]any), "service/new")
 			})
 		}, letInSince("the caller service/new")},
+		{"a caller below an older entry", withIdentity(t), func(t *testing.T, h *upgradeHost, _ string) {
+			editESConfig(t, h, func(doc map[string]any) {
+				authorization := doc["authorization"].(map[string]any)
+				authorization["allowed_spiffe_path_prefixes"] = append(authorization["allowed_spiffe_path_prefixes"].([]any), "operator/local/laptop")
+			})
+		}, letInSince("the caller operator/local/laptop")},
+		{"a caller that differs in letter case only", withIdentity(t), func(t *testing.T, h *upgradeHost, _ string) {
+			editESConfig(t, h, func(doc map[string]any) {
+				authorization := doc["authorization"].(map[string]any)
+				authorization["allowed_spiffe_path_prefixes"] = append(authorization["allowed_spiffe_path_prefixes"].([]any), "Operator/local")
+			})
+		}, letInSince("the caller Operator/local")},
 		{"a workload grant added since", withIdentity(t), func(t *testing.T, h *upgradeHost, _ string) {
 			editESConfig(t, h, func(doc map[string]any) { doc["admission_policy"] = exampleWorkloadGrantsFor(t, "operator/local") })
 		}, letInSince("the workload grant operator-local-default, the egress lane unrestricted")},

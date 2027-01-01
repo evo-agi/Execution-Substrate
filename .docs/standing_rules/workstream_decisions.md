@@ -386,7 +386,6 @@ F0 - Runtime Identity Handoff Ownership Decision:
   `policy_decisions`, ARS blob mechanics, ES retained bundles,
   `outcome_evidence`, `authority_handoff`, IM profiles, support bundles, logs,
   traces, reports, `.out` artifacts, and CP
-
   review/approval/checkpoint/finalization state outside runtime-identity and
   credential authority.
 - F0 does not reopen Workstreams A/B/C, does not mark full Workstream D
