@@ -504,7 +504,6 @@ func accessRows() []accessRowCase {
 				nomad.jobSubmitter = testOtherCaller
 				return records, nomad, testCallerContext()
 			},
-			wantNomad:         map[string]int{"result": 1},
 			wantSetHandoff:    controlstate.HandoffConfirmed,
 			wantSetCalls:      1,
 			hasRecord:         true,
@@ -521,7 +520,7 @@ func accessRows() []accessRowCase {
 				return records, nomad, testCallerContext()
 			},
 			wantErr:           map[string]*Error{"status": executionNotFoundError(), "logs": executionNotFoundError(), "cancel": executionNotFoundError()},
-			wantNomad:         map[string]int{"status": 1, "logs": 1, "cancel": 1, "result": 1},
+			wantNomad:         map[string]int{"status": 1, "logs": 1, "cancel": 1},
 			hasRecord:         true,
 			wantRecordHandoff: controlstate.HandoffNotConfirmed,
 			wantKeptOpened:    map[string]bool{"result": true},
@@ -540,7 +539,7 @@ func accessRows() []accessRowCase {
 				"logs":   nomadUnavailableError("execution runtime returned status 503"),
 				"cancel": nomadUnavailableError("execution runtime returned status 503"),
 			},
-			wantNomad:         map[string]int{"status": 1, "logs": 1, "cancel": 1, "result": 1},
+			wantNomad:         map[string]int{"status": 1, "logs": 1, "cancel": 1},
 			hasRecord:         true,
 			wantRecordHandoff: controlstate.HandoffNotConfirmed,
 			wantKeptOpened:    map[string]bool{"result": true},
@@ -572,6 +571,12 @@ func TestRunRecordAccessAcrossLifecycleRoutes(t *testing.T) {
 					answer, err = callSettled(t, route, service, ctx, locator.RunID)
 				})
 				wantErr := row.wantErr[route.name]
+				wantSetCalls, wantRecordHandoff := row.wantSetCalls, row.wantRecordHandoff
+				if route.name == "result" && wantSetCalls != 0 {
+					// The kept result is served without asking Nomad, so
+					// nothing confirms the handoff.
+					wantSetCalls, wantRecordHandoff = 0, controlstate.HandoffNotConfirmed
+				}
 				if wantErr != nil {
 					if !reflect.DeepEqual(answer, zeroValueOf(answer)) {
 						t.Fatalf("refusal answer = %+v, want the zero value", answer)
@@ -620,8 +625,8 @@ func TestRunRecordAccessAcrossLifecycleRoutes(t *testing.T) {
 							t.Fatalf("Run context error = %v, want nil", ctxErr)
 						}
 					}
-					if len(setCalls) != row.wantSetCalls {
-						t.Fatalf("SetHandoff calls = %+v, want %d", setCalls, row.wantSetCalls)
+					if len(setCalls) != wantSetCalls {
+						t.Fatalf("SetHandoff calls = %+v, want %d", setCalls, wantSetCalls)
 					}
 					for _, call := range setCalls {
 						if call.runID != locator.RunID || call.handoff != row.wantSetHandoff || call.contextErr != nil {
@@ -630,8 +635,8 @@ func TestRunRecordAccessAcrossLifecycleRoutes(t *testing.T) {
 					}
 					if row.hasRecord {
 						record, ok := records.stored(locator.RunID)
-						if !ok || record.Handoff != row.wantRecordHandoff {
-							t.Fatalf("stored record = %+v, want handoff %s", record, row.wantRecordHandoff)
+						if !ok || record.Handoff != wantRecordHandoff {
+							t.Fatalf("stored record = %+v, want handoff %s", record, wantRecordHandoff)
 						}
 					}
 				}
@@ -1158,21 +1163,23 @@ func TestRunRecordHandoffConfirmationFailureDoesNotChangeAnswer(t *testing.T) {
 			setErr := errors.New("synthetic handoff write failure")
 			records.failSetHandoff(accessRunID, setErr)
 			nomad := newAccessNomad()
-			service, locator := newAccessRouteFixture(t, records, nomad)
+			fixture, wantNomad := newAccessRouteFixture, accessDefaultNomadCounts[route.name]
+			if route.name == "result" {
+				// Only a result that ES has not kept asks Nomad.
+				fixture, wantNomad = newAccessRouteFixtureWithoutKeptResult, 2
+			}
+			service, locator := fixture(t, records, nomad)
 			var answer any
 			var err *Error
 			captured := captureAccessLog(t, func() {
 				answer, err = callSettled(t, route, service, testCallerContext(), locator.RunID)
 			})
-			if err != nil {
-				t.Fatalf("answer error = %+v, want baseline success", err)
-			}
-			if !reflect.DeepEqual(answer, baseline[route.name]) {
-				t.Fatalf("answer = %+v, want baseline %+v", answer, baseline[route.name])
-			}
-			wantNomad := accessDefaultNomadCounts[route.name]
 			if route.name == "result" {
-				wantNomad = 1
+				assertAccessError(t, err, resultUnavailableError("execution is not terminal"))
+			} else if err != nil {
+				t.Fatalf("answer error = %+v, want baseline success", err)
+			} else if !reflect.DeepEqual(answer, baseline[route.name]) {
+				t.Fatalf("answer = %+v, want baseline %+v", answer, baseline[route.name])
 			}
 			if requests := nomad.snapshot(); len(requests) != wantNomad {
 				t.Fatalf("Nomad requests = %v, want %d", requests, wantNomad)
@@ -1201,16 +1208,11 @@ func TestRunRecordHandoffConfirmationSurvivesCallerLeaving(t *testing.T) {
 		t.Run(route.name, func(t *testing.T) {
 			records := newAccessRunRecords()
 			records.put(accessRecord(accessRunID, testGrantCaller, controlstate.HandoffNotConfirmed))
-			nomad := newAccessNomad()
-			service, locator := newAccessRouteFixture(t, records, nomad)
+			service, locator := newAccessRouteFixtureWithoutKeptResult(t, records, newAccessNomad())
 			ctx, cancel := context.WithCancel(testCallerContext())
 			cancel()
 			_, err := callSettled(t, route, service, ctx, locator.RunID)
-			if route.name == "result" {
-				if err != nil {
-					t.Fatalf("result with kept result got %+v", err)
-				}
-			} else if err == nil {
+			if err == nil {
 				t.Fatalf("%s with a cancelled caller returned no error", route.name)
 			}
 			admitCalls, runCalls, runCtxErrs, setCalls := records.snapshot()
@@ -1283,8 +1285,8 @@ func TestRunRecordNotConfirmedWithoutRuntimeServesKeptResult(t *testing.T) {
 	records.put(accessRecord(locator.RunID, testGrantCaller, controlstate.HandoffNotConfirmed))
 	service.runs = records
 	access, accessErr := service.accessRunRecord(testCallerContext(), locator)
-	if accessErr != nil || !access.recorded || access.fetched || access.jobErr != nil {
-		t.Fatalf("accessRunRecord = %+v, %+v; want the recorded caller and no Nomad answer", access, accessErr)
+	if accessErr != nil || !access.recorded || !access.unconfirmed {
+		t.Fatalf("accessRunRecord = %+v, %+v; want the recorded caller of a run that is not confirmed", access, accessErr)
 	}
 	_, runCalls, _, setCalls := records.snapshot()
 	if len(runCalls) != 1 || len(setCalls) != 0 {
@@ -1467,6 +1469,38 @@ func TestResultWithRunRecordAndNoKeptResultUsesNomadAnswer(t *testing.T) {
 	}
 }
 
+// A kept result waits for no Nomad: a Nomad that hangs, or that has lost the
+// run, would otherwise keep the run's submitter from it.
+func TestAKeptResultAsksNomadNothing(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		handoff controlstate.RunHandoff
+	}{
+		{name: "no run record"},
+		{name: "confirmed", handoff: controlstate.HandoffConfirmed},
+		{name: "not confirmed", handoff: controlstate.HandoffNotConfirmed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			records := newAccessRunRecords()
+			if test.handoff != "" {
+				records.put(accessRecord(accessRunID, testGrantCaller, test.handoff))
+			}
+			service, locator, _ := newResultTestService(t)
+			writeRetainedResultBundleBytes(t, service, locator, []byte(accessKeptResult))
+			service.runs = records
+			service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Errorf("ES asked Nomad %s %s for a kept result", r.Method, r.URL.Path)
+				http.Error(w, "unexpected", http.StatusInternalServerError)
+			}))
+			bundle, err := service.Result(testCallerContext(), locator.RunID)
+			settleRunHandoffs(t, service)
+			if err != nil || string(bundle.Payload) != accessKeptResult {
+				t.Fatalf("Result = %q, %+v; want the kept result", bundle.Payload, err)
+			}
+		})
+	}
+}
+
 // ES answers a kept result before it compares the job's submitter, so only a
 // run without one shows that the result route follows the record there too.
 func TestResultThatIsNotKeptFollowsTheRecordAboutItsSubmitter(t *testing.T) {
@@ -1483,6 +1517,9 @@ func TestResultThatIsNotKeptFollowsTheRecordAboutItsSubmitter(t *testing.T) {
 				t.Fatalf("a run that is not over returned the result %q", bundle.Payload)
 			}
 			assertAccessError(t, err, resultUnavailableError("execution is not terminal"))
+			if record, _ := records.stored(locator.RunID); record.Handoff != controlstate.HandoffConfirmed {
+				t.Fatalf("stored handoff %s, want it confirmed by the job that Nomad showed", record.Handoff)
+			}
 		})
 	}
 }

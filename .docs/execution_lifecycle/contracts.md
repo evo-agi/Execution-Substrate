@@ -249,7 +249,8 @@ These labels are intentionally different. A contract may be live today, relied o
 - `status`, `logs`, `result` and `cancel` answer only the run's submitter.
   Any other allowed caller gets exactly the answer for a `run_id` that names
   no run, but for the one exception at the end of the next point: `404
-  execution_not_found` with the message `execution was not found`. While Nomad does not answer, both get
+  execution_not_found` with the message `execution was not found`. Both get the
+  same also while Nomad fails or keeps ES waiting, as a rule
   `503 execution_runtime_unavailable`, because ES takes the same steps for both:
   it reads the run record, for `result` it checks the results root, and it looks
   the job up. For that caller ES reads no allocation, logs or
@@ -272,14 +273,16 @@ These labels are intentionally different. A contract may be live today, relied o
 - A run whose run record says that it was never taken answers its submitter
   `404 execution_not_found` on these four routes too, and ES asks Nomad nothing
   about it. The record says so once ES has stored that it did not try to send
-  the run to Nomad. Until then, and for good when ES could not store it or
-  stopped before it did, the handoff is not confirmed, and ES asks Nomad for the
-  run's job.
-- ES holds the run records in memory as its installation database has them. It
-  reads them when it starts, and does not start when it cannot. So these four
+  the run to Nomad. As long as the record does not say so, the run answers its
+  submitter in the same way whether its handoff is confirmed or not.
+- ES holds the run records in memory. It reads them from its installation
+  database when it starts, and does not start when it cannot. From then on it
+  takes over each change once it knows that the change is stored. So these four
   routes wait for no disk under `state.dir`, and for no other request that
-  stores something there, to learn what the run record says. Were ES ever unable
-  to read one, they would answer every caller `503
+  stores something there, to learn what the run record says. After a write whose
+  outcome ES could not tell, the database can hold that change while these
+  routes do not know it, until ES is started again (section 5C). Were ES ever
+  unable to read a record, they would answer every caller `503
   execution_runtime_unavailable`, and ES would ask Nomad nothing.
 - The other two places are the job and the retained result. The Nomad job ES
   registers carries the submitter's SPIFFE ID in its job meta under
@@ -2569,8 +2572,7 @@ with a test that uses a result with such a setting.
 - `result` answers only the run's submitter (section 4, run submitter). ES
   serves a retained bundle when its authenticated record names the caller
   as submitter, and the run record, where there is one, names no other. It then
-  asks Nomad nothing for a run whose job Nomad has confirmed, and for one
-  without a run record. Otherwise it answers as it would for a
+  asks Nomad nothing. Otherwise it answers as it would for a
   `run_id` with no retained bundle: it needs the runtime, looks the job up
   and checks the run submitter, so a caller that is not the submitter
   gets `execution_not_found`, or `execution_runtime_unavailable` while Nomad
@@ -2584,9 +2586,8 @@ with a test that uses a result with such a setting.
   retains nor repairs the pair. A results root that fails its checks before
   ES opens the run's own folder answers `result_unavailable`, alike for every
   caller and every `run_id`, so a topology failure never falls through to Nomad.
-  Two steps on the run record can come before (section 4): a run whose record
-  says that it was never taken answers its submitter `execution_not_found`, and
-  ES asks Nomad for the job of a run whose handoff is not confirmed.
+  ES reads the run record before all of this (section 4): a run whose record
+  says that it was never taken answers its submitter `execution_not_found`.
 - Retained result bundles are stored outside `execution.staging_root_dir` under `execution.results_root_dir`.
 - Retained bundles are keyed by `run_id`.
 - The only public retained-result lookup reference documented today is the `run_id` in `GET /v1/executions/{run_id}/result`.

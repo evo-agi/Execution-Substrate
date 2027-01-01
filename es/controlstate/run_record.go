@@ -14,7 +14,8 @@ import (
 type RunHandoff string
 
 const (
-	// HandoffNotConfirmed is how every record begins, and how a crash leaves it.
+	// HandoffNotConfirmed is how every record begins. It stays until ES has
+	// stored one of the other two.
 	HandoffNotConfirmed RunHandoff = "not_confirmed"
 	// HandoffConfirmed: the runtime itself showed the run.
 	HandoffConfirmed RunHandoff = "confirmed"
@@ -77,7 +78,8 @@ type RunRecords interface {
 	// admission decisions like an entry that was not stored, and after
 	// ErrCommitUnknown none of them is stored until the database is opened again.
 	SetHandoff(ctx context.Context, runID string, handoff RunHandoff) error
-	// Run returns the record of a run as it was last stored, or ErrNoRunRecord.
+	// Run returns the record of a run as the last write that is known to be
+	// stored left it, or ErrNoRunRecord.
 	// It waits for no disk and for no write, its own run's included.
 	Run(ctx context.Context, runID string) (RunRecord, error)
 }

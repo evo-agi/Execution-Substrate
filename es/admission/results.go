@@ -71,12 +71,9 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 		return ExecutionResultBundle{}, err
 	}
 
-	job, jobErr := access.job, access.jobErr
-	if !access.fetched {
-		job, jobErr = s.nomadClient.fetchJob(ctx, locator.JobID())
-	}
-	if jobErr != nil {
-		return ExecutionResultBundle{}, jobErr
+	job, err := s.fetchRunJob(ctx, access)
+	if err != nil {
+		return ExecutionResultBundle{}, err
 	}
 	if err := access.submitterError(ctx, job); err != nil {
 		return ExecutionResultBundle{}, err
