@@ -224,7 +224,7 @@ func (h *serviceDropinHost) main(t *testing.T, env ...string) (string, error) {
 %[1]s_expected_service_dropin_path=%[3]q
 for step in $(compgen -A function remote_alpha_); do
   case "${step}" in
-    %[1]s_main | %[1]s_defaults | %[1]s_init_expected_slice_inputs | %[1]s_parse_args | %[1]s_refuse_foreign_unit_files | %[1]s_refuse_second_unit | %[1]s_refuse_bound_units | %[1]s_refuse_restarting_units | %[1]s_write_dropin | %[1]s_dropin_gives | %[1]s_restart_with_own_state | %[1]s_process_account | remote_alpha_remove_earlier_summary | remote_alpha_save_summary | remote_alpha_write_service_file) ;;
+    %[1]s_main | %[1]s_defaults | %[1]s_init_expected_slice_inputs | %[1]s_parse_args | %[1]s_refuse_foreign_unit_files | %[1]s_refuse_second_unit | %[1]s_refuse_bound_units | %[1]s_refuse_restarting_units | %[1]s_write_dropin | %[1]s_dropin_content | %[1]s_dropin_gives | %[1]s_restart_with_own_state | %[1]s_process_account | remote_alpha_remove_earlier_summary | remote_alpha_save_summary | remote_alpha_write_service_file) ;;
     *) eval "${step}() { return 0; }" ;;
   esac
 done
@@ -471,15 +471,17 @@ func TestRemoteAlphaServiceWithAnotherUmaskFails(t *testing.T) {
 	}
 }
 
-// A service that systemd does not enable is down after the host's next start.
-func TestRemoteAlphaServiceThatCannotBeEnabledFails(t *testing.T) {
+// A service that systemd does not enable is down after the host's next start. So
+// this stops the helper like any other step before the restart.
+func TestRemoteAlphaServiceThatCannotBeEnabledLeavesTheServiceAlone(t *testing.T) {
 	for _, helper := range serviceDropinHelpers {
 		t.Run(helper.service, func(t *testing.T) {
 			h := newServiceDropinHost(t, helper)
-			output, err := h.main(t, "SERVICE_DROPIN_TEST_FAIL=enable "+helper.service+".service")
-			h.requireSystemctl(t, h.restarted()...)
-			if err == nil || !strings.Contains(output, " hardening finished with validation failures; see ") {
-				t.Errorf("the helper ended with %v and said %q; want a failure", err, output)
+			unit := helper.service + ".service"
+			output, err := h.main(t, "SERVICE_DROPIN_TEST_FAIL=enable "+unit)
+			h.requireSystemctl(t, h.restarted()[:2]...)
+			if want := "systemd cannot enable " + unit + ", read why with: systemctl enable " + unit + ", then run this tool again; " + unit + " was not restarted\n"; err == nil || output != want {
+				t.Errorf("the helper ended with %v and said %q; want a failure that says %q", err, output, want)
 			}
 		})
 	}
@@ -1054,6 +1056,16 @@ func TestRemoteAlphaARSHardeningRefusesWhileAUnitWouldStartARS(t *testing.T) {
 			h.requireRefusal(t, before, output, err, tc.want)
 		})
 	}
+	// A look that a broken program can blind would find nothing and go on.
+	for _, broken := range []string{"tail", "grep"} {
+		t.Run(broken+" cannot run", func(t *testing.T) {
+			h := newServiceDropinHost(t, helper)
+			writeExecutable(t, h.bin, broken, "#!/bin/sh\nexit 127\n")
+			before := folderTree(t, filepath.Dir(h.folder))
+			output, err := h.main(t, "SERVICE_DROPIN_TEST_NEEDING=a-active.service no 100ms\nb-active.service always 100ms")
+			h.requireRefusal(t, before, output, err, serviceRestartingRefusal("ars", [][2]string{{"b-active.service", "100ms"}}, strings.TrimSpace))
+		})
+	}
 }
 
 // Only ARS keeps files. It writes them as its old account until it ends, so
@@ -1089,7 +1101,7 @@ func TestRemoteAlphaARSStateChangesHandsWhileARSIsStopped(t *testing.T) {
 	// the helper stays for the restart. After that, a signal ends it. The signal
 	// comes when the shell waits for its command: bash 5.2 hangs on a SIGINT that
 	// comes in the instant in which it starts to wait.
-	for _, signal := range []string{"HUP", "INT", "TERM"} {
+	for _, signal := range []string{"HUP", "INT", "TERM", "PIPE"} {
 		t.Run("a signal while ARS is stopped, "+signal, func(t *testing.T) {
 			h := newServiceDropinHost(t, helper)
 			real := filepath.Join(h.bin, "systemctl-stand-in")

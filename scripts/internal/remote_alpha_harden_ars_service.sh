@@ -387,7 +387,7 @@ for part in sys.argv[2].split("."):
         value = None
         break
 if value is None:
-    sys.exit(1)
+    sys.exit(f"remote alpha ARS hardening: {sys.argv[1]} has no {sys.argv[2]}")
 if isinstance(value, bool):
     print("true" if value else "false")
 elif isinstance(value, (dict, list)):
@@ -743,18 +743,18 @@ remote_alpha_ars_hardening_verify_runtime_paths() {
     "tls.client_ca_file" \
     "storage.root_dir" \
     "storage.index_file"; do
-    value="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "${field}" 2>/dev/null || true)"
+    value="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "${field}")" || return 1
     [[ -n "${value}" ]] || continue
     paths+=("${field}:${value}")
   done
 
-  value="$(remote_alpha_ars_hardening_json_field "${ags_runtime_meta_path}" "config_path" 2>/dev/null || true)"
+  value="$(remote_alpha_ars_hardening_json_field "${ags_runtime_meta_path}" "config_path")" || return 1
   if [[ -n "${value}" ]]; then
     paths+=("ags.config_path:${value}")
   fi
 
   for field in "ca_cert" "operator_cert" "operator_key"; do
-    value="$(remote_alpha_ars_hardening_json_field "${health_env_meta_path}" "${field}" 2>/dev/null || true)"
+    value="$(remote_alpha_ars_hardening_json_field "${health_env_meta_path}" "${field}")" || return 1
     [[ -n "${value}" ]] || continue
     paths+=("${field}:${value}")
   done
@@ -772,8 +772,7 @@ remote_alpha_ars_hardening_verify_runtime_paths() {
 remote_alpha_ars_hardening_assert_unit_execstart() {
   local exec_start=""
 
-  exec_start="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service" -p ExecStart 2>/dev/null || true)"
-  if [[ -z "${exec_start}" ]]; then
+  if ! exec_start="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service" -p ExecStart 2>/dev/null)" || [[ -z "${exec_start}" ]]; then
     echo "failed to read ExecStart for ${REMOTE_ALPHA_SERVICE_NAME}.service" >&2
     return 1
   fi
@@ -824,9 +823,9 @@ remote_alpha_ars_hardening_prepare_tls_material() {
   local runtime_meta_path=$1
   local cert_source key_source ca_source
 
-  cert_source="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "tls.cert_file")"
-  key_source="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "tls.key_file")"
-  ca_source="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "tls.client_ca_file")"
+  cert_source="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "tls.cert_file")" || return 1
+  key_source="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "tls.key_file")" || return 1
+  ca_source="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "tls.client_ca_file")" || return 1
 
   # The folder gets its group and mode before any file goes into it.
   mkdir -p -- "${REMOTE_ALPHA_TLS_DIR}" || return 1
@@ -872,9 +871,9 @@ remote_alpha_ars_hardening_apply_state_permissions() {
   local runtime_meta_path=$1
   local state_root_dir blob_root index_file
 
-  state_root_dir="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "storage.state_root_dir")"
-  blob_root="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "storage.root_dir")"
-  index_file="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "storage.index_file")"
+  state_root_dir="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "storage.state_root_dir")" || return 1
+  blob_root="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "storage.root_dir")" || return 1
+  index_file="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "storage.index_file")" || return 1
 
   local service_uid service_gid
   service_uid="$(id -u "${REMOTE_ALPHA_SERVICE_USER}")" || return 1
@@ -1004,6 +1003,15 @@ except OSError as exc:
     print(f"remote alpha ARS hardening: could not set the ARS state owners and modes: {exc}", file=sys.stderr)
     sys.exit(1)
 PY
+}
+
+remote_alpha_ars_hardening_dropin_content() {
+  cat <<EOF
+[Service]
+User=${REMOTE_ALPHA_SERVICE_USER}
+Group=${REMOTE_ALPHA_SERVICE_GROUP}
+UMask=0027
+EOF
 }
 
 # See unit_file_problem below.
@@ -1286,12 +1294,9 @@ REMOTE_ALPHA_SECOND_UNIT_PY
 # only when it is whole and on disk. It holds no secret, and every account may
 # read it.
 remote_alpha_ars_hardening_write_dropin() {
-  local dropin_group="root"
-  local dropin="[Service]
-User=${REMOTE_ALPHA_SERVICE_USER}
-Group=${REMOTE_ALPHA_SERVICE_GROUP}
-UMask=0027"
+  local dropin_group="root" dropin=""
 
+  dropin="$(remote_alpha_ars_hardening_dropin_content)" || return 1
   install -d -m 0755 "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" || return 1
   remote_alpha_write_service_file "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" "${dropin_group}" <<<"${dropin}" || return 1
   chmod 0644 "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" || return 1
@@ -1341,27 +1346,37 @@ remote_alpha_ars_hardening_refuse_bound_units() {
 # A unit that needs ARS can end when ARS does. When systemd starts it again at
 # once, it starts ARS with it, and that cancels the stop of ARS.
 remote_alpha_ars_hardening_refuse_restarting_units() {
-  local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" needing="" name="" shown="" delay="" quick="" command="systemctl stop"
+  local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" needing="" name="" shown="" quick="" command="systemctl stop"
+  local not_again=$'\n(ActiveState=(inactive|failed)|Restart=no)\n'
+  # Less than a second.
+  local soon=$'\nRestartUSec=(0|[0-9.]+[mu]s)\n'
+  local LC_ALL=C
 
   # Without --full, systemctl cuts a long name.
   if ! needing="$(systemctl list-dependencies --reverse --all --plain --full "${unit}")"; then
     echo "cannot ask systemd which units need ${unit}; ${unit} was not restarted" >&2
     return 1
   fi
-  # The first line is ARS itself.
-  while read -r name; do
+  # Bash alone reads the answers: a tail or a grep that cannot run would look
+  # like an answer without such a unit. The first line is ARS itself.
+  needing="${needing}"$'\n'
+  needing="${needing#*$'\n'}"
+  while [[ -n "${needing}" ]]; do
+    name="${needing%%$'\n'*}"
+    name="${name##* }"
+    needing="${needing#*$'\n'}"
     if ! shown="$(systemctl show "${name}" -p ActiveState -p Restart -p RestartUSec)"; then
       echo "cannot ask systemd when it restarts ${name}; ${unit} was not restarted" >&2
       return 1
     fi
-    if grep -Eqx 'ActiveState=(inactive|failed)|Restart=no' <<<"${shown}"; then
+    shown=$'\n'"${shown}"$'\n'
+    if [[ "${shown}" =~ ${not_again} ]]; then
       continue
     fi
-    # Less than a second.
-    delay="$(grep -Ex 'RestartUSec=(0|[0-9.]+[mu]s)' <<<"${shown}")" || continue
-    quick="${quick} ${name} (RestartSec=${delay#*=})"
+    [[ "${shown}" =~ ${soon} ]] || continue
+    quick="${quick} ${name} (RestartSec=${BASH_REMATCH[1]})"
     command="${command} $(printf '%q' "${name}")"
-  done < <(tail -n +2 <<<"${needing}")
+  done
   [[ -n "${quick}" ]] || return 0
   echo "systemd restarts these units at once when they end, and starts ${unit} with them:${quick}; stop them with: ${command}; run this tool again; then start them and what stopped with them; ${unit} was not restarted" >&2
   return 1
@@ -1370,12 +1385,13 @@ remote_alpha_ars_hardening_refuse_restarting_units() {
 # ARS writes files as its old account until it ends, so its state changes
 # hands while it is stopped. A plain stop would stop every unit that needs ARS;
 # this one leaves them to the restart, which restarts them. A signal must not
-# end this helper meanwhile, since it would leave ARS stopped.
+# end this helper meanwhile, since it would leave ARS stopped; it gets a PIPE
+# when it says something and nobody reads its output any more.
 remote_alpha_ars_hardening_restart_with_own_state() {
   local runtime_meta_path=$1
   local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" status=0
 
-  trap '' HUP INT TERM
+  trap '' HUP INT TERM PIPE
   if ! systemctl stop --job-mode=ignore-dependencies "${unit}"; then
     echo "cannot stop ${unit}; if a unit that needs it started it again, stop that unit and run this tool again" >&2
     status=1
@@ -1384,8 +1400,43 @@ remote_alpha_ars_hardening_restart_with_own_state() {
   # systemd refuses a start soon after a few others. This forgets the others.
   systemctl reset-failed "${unit}" || true
   systemctl restart "${unit}" || status=1
-  trap - HUP INT TERM
+  trap - HUP INT TERM PIPE
   return "${status}"
+}
+
+# What the drop-in file has now. Only the file that write_dropin wrote passes,
+# whole, with nothing added, and with its owner and mode. The AGS, ARS and EGS
+# hardening carry the same program; TestRemoteAlphaHardeningProgramCopiesMatch
+# keeps the three identical.
+remote_alpha_ars_hardening_dropin_meta() {
+  python3 -I - "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" "$(remote_alpha_ars_hardening_dropin_content)" \
+    "$(stat -c '%U:%G %a' "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" 2>/dev/null || true)" <<'PY'
+import json
+import pathlib
+import sys
+
+path, written, stat_output = sys.argv[1:]
+owner, _, mode = stat_output.partition(" ")
+mode = mode.zfill(4) if mode else ""
+try:
+    content = pathlib.Path(path).read_bytes()
+except OSError:
+    content = b""
+settings = dict(
+    line.split("=", 1)
+    for line in content.decode("utf-8", errors="replace").splitlines()
+    if "=" in line
+)
+print(json.dumps({
+    "path": path,
+    "owner": owner,
+    "mode": mode,
+    "user": settings.get("User", ""),
+    "group": settings.get("Group", ""),
+    "umask": settings.get("UMask", ""),
+    "status": "pass" if (content, owner, mode) == (f"{written}\n".encode(), "root:root", "0644") else "fail",
+}, sort_keys=True))
+PY
 }
 
 # The account of the service's main process, as user:group. The unit says only
@@ -1400,12 +1451,17 @@ remote_alpha_ars_hardening_process_account() {
 remote_alpha_ars_hardening_service_meta() {
   local service_name=$1
   local unit_name="${service_name}"
+  local shown=""
   if [[ "${unit_name}" != *.service ]]; then
     unit_name="${unit_name}.service"
   fi
 
+  # A read that fails gives no account, so that it never looks like a service
+  # that runs as root by default.
+  shown="$(systemctl show "${unit_name}" -p User -p Group -p ExecStart -p FragmentPath -p ActiveState -p SubState 2>/dev/null)" || shown=""
+
   python3 -I - "${service_name}" \
-    "$(systemctl show "${unit_name}" -p User -p Group -p ExecStart -p FragmentPath -p ActiveState -p SubState 2>/dev/null || true)" \
+    "${shown}" \
     "$(remote_alpha_ars_hardening_systemctl_state is-enabled "${unit_name}")" <<'PY'
 import json
 import sys
@@ -1423,8 +1479,8 @@ values = {
     "active": False,
     "enabled": enabled,
     "sub_state": "",
-    "effective_user": "root(default)",
-    "effective_group": "root(default)",
+    "effective_user": "",
+    "effective_group": "",
 }
 
 for raw in show_output.splitlines():
@@ -1435,8 +1491,10 @@ for raw in show_output.splitlines():
     value = value.strip()
     if key == "User":
         values["user"] = value
+        values["effective_user"] = value or "root(default)"
     elif key == "Group":
         values["group"] = value
+        values["effective_group"] = value or "root(default)"
     elif key == "ExecStart":
         values["exec_start"] = value
     elif key == "FragmentPath":
@@ -1445,11 +1503,6 @@ for raw in show_output.splitlines():
         values["active"] = value == "active"
     elif key == "SubState":
         values["sub_state"] = value
-
-if values["user"]:
-    values["effective_user"] = values["user"]
-if values["group"]:
-    values["effective_group"] = values["group"]
 
 print(json.dumps(values, sort_keys=True))
 PY
@@ -1540,6 +1593,12 @@ import json
 import pathlib
 import sys
 
+
+# The summary takes only text from an answer, so that no answer can break it.
+def text(value):
+    return value if isinstance(value, str) else ""
+
+
 raw = pathlib.Path(sys.argv[2]).read_bytes()
 body_bytes, _, code_bytes = raw.rpartition(b"\n")
 try:
@@ -1566,20 +1625,23 @@ except UnicodeDecodeError:
     raise SystemExit(1)
 try:
     payload = json.loads(body)
-except ValueError:
+except (ValueError, RecursionError):
     payload = None
 if not isinstance(payload, dict):
     payload = {}
-dependencies = ((payload.get("additional_properties") or {}).get("dependencies") or {})
+dependencies = payload.get("additional_properties")
+dependencies = dependencies.get("dependencies") if isinstance(dependencies, dict) else None
+if not isinstance(dependencies, dict):
+    dependencies = {}
 dependency_field = sys.argv[4].strip()
 result = {
     "status": "pass" if payload.get("ready") is True and payload.get("status") == "healthy" else "fail",
     "url": sys.argv[1],
     "ready": payload.get("ready") is True,
-    "service": payload.get("service", ""),
+    "service": text(payload.get("service")),
 }
 if dependency_field:
-    result[f"dependency_{dependency_field}"] = dependencies.get(dependency_field, "")
+    result[f"dependency_{dependency_field}"] = text(dependencies.get(dependency_field))
 print(json.dumps(result, sort_keys=True))
 PY
   return 0
@@ -1676,14 +1738,30 @@ import json
 import pathlib
 import sys
 
-payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+
+# The summary takes only text from an answer, so that no answer can break it.
+def text(value):
+    return value if isinstance(value, str) else ""
+
+
+# An answer of another form fails this check, and must not end the program: the
+# summary has to say what failed.
+try:
+    payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+except (ValueError, RecursionError):
+    payload = None
+error = ""
+if not isinstance(payload, dict):
+    payload = {}
+    error = "the answer is not a JSON object"
 published = payload.get("published") is True
 status = "pass" if published else "fail"
 print(json.dumps({
     "status": status,
     "url": sys.argv[1],
     "published": published,
-    "artifact_digest": payload.get("artifact_digest", ""),
+    "artifact_digest": text(payload.get("artifact_digest")),
+    **({"error": error} if error else {}),
 }, sort_keys=True))
 PY
     return 0
@@ -1778,6 +1856,8 @@ remote_alpha_ars_hardening_write_summary() {
   local ds_not_in_docker_group=${11}
   local passwordless_sudo_for_ds=${12}
   local process_account=${13}
+  local dropin_meta_path=${14}
+  local overall_ok=${15}
 
   python3 -I - "${summary_path}" \
     "${runtime_meta_path}" \
@@ -1791,11 +1871,10 @@ remote_alpha_ars_hardening_write_summary() {
     "${state_ownership_meta_path}" \
     "${ds_not_in_docker_group}" \
     "${passwordless_sudo_for_ds}" \
-    "${REMOTE_ALPHA_SERVICE_USER}" \
-    "${REMOTE_ALPHA_SERVICE_GROUP}" \
-    "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" \
     "${remote_alpha_ars_hardening_summary_schema_version}" \
-    "${process_account}" <<'PY'
+    "${process_account}" \
+    "${dropin_meta_path}" \
+    "${overall_ok}" <<'PY'
 import json
 import pathlib
 import sys
@@ -1813,11 +1892,17 @@ ags_publish = json.loads(pathlib.Path(sys.argv[9]).read_text(encoding="utf-8"))
 state_ownership = json.loads(pathlib.Path(sys.argv[10]).read_text(encoding="utf-8"))
 ds_not_in_docker_group = sys.argv[11]
 passwordless_sudo_for_ds = sys.argv[12]
-service_user = sys.argv[13]
-service_group = sys.argv[14]
-dropin_path = sys.argv[15]
-schema_version = sys.argv[16]
-process_user, _, process_group = sys.argv[17].partition(":")
+schema_version = sys.argv[13]
+process_user, _, process_group = sys.argv[14].partition(":")
+dropin = json.loads(pathlib.Path(sys.argv[15]).read_text(encoding="utf-8"))
+overall_ok = sys.argv[16] == "true"
+
+# What the files have, and not what this helper set, in the order of the
+# ownership check.
+config_file, tls_directory, *tls_files, state_root, blob_root, index_file = [
+    {"path": item["path"], "owner": item["actual_owner"], "mode": item["actual_mode"]}
+    for item in state_ownership["items"]
+]
 
 summary = {
     "schema_version": schema_version,
@@ -1852,56 +1937,22 @@ summary = {
     },
     "ownership_model": {
         "account": {
-            "user": service_user,
-            "group": service_group,
+            "user": ars_meta["effective_user"],
+            "group": ars_meta["effective_group"],
         },
-        "config_file": {
-            "path": runtime["config_path"],
-            "owner": f"root:{service_group}",
-            "mode": "0640",
-        },
-        "tls_directory": {
-            "path": str(pathlib.Path(runtime["tls"]["cert_file"]).parent),
-            "owner": f"root:{service_group}",
-            "mode": "0710",
-        },
-        "tls_files": [
-            {
-                "path": runtime["tls"]["cert_file"],
-                "owner": f"root:{service_group}",
-                "mode": "0640",
-            },
-            {
-                "path": runtime["tls"]["key_file"],
-                "owner": f"root:{service_group}",
-                "mode": "0640",
-            },
-            {
-                "path": runtime["tls"]["client_ca_file"],
-                "owner": f"root:{service_group}",
-                "mode": "0640",
-            },
-        ],
-        "state_root": {
-            "path": runtime["storage"]["state_root_dir"],
-            "owner": f"{service_user}:{service_group}",
-            "mode": "0750",
-        },
-        "blob_root": {
-            "path": runtime["storage"]["root_dir"],
-            "owner": f"{service_user}:{service_group}",
-            "mode": "0750",
-        },
-        "index_file": {
-            "path": runtime["storage"]["index_file"],
-            "owner": f"{service_user}:{service_group}",
-            "mode": "0600",
-        },
+        "config_file": config_file,
+        "tls_directory": tls_directory,
+        "tls_files": tls_files,
+        "state_root": state_root,
+        "blob_root": blob_root,
+        "index_file": index_file,
         "systemd_dropin": {
-            "path": dropin_path,
-            "user": service_user,
-            "group": service_group,
-            "umask": "0027",
+            "path": dropin["path"],
+            "owner": dropin["owner"],
+            "mode": dropin["mode"],
+            "user": dropin["user"],
+            "group": dropin["group"],
+            "umask": dropin["umask"],
         },
     },
     "validation": {
@@ -1909,6 +1960,7 @@ summary = {
         "local_ags_health": ags_health,
         "local_ags_publish_probe": ags_publish,
         "state_ownership": state_ownership,
+        "systemd_dropin": dropin,
         "ags_service_posture": ags_meta,
         "egs_service_posture": egs_meta,
         "es_service_posture": es_meta,
@@ -1934,6 +1986,10 @@ summary = {
         "es_public_contract_changes": "not_claimed",
         "spire_selector_model_changes": "not_claimed",
         "new_remote_happy_path_proof": "not_claimed",
+    },
+    "result": {
+        "status": "pass" if overall_ok else "fail",
+        "ok": overall_ok,
     },
 }
 
@@ -1986,7 +2042,8 @@ remote_alpha_ars_hardening_main() {
 
   tmpdir="$(mktemp -d)"
   printf -v tmpdir_literal '%q' "${tmpdir}"
-  trap "rm -rf -- ${tmpdir_literal}" EXIT
+  # The exit status tells how the run went, not whether this cleanup worked.
+  trap "rm -rf -- ${tmpdir_literal} || echo 'cannot remove the temporary folder '${tmpdir_literal}', remove it by hand' >&2" EXIT
 
   source_runtime_meta_path="${tmpdir}/source-runtime.json"
   runtime_meta_path="${tmpdir}/runtime.json"
@@ -2077,7 +2134,10 @@ remote_alpha_ars_hardening_main() {
   remote_alpha_ars_hardening_refuse_second_unit || return 1
   remote_alpha_ars_hardening_refuse_bound_units || return 1
   remote_alpha_ars_hardening_refuse_restarting_units || return 1
-  systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false
+  if ! systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1; then
+    echo "systemd cannot enable ${REMOTE_ALPHA_SERVICE_NAME}.service, read why with: systemctl enable ${REMOTE_ALPHA_SERVICE_NAME}.service, then run this tool again; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+    return 1
+  fi
   remote_alpha_ars_hardening_restart_with_own_state "${runtime_meta_path}" || overall_ok=false
 
   remote_alpha_ars_hardening_service_meta "${REMOTE_ALPHA_SERVICE_NAME}" >"${ars_meta_path}"
@@ -2167,6 +2227,12 @@ remote_alpha_ars_hardening_main() {
     overall_ok=false
   fi
 
+  remote_alpha_ars_hardening_dropin_meta >"${tmpdir}/dropin.json"
+  if [[ "$(remote_alpha_ars_hardening_json_field "${tmpdir}/dropin.json" "status" 2>/dev/null || true)" != "pass" ]]; then
+    echo "${REMOTE_ALPHA_SERVICE_DROPIN_PATH} is not as this tool wrote it; find out what changed it and run this tool again" >&2
+    overall_ok=false
+  fi
+
   ds_not_in_docker_group="$(remote_alpha_ars_hardening_ds_not_in_docker_group)"
   passwordless_sudo_for_ds="$(remote_alpha_ars_hardening_passwordless_sudo_for_ds)"
   if [[ "${ds_not_in_docker_group}" != "true" ]]; then
@@ -2190,7 +2256,9 @@ remote_alpha_ars_hardening_main() {
     "${state_ownership_meta_path}" \
     "${ds_not_in_docker_group}" \
     "${passwordless_sudo_for_ds}" \
-    "${process_account}" || return 1
+    "${process_account}" \
+    "${tmpdir}/dropin.json" \
+    "${overall_ok}" || return 1
   remote_alpha_save_summary "${tmpdir}/summary.json" "${REMOTE_ALPHA_SUMMARY_PATH}" || return 1
 
   if [[ "${overall_ok}" != "true" ]]; then

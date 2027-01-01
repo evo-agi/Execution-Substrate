@@ -364,6 +364,7 @@ ExecStart=%s -config %s
 		filepath.Join(dedicatedTLSDir, "ars-server-cert.pem"): fmt.Sprintf("root:ars 640 %s", filepath.Join(dedicatedTLSDir, "ars-server-cert.pem")),
 		filepath.Join(dedicatedTLSDir, "ars-server-key.pem"):  fmt.Sprintf("root:ars 640 %s", filepath.Join(dedicatedTLSDir, "ars-server-key.pem")),
 		filepath.Join(dedicatedTLSDir, "runtime-ca.pem"):      fmt.Sprintf("root:ars 640 %s", filepath.Join(dedicatedTLSDir, "runtime-ca.pem")),
+		dropInPath:     "root:root 644",
 		stateRootDir:   fmt.Sprintf("ars:ars 750 %s", stateRootDir),
 		storageRootDir: fmt.Sprintf("ars:ars 750 %s", storageRootDir),
 		indexFile:      fmt.Sprintf("ars:ars 600 %s", indexFile),

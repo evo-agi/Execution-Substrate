@@ -5438,6 +5438,8 @@ Required summary fields for
 - `ownership_model.systemd_dropin`
 - `validation.local_health`
 - `validation.local_publish_probe`
+- `validation.ownership`
+- `validation.systemd_dropin`
 - `validation.ars_service_posture`
 - `validation.egs_service_posture`
 - `validation.es_service_posture`
@@ -5452,6 +5454,8 @@ Required summary fields for
 - `not_claimed.submit_runtime_profile_changes`
 - `not_claimed.spire_selector_model_changes`
 - `not_claimed.new_remote_happy_path_proof`
+- `result.status`
+- `result.ok`
 
 That summary must record only bounded safe evidence such as:
 
@@ -5622,8 +5626,8 @@ is new or not and whatever the caller's umask is.
 A wide umask of the caller's does not let a group or others write to what these
 four tools make. They leave the right to read to the caller's umask, because
 the summary folder that they create must stay readable for the accounts that
-read it. Each of the four removes the summary of an earlier run when it starts,
-so a run that stops early leaves none that says it passed. It knows such a
+read it. Each of the four removes the summary of an earlier run near its start,
+so a run that stops later leaves none that says it passed. It knows such a
 summary by its `schema_version`. When `--summary-path` names any other file,
 such as a config, that file stays, and the tool stops before it changes
 anything. Give another path then, or move that file away. At its end each tool
@@ -5641,8 +5645,8 @@ is stopped. They start it afterwards, also when they refuse a file or get
 the service, such as one that unseals Vault, and a start not. Before it, they
 let systemd forget the service's earlier starts (`systemctl reset-failed`), so
 its start limit does not keep it stopped. What else ends the tool in that
-moment can leave the service stopped: `SIGKILL`, Ctrl-\, or a host that goes
-down. Ctrl-Z leaves it stopped until the tool goes on (`fg`). And bash 5.2
+moment can leave the service stopped, such as `SIGKILL`, Ctrl-\, or a host that
+goes down. Ctrl-Z leaves it stopped until the tool goes on (`fg`). And bash 5.2
 hangs, in any script, when a Ctrl-C comes in the instant in which it starts to
 wait for a command. That is rare; when a tool does not go on after a Ctrl-C,
 end its `bash` process, not `sudo`, with `SIGKILL`, and wait until none of its
@@ -5665,14 +5669,16 @@ A unit that needs the service can end by itself when the service does. It then
 stays down when systemd does not restart it (`Restart=`): start it after the
 run. When systemd does, it starts the service with it, and that cancels a stop
 that still runs. So both tools also refuse, at the same two moments, while a
-unit runs that needs the service, itself or through other units, and that
-systemd restarts less than a second after its end (`RestartSec=`; without one,
+unit runs that needs the service, itself or through other units, and whose
+`Restart=` is not `no`, with a `RestartSec=` of less than a second (without one,
 100 ms). They name the units and their delays; the plan of the Vault migration
 has them as the blocker `restarting_units`. Stop them, run the tool, and start
-them again, or give them a longer `RestartSec=`. When the service needs longer
-to end than such a unit's delay, its stop can still be canceled. The tool then
-restarts the service and fails; stop the unit that started it, and run the tool
-again.
+them again, or give them a longer `RestartSec=`. They do not see a unit that
+systemd starts again for another reason, such as `RestartForceExitStatus=` or
+`Upholds=`: the service can then run again before its files have changed hands.
+When the service needs longer to end than such a unit's delay, its stop can
+still be canceled. The tool then restarts the service and fails; stop the unit
+that started it, and run the tool again.
 
 The checks at the end of a run fail for a service that you stopped for it, such
 as ES. Start that service then, and look at its health yourself.
@@ -5686,6 +5692,90 @@ account, and the apply summary of the Vault migration has it as
 group. A process that keeps root as its real user, or an older one that a unit
 with `KillMode=process` leaves behind, is not seen; no unit in this repository
 does either.
+
+### How The Hardening Helpers Stop And What They Record
+
+`Current invariant`: the AGS, ARS and EGS hardening helpers and the
+[ES config/TLS preparation](#remote-es-configtls-ownership-prep-slice) stop at
+the first step that fails before they restart the service. Such a step reads a
+setting, makes the service's account, sets an owner or a mode, writes a file or
+the systemd drop-in, or has systemd load or enable the service. In the ES
+preparation it can also be the look at how ES runs, the backup, or the check
+that ES's new config changes nothing but TLS paths. The helper then ends with an
+exit status other than 0, does not restart the service, and writes no summary.
+What the earlier steps changed stays changed. Every step can be repeated, so
+remove the cause and run the helper again.
+
+Not every command before the restart is such a step. When a helper cannot look
+for an environment variable that it refuses, it goes on as if the variable were
+not set, and uses its own value. When the ES preparation cannot look up the user
+`es`, it takes the user for missing and goes on: the summary and the backup then
+say `user_exists` `false` and `status` `missing`, although the user may exist. A
+failure that changes nothing, such as a temporary file that cannot be removed,
+does not stop a helper either.
+
+The ARS helper stops ARS for a moment while ARS's state changes hands. When a
+step fails in that time, the helper starts ARS again, goes on to the checks, and
+fails at the end. ARS stays stopped when that start fails, or when the helper
+itself ends in that time, for example by SIGKILL, or with status 254 because its
+shell can start no new process.
+
+A restart or a check that fails does not end the run: the other checks follow,
+the summary says what they found, and the helper fails at the end. Only the
+helper's output, and not the summary, names a wrong umask of ARS or EGS. The
+same is true when AGS, ARS or EGS runs well after a stop, a restart or a change
+of ARS's state that failed. The summary then says that the run failed, and no
+more. A helper that cannot finish its checks or cannot save its summary fails
+too, so go by the exit status. There is no summary then, unless a disk error or
+a kill hits the helper while it saves: that can leave a whole summary or, from
+the AGS, ARS and EGS helpers, a part of one, which is no valid JSON.
+
+An apply of the ES preparation removes the summary of an earlier run when it
+starts, so that none is left behind when it stops later. The summary stays when
+the helper stops even earlier, for example because another tool holds the lock
+or because it refuses the summary folder or the backup folder. A file at the
+summary's path that is not a summary of this helper stays too, and the helper
+stops there, before it has read or changed ES's config. At its end the helper
+saves the new summary only where nothing is: a file that the run itself has made
+there, such as a TLS file, stays, and the helper fails and says that it has no
+summary. Nobody but root can write to the new file, whatever the caller's umask
+is, but who owns its folder can put another file in its place.
+
+After the restart and the health checks, each helper reads from the files
+themselves what the earlier steps have set:
+
+- Each owner and mode in `ownership_model` is what was read, never what the
+  helper meant to set: those of the service's config, TLS folder and TLS files,
+  of ARS's state, and of the drop-in. A file that could not be read, or that is
+  not there yet when the ES preparation only checks, has an empty owner and mode
+  there.
+- `validation.ownership` (ARS: `validation.state_ownership`) compares each file
+  but the drop-in with the owner and mode that it must have.
+- `ownership_model.systemd_dropin` also holds the account, and for ARS and EGS
+  the umask, that the drop-in has. `validation.systemd_dropin` passes only when
+  the drop-in is byte for byte what the helper wrote, belongs to `root:root`, and
+  has mode `0644`. The ES preparation writes no drop-in.
+- `ownership_model.account` is the account that systemd shows for the service
+  after the restart. The ES preparation has it as
+  `ownership_model.live_service_posture`. It is empty when it cannot be read, and
+  another account than the right one is a failed check.
+- `result.ok` is `true`, and `result.status` is not `fail`, only when every
+  check passed, the restart of the service included. Two checks are an
+  exception, because they do not notice when they cannot look:
+  `passwordless_sudo_for_ds` is `false` also when `sudo` itself fails, and
+  `ds_not_in_docker_group` is `true` also when the search through the groups of
+  `ds` fails. A helper whose `result.ok` is `false` fails, and its exit status
+  does not come from the saved file. The ES preparation names each failed check
+  in `plan.blockers`. What the two checks of `ds` find does not change
+  `result.ok` there: it is a warning in `plan.warnings`, and `result.status` is
+  then `warn` instead of `pass`.
+- A temporary folder that the helper cannot remove at its end gets a warning
+  with its path, and changes neither `result` nor the exit status.
+
+A service can answer a probe with something else than the JSON object that the
+probe expects. That is a failed check like any other: the summary records it,
+and the run goes on to the remaining checks. From an answer, the summary takes
+only text and yes-or-no values, so that it stays valid JSON.
 
 ### Landed ARS De-root Step
 
@@ -5782,6 +5872,7 @@ Required summary fields for
 - `validation.local_ags_health`
 - `validation.local_ags_publish_probe`
 - `validation.state_ownership`
+- `validation.systemd_dropin`
 - `validation.ags_service_posture`
 - `validation.egs_service_posture`
 - `validation.es_service_posture`
@@ -5795,6 +5886,8 @@ Required summary fields for
 - `not_claimed.es_public_contract_changes`
 - `not_claimed.spire_selector_model_changes`
 - `not_claimed.new_remote_happy_path_proof`
+- `result.status`
+- `result.ok`
 
 That summary must record only bounded safe evidence such as:
 
@@ -5972,6 +6065,7 @@ Required summary fields for
 - `validation.service_account_narrowness.group_members`
 - `validation.service_account_narrowness.unexpected_group_members`
 - `validation.ownership`
+- `validation.systemd_dropin`
 - `validation.ags_service_posture`
 - `validation.ars_service_posture`
 - `validation.es_service_posture`
@@ -5986,6 +6080,8 @@ Required summary fields for
 - `not_claimed.es_public_contract_changes`
 - `not_claimed.spire_selector_model_changes`
 - `not_claimed.new_remote_happy_path_proof`
+- `result.status`
+- `result.ok`
 
 For this EGS host-local summary, the preserved-remote/security facts above are
 not all the same kind of evidence:

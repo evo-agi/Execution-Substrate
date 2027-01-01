@@ -388,6 +388,7 @@ ExecStart=%s -config %s
 
 	ownerships := map[string]string{
 		"/proc/" + serviceDropinPID: account,
+		dropInPath:                  "root:root 644",
 		egsConfigPath:               fmt.Sprintf("root:egs 640 %s", egsConfigPath),
 		dedicatedTLSDir:             fmt.Sprintf("root:egs 710 %s", dedicatedTLSDir),
 		filepath.Join(dedicatedTLSDir, "egs-server-cert.pem"): fmt.Sprintf("root:egs 640 %s", filepath.Join(dedicatedTLSDir, "egs-server-cert.pem")),

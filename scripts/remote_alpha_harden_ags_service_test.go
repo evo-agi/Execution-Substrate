@@ -279,7 +279,16 @@ ExecStart=%s -config %s
 	summaryPath := filepath.Join(tmpDir, "ags-service-hardening-summary.json")
 
 	setupFakeAGSHardeningCommands(t, fakeBin, unitPath, configPath, binaryPath)
-	writeExecutable(t, fakeBin, "stat", fmt.Sprintf("#!/bin/sh\n[ \"$*\" = '-c %%U:%%G /proc/%s' ] && echo %s\n", serviceDropinPID, account))
+	// The chown stand-in changes nothing, so stat gives the owners that the tool
+	// asked for. remote_alpha_harden_step_failures_test.go covers other answers.
+	writeExecutable(t, fakeBin, "stat", fmt.Sprintf(`#!/bin/sh
+case "$*" in
+  '-c %%U:%%G /proc/%s') echo %s ;;
+  *' '%q) echo "root:root 644" ;;
+  *' '%q) echo "root:ags 710 $4" ;;
+  *) echo "root:ags 640 $4" ;;
+esac
+`, serviceDropinPID, account, dropInPath, tlsDir))
 
 	output, err := runSourcedAGSHardeningHelper(t, envWithPath(fakeBin,
 		"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,
