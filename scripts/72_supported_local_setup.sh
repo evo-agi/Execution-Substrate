@@ -1599,6 +1599,9 @@ setup() {
   # The services refuse a path whose folders their group or others can write
   # (.docs/system_overview/configuration.md, "Paths a service trusts"), so
   # nothing made here is, whatever the caller's umask.
+  # WORKDIR_BASE is below the proof folder, and scripts/60_execute_loop.sh makes
+  # no workdir below a folder that its group can write. So the group can write
+  # nothing that is made from here on, whatever the caller's umask.
   umask g-w,o-w
 
   require_command openssl
@@ -1617,10 +1620,6 @@ setup() {
     echo "SUPPORTED_LOCAL_PROOF_DIR is unsafe" >&2
     exit 1
   fi
-  # WORKDIR_BASE is below the proof folder, and scripts/60_execute_loop.sh makes
-  # no workdir below a folder that its group can write. So the group can write
-  # nothing that is made from here on, whatever the caller's umask.
-  umask g-w,o-w
 
   # Exact Go preflight for local-Go-required setup paths must precede proof/process/workspace mutation.
   preflight_supported_local_setup_go_if_required

@@ -553,6 +553,7 @@ remote_alpha_es_service_tls_renew_collect_status() {
   local backup_meta_path=${4:-}
   local restart_meta_path=${5:-}
   local curl_meta_path=${6:-}
+  local new_certificates_installed=${7:-false}
 
   python3 -I - \
     "${mode}" \
@@ -563,6 +564,7 @@ remote_alpha_es_service_tls_renew_collect_status() {
     "${curl_meta_path}" \
     "${remote_alpha_es_service_tls_renew_current_schema_version}" \
     "${REMOTE_ALPHA_TLS_SCOPE}" \
+    "${new_certificates_installed}" \
     "${REMOTE_ALPHA_ARS_CA_PATH}" \
     "${REMOTE_ALPHA_ARS_SERVER_CERT_PATH}" \
     "${REMOTE_ALPHA_ARS_SERVER_KEY_PATH}" \
@@ -595,6 +597,7 @@ restart_meta_path = pathlib.Path(sys.argv[5]) if sys.argv[5] else None
 curl_meta_path = pathlib.Path(sys.argv[6]) if sys.argv[6] else None
 schema_version = sys.argv[7]
 scope = sys.argv[8]
+new_certificates_installed = sys.argv[9] == "true"
 (
     ars_ca_path,
     ars_server_cert_path,
@@ -611,7 +614,7 @@ scope = sys.argv[8]
     es_governance_client_cert_path,
     es_governance_client_key_path,
     es_governance_root_ca_path,
-) = sys.argv[9:]
+) = sys.argv[10:]
 
 if scope == "artifact-registry":
     certs = [
@@ -923,8 +926,20 @@ for pattern in secret_patterns:
     if pattern.search(encoded):
         print("summary redaction failure: secret-like material detected", file=sys.stderr)
         raise SystemExit(1)
-summary_path.parent.mkdir(parents=True, exist_ok=True)
-summary_path.write_text(encoded, encoding="utf-8")
+try:
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    summary_path.write_text(encoded, encoding="utf-8")
+except OSError as error:
+    reason = safe_error(error.strerror or str(error))
+    installed = "yes" if new_certificates_installed else "no"
+    restarted = "yes" if restarts.get("status") == "pass" else "no"
+    print(
+        f"remote alpha ES service TLS renewal: could not write the summary"
+        f" {summary_path} ({reason}); new certificates installed: {installed};"
+        f" services restarted: {restarted}",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
 print(str(summary_path))
 if blockers:
     raise SystemExit(1)
@@ -1472,6 +1487,13 @@ remote_alpha_es_service_tls_renew_main() {
       remote_alpha_es_governance_tls_renew_post_renew_probes "${curl_meta_path}" "${tmpdir}" || status=1
       ;;
   esac
-  remote_alpha_es_service_tls_renew_collect_status "execute_renew" "${REMOTE_ALPHA_SUMMARY_PATH}" "${topology_path}" "${backup_meta_path}" "${restart_meta_path}" "${curl_meta_path}" || status=1
+  remote_alpha_es_service_tls_renew_collect_status \
+    "execute_renew" \
+    "${REMOTE_ALPHA_SUMMARY_PATH}" \
+    "${topology_path}" \
+    "${backup_meta_path}" \
+    "${restart_meta_path}" \
+    "${curl_meta_path}" \
+    "true" || status=1
   return "${status}"
 }

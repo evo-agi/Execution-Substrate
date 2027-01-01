@@ -1367,3 +1367,74 @@ func TestRemoteAlphaESServiceTLSRenewInternalReportsOneFailedStep(t *testing.T) 
 		})
 	}
 }
+
+func TestRemoteAlphaESServiceTLSRenewInternalReportsWhenSummaryCannotBeWritten(t *testing.T) {
+	t.Parallel()
+	rows := []struct {
+		name      string
+		execute   bool
+		expired   bool
+		failed    string
+		installed string
+		restarted string
+	}{
+		{"status", false, false, "", "no", "no"},
+		{"renewal", true, true, "", "yes", "yes"},
+		{"renewal with a failed restart", true, true, "ags.service", "yes", "no"},
+	}
+	for _, row := range rows {
+		row := row
+		t.Run(row.name, func(t *testing.T) {
+			t.Parallel()
+			f := setupRemoteAlphaESServiceTLSFixture(t, row.expired)
+			writeRemoteAlphaESRenewStandin(t, f)
+			tmpRoot := filepath.Join(f.root, "tmp")
+			if err := os.MkdirAll(tmpRoot, 0o755); err != nil {
+				t.Fatalf("mkdir tmpRoot: %v", err)
+			}
+			if err := os.Chmod(tmpRoot, 0o755); err != nil {
+				t.Fatalf("chmod tmpRoot: %v", err)
+			}
+			if err := os.Mkdir(f.summary, 0o755); err != nil {
+				t.Fatalf("mkdir summary path: %v", err)
+			}
+			var specs []remoteAlphaESInstallSpec
+			var old map[string][]byte
+			if row.execute {
+				specs = remoteAlphaESArtifactInstallSpecs(f)
+				old = remoteAlphaESReadOldFiles(t, specs)
+			}
+			env := f.helperEnv(
+				"PATH="+f.localBin+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"REMOTE_ALPHA_TEST_TMP_ROOT="+tmpRoot,
+			)
+			if row.failed != "" {
+				env = append(env, "FAKE_SYSTEMCTL_FAIL_SERVICE="+row.failed)
+			}
+			operation := "--status"
+			if row.execute {
+				operation = "--execute-renew"
+			}
+			output, code := runRemoteAlphaESServiceTLSRenewInternal(t, env, operation, "--summary-path", f.summary)
+			want := fmt.Sprintf(
+				"remote alpha ES service TLS renewal: could not write the summary %s (Is a directory); "+
+					"new certificates installed: %s; services restarted: %s\n",
+				f.summary, row.installed, row.restarted,
+			)
+			if code != 1 || output != want {
+				t.Fatalf("exit %d, output %q; want exit 1 and %q", code, output, want)
+			}
+			if !row.execute {
+				assertPathAbsent(t, f.sentinel)
+				assertPathAbsent(t, f.installLog)
+				assertPathAbsent(t, f.systemLog)
+				assertPathAbsent(t, f.curlLog)
+				return
+			}
+			assertRemoteAlphaLinesExactly(t, "restart calls", f.systemLog, remoteAlphaESArtifactSystemctlCalls())
+			assertRemoteAlphaLinesExactly(t, "probe calls", f.curlLog, remoteAlphaESArtifactCurlCalls(f))
+			backupDir := strings.TrimSpace(mustRead(t, f.sentinel))
+			assertRemoteAlphaESInstalled(t, specs, old, f.installLog, backupDir)
+		})
+	}
+}

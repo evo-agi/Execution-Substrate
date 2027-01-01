@@ -2975,10 +2975,12 @@ func TestRemoteAlphaSPIREAgentBundleExportChecks(t *testing.T) {
 		{"private_key_block", pemOf(current) + keyPEM, 0, "not a PEM bundle"},
 		{"crlf", strings.ReplaceAll(pemOf(current), "\n", "\r\n"), 0, "not a PEM bundle"},
 		{"empty", "", 0, "not a PEM bundle"},
-		// Rule: text that is not base64 is not accepted as a certificate. Five
-		// characters are refused by every Python version; excess padding
-		// (AAAA=) only since 3.13.
+		// Rule: text that is not base64 is not accepted as a certificate, nor
+		// base64 that is not the encoding of its decoded bytes: excess
+		// padding (AAAA=) and non-zero pad bits (AB==) are refused in every
+		// Python version.
 		{"invalid_base64", "-----BEGIN CERTIFICATE-----\nAAAAA\n-----END CERTIFICATE-----\n", 0, "not a PEM bundle"},
+		{"noncanonical_base64", "-----BEGIN CERTIFICATE-----\nAB==\n-----END CERTIFICATE-----\n", 0, "not a PEM bundle"},
 		{"repeated", pemOf(current, current), 0, "repeats a certificate"},
 	}
 	dir := t.TempDir()

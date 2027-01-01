@@ -39,11 +39,9 @@ type replayField struct {
 
 type replayDecodeBudget struct {
 	privateReplayRedacted
-	nodes       int
-	elements    int
-	leafBytes   int
-	containers  int
-	objectDepth int
+	nodes     int
+	elements  int
+	leafBytes int
 }
 
 func (b *replayDecodeBudget) addLeaf(length int) error {
