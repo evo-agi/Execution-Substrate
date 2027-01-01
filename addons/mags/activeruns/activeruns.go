@@ -246,9 +246,6 @@ func (u *Use) Follow() {
 	defer r.mu.Unlock()
 	u.followed = true
 	r.cutOff(e, r.now()) // What nobody watched until now can have ended.
-	if _, goesOn := e.uses[u]; !goesOn {
-		return
-	}
 	if !e.watched {
 		e.watched = true
 		r.wait.Go(func() { r.watch(e, u.identity) })
