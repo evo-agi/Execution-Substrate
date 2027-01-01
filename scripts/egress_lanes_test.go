@@ -161,6 +161,25 @@ func TestEgressLanesKnowWhichDockerKeepsNamesInside(t *testing.T) {
 			t.Errorf("%s: exit %d, %q, %s; want %q", version, code, stdout, stderr, want)
 		}
 	}
+
+	// Nothing is made with such a Docker, and what is there is not good enough.
+	folder, err := filepath.EvalSymlinks(t.TempDir()) // on macOS, /var is a link
+	if err != nil {
+		t.Fatal(err)
+	}
+	docker, settings, rules := filepath.Join(folder, "docker"), filepath.Join(folder, "settings.json"), filepath.Join(folder, "rules.nft")
+	writeFile(t, settings, []byte(egressLanesSettings), 0o600)
+	writeFile(t, docker, []byte("#!/bin/sh\ncase \"$1 $2\" in version*) echo 25.0.13 ;; 'network inspect') echo 'not found' >&2; exit 1 ;; esac\n"), 0o700)
+	places := map[string]any{"uid": os.Getuid(), "lock": filepath.Join(folder, "lock"), "settings": settings, "rules": rules, "unit_dir": folder,
+		"nft": "/usr/bin/true", "docker": docker, "systemctl": "/usr/bin/true"}
+	const old = "Docker 25.0.13 can look up a name outside a closed network; install version 26 or newer\n"
+	if stdout, stderr, code := egressLanes(t, places, "", "check"); code != 1 || !strings.Contains(stdout, "problem: "+old) {
+		t.Errorf("check: exit %d, %s%s", code, stdout, stderr)
+	}
+	_, stderr, code := egressLanes(t, places, "", "apply")
+	if _, err := os.Stat(rules); code != 1 || stderr != "egress_lanes: "+old || !os.IsNotExist(err) {
+		t.Errorf("apply: exit %d, %s; the rules: %v", code, stderr, err)
+	}
 }
 
 // The script that the owner runs finds the tool from any folder, and hands on
