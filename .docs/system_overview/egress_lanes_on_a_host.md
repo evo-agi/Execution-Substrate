@@ -8,25 +8,26 @@ the setup of the Remote Alpha box yet (WI-4e).
 
 ## 1. Two walls
 
-**The network.** For each exit there is one Docker network without a way out.
-The exit is the host's own address on it. Lanes with the same exit share the
-network. Docker lets no run on it connect to another one, and answers no lookup
-of a name outside it.
+**The network.** For each endpoint there is one Docker network without a way
+out. The endpoint is the host's own address on it. Lanes with the same endpoint
+share the network. Docker lets no run on it connect to another one, and answers
+no lookup of a name outside it.
 
 That alone is not enough. On such a network a run reaches every port that the
-host serves at the exit's address, and every program of the host reaches the
-exit.
+host serves at the endpoint's address, and every program of the host reaches the
+endpoint.
 
 **The rules.** One nftables table, `es_egress_lanes`, comes before the rules of
 Docker and of every other firewall. A packet that it drops is gone, whatever the
 others say. It keeps these, also without Docker's own walls:
 
-- From the bridge of an exit, only connections to that exit come in. Everything
-  else that arrives there is dropped, and nothing is forwarded from or to it.
-- Nothing connects to an exit from anywhere else, a program of the host
+- From the bridge of an endpoint, only connections to that endpoint come in.
+  Everything else that arrives there is dropped, and nothing is forwarded from
+  or to it.
+- Nothing connects to an endpoint from anywhere else, a program of the host
   included, and root too.
 - No frame passes from one run to another.
-- An answer from an exit goes out only when it comes from the account of its
+- An answer from an endpoint goes out only when it comes from the account of its
   service. So no other program can wait there in its place, for example while
   the service is down, and collect what the runs send.
   The service has to open that address itself, as its account. A socket that
@@ -49,7 +50,7 @@ through, and may leave the decision to this table.
   "services": [
     {
       "account": "mags",
-      "exits": [{"address": "10.231.0.1", "port": 8080, "subnet": "10.231.0.0/24"}],
+      "endpoints": [{"address": "10.231.0.1", "port": 8080, "subnet": "10.231.0.0/24"}],
       "local_ports": [8200, 8445]
     }
   ]
@@ -58,7 +59,7 @@ through, and may leave the decision to this table.
 
 - `account` is the user that the service runs as. It has to exist, cannot be
   root, and runs nothing else, because the rules know the service by it.
-- `exits` are the addresses where the service listens for runs. Each has a
+- `endpoints` are the addresses where the service listens for runs. Each has a
   private network of its own, from `/16` to `/29`, which nothing else on the
   host or around it uses.
 - `local_ports` are the ports at `127.0.0.1` that the service may reach, such as
@@ -89,5 +90,5 @@ addition that loads the rules of the lanes again right after.
   When they change, the service can look up no name until `apply` runs again,
   and `check` says that the rules differ.
 - Who is root on the host can take everything here away, for example with
-  `nft flush ruleset`. `check` finds that. It is the check that the contract asks
-  for before each run (section 4, item 7).
+  `nft flush ruleset`. `check` finds that. It is the check that the contract
+  asks for before each run (section 4, item 7).

@@ -6,13 +6,13 @@ usage: egress_lanes.py apply|check|remove
 What a lane has to guarantee is said in .docs/system_overview/egress_lanes.md,
 section 4. Two walls keep it on a host with Docker:
 
-  the network  One Docker network for each exit. It has no way out, and Docker
-               lets no container on it reach another. Lanes with the same exit
-               share it.
+  the network  One Docker network for each endpoint. It has no way out, and
+               Docker lets no container on it reach another. Lanes with the same
+               endpoint share it.
   the rules    One nftables table for all lanes, before the rules of everybody
-               else. It lets a run reach only its exit, keeps every other
-               program away from there, and limits what the service at the exit
-               can reach. A unit loads it before Docker and Nomad start, and
+               else. It lets a run reach only its endpoint, keeps every other
+               program away from there, and limits what the service there can
+               reach. A unit loads it before Docker and Nomad start, and
                nftables.service loads it again whenever it empties all tables.
 
   apply   Bring the host to what the settings say. Safe to repeat. A network
@@ -25,11 +25,11 @@ The settings are in /etc/execution-substrate/egress-lanes.json:
   {"schema": {"name": "execution-substrate.egress-lanes", "version": "v1"},
    "services": [
      {"account": "mags",
-      "exits": [{"address": "10.231.0.1", "port": 8080, "subnet": "10.231.0.0/24"}],
+      "endpoints": [{"address": "10.231.0.1", "port": 8080, "subnet": "10.231.0.0/24"}],
       "local_ports": [8200, 8445]}]}
 
-A service runs as its own account. It listens at its exits. Besides that it can
-reach the name resolvers of the host, port 443 of public addresses, and its
+A service runs as its own account. It listens at its endpoints. Besides that it
+can reach the name resolvers of the host, port 443 of public addresses, and its
 local_ports at 127.0.0.1.
 
 Exit status: 0 on success, 1 when something failed or is not as it should be,
@@ -51,7 +51,7 @@ import sys
 
 SCHEMA = {"name": "execution-substrate.egress-lanes", "version": "v1"}
 LABEL = "execution-substrate.egress-lanes"
-# Where a service at an exit must not go: every address that is not public.
+# Where a service at an endpoint must not go: every address that is not public.
 NOT_PUBLIC_V4 = (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
     "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
@@ -71,7 +71,7 @@ class Layout:
     unit_dir: str = "/etc/systemd/system"
     resolvers: str = "/etc/resolv.conf"
     table: str = "es_egress_lanes"
-    # A bridge is this and the address of its exit in hexadecimal. The kernel
+    # A bridge is this and the address of its endpoint in hexadecimal. The kernel
     # allows 15 characters.
     bridge: str = "esl"
     network: str = "egress-lane-"
@@ -88,7 +88,7 @@ class Failure(Exception):
 
 
 @dataclasses.dataclass(frozen=True)
-class Exit:
+class Endpoint:
     address: ipaddress.IPv4Address
     port: int
     subnet: ipaddress.IPv4Network
@@ -98,7 +98,7 @@ class Exit:
 class Service:
     account: str
     uid: int
-    exits: tuple[Exit, ...]
+    endpoints: tuple[Endpoint, ...]
     local_ports: tuple[int, ...]
 
 
@@ -128,10 +128,10 @@ def ports(where: str, values: object) -> tuple[int, ...]:
     return tuple(sorted(set(values)))
 
 
-def read_exit(where: str, value: object) -> Exit:
+def read_endpoint(where: str, value: object) -> Endpoint:
     address, port, subnet = fields(where, value, "address", "port", "subnet")
     try:
-        found = Exit(ipaddress.IPv4Address(address), ports(where + ".port", [port])[0], ipaddress.IPv4Network(subnet))
+        found = Endpoint(ipaddress.IPv4Address(address), ports(where + ".port", [port])[0], ipaddress.IPv4Network(subnet))
     except (ValueError, TypeError) as e:
         raise Failure(f"{where}: {e}") from None
     if not isinstance(address, str) or not isinstance(subnet, str):
@@ -155,25 +155,25 @@ def parse(text: str) -> tuple[Service, ...]:
     services = []
     for i, value in enumerate(listed):
         where = f"services[{i}]"
-        account, exits, local = fields(where, value, "account", "exits", "local_ports")
+        account, endpoints, local = fields(where, value, "account", "endpoints", "local_ports")
         try:
             uid = pwd.getpwnam(account).pw_uid
         except (KeyError, TypeError, ValueError):
             raise Failure(f"{where}.account: there is no account {account!r}; create it first") from None
         if uid == 0:
             raise Failure(f"{where}.account must not be root, which no rule can hold")
-        if not isinstance(exits, list) or not exits:
-            raise Failure(f"{where}.exits must name at least one exit")
+        if not isinstance(endpoints, list) or not endpoints:
+            raise Failure(f"{where}.endpoints must name at least one endpoint")
         services.append(Service(
-            account, uid, tuple(read_exit(f"{where}.exits[{j}]", e) for j, e in enumerate(exits)),
+            account, uid, tuple(read_endpoint(f"{where}.endpoints[{j}]", e) for j, e in enumerate(endpoints)),
             ports(where + ".local_ports", local),
         ))
     if len({s.uid for s in services}) != len(services):
         raise Failure("two services have the same account; the rules could not tell them apart")
-    subnets = [e.subnet for s in services for e in s.exits]
+    subnets = [e.subnet for s in services for e in s.endpoints]
     for i, one in enumerate(subnets):
         if any(one.overlaps(other) for other in subnets[:i]):
-            raise Failure(f"the subnet {one} overlaps another one; each exit needs its own")
+            raise Failure(f"the subnet {one} overlaps another one; each endpoint needs its own")
     return tuple(services)
 
 
@@ -199,18 +199,18 @@ def read_trusted(L: Layout, path: str) -> str:
 # --- the network ---
 
 
-def bridge_name(L: Layout, exit: Exit) -> str:
-    return f"{L.bridge}{int(exit.address):08x}"
+def bridge_name(L: Layout, endpoint: Endpoint) -> str:
+    return f"{L.bridge}{int(endpoint.address):08x}"
 
 
-def network_name(L: Layout, exit: Exit) -> str:
-    return f"{L.network}{exit.address}"
+def network_name(L: Layout, endpoint: Endpoint) -> str:
+    return f"{L.network}{endpoint.address}"
 
 
-def network_options(L: Layout, exit: Exit) -> dict[str, str]:
+def network_options(L: Layout, endpoint: Endpoint) -> dict[str, str]:
     return {
         "com.docker.network.bridge.enable_icc": "false",
-        "com.docker.network.bridge.name": bridge_name(L, exit),
+        "com.docker.network.bridge.name": bridge_name(L, endpoint),
     }
 
 
@@ -226,8 +226,8 @@ def networks(L: Layout, *names: str) -> list[dict]:
     return json.loads(done.stdout or "[]")
 
 
-def network_problem(L: Layout, exit: Exit) -> str:
-    name = network_name(L, exit)
+def network_problem(L: Layout, endpoint: Endpoint) -> str:
+    name = network_name(L, endpoint)
     found = networks(L, name)
     if not found:
         return f"the network {name} is missing"
@@ -235,20 +235,20 @@ def network_problem(L: Layout, exit: Exit) -> str:
     ranges = one["IPAM"]["Config"]
     if not (
         one["Driver"] == "bridge" and one["Internal"] and not one["EnableIPv6"]
-        and one["Options"] == network_options(L, exit) and one["Labels"] == {LABEL: L.network}
-        and [(r.get("Subnet"), r.get("Gateway")) for r in ranges] == [(str(exit.subnet), str(exit.address))]
+        and one["Options"] == network_options(L, endpoint) and one["Labels"] == {LABEL: L.network}
+        and [(r.get("Subnet"), r.get("Gateway")) for r in ranges] == [(str(endpoint.subnet), str(endpoint.address))]
     ):
         return f"the network {name} differs from the settings"
-    if not os.path.isdir(f"/sys/class/net/{bridge_name(L, exit)}"):
+    if not os.path.isdir(f"/sys/class/net/{bridge_name(L, endpoint)}"):
         return f"the bridge of the network {name} is missing; restart Docker"
     return ""
 
 
-def make_network(L: Layout, exit: Exit) -> None:
-    options = [part for item in network_options(L, exit).items() for part in ("--opt", "=".join(item))]
+def make_network(L: Layout, endpoint: Endpoint) -> None:
+    options = [part for item in network_options(L, endpoint).items() for part in ("--opt", "=".join(item))]
     run([L.docker, "network", "create", "--driver", "bridge", "--internal", "--ipv6=false",
-         "--subnet", str(exit.subnet), "--gateway", str(exit.address), "--label", f"{LABEL}={L.network}",
-         *options, network_name(L, exit)])
+         "--subnet", str(endpoint.subnet), "--gateway", str(endpoint.address), "--label", f"{LABEL}={L.network}",
+         *options, network_name(L, endpoint)])
 
 
 def remove_network(L: Layout, name: str) -> None:
@@ -271,9 +271,9 @@ def resolvers(L: Layout) -> list[str]:
 
 
 def rules_text(L: Layout, services: tuple[Service, ...]) -> str:
-    exits = [e for s in services for e in s.exits]
-    bridges = "{ " + ", ".join(sorted(f'"{bridge_name(L, e)}"' for e in exits)) + " }"
-    all_exits = "{ " + ", ".join(sorted(f"{e.address} . {e.port}" for e in exits)) + " }"
+    endpoints = [e for s in services for e in s.endpoints]
+    bridges = "{ " + ", ".join(sorted(f'"{bridge_name(L, e)}"' for e in endpoints)) + " }"
+    all_endpoints = "{ " + ", ".join(sorted(f"{e.address} . {e.port}" for e in endpoints)) + " }"
     lines = [
         "# Written by scripts/egress_lanes.sh from its settings. Change those, then run it again.",
         "# What a lane guarantees: .docs/system_overview/egress_lanes.md, section 4.",
@@ -282,10 +282,10 @@ def rules_text(L: Layout, services: tuple[Service, ...]) -> str:
         "", f"table inet {L.table} {{",
         "\tchain input {",
         "\t\ttype filter hook input priority filter - 20; policy accept;",
-        *(f'\t\tiifname "{bridge_name(L, e)}" ip saddr {e.subnet} ip daddr {e.address} tcp dport {e.port} accept' for e in exits),
+        *(f'\t\tiifname "{bridge_name(L, e)}" ip saddr {e.subnet} ip daddr {e.address} tcp dport {e.port} accept' for e in endpoints),
         f"\t\tiifname {bridges} drop",
         # Also from the host itself, whose programs are no runs.
-        f"\t\tip daddr . tcp dport {all_exits} drop",
+        f"\t\tip daddr . tcp dport {all_endpoints} drop",
         "\t}",
         "\tchain forward {",
         "\t\ttype filter hook forward priority filter - 20; policy accept;",
@@ -296,7 +296,7 @@ def rules_text(L: Layout, services: tuple[Service, ...]) -> str:
         "\t\ttype filter hook output priority filter - 20; policy accept;",
         # No other program can take the place of the service and get what a run
         # sends.
-        *(f"\t\tip saddr {e.address} tcp sport {e.port} meta skuid != {s.uid} drop" for s in services for e in s.exits),
+        *(f"\t\tip saddr {e.address} tcp sport {e.port} meta skuid != {s.uid} drop" for s in services for e in s.endpoints),
         *(f"\t\tmeta skuid {s.uid} goto service_{s.uid}" for s in services),
         "\t}",
     ]
@@ -407,9 +407,9 @@ def write_file(path: str, text: str, accept=lambda path: None) -> None:
 
 
 def problems(L: Layout, services: tuple[Service, ...]) -> list[str]:
-    exits = [e for s in services for e in s.exits]
-    found = [unit_problem(L), rules_problem(L, rules_text(L, services)), *(network_problem(L, e) for e in exits)]
-    names = {network_name(L, e) for e in exits}
+    endpoints = [e for s in services for e in s.endpoints]
+    found = [unit_problem(L), rules_problem(L, rules_text(L, services)), *(network_problem(L, e) for e in endpoints)]
+    names = {network_name(L, e) for e in endpoints}
     found += [f"the network {n['Name']} is not in the settings" for n in networks(L) if n["Name"] not in names]
     return [problem for problem in found if problem]
 
@@ -422,18 +422,18 @@ def check(L: Layout) -> None:
     if found:
         raise Failure("the lanes are not in place; run apply")
     for s in services:
-        for e in s.exits:
+        for e in s.endpoints:
             print(f"ready: {e.address}:{e.port} on {network_name(L, e)} for {s.account}")
 
 
 def apply(L: Layout) -> None:
     services = parse(read_trusted(L, L.settings))
-    exits = {network_name(L, e): e for s in services for e in s.exits}
+    endpoints = {network_name(L, e): e for s in services for e in s.endpoints}
     text = rules_text(L, services)
     # The rules come first, and the new ones cover the networks to come. A
     # network that goes loses its runs before it loses its rules.
     for found in networks(L):
-        if found["Name"] not in exits or network_problem(L, exits[found["Name"]]):
+        if found["Name"] not in endpoints or network_problem(L, endpoints[found["Name"]]):
             remove_network(L, found["Name"])
     write_file(L.rules, text, lambda path: run([L.nft, "-c", "-f", path]))
     os.makedirs(os.path.dirname(f"{L.unit_dir}/{L.dropin}"), mode=0o755, exist_ok=True)
@@ -442,9 +442,9 @@ def apply(L: Layout) -> None:
     run([L.systemctl, "daemon-reload"])
     run([L.systemctl, "enable", "--quiet", L.unit])
     run([L.systemctl, "restart", L.unit])
-    for name, exit in exits.items():
+    for name, endpoint in endpoints.items():
         if not networks(L, name):
-            make_network(L, exit)
+            make_network(L, endpoint)
     check(L)
 
 

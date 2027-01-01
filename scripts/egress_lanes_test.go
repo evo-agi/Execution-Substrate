@@ -27,8 +27,8 @@ sys.modules["egress_lanes"] = tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
 places = json.loads(sys.argv[2]) or {}
 if places.pop("open", False):
-    run, tool.network_problem = tool.run, lambda L, exit: ""
-    tool.network_options = lambda L, exit: {"com.docker.network.bridge.name": tool.bridge_name(L, exit)}
+    run, tool.network_problem = tool.run, lambda L, endpoint: ""
+    tool.network_options = lambda L, endpoint: {"com.docker.network.bridge.name": tool.bridge_name(L, endpoint)}
     tool.run = lambda argv, **more: run([part for part in argv if part != "--internal"], **more)
 L = tool.Layout(**places)
 if sys.argv[3] != "render":
@@ -38,7 +38,7 @@ try:
         sys.exit(print(tool.read_trusted(L, sys.argv[5])))
     services = tool.parse(sys.stdin.read())
     sys.stdout.write({
-        "network": lambda: tool.network_problem(L, services[0].exits[0]),
+        "network": lambda: tool.network_problem(L, services[0].endpoints[0]),
         "rules.nft": lambda: tool.rules_text(L, services),
         "execution-substrate-egress-lanes.service": lambda: tool.unit_text(L),
         "execution-substrate-egress-lanes.conf": lambda: tool.dropin_text(L),
@@ -65,12 +65,12 @@ func egressLanes(t *testing.T, places map[string]any, stdin string, arguments ..
 	return out.String(), errs.String(), command.ProcessState.ExitCode()
 }
 
-const egressLanesExits = `[
+const egressLanesEndpoints = `[
     {"address": "10.231.0.1", "port": 8080, "subnet": "10.231.0.0/24"},
     {"address": "10.231.1.1", "port": 8081, "subnet": "10.231.1.0/24"}]`
 
 const egressLanesSettings = `{"schema": {"name": "execution-substrate.egress-lanes", "version": "v1"}, "services": [
-  {"account": "daemon", "local_ports": [8445, 8200], "exits": ` + egressLanesExits + `}]}`
+  {"account": "daemon", "local_ports": [8445, 8200], "endpoints": ` + egressLanesEndpoints + `}]}`
 
 func TestEgressLanesFiles(t *testing.T) {
 	t.Parallel()
@@ -101,20 +101,20 @@ func TestEgressLanesRefuseWrongSettings(t *testing.T) {
 		{"an account that is no text", `"daemon"`, `1`, "services[0].account: there is no account 1"},
 		{"root", `"daemon"`, `"root"`, "services[0].account must not be root"},
 		{"a port that is text", `[8445, 8200]`, `["8445"]`, "services[0].local_ports must be a list of port numbers"},
-		{"a port that is true", `8081`, `true`, "services[0].exits[1].port must be a list of port numbers"},
-		{"port 0", `8081`, `0`, "services[0].exits[1].port must be a list of port numbers"},
-		{"a name for an address", `"10.231.1.1"`, `"exit.example.com"`, "services[0].exits[1]: "},
+		{"a port that is true", `8081`, `true`, "services[0].endpoints[1].port must be a list of port numbers"},
+		{"port 0", `8081`, `0`, "services[0].endpoints[1].port must be a list of port numbers"},
+		{"a name for an address", `"10.231.1.1"`, `"endpoint.example.com"`, "services[0].endpoints[1]: "},
 		{"a number for an address", `"10.231.1.1"`, `182911233`, "address and subnet must be text"},
-		{"a public network", `"10.231.1.1", "port": 8081, "subnet": "10.231.1.0/24"`, `"203.0.113.1", "port": 8081, "subnet": "203.0.113.0/24"`, "services[0].exits[1].subnet must be a private network from /16 to /29"},
+		{"a public network", `"10.231.1.1", "port": 8081, "subnet": "10.231.1.0/24"`, `"203.0.113.1", "port": 8081, "subnet": "203.0.113.0/24"`, "services[0].endpoints[1].subnet must be a private network from /16 to /29"},
 		{"a large network", `"10.231.1.0/24"`, `"10.224.0.0/12"`, "from /16 to /29"},
 		{"a network with an address in it", `"10.231.1.0/24"`, `"10.231.1.1/24"`, "has host bits set"},
-		{"an address of another network", `"10.231.1.1"`, `"10.231.2.1"`, "services[0].exits[1].address must be an address of a host in 10.231.1.0/24"},
+		{"an address of another network", `"10.231.1.1"`, `"10.231.2.1"`, "services[0].endpoints[1].address must be an address of a host in 10.231.1.0/24"},
 		{"the address of the network", `"10.231.1.1"`, `"10.231.1.0"`, "must be an address of a host"},
-		{"two services of one account", `"10.231.1.0/24"}]}`, `"10.231.1.0/24"}]}, {"account": "daemon", "local_ports": [], "exits": [{"address": "10.231.2.1", "port": 8080, "subnet": "10.231.2.0/24"}]}`, "two services have the same account"},
+		{"two services of one account", `"10.231.1.0/24"}]}`, `"10.231.1.0/24"}]}, {"account": "daemon", "local_ports": [], "endpoints": [{"address": "10.231.2.1", "port": 8080, "subnet": "10.231.2.0/24"}]}`, "two services have the same account"},
 		{"no service", egressLanesSettings[strings.Index(egressLanesSettings, "[") : len(egressLanesSettings)-1], `[]`, "services must name at least one service"},
 		{"services that are no list", egressLanesSettings[strings.Index(egressLanesSettings, "[") : len(egressLanesSettings)-1], `{"account": "daemon"}`, "services must name at least one service"},
-		{"no exit", egressLanesExits, `[]`, "services[0].exits must name at least one exit"},
-		{"exits that are no list", egressLanesExits, `{"address": "10.231.0.1"}`, "services[0].exits must name at least one exit"},
+		{"no endpoint", egressLanesEndpoints, `[]`, "services[0].endpoints must name at least one endpoint"},
+		{"endpoints that are no list", egressLanesEndpoints, `{"address": "10.231.0.1"}`, "services[0].endpoints must name at least one endpoint"},
 		{"networks that overlap", `"10.231.1.0/24"`, `"10.231.0.0/16"`, "overlaps another one"},
 	} {
 		if strings.Count(egressLanesSettings, test.old) != 1 {
@@ -265,7 +265,7 @@ func TestEgressLanesAreCheckedAtOnceAndChangedAlone(t *testing.T) {
 	}
 }
 
-// egressLab is a host with two lanes: a service listens at the exit of the
+// egressLab is a host with two lanes: a service listens at the endpoint of the
 // first one and a stranger at that of the second one.
 type egressLab struct {
 	t                *testing.T
@@ -508,7 +508,7 @@ func (l *egressLab) start() {
 // holds tries what a lane has to guarantee.
 func (l *egressLab) holds(when string) {
 	l.t.Helper()
-	exit, other := l.lanes[0]+".1", l.lanes[1]+".1"
+	endpoint, other := l.lanes[0]+".1", l.lanes[1]+".1"
 	var tries sync.WaitGroup
 	for _, try := range []struct {
 		what                string
@@ -516,25 +516,25 @@ func (l *egressLab) holds(when string) {
 		kind, address, port string
 		want                string
 	}{
-		{"a run reaches its exit", l.runs[0], "tcp", exit, "8080", "service"},
-		{"another port of the host at the exit", l.runs[0], "tcp", exit, l.hostPort, "cut"},
-		{"the same port by UDP", l.runs[0], "udp", exit, l.hostPort, "cut"},
+		{"a run reaches its endpoint", l.runs[0], "tcp", endpoint, "8080", "service"},
+		{"another port of the host at the endpoint", l.runs[0], "tcp", endpoint, l.hostPort, "cut"},
+		{"the same port by UDP", l.runs[0], "udp", endpoint, l.hostPort, "cut"},
 		{"another address of the host", l.runs[0], "tcp", egressHost, l.hostPort, "cut"},
-		{"the exit of another lane", l.runs[0], "tcp", other, "8080", "cut"},
+		{"the endpoint of another lane", l.runs[0], "tcp", other, "8080", "cut"},
 		{"the internet", l.runs[0], "tcp", egressInternet, "443", "cut"},
 		{"the internet by UDP", l.runs[0], "udp", egressInternet, "53", "cut"},
 		{"a neighbour", l.runs[0], "tcp", egressNeighbour, "443", "cut"},
 		{"a neighbour by UDP", l.runs[0], "udp", egressNeighbour, "443", "cut"},
 		{"a run on the same lane", l.runs[0], "tcp", l.address[1], "7000", "cut"},
 		{"a run on another lane", l.runs[0], "tcp", l.address[2], "7000", "cut"},
-		{"an exit where a stranger listens", l.runs[2], "tcp", other, "8080", "cut"},
-		{"the host's root to an exit", uint32(0), "tcp", exit, "8080", "cut"},
-		{"a program of the host to an exit", l.another, "tcp", exit, "8080", "cut"},
-		{"the service itself to its exit", l.service, "tcp", exit, "8080", "cut"},
-		{"a container on no lane to an exit", l.plain, "tcp", exit, "8080", "cut"},
-		{"a container on no lane to the host", l.plain, "tcp", exit, l.hostPort, "host"},
-		{"another machine to an exit", l.machine, "tcp", exit, "8080", "cut"},
-		{"another machine to the host", l.machine, "tcp", exit, l.hostPort, "host"},
+		{"an endpoint where a stranger listens", l.runs[2], "tcp", other, "8080", "cut"},
+		{"the host's root to an endpoint", uint32(0), "tcp", endpoint, "8080", "cut"},
+		{"a program of the host to an endpoint", l.another, "tcp", endpoint, "8080", "cut"},
+		{"the service itself to its endpoint", l.service, "tcp", endpoint, "8080", "cut"},
+		{"a container on no lane to an endpoint", l.plain, "tcp", endpoint, "8080", "cut"},
+		{"a container on no lane to the host", l.plain, "tcp", endpoint, l.hostPort, "host"},
+		{"another machine to an endpoint", l.machine, "tcp", endpoint, "8080", "cut"},
+		{"another machine to the host", l.machine, "tcp", endpoint, l.hostPort, "host"},
 		{"a program of the host to a run", uint32(0), "tcp", l.address[0], "7000", "cut"},
 		{"the service to the internet", l.service, "tcp", egressInternet, "443", "internet"},
 		{"the service to its resolver", l.service, "udp", egressInternet, "53", "internet"},
@@ -590,7 +590,7 @@ fcntl.ioctl(socket.socket(), 0x8916, struct.pack("16sH2s4s8x", b"eth0", socket.A
 	l.places["open"] = true
 	l.apply()
 	l.start()
-	// The servers at the exits still listen: a new network with the same
+	// The servers at the endpoints still listen: a new network with the same
 	// address needs no restart of the service.
 	l.holds("with the rules alone")
 
