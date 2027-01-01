@@ -108,10 +108,11 @@ nothing and makes no token (`.docs/system_overview/architecture.md`, section
   entry, and an old one is taken out the same way, without a change to this
   contract. ES accepts an identity of up to 16 KiB, so that the longer
   signatures of algorithms that resist quantum computers fit.
-- It is a secret. Whoever has it can use the run's add-on in the run's name
-  while the run lasts, but only from a lane with the same exit
-  (`.docs/system_overview/egress_lanes.md`, section 4, item 5). Section 9 says
-  what follows from that.
+- It is a secret. Whoever has it can use the run's add-on in the run's name,
+  within limits: only from a lane with the same exit
+  (`.docs/system_overview/egress_lanes.md`, section 4, item 5), at one address,
+  and after the run's end only until the add-on needs a new answer of ES.
+  Section 9 says what is left.
 - ES and an add-on never write it into a log, a record, an answer or an error
   themselves.
 - The scheduler may accept it for something of its own. So ES stores nothing in
@@ -275,11 +276,20 @@ bring an identity in another form, and no add-on changes.
   stopped. The add-on's own tests hold it to them, not ES.
 - Every process of a run can use its identity, and a run can give it away: in a
   request to the exit, in its output, or in any other way that data leaves a
-  run. The rules above limit its use, not the leak. Whoever gets it is served
-  only on a lane with the same exit, only while the run lasts, and only when
-  the run itself has not used the add-on yet: after that the add-on knows the
-  run's address. In that one case another run uses the add-on in the name of
-  the first one. The first one is then refused, so it does not stay unseen, and
-  the limits of the add-on hold for what is used.
+  run. The rules above limit its use, not the leak. Another run that gets it
+  needs a lane with the same exit, and is served in the name of the first run in
+  two cases:
+  - **The first run has not used the add-on yet.** The add-on then takes the
+    other run's address for that of the first. When the first run calls later,
+    it is refused, and the add-on says why. When it never calls, nobody is
+    refused, and only the address in the add-on's record shows what happened.
+  - **The first run has ended, and the other run was given its address.** The
+    identity then works for the 15 seconds that an answer of ES counts, and
+    while ES gives no answer for as long as the owner lets the add-on go on
+    (section 7, rules 2 and 5). Nobody is refused then either.
+
+  In the first case too, the identity works that much longer than the first run
+  lasts. In both cases the limits of the add-on for the first run hold for what
+  is used, and the other run has its own beside them.
 - An add-on that is taken over can use the identities of the runs that call it,
   while they last. It can ask about them, and nothing else, at ES.
