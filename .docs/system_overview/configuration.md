@@ -1116,7 +1116,7 @@ installation is to join this database rather than a second store.
   from an entry that it cannot store, and it can say that it is ready while it
   still refuses every request (`.docs/execution_lifecycle/contracts.md`, section
   5C). So look for the `503` and its line in the log too.
-- The run records are one row for each run that ES admitted, written with the
+- The run records are one row for each run that ES admits, written with the
   entry of its admit. `es state decisions` does not print them, `es state
   trim-decisions` leaves them, and no command trims them yet. ES reads them all
   when it starts and keeps them in memory: for each run about 300 bytes and the

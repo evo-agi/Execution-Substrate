@@ -18,8 +18,9 @@ then:
 
 - The run record says nothing yet about how a run goes or how it ended. What the
   submitter is told about that is in [the lifecycle contracts](contracts.md).
-- A run whose record says that it was never taken answers its submitter as a run
-  that does not exist, and ES asks the runtime nothing about it.
+- A run whose record says that it was never taken does not exist for its
+  submitter ([the lifecycle contracts](contracts.md), section 4), and ES asks
+  the runtime nothing about it.
 - ES takes one thing as proof that a run was never taken: that it did not try to
   send Nomad the job. When it tried and Nomad did not confirm the job, a refusal
   by Nomad included, the handoff is not confirmed.
@@ -28,9 +29,11 @@ then:
   What can wait for it is in [the lifecycle contracts](contracts.md), section
   5C.
 - As long as ES does not know that it has stored how a handoff went, it takes
-  the handoff as not confirmed. ES confirms it later when the submitter asks
-  about the run and Nomad answers ES's question about the job with `200` and
-  JSON that ES can read. ES does not yet check that this answer names the job.
+  the handoff as not confirmed. When the submitter asks about such a run later
+  and Nomad answers ES's question about the job with `200` and JSON that ES can
+  read, ES tries to store the handoff as confirmed. After a write of unknown
+  outcome that works only once ES has been started again. ES does not yet check
+  that Nomad's answer names the job.
 - No keyed submit is in use, so nothing on this page that speaks of one is.
 - ES closes, trims and deletes no record yet.
 
@@ -44,9 +47,8 @@ record that leaves three gaps, of which step 2 of section 11 closed the second:
   had never existed. Nomad can remove the logs even sooner. ES keeps the
   result only when the submitter happened to ask for the status, the logs or
   the result between the end of the run and that moment.
-- Only a run with a Nomad job had a submitter. ES read who may ask about a run
-  from the job, so it could not tell for a runtime that has no place for that
-  name.
+- Only a run with a Nomad job or a kept result had a submitter that ES could
+  tell. So ES could not tell it for a runtime that has no place for that name.
 - A status is Nomad's answer and nothing else. With a second runtime, ES has
   to know which runtime holds a run, and an answer has to mean the same
   whichever that is.
@@ -246,12 +248,10 @@ after the handoff refuses nothing: ES logs it and tries again on its next pass.
 - The record decides who may ask. `status`, `logs`, `result` and `cancel`
   answer only the submitter that it names, whatever the runtime's own copy of
   the run or the record of the kept result says. Any other caller gets exactly
-  the answer for a run that does not exist, and ES comes to it by the same
-  steps: when the request is for the result, it checks the folder of the kept
-  results, and then it asks the runtime for the run. ES takes these two steps
-  with a run ID that it draws for the request and that names no run, so nothing
-  that the runtime or a disk tells about the run can reach the answer. For that
-  caller ES reads no output and stops nothing.
+  the answer for a run that does not exist: ES goes on with a run ID that it
+  draws for the request and that names no run, so nothing that the runtime or a
+  disk tells about the run can reach the answer. For that caller ES reads no
+  output and stops nothing.
 - A run without a record is one that an older ES submitted, one whose record the
   owner trimmed, or one whose record was lost with the database. ES then decides
   by the submitter in the runtime's own copy of the run and in the record of the

@@ -128,7 +128,7 @@ var decisionRecordContract = []string{
 		"In the rules below, a handoff that ES could not store counts like an entry that it could not store. A handoff takes no room in the record, and one that ES stores ends nothing that an earlier failure began.",
 	"- When the disk refuses to write an entry, as when it is full or a quota is used up, nothing was stored. " +
 		"ES answers as above, tries the disk again with the next request, and goes on without a restart once the disk takes entries again.",
-	"- When ES cannot tell whether the disk holds an entry, as after a disk error at the last sync of a write, the record takes no further entry, and ES answers every `:prepare` and `:submit` as above, until it is restarted: check the disk, then restart ES.",
+	"- When ES cannot tell whether the disk holds an entry, as after a disk error at the last sync of a write, the record takes no further entry, ES stores no further handoff of a run, and ES answers every `:prepare` and `:submit` as above, until it is restarted: check the disk, then restart ES.",
 	"- When the record is full, ES refuses every decision in the same way until the owner trims it. " +
 		"When one caller has no room left, ES refuses the requests of that caller in the same way until a trim has removed entries of it, and decides on those of the other callers as before.",
 	"- `GET /health` answers `\"ready\": false`, with `\"decision_record\": \"unavailable\"` under `readiness`, once ES knows that the record takes no entry from any caller: after a write of unknown outcome, while the record is full, while ES cannot read it, and after an entry that ES could not store because of an error of the disk or the database, until it has stored one again or the try below succeeds.",
@@ -219,7 +219,7 @@ var decisionRecordProcedures = []string{
 	"- `GET /health` says that ES is not ready, with `\"decision_record\": \"unavailable\"`, once ES knows that the record takes no entry from any caller, and ES then logs the cause on a line that starts with `es health: the record of admission decisions takes no entry`. " +
 		"ES learns that the disk is full only from an entry that it cannot store, and it can say that it is ready while it still refuses every request (`.docs/execution_lifecycle/contracts.md`, section 5C). " +
 		"So look for the `503` and its line in the log too.",
-	"- The run records are one row for each run that ES admitted, written with the entry of its admit. `es state decisions` does not print them, `es state trim-decisions` leaves them, and no command trims them yet. ES reads them all when it starts and keeps them in memory: for each run about 300 bytes and the length of its submitter's SPIFFE ID.",
+	"- The run records are one row for each run that ES admits, written with the entry of its admit. `es state decisions` does not print them, `es state trim-decisions` leaves them, and no command trims them yet. ES reads them all when it starts and keeps them in memory: for each run about 300 bytes and the length of its submitter's SPIFFE ID.",
 	"- The database has a format, 3 since it holds the run records. " +
 		"The first ES or `es state` command that reads the record and opens a database of format 1 or 2 brings it to format 3, " +
 		"and keeps the installation, the floor and any entries of the record of admission decisions. " +
