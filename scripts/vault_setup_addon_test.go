@@ -1,12 +1,17 @@
 package scripts_test
 
 import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"execution-substrate/internal/secretstore"
 )
@@ -84,14 +89,15 @@ func TestVaultSetupKeepsTheSecretsOfAnAddOn(t *testing.T) {
 	asksForSecret := "Secret mags/agent-runs (not shown while you type or paste): "
 	t.Run("a secret is stored, replaced and deleted", func(t *testing.T) {
 		stored := h.run(t, "put-secret mags/agent-runs", [2]string{asksForSecret, first + "\n"}, pastesKey)
-		if stored.code != 0 || stored.output != "the secret mags/agent-runs is stored, 24 characters\n" {
+		if stored.code != 0 || !strings.HasSuffix(stored.output, "the secret mags/agent-runs is stored, 24 characters\n") {
 			t.Errorf("exit status %d:\n%s", stored.code, stored.output)
 		}
 		reads(first)
 		// The terminal asks again for what cannot be a secret.
 		replaced := h.run(t, "put-secret mags/agent-runs", [2]string{asksForSecret, "\n"}, [2]string{asksForSecret, "kéy\n"}, [2]string{asksForSecret, strings.Repeat("x", 2049) + "\n"},
+			[2]string{asksForSecret, " " + first + "\n"}, [2]string{asksForSecret, first + " \n"}, [2]string{asksForSecret, first + "\n" + first + "\n"},
 			[2]string{asksForSecret, second + "\n"}, pastesKey)
-		if replaced.code != 0 || replaced.output != "the secret mags/agent-runs is stored, 25 characters. The value from before is gone\n" {
+		if replaced.code != 0 || !strings.HasSuffix(replaced.output, "the secret mags/agent-runs is stored, 25 characters. The value from before is gone\n") {
 			t.Errorf("exit status %d:\n%s", replaced.code, replaced.output)
 		}
 		reads(second)
@@ -125,18 +131,28 @@ func TestVaultSetupKeepsTheSecretsOfAnAddOn(t *testing.T) {
 		h.run(t, "check").requireGood(t)
 
 		deleted := h.run(t, "delete-secret mags/agent-runs", pastesKey)
-		if deleted.code != 0 || deleted.output != "the secret mags/agent-runs is deleted\n" {
+		if deleted.code != 0 || !strings.HasSuffix(deleted.output, "the secret mags/agent-runs is deleted\n") {
 			t.Errorf("exit status %d:\n%s", deleted.code, deleted.output)
 		}
 		reads("")
 		h.run(t, "delete-secret mags/agent-runs", pastesKey).requireFailure(t, "there is no secret mags/agent-runs")
-		// No run leaves its root token behind: what is left are the test's own.
-		own := h.root(t)
-		was := len(own.names(t, "auth/token/accessors"))
-		h.run(t, "put-secret mags/agent-runs", [2]string{asksForSecret, first + "\n"}, pastesKey)
-		h.run(t, "delete-secret mags/agent-runs", pastesKey)
-		if left := len(own.names(t, "auth/token/accessors")); left != was {
-			t.Errorf("Vault holds %d tokens after two runs, and %d before", left, was)
+		// No run leaves its root token behind, or that of anybody else.
+		for _, run := range []func() vaultSetupRun{
+			func() vaultSetupRun {
+				return h.run(t, "put-secret mags/agent-runs", [2]string{asksForSecret, first + "\n"}, pastesKey)
+			},
+			func() vaultSetupRun { return h.run(t, "delete-secret mags/agent-runs", pastesKey) },
+		} {
+			older := h.root(t)
+			if got := run(); got.code != 0 || !strings.Contains(got.output, "old tokens revoked: ") {
+				t.Errorf("exit status %d:\n%s", got.code, got.output)
+			}
+			if status, _ := older.request(t, http.MethodGet, "auth/token/lookup-self", nil); status != http.StatusForbidden {
+				t.Errorf("a token from before the run still works: %d", status)
+			}
+			if tokens := h.root(t).names(t, "auth/token/accessors"); len(tokens) != 1 {
+				t.Errorf("Vault holds %d tokens, want only the test's own", len(tokens))
+			}
 		}
 	})
 
@@ -172,8 +188,8 @@ func TestVaultSetupKeepsTheSecretsOfAnAddOn(t *testing.T) {
 		reads(first)
 		accounts := h.addons
 		h.addons = nil
-		// A loss of power in the middle leaves its certificate, so the next run
-		// still knows the add-on.
+		// After a loss of power in the middle one file is enough for the next run
+		// to know the add-on.
 		prefix := h.prefix
 		h.prefix = []string{"/usr/bin/env", "CUT_OFF=after remove_file 3"}
 		if cut := h.run(t, "configure --remove-addon mags", pastesKey); cut.code == 0 {
@@ -181,7 +197,7 @@ func TestVaultSetupKeepsTheSecretsOfAnAddOn(t *testing.T) {
 		}
 		h.prefix = prefix
 		h.addons = accounts
-		h.run(t, "check").requireFailure(t, "etc/secret-store/mags.json is missing or damaged: run configure")
+		h.run(t, "check").requireFailure(t, "etc/secret-store/mags.json is missing or damaged: run configure, with --remove-addon mags if it was to go")
 		h.addons = nil
 		removed := h.run(t, "configure --remove-addon mags", pastesKey)
 		removed.requireGood(t)
@@ -200,6 +216,295 @@ func TestVaultSetupKeepsTheSecretsOfAnAddOn(t *testing.T) {
 	})
 }
 
+// addOnHost is a host with the add-on mags, and the answer with its unseal key.
+func addOnHost(t *testing.T) (*vaultHost, [2]string) {
+	t.Helper()
+	h := newVaultHost(t)
+	h.init(t)
+	pastesKey := [2]string{"Unseal key (not shown while you type or paste): ", h.key + "\n"}
+	h.addons = []string{"mags"}
+	h.run(t, "configure --addon mags", pastesKey).requireGood(t)
+	return h, pastesKey
+}
+
+// vaultLogin is the add-on's own login, for what the services' client never does.
+type vaultLogin struct {
+	*vaultRoot
+}
+
+func (h *vaultHost) login(t *testing.T, service string) vaultLogin {
+	t.Helper()
+	pair, err := tls.LoadX509KeyPair(h.path("etc/secret-store", service+".pem"), h.path("etc/secret-store", service+"-key.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := h.client(t)
+	r.client.Transport.(*http.Transport).TLSClientConfig.Certificates = []tls.Certificate{pair}
+	r.token = r.call(t, http.MethodPost, "auth/cert/login", map[string]any{"name": service})["auth"].(map[string]any)["client_token"].(string)
+	return vaultLogin{r}
+}
+
+// wrap has Vault keep its answer under a token of its own, and returns that.
+func (l vaultLogin) wrap(ctx context.Context, path string) (string, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, l.address+"/v1/"+path, nil)
+	if err != nil {
+		return "", err
+	}
+	request.Header.Set("X-Vault-Token", l.token)
+	request.Header.Set("X-Vault-Wrap-TTL", "1h")
+	response, err := l.client.Do(request)
+	if err != nil {
+		return "", err
+	}
+	defer response.Body.Close()
+	var answer struct {
+		WrapInfo struct{ Token string } `json:"wrap_info"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&answer); err != nil || answer.WrapInfo.Token == "" {
+		return "", fmt.Errorf("HTTP %d: %v", response.StatusCode, err)
+	}
+	return answer.WrapInfo.Token, nil
+}
+
+const asksForModelKey = "Secret mags/agent-runs (not shown while you type or paste): "
+
+// Somebody may have read the login key of an add-on. The runbook has the
+// operator remove its certificate and run configure, as for every service.
+func TestVaultSetupTakesAStolenLoginKeyOfAnAddOnBack(t *testing.T) {
+	t.Parallel()
+	h, pastesKey := addOnHost(t)
+	if run := h.run(t, "put-secret mags/agent-runs", [2]string{asksForModelKey, "sk-ant-api03-MODEL\n"}, pastesKey); run.code != 0 {
+		t.Fatal(run.output)
+	}
+	stolen := h.settings(t, "mags")
+	for _, name := range []string{"mags.pem", "mags-key.pem"} {
+		if err := os.WriteFile(h.path("run", name), h.read(t, "etc/secret-store/"+name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stolen.SecretStore.ClientCertFile, stolen.SecretStore.ClientKeyFile = h.path("run/mags.pem"), h.path("run/mags-key.pem")
+	thief := func() error {
+		store, err := stolen.SecretStore.Open("mags")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = store.Read(t.Context(), "agent-runs")
+		return err
+	}
+	if err := thief(); err != nil {
+		t.Fatalf("the copy does not work before: %v", err)
+	}
+	if err := os.Remove(h.path("etc/secret-store/mags.pem")); err != nil {
+		t.Fatal(err)
+	}
+	h.run(t, "check").requireFailure(t, "mags's login certificate: "+h.path("etc/secret-store/mags.pem")+" is missing: run configure")
+	h.run(t, "configure", pastesKey).requireGood(t)
+	if err := thief(); !errors.Is(err, secretstore.ErrRefused) {
+		t.Errorf("the stolen key still opens Vault: %v", err)
+	}
+	if value, err := h.store(t, "mags").Read(t.Context(), "agent-runs"); err != nil || value != "sk-ant-api03-MODEL" {
+		t.Errorf("the add-on reads %q, %v", value, err)
+	}
+}
+
+// Each file of an add-on is enough to know it by: a run that is cut off can end
+// after any of them.
+func TestVaultSetupKnowsAnAddOnByEachOfItsFiles(t *testing.T) {
+	t.Parallel()
+	h := newVaultHost(t)
+	h.init(t)
+	pastesKey := [2]string{"Unseal key (not shown while you type or paste): ", h.key + "\n"}
+	h.addons = []string{"mags"}
+	prefix := h.prefix
+	// The first file that is written for it is its private key.
+	h.prefix = []string{"/usr/bin/env", "CUT_OFF=after write_file mags-key.pem"}
+	if cut := h.run(t, "configure --addon mags", pastesKey); cut.code == 0 {
+		t.Fatalf("the run was not cut off:\n%s", cut.output)
+	}
+	h.prefix = prefix
+	here := 0
+	for path := range filesBelow(t, h.path("etc/secret-store")) {
+		if strings.Contains(path, "mags") {
+			here++
+		}
+	}
+	if here != 1 {
+		t.Fatalf("%d files of the add-on are there, want its private key only", here)
+	}
+	h.run(t, "configure", pastesKey).requireGood(t)
+	h.addons = nil
+	h.run(t, "configure --remove-addon mags", pastesKey).requireGood(t)
+	for _, name := range []string{"mags.pem", "mags-ca.pem", "mags-key.pem", "mags.json"} {
+		h.write(t, "etc/secret-store/"+name, []byte("left"))
+		out, _ := h.command(t, h.layout, nil, append([]string{"check"}, h.accountOptions()...)...).CombinedOutput()
+		if !strings.Contains(string(out), "the user mags does not exist on this host: name the user of the add-on mags with --account mags=USER, "+
+			"or take the add-on away with configure --remove-addon mags") {
+			t.Errorf("with only %s: %s", name, out)
+		}
+		h.run(t, "configure --remove-addon mags", pastesKey).requireGood(t)
+		if _, err := os.Stat(h.path("etc/secret-store", name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s is still there: %v", name, err)
+		}
+	}
+}
+
+// The command that opens Vault after a restart of the host names no users, so
+// no missing one may keep Vault shut.
+func TestVaultSetupOpensVaultWithoutTheUserOfAnAddOn(t *testing.T) {
+	t.Parallel()
+	h, pastesKey := addOnHost(t)
+	h.systemctl(t, "stop")
+	h.systemctl(t, "start")
+	h.addons = nil
+	h.run(t, "unseal", pastesKey).requireOpen(t)
+}
+
+func TestVaultSetupTakesTheLongestNameOfAnAddOn(t *testing.T) {
+	t.Parallel()
+	h := newVaultHost(t)
+	h.init(t)
+	name := strings.Repeat("m", 63)
+	h.accounts[name] = h.accounts["mags"]
+	h.addons = []string{name}
+	h.run(t, "configure --addon "+name, [2]string{"paste): ", h.key + "\n"}).requireGood(t)
+}
+
+// Somebody with a root token can have stored secrets under names that put-secret
+// refuses. The removal takes them too, or says what it left.
+func TestVaultSetupRemovesEverySecretOfAnAddOn(t *testing.T) {
+	t.Parallel()
+	h, pastesKey := addOnHost(t)
+	root := h.root(t)
+	for _, name := range []string{"agent-runs", "team/agent-runs", "team/inner/old", "team", "a%3Fb", "old%20key", "50%25"} {
+		root.call(t, http.MethodPost, "secrets/data/mags/"+name, map[string]any{"data": map[string]any{"value": "sk-ant-api03-MODEL"}})
+	}
+	root.call(t, http.MethodPost, "secrets/data/mags-2/agent-runs", map[string]any{"data": map[string]any{"value": "another add-on's"}})
+	h.addons = nil
+	h.run(t, "configure --remove-addon mags", pastesKey).requireGood(t)
+	root = h.root(t)
+	if left := root.names(t, "secrets/metadata"); !slices.Equal(left, []string{"mags-2/"}) {
+		t.Errorf("Vault still has the folders %q, want only that of the other add-on", left)
+	}
+
+	// A secret that is there after all.
+	h.addons = []string{"mags"}
+	h.run(t, "configure --addon mags", pastesKey).requireGood(t)
+	h.addons = nil
+	prefix := h.prefix
+	// Somebody stores it again each time that the tool looks.
+	h.prefix = []string{"/usr/bin/env", `STRANGER=["secrets_below", "POST", "secrets/data/mags/agent-runs", {"data": {"value": "x"}}]`}
+	h.run(t, "configure --remove-addon mags", pastesKey).requireFailure(t, "Vault still holds secrets of the add-on mags: mags/agent-runs. Delete them with a root token, then run this again")
+	h.prefix = prefix
+	h.run(t, "configure --remove-addon mags", pastesKey).requireGood(t)
+}
+
+// A secret is replaced because somebody may have the one before, so that one
+// must be gone, and the new one must be in no log.
+func TestVaultSetupReplacesASecretForGood(t *testing.T) {
+	t.Parallel()
+	h, pastesKey := addOnHost(t)
+	put := func(value string) vaultSetupRun {
+		t.Helper()
+		run := h.run(t, "put-secret mags/agent-runs", [2]string{asksForModelKey, value + "\n"}, pastesKey)
+		if run.code != 0 {
+			t.Fatal(run.output)
+		}
+		return run
+	}
+	gone := func(when string) {
+		t.Helper()
+		root := h.root(t)
+		for version := 1; version <= 9; version++ {
+			status, answer := root.request(t, http.MethodGet, fmt.Sprintf("secrets/data/mags/agent-runs?version=%d", version), nil)
+			if status == http.StatusOK && !strings.Contains(fmt.Sprint(answer["data"]), "REPLACED") {
+				t.Errorf("%s, version %d is still there: %v", when, version, answer["data"])
+			}
+		}
+	}
+	root := h.root(t)
+	settings := map[string]any{"max_versions": 5, "cas_required": true, "delete_version_after": "24h"}
+	root.call(t, http.MethodPost, "secrets/config", settings)
+	repaired := h.run(t, "configure", pastesKey)
+	repaired.requireGood(t)
+	if !strings.Contains(repaired.output, "secrets engine secrets set to keep one value of each secret") {
+		t.Errorf("configure does not say that it put the settings back:\n%s", repaired.output)
+	}
+	root = h.root(t)
+	root.call(t, http.MethodPost, "secrets/config", map[string]any{"max_versions": 5})
+	root.call(t, http.MethodPost, "secrets/metadata/mags/agent-runs", map[string]any{"max_versions": 7})
+	for _, value := range []string{"by-hand-1", "by-hand-2", "by-hand-3", "LEAKED"} {
+		root.call(t, http.MethodPost, "secrets/data/mags/agent-runs", map[string]any{"data": map[string]any{"value": value}})
+	}
+	root.call(t, http.MethodPost, "secrets/config", settings)
+
+	// The add-on has its answer wrapped: Vault keeps a copy of the value under
+	// a token of its own.
+	wrapped, err := h.login(t, "mags").wrap(t.Context(), "secrets/data/mags/agent-runs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Somebody had Vault write everything into its log as it is.
+	root.call(t, http.MethodDelete, "sys/audit/stdout", nil)
+	root.call(t, http.MethodPut, "sys/audit/stdout", map[string]any{"type": "file", "options": map[string]any{"file_path": "stdout", "log_raw": "true"}})
+
+	run := put("REPLACED")
+	if !strings.HasSuffix(run.output, ". The value from before is gone\n") {
+		t.Errorf("the output:\n%s", run.output)
+	}
+	gone("after put-secret")
+	if status, answer := h.client(t).request(t, http.MethodPost, "sys/wrapping/unwrap", map[string]any{"token": wrapped}); status == http.StatusOK {
+		t.Errorf("the wrapped copy of the value from before is still there: %v", answer["data"])
+	}
+	if strings.Contains(string(h.read(t, "systemd/journal")), "REPLACED") {
+		t.Error("the journal holds the new secret")
+	}
+	if value, err := h.store(t, "mags").Read(t.Context(), "agent-runs"); err != nil || value != "REPLACED" {
+		t.Errorf("the add-on reads %q, %v", value, err)
+	}
+}
+
+// A service that has its answers wrapped again and again holds nothing up: the
+// operator hears of it, and a new signing key is made all the same.
+func TestVaultSetupGoesOnWhileAServiceWrapsItsAnswers(t *testing.T) {
+	t.Parallel()
+	h, pastesKey := addOnHost(t)
+	h.root(t).call(t, http.MethodPost, "secrets/data/mags/agent-runs", map[string]any{"data": map[string]any{"value": "sk-ant-api03-MODEL"}})
+	login := h.login(t, "mags")
+	ctx, stop := context.WithCancel(t.Context())
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		for ctx.Err() == nil {
+			_, _ = login.wrap(ctx, "secrets/data/mags/agent-runs")
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	run := h.run(t, "configure --new-signing-key ags", pastesKey)
+	stop()
+	<-ended
+	run.requireGood(t)
+	if !strings.Contains(run.output, " answers of Vault were wrapped during this run, the first of secrets/data/mags/agent-runs. Vault keeps them until the next configure") {
+		t.Errorf("the operator does not hear of it:\n%s", run.output)
+	}
+	if keys := len(h.settings(t, "ags").SigningKeys); keys != 2 {
+		t.Errorf("AGS has %d signing keys, want the new one too", keys)
+	}
+}
+
+// Ctrl-C and a lost terminal at the question for a secret store nothing.
+func TestVaultSetupStoresNothingWhenItIsStoppedAtTheSecret(t *testing.T) {
+	t.Parallel()
+	h, _ := addOnHost(t)
+	for name, answer := range map[string]string{"Ctrl-C": "sk-\x03", "a lost terminal": "HANG UP"} {
+		if run := h.run(t, "put-secret mags/agent-runs", [2]string{asksForModelKey, answer}); run.code != 1 || strings.Contains(run.output, "is stored") {
+			t.Errorf("%s: exit status %d\n%s", name, run.code, run.output)
+		}
+	}
+	if status, _ := h.root(t).request(t, http.MethodGet, "secrets/metadata/mags/agent-runs", nil); status != http.StatusNotFound {
+		t.Errorf("something is stored: %d", status)
+	}
+}
+
 func TestVaultSetupRefusesNamesForAddOnsAndSecrets(t *testing.T) {
 	t.Parallel()
 	needsLinuxHost(t)
@@ -210,9 +515,11 @@ func TestVaultSetupRefusesNamesForAddOnsAndSecrets(t *testing.T) {
 		// Their files or their policy would be those of somebody else.
 		{"configure", "--addon", "ags"}, {"configure", "--addon", "es"}, {"configure", "--addon", "vault"}, {"configure", "--addon", "root"}, {"configure", "--addon", "default"},
 		{"configure", "--addon", "default-ceiling"}, {"configure", "--addon", "vault-ca"}, {"configure", "--addon", "ags-key"},
+		// Vault keeps these policies for itself, and check tries this service.
+		{"configure", "--addon", "response-wrapping"}, {"configure", "--addon", "control-group"}, {"configure", "--addon", "no-such-service"},
 		// Nobody reads secrets there.
 		{"put-secret", "ags/token"}, {"put-secret", "mags/agent-runs"}, {"put-secret", "es"}, {"put-secret", "es/"}, {"put-secret", "es/Token"}, {"put-secret", "es/a/b"},
-		{"put-secret", "es/../ags/token"}, {"delete-secret", "es/token?version=1"}, {"delete-secret", "/token"},
+		{"put-secret", "es/../ags/token"}, {"delete-secret", "es/token?version=1"}, {"delete-secret", "/token"}, {"put-secret", "es/no-such-secret"},
 	} {
 		command := h.command(t, h.layout, nil, arguments...)
 		out, _ := command.CombinedOutput()

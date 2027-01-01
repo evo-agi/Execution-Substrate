@@ -131,6 +131,8 @@ ssh "$BOX_SSH" "sudo systemctl reset-failed egs ags es; sudo systemctl restart e
 
 Expect `active` three times. If one of them is not, `journalctl -u <service>` on the host says why. When only Vault was restarted, as in step 5, leave this out: a service that runs signs again as soon as Vault is open.
 
+An add-on that reads its secrets when it starts, such as MAGS, did not start either. Start it in the same way, with `sudo systemctl reset-failed mags` and `sudo systemctl restart mags`.
+
 ### 8. Repair, or renew the certificates
 
 Run this when `check` says so. The certificates last 10 years, and `check` fails from 90 days before the end of one.
@@ -139,7 +141,7 @@ Run this when `check` says so. The certificates last 10 years, and `check` fails
 ssh -t "$BOX_SSH" "sudo '$TOOL_DIR/vault_setup.sh' configure$ACCOUNTS"
 ```
 
-It asks for the unseal key, puts right what is not as it should be, says what it changed, and checks everything. It keeps the signing keys, and certificates that are still good. It restarts Vault only when Vault does not run with the files as they are now. If it says `restart <service> if it runs`, restart that service, also when the run then failed or was cut off: the next run does not say it again. If you could not read what it said, because the connection or the power was gone, restart all three. When step 13 with `--new-store` is still to be done, do that instead: it restarts them.
+It asks for the unseal key, puts right what is not as it should be, says what it changed, and checks everything. It keeps the signing keys, and certificates that are still good. It restarts Vault only when Vault does not run with the files as they are now. If it says `restart <service> if it runs`, restart that service, also when the run then failed or was cut off: the next run does not say it again. If you could not read what it said, because the connection or the power was gone, restart all three, and every add-on of step 14. When step 13 with `--new-store` is still to be done, do that instead: it restarts them.
 
 ### 9. Go back to the Vault from before
 
@@ -169,19 +171,21 @@ ssh "$BOX_SSH" "sudo sh -c 'cd /etc/execution-substrate && cp vault-server/vault
 
 Then run step 8 with the unseal key of the Vault from before. It says that the settings are missing and writes them again. If AGS and EGS had moved to the keys of the Vault that you leave, do step 12 and then step 13 with `--new-store`. EGS has the earlier AGS key on its list of revoked ones, so it takes a new key.
 
+ES and the add-ons then have the secrets that the earlier Vault has, or none. Store them again as step 14 says.
+
 ### 10. If somebody else may have read a login key
 
-Whoever has a service's private key in `/etc/execution-substrate/secret-store/` can log in to Vault as that service, from this host. Remove the certificate, then run step 8:
+Whoever has a service's private key in `/etc/execution-substrate/secret-store/` can log in to Vault as that service, from this host. This also goes for an add-on. Remove the certificate, then run step 8:
 
 ```bash
 ssh "$BOX_SSH" "sudo rm /etc/execution-substrate/secret-store/<service>.pem"
 ```
 
-`configure` makes a new key and a new certificate, and Vault takes only those from then on. It cannot take back what was signed or read with the old one.
+`configure` makes a new key and a new certificate, and Vault takes only those from then on. It cannot take back what was signed or read with the old one. So replace the secrets of this service where they were made, and store the new ones as step 14 says.
 
 ### 11. If somebody else may have the unseal key
 
-A repair is not enough. With the unseal key, somebody can have copied the signing keys, or can have made a token for themselves that Vault does not list and `configure` cannot revoke. So make a new Vault: step 4. It makes new signing keys. Then do steps 5 and 6, and step 13 with `--new-store`. From then on ES accepts nothing that the old keys sign, and what AGS signed before has to be published again. Replace every secret that ES read from the old Vault where it was made, too.
+A repair is not enough. With the unseal key, somebody can have copied the signing keys, or can have made a token for themselves that Vault does not list and `configure` cannot revoke. So make a new Vault: step 4. It makes new signing keys. Then do steps 5 and 6, and step 13 with `--new-store`. From then on ES accepts nothing that the old keys sign, and what AGS signed before has to be published again. Replace every secret that ES or an add-on read from the old Vault, such as the model key of MAGS, where it was made, too, and store the new ones as step 14 says.
 
 ### 12. Make the next signing key
 
@@ -227,7 +231,7 @@ ACCOUNTS="$ACCOUNTS --account $ADD_ON=<the user that it runs as>"
 ssh -t "$BOX_SSH" "sudo '$TOOL_DIR/vault_setup.sh' configure --addon $ADD_ON$ACCOUNTS"
 ```
 
-It asks for the unseal key. Expect a new certificate and a new policy for the add-on, lines with `[ok]`, two of them for the add-on, and the `Result:` line of step 4. From now on every step treats the add-on like the other services, and `--addon` is not needed again. `ACCOUNTS` has to name its user each time, unless that user is called like the add-on. What the add-on needs for its configuration, the group `secret_store`, is in `/etc/execution-substrate/secret-store/mags.json`.
+It asks for the unseal key. Expect a new certificate and a new policy for the add-on, lines with `[ok]`, two of them for the add-on, and the `Result:` line of step 4. From now on every step treats the add-on like the other services, and `--addon` is not needed again. `ACCOUNTS` has to name its user each time, unless that user is called like the add-on. Steps 5 and 7 need no `ACCOUNTS`. What the add-on needs for its configuration, the group `secret_store`, is in `/etc/execution-substrate/secret-store/mags.json`.
 
 Then store its secret. For MAGS that is the key of the model API, under the `key_name` of its configuration:
 
@@ -235,7 +239,7 @@ Then store its secret. For MAGS that is the key of the model API, under the `key
 ssh -t "$BOX_SSH" "sudo '$TOOL_DIR/vault_setup.sh' put-secret mags/agent-runs"
 ```
 
-It asks for the secret first and then for the unseal key, and shows neither. Expect:
+It asks for the secret first and then for the unseal key, and shows neither. A secret is one line, without a space at either end. Expect at the end:
 
 ```text
 the secret mags/agent-runs is stored, 108 characters
@@ -249,7 +253,7 @@ To take the add-on away again, stop it first. Then this deletes its role, its se
 ssh -t "$BOX_SSH" "sudo '$TOOL_DIR/vault_setup.sh' configure --remove-addon mags$ACCOUNTS"
 ```
 
-Here `ACCOUNTS` is the one of step 3, without the add-on. Expect `the add-on mags is gone, with its secrets`, and the `Result:` line.
+Here `ACCOUNTS` is the one of step 3, without the add-on. Expect `the add-on mags is gone, with its secrets`, and the `Result:` line. If the run was cut off, run the same command again. Step 8 would give the add-on its rights back instead.
 
 ## Rolling ES back
 
@@ -282,7 +286,7 @@ The script ends with exit status 0 when everything is as it should be, 1 when so
 | `Vault's answer to GET … cannot be read or is too long: …` | somebody with all rights in Vault has put more into it than the script reads. It cannot say what is in there, so do step 11 |
 | `[fail] Vault runs as this script set it up: it was started with the variable …`<br>`vault.service no longer runs at … as this script starts it, …` | step 8. If the first line stays, systemd gives the variable to every service: look for it in `systemctl show-environment` and in `/etc/systemd/system.conf`, and take it out there |
 | `[fail] the audit log is written, without tokens: …` | step 8. If it stays, look at `journalctl -u vault` |
-| `… What the journal holds from before can have tokens and secrets as plain text` | someone changed Vault so that its log shows them, and the script has taken that back. The tokens have ended. Replace the secrets that ES has read since, where they were made. The unseal key is not in the log |
+| `… What the journal holds from before can have tokens and secrets as plain text` | someone changed Vault so that its log shows them, and the script has taken that back. The tokens have ended. Replace the secrets that ES and the add-ons have read since, and those that were stored since, where they were made. The unseal key is not in the log |
 | `the key <name> in Vault is not the one that <file> names. …`<br>`Vault does not have the key <name>, which <file> names. …`<br>`the key <name> in Vault is not one that this script made: …` | someone changed Vault or the file, and to change a key in Vault takes the unseal key or a root token. Find out who and when in the audit log (Notes). If you cannot, do step 11 |
 | `<file> is missing or damaged, so nothing shows that Vault still has the same keys. …` | the file is there again, with the keys that Vault has now. If a service or somebody else already trusts these public keys, compare them. If they are other ones, do step 11 |
 | `another program on this host disturbed Vault while it made a root token. …` | run the step again. If it stays, somebody on the host keeps asking Vault: `sudo ss -tnp dst 127.0.0.1:8200` names the program |
@@ -311,6 +315,10 @@ The script ends with exit status 0 when everything is as it should be, 1 when so
 | `<service> can use Vault, as the user <name>: …` | a wrong name in `ACCOUNTS` (step 3), or a folder above the files that this user cannot enter |
 | `Vault is not open: run this script's action unseal` | step 7, and then step 14 again |
 | `there is no secret <service>/<name>` | look at the name. Nothing was deleted |
+| `the secret <service>/<name> is stored, but Vault still keeps <n> values of it: …` | run step 14's command again. If it stays, somebody changes the settings of this secret in Vault: look in the audit log (Notes) |
+| `the user <name> does not exist on this host: name the user of the add-on <name> with --account …` | the add-on runs as a user of another name: step 14 says how `ACCOUNTS` names it. If the add-on's user is gone for good, take the add-on away, as at the end of step 14. If you know no such add-on, somebody put a file with this name, such as `<name>.pem`, into `/etc/execution-substrate/secret-store/`, where only the files of this script belong: move it to another folder |
+| `Vault still holds secrets of the add-on <name>: …` | somebody else stores them again, or gave them names that the script cannot delete. The add-on has no rights any more. Look in the audit log (Notes) for who stored them, then run the command at the end of step 14 again |
+| `<n> answers of Vault were wrapped during this run, the first of <path>. …` | nothing has to be repaired. The path names the service that has Vault wrap its answers: `secrets/data/mags/…` is MAGS. It gets nothing that it may not read, but the copies stay in Vault until the next step 8. Find out why it does that |
 | `<service>.json signs with <key>, which is not among the keys in <file>. …` (step 13) | step 13, "When to use `--new-store`" |
 | `apply failed: …; result rolled_back_unhealthy; …` (step 13) | the old configurations are back, but a service does not answer. If AGS and EGS had their keys in their configuration files until now, put the old programs back, because the new programs refuse the old configurations. Step 6 says whether Vault is sealed. If it is, run the first command of step 7. Then start the services with the second command of step 7, and run step 13 again, with the new programs in place |
 | `cannot tell which keys the rotation with the backup <folder> took from AGS and EGS: …` (step 13) | its `es.json` or `manifest.json` is damaged or gone, or somebody changed it. Put both back from a copy of the folder. If there is none, compare the last key in `/etc/execution-substrate/secret-store/ags.json` and `egs.json` with those that you know to be given up, and only then move the folder away, as the line says |
@@ -326,7 +334,7 @@ Whoever could write to one of these files may have it open still, and nothing sh
 ssh "$BOX_SSH" "sudo sh -c 'cd /var/lib/execution-substrate-vault && systemctl stop vault && chmod 700 data-<time> && rm -rf copy && cp -a --no-preserve=links data-<time> copy && chmod -R go= copy && mv data-<time> open-<time> && mv copy data-<time>'"
 ```
 
-Then do step 8, which starts Vault and asks for the unseal key. If Vault does not accept the key, or if the script says that a signing key is another one or is missing, somebody has put other data there: do step 11. If everything is as it should be, the data is that of your Vault. It can still be an older state of it, so store the secrets that ES reads again. Then delete the old files, with `sudo rm -r /var/lib/execution-substrate-vault/open-<time>`.
+Then do step 8, which starts Vault and asks for the unseal key. If Vault does not accept the key, or if the script says that a signing key is another one or is missing, somebody has put other data there: do step 11. If everything is as it should be, the data is that of your Vault. It can still be an older state of it, so store the secrets that ES and the add-ons read again. Then delete the old files, with `sudo rm -r /var/lib/execution-substrate-vault/open-<time>`.
 
 ## Notes
 
@@ -338,7 +346,7 @@ Then do step 8, which starts Vault and asks for the unseal key. If Vault does no
 
 ## Test Evidence
 
-- **Automated, in CI on every pull request:** the workflow `go.yml` runs the tests in `scripts/vault_setup_test.go` with a real Vault 2.2.2 and OpenSSL 3, at a terminal that the test controls, and with stand-ins for `systemctl` and `journalctl`. The tests of step 13 are in `scripts/remote_alpha_rotate_signing_keys_test.go` and the files beside it. Those of the script cover `init` from nothing and over an earlier Vault, stopping it at the unseal key, `unseal` after a restart, signals and a lost terminal at every question, wrong keys, a program that answers in Vault's place, `configure` when nothing has changed, the kinds of damage that `check` has to name and `configure` has to repair, signing keys that somebody replaced, the next signing key, an add-on with its secrets, things in Vault that the script did not make, data of Vault's that others can change with the commands for it from here, a Vault that was started with settings that are gone, a program that disturbs Vault, the renewal of certificates, and the refusals.
+- **Automated, in CI on every pull request:** the workflow `go.yml` runs the tests in `scripts/vault_setup_test.go` and `scripts/vault_setup_addon_test.go` with a real Vault 2.2.2 and OpenSSL 3, at a terminal that the test controls, and with stand-ins for `systemctl` and `journalctl`. The tests of step 13 are in `scripts/remote_alpha_rotate_signing_keys_test.go` and the files beside it. Those of the script cover `init` from nothing and over an earlier Vault, stopping it at the unseal key, `unseal` after a restart, signals and a lost terminal at every question, wrong keys, a program that answers in Vault's place, `configure` when nothing has changed, the kinds of damage that `check` has to name and `configure` has to repair, signing keys that somebody replaced, the next signing key, an add-on with its secrets, things in Vault that the script did not make, data of Vault's that others can change with the commands for it from here, a Vault that was started with settings that are gone, a program that disturbs Vault, the renewal of certificates, and the refusals.
 - **By hand, 2026-12-24:** steps 2 to 10 as they are written here, and the look into the backup folder, over SSH as a user with `sudo`, on a real systemd 255 with HashiCorp's unit file and an earlier Vault, in a container of a cloud session. AGS and EGS had users of their own there, and ES ran as root. Step 9 ran in both ways. In step 4 the SSH connection was cut at each question, and the script and Vault were killed at once, as in a loss of power.
 - **By hand, 2026-12-25:** the commands under "If others could write to Vault's files", with step 8 and step 6 after them, on the same kind of system. An account without rights had both files open and other names for them, and what it wrote there afterwards did not reach Vault. In eight more runs it tried to open the new files while they were made, and got none of them. Without the `chmod 700` it got one in each of eight runs.
 - **By hand, 2026-12-25:** steps 7, 9, 12 and 13 with ARS, EGS, AGS and ES running, on the same kind of system, with an artifact published and prepared after each. Vault was sealed while the services ran, and everything was stopped and started with a sealed Vault, as at a restart of the host. Step 13 ran after step 12, after a new Vault with services that could not start any more, and after going back to the earlier Vault. Once the SSH connection was cut while it ran. ES had no Nomad there, so no run was submitted.
@@ -351,3 +359,4 @@ Then do step 8, which starts Vault and asks for the unseal key. If Vault does no
 - **2026-12-31:** New: step 14, for an add-on and its secrets.
 - **2026-12-25:** AGS and EGS sign through this Vault. New: step 13, which moves them to its keys, also after a new Vault, and the start of the services in step 7.
 - **2026-12-28:** step 13 refuses a key that an earlier rotation replaced. Step 7 starts the services also when systemd has counted too many failed starts.
+- **2027-01-01:** an add-on in every step: a stolen login key (step 10), a stolen unseal key (step 11), and opening Vault without the add-on's user. `put-secret` and `delete-secret` also revoke every token that Vault has stored.

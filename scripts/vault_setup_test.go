@@ -1196,7 +1196,7 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 		{"Vault stores the tokens of es", role("es", func(role map[string]any) { role["token_type"] = "service" }),
 			"es can do its work in Vault, and nothing else that was tried: its login gives a service token for 60 seconds, not a batch token for 60", "role es written"},
 		{"es may log in from everywhere", role("es", func(role map[string]any) { role["token_bound_cidrs"] = nil }), "", "role es written"},
-		{"es has to have a common name", role("es", func(role map[string]any) { role["allowed_common_names"] = []string{"secret store login es"} }), "", "role es written"},
+		{"es has to have a common name", role("es", func(role map[string]any) { role["allowed_common_names"] = []string{"es"} }), "", "role es written"},
 		{"no audit log", func(t *testing.T, r *vaultRoot) { r.call(t, http.MethodDelete, "sys/audit/stdout", nil) },
 			"the audit log is written, without tokens: the journal of vault.service has no line for a login of this check: run configure", "audit log stdout added"},
 		{"the key of another certificate", file(func(t *testing.T) {
@@ -1220,7 +1220,7 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 			if err := os.Chmod(h.path("etc/secret-store/ags-key.pem"), 0o644); err != nil {
 				t.Fatal(err)
 			}
-		}), "ags's login certificate: " + h.path("etc/secret-store/ags-key.pem") + " has the mode 644, not 640: run configure", "new certificate for secret store login ags"},
+		}), "ags's login certificate: " + h.path("etc/secret-store/ags-key.pem") + " has the mode 644, not 640: run configure", "new certificate for ags"},
 		{"Vault's private key for everybody", file(func(t *testing.T) {
 			if err := os.Chmod(h.path("etc/vault/server-key.pem"), 0o644); err != nil {
 				t.Fatal(err)
@@ -1409,13 +1409,13 @@ func TestVaultSetupFindsOtherRightsAndSettings(t *testing.T) {
 	damages = append(damages,
 		vaultDamage{"somebody else may read a private key", func(t *testing.T, _ *vaultRoot) {
 			setPosixACL(t, h.path("etc/secret-store/ags-key.pem"), "system.posix_acl_access", somebody...)
-		}, "ags's login certificate: " + h.path("etc/secret-store/ags-key.pem") + " has an access control list, which gives more users rights to it: run configure", "new certificate for secret store login ags"},
+		}, "ags's login certificate: " + h.path("etc/secret-store/ags-key.pem") + " has an access control list, which gives more users rights to it: run configure", "new certificate for ags"},
 		vaultDamage{"a folder that gives access lists", func(t *testing.T, _ *vaultRoot) {
 			setPosixACL(t, h.path("etc/secret-store"), "system.posix_acl_default", somebody...)
 			if err := os.Remove(h.path("etc/secret-store/es-key.pem")); err != nil {
 				t.Fatal(err)
 			}
-		}, "es's login certificate: " + h.path("etc/secret-store/es-key.pem") + " is missing: run configure", "new certificate for secret store login es"},
+		}, "es's login certificate: " + h.path("etc/secret-store/es-key.pem") + " is missing: run configure", "new certificate for es"},
 		vaultDamage{"everybody may use Vault's data folder", func(t *testing.T, _ *vaultRoot) {
 			if err := os.Chmod(h.dataFolder(t), 0o777); err != nil {
 				t.Fatal(err)
