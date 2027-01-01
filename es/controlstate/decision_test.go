@@ -958,10 +958,10 @@ func TestAfterAnUnknownCommitTheRecordTakesNoEntryUntilReopened(t *testing.T) {
 	}
 	failing = false
 	for range 3 {
-		if _, _, err := store.AppendDecision(ctx, refused("later")); !errors.Is(err, ErrCommitUnknown) || err.Error() != "the outcome of the write is unknown: of an earlier entry, so the record takes no further one until it is opened again" {
+		if _, _, err := store.AppendDecision(ctx, refused("later")); !errors.Is(err, ErrCommitUnknown) || err.Error() != "the outcome of the write is unknown: of an earlier write, so the record takes no further entry until it is opened again" {
 			t.Fatalf("an append after an unknown commit: %v", err)
 		}
-		if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrCommitUnknown) || err.Error() != "the outcome of the write is unknown: of an earlier entry, so the record takes no further one until it is opened again" {
+		if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrCommitUnknown) || err.Error() != "the outcome of the write is unknown: of an earlier write, so the record takes no further entry until it is opened again" {
 			t.Fatalf("a check after an unknown commit: %v", err)
 		}
 	}
@@ -982,9 +982,25 @@ func (e codeError) Error() string { return fmt.Sprintf("result code %d", int(e))
 func (e codeError) Code() int     { return int(e) }
 
 // failures are the errors that a failingStore gives in place of a step of a
-// transaction, while they are set.
+// transaction, while they are set. It calls beforeStep, if set, before each
+// BEGIN, query, statement and commit, and beforeCommit, if set, before each
+// commit, which can wait there as for a slow disk.
 type failures struct {
 	begin, insert, commit error
+	statement             string
+	statementErr          error
+	query                 string
+	queryErr              error
+	rowsErr               error // ends the rows of query after the first one
+	rowsAffectedErr       error
+	beforeCommit          func()
+	beforeStep            func(step string)
+}
+
+func (f *failures) step(step string) {
+	if f.beforeStep != nil {
+		f.beforeStep(step)
+	}
 }
 
 // failingStore opens the record in a fresh folder over a driver that fails as
@@ -1026,17 +1042,65 @@ type failingConn struct {
 }
 
 func (c failingConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.fail.step(query)
 	if query == appendDecisionSQL && c.fail.insert != nil {
 		return nil, c.fail.insert
 	}
-	return c.Conn.(driver.ExecerContext).ExecContext(ctx, query, args)
+	if c.fail.statementErr != nil && query == c.fail.statement {
+		return nil, c.fail.statementErr
+	}
+	result, err := c.Conn.(driver.ExecerContext).ExecContext(ctx, query, args)
+	if err != nil {
+		return nil, err
+	}
+	if c.fail.rowsAffectedErr != nil && query == setHandoffSQL {
+		return failingResult{Result: result, err: c.fail.rowsAffectedErr}, nil
+	}
+	return result, nil
+}
+
+// failingResult answers RowsAffected with err while it is set.
+type failingResult struct {
+	driver.Result
+	err error
+}
+
+func (r failingResult) RowsAffected() (int64, error) {
+	if r.err != nil {
+		return 0, r.err
+	}
+	return r.Result.RowsAffected()
 }
 
 func (c failingConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+	c.fail.step(query)
+	if c.fail.queryErr != nil && query == c.fail.query {
+		return nil, c.fail.queryErr
+	}
+	rows, err := c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+	if err == nil && c.fail.rowsErr != nil && query == c.fail.query {
+		return &failingRows{Rows: rows, err: c.fail.rowsErr}, nil
+	}
+	return rows, err
+}
+
+// failingRows gives the first row and then err.
+type failingRows struct {
+	driver.Rows
+	err  error
+	read bool
+}
+
+func (r *failingRows) Next(values []driver.Value) error {
+	if r.read {
+		return r.err
+	}
+	r.read = true
+	return r.Rows.Next(values)
 }
 
 func (c failingConn) BeginTx(ctx context.Context, options driver.TxOptions) (driver.Tx, error) {
+	c.fail.step("BEGIN")
 	if c.fail.begin != nil {
 		return nil, c.fail.begin
 	}
@@ -1051,6 +1115,10 @@ type failingTx struct {
 
 // Commit undoes the transaction when it is to fail.
 func (t failingTx) Commit() error {
+	t.fail.step("COMMIT")
+	if t.fail.beforeCommit != nil {
+		t.fail.beforeCommit()
+	}
 	if t.fail.commit == nil {
 		return t.Tx.Commit()
 	}
@@ -1476,7 +1544,7 @@ func requireFormatOneKept(t *testing.T, store Database) {
 	}
 }
 
-// Open brings a database of format 1 to format 2 and changes nothing it held.
+// Open brings a database of format 1 to format 3 and changes nothing it held.
 func TestOpenUpgradesADatabaseOfFormatOne(t *testing.T) {
 	ctx := context.Background()
 	dir := formatOne(t)
@@ -1487,7 +1555,7 @@ func TestOpenUpgradesADatabaseOfFormatOne(t *testing.T) {
 	}
 	appendTo(t, store, refused("first"))
 	// An ES that reads format 1 only judges the database like this.
-	if err := store.verify(ctx, 1, floorSchema); !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "format 2") {
+	if err := store.verify(ctx, 1, floorSchema); !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "format 3") {
 		t.Fatalf("an older ES would answer %v", err)
 	}
 	if err := store.Close(); err != nil {
@@ -1570,7 +1638,7 @@ func TestAnUpgradeWithNoRoomLeavesFormatOne(t *testing.T) {
 	requireFormatOneKept(t, openAt(t, dir))
 }
 
-// ES killed at a random moment of an upgrade leaves format 1 or format 2,
+// ES killed at a random moment of an upgrade leaves format 1 or format 3,
 // each whole: the next open finishes.
 func TestAnUpgradeKilledAtAnyMomentIsFinishedByTheNextOpen(t *testing.T) {
 	ctx := context.Background()

@@ -75,6 +75,10 @@ func WithRequestBody(ctx context.Context, body []byte) context.Context {
 type decision struct {
 	privateExecutionValue
 	record controlstate.DecisionRecord
+	// runs is the port to the run records of a :submit, when the Service has
+	// one, and handoffs stores how the handoff of that run went.
+	runs     controlstate.RunRecords
+	handoffs *runHandoffs
 	// known holds everything but the outcome, the stage and the answer.
 	known controlstate.Decision
 	// judging is the mount that ES judges now, or nil while it judges the
@@ -94,7 +98,7 @@ func (s *Service) beginDecision(ctx context.Context, operation string) (context.
 	if s.decisions == nil {
 		return ctx, nil
 	}
-	d := &decision{record: s.decisions, stage: stageRequest, known: controlstate.Decision{
+	d := &decision{record: s.decisions, runs: s.runs, handoffs: &s.handoffs, stage: stageRequest, known: controlstate.Decision{
 		Operation: operation,
 		Caller:    grantcaller.From(ctx).Principal(),
 		Config:    s.decisionConfig,
@@ -237,7 +241,7 @@ func (d *decision) admit(ctx context.Context, run executionLocator) *Error {
 	if run.RunID != "" {
 		entry.Run = &controlstate.DecisionRun{ID: run.RunID}
 	}
-	if !d.write(ctx, entry) {
+	if !d.writeAdmit(ctx, entry, run) {
 		d.unrecorded = true
 		return decisionRecordUnavailableError()
 	}
@@ -280,17 +284,31 @@ func (d *decision) close(ctx context.Context, refusal **Error) {
 func (d *decision) write(ctx context.Context, entry controlstate.Decision) bool {
 	stored, room, err := d.record.AppendDecision(context.WithoutCancel(ctx), entry)
 	if err != nil {
-		log.Printf("es decision: ES could not record a decision (%s, %s, trace %s): %v", entry.Operation, entry.Outcome, entry.Request.TraceID, err)
+		logDecisionWriteFailure(entry, err)
 		return false
 	}
-	log.Printf("es decision: entry %d, %s: %s, %s, trace %s", stored.Sequence, controlstate.DigestText(stored.Hash), entry.Operation, entry.Outcome, entry.Request.TraceID)
+	logDecisionEntry(entry, stored, room)
+	return true
+}
+
+func logDecisionWriteFailure(entry controlstate.Decision, err error) {
+	log.Printf("es decision: ES could not record a decision (%s, %s, trace %s): %v",
+		entry.Operation, entry.Outcome, entry.Request.TraceID, err)
+}
+
+func logDecisionEntry(entry controlstate.Decision, stored controlstate.StoredDecision, room controlstate.DecisionRoom) {
+	log.Printf("es decision: entry %d, %s: %s, %s, trace %s",
+		stored.Sequence, controlstate.DigestText(stored.Hash), entry.Operation, entry.Outcome, entry.Request.TraceID)
 	if room.Record < decisionRoomWarning && room.Record%decisionRoomStep == 0 {
-		log.Printf("es decision: the record has room for %d more entries, and without room ES admits nothing: copy the oldest entries elsewhere and remove them with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")", max(room.Record, 0))
+		log.Printf("es decision: the record has room for %d more entries, and without room ES admits nothing: "+
+			"copy the oldest entries elsewhere and remove them with es state trim-decisions "+
+			"(.docs/system_overview/configuration.md, \"state\")", max(room.Record, 0))
 	}
 	if room.Caller < callerRoomWarning && room.Caller%decisionRoomStep == 0 {
-		log.Printf("es decision: the record has room for %d more entries of the caller %s, and without room ES refuses that caller: check why it sends so many requests, and trim the record with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")", max(room.Caller, 0), entry.Caller)
+		log.Printf("es decision: the record has room for %d more entries of the caller %s, and without room ES refuses that caller: "+
+			"check why it sends so many requests, and trim the record with es state trim-decisions "+
+			"(.docs/system_overview/configuration.md, \"state\")", max(room.Caller, 0), entry.Caller)
 	}
-	return true
 }
 
 // checkDecisionRecord says why the record takes no entry, or nil when it knows
