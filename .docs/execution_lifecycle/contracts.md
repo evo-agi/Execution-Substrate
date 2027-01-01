@@ -2866,8 +2866,8 @@ runtime. This section says what the lookup is with Nomad.
   key of at least 2048 bits, because Nomad signs with it.
 - The run's job says in its meta which add-on its lane names
   (`execution_substrate.addon`) and with which scope
-  (`execution_substrate.addon_scope`). `run_id` and `scope` in the answer come
-  from the meta of the job, and never from the identity.
+  (`execution_substrate.addon_scope`). `run.id` and `scope` in the answer come
+  from the meta of the job, and never from what the identity says.
 - A run is active only while its job is not stopped and the allocation that the
   identity names is still running and meant to run.
 - `expires_at` is the creation time of that allocation plus the
