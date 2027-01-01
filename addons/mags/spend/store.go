@@ -57,8 +57,12 @@ var (
 	ErrSpendLimit = errors.New("the reservation does not fit under the cap")
 )
 
-// errFull says that a new ledger might not fit.
-var errFull = errors.New("the ledgers could pass state.max_bytes: remove those of ended runs from state.dir, or raise the limit")
+var (
+	// errFull says that the owner's limit has no room for a new ledger, and
+	// errDiskFull that the disk has none.
+	errFull     = errors.New("the ledgers could pass state.max_bytes: remove those of ended runs from state.dir, or raise the limit")
+	errDiskFull = errors.New("the disk of state.dir has no room for the longest ledger of one more run: free some")
+)
 
 // RecordError says that MAGS cannot read, begin or write the record of a run.
 type RecordError struct {
@@ -88,6 +92,7 @@ type Store struct {
 	now      func() time.Time
 	lock     *os.File
 	sync     func(*os.File) error // puts a ledger on disk
+	hasSpace func(folder string, bytes int64) (bool, error)
 
 	mu   sync.Mutex
 	runs map[string]*run // the runs that have made a request
@@ -114,7 +119,7 @@ func Open(folder string, maxBytes int64, now func() time.Time) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", folder, err)
 	}
-	return &Store{folder: folder, maxBytes: maxBytes, now: now, lock: lock, sync: (*os.File).Sync, runs: map[string]*run{}}, nil
+	return &Store{folder: folder, maxBytes: maxBytes, now: now, lock: lock, sync: (*os.File).Sync, hasSpace: durable.HasSpace, runs: map[string]*run{}}, nil
 }
 
 // Close writes what an earlier failure of the disk kept out of the ledgers and
@@ -198,18 +203,32 @@ func (s *Store) beginLedger(of Run) error {
 	s.room.Lock()
 	defer s.room.Unlock()
 	s.looked = time.Time{}
-	used, err := s.usedBytes()
-	if err != nil {
+	if err := s.checkRoom(); err != nil {
 		return err
-	}
-	if !s.fits(used) {
-		return errFull
 	}
 	return durable.ReplaceFile(s.ledgerPath(of.ID), first)
 }
 
-// fits reports whether the longest ledger there can be fits beside used bytes.
-func (s *Store) fits(used int64) bool { return used+MaxLedgerBytes+blockBytes <= s.maxBytes }
+// checkRoom says why there is no room for the longest ledger there can be, under
+// the owner's limit or on the disk.
+func (s *Store) checkRoom() error {
+	const oneMore = MaxLedgerBytes + blockBytes
+	used, err := s.usedBytes()
+	if err != nil {
+		return err
+	}
+	if used+oneMore > s.maxBytes {
+		return errFull
+	}
+	fits, err := s.hasSpace(s.folder, oneMore)
+	if err != nil {
+		return err
+	}
+	if !fits {
+		return errDiskFull
+	}
+	return nil
+}
 
 // HasRoom reports whether the ledger of one more run would fit. It looks at the
 // folder anew when a new run has come since, and otherwise at most once in 10
@@ -218,11 +237,11 @@ func (s *Store) HasRoom() bool {
 	s.room.Lock()
 	defer s.room.Unlock()
 	if now := s.now(); s.looked.IsZero() || now.Sub(s.looked) >= lookInterval {
-		used, err := s.usedBytes()
+		err := s.checkRoom()
 		if err != nil {
-			log.Printf("mags: no new run can use MAGS, because it cannot tell how much room the ledgers take: %v", err)
+			log.Printf("mags: no new run can use MAGS: %v", err)
 		}
-		s.looked, s.hasRoom = now, err == nil && s.fits(used)
+		s.looked, s.hasRoom = now, err == nil
 	}
 	return s.hasRoom
 }

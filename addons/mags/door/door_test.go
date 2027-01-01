@@ -666,24 +666,34 @@ func TestTooManyIdentitiesOfOneRun(t *testing.T) {
 			f.platform.runs[fmt.Sprintf("identity.%d", i)] = f.platform.runs[f.identity]
 		}
 	})
-	arrived, end := make(chan struct{}), make(chan struct{})
+	arrived, end := make(chan struct{}, 3), make(chan struct{})
 	f.answerWith(func(w http.ResponseWriter, r *http.Request) {
 		arrived <- struct{}{}
-		<-end
+		select {
+		case <-end:
+		case <-r.Context().Done():
+		}
 		streams(startEvent+deltaEvent+stopEvent)(w, r)
 	})
+	// A request that MAGS should have refused would wait for the end forever.
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
 	answers := make(chan int, 2)
 	for i := range 2 {
-		r := f.request(strings.NewReader(smallBody))
+		r := f.request(strings.NewReader(smallBody)).WithContext(ctx)
 		r.Header.Set("X-Api-Key", fmt.Sprintf("identity.%d", i))
 		go func() {
 			status, _, _, _ := f.do(r)
 			answers <- status
 		}()
-		<-arrived
+		select {
+		case <-arrived:
+		case status := <-answers:
+			t.Fatalf("identity %d: %d", i, status)
+		}
 	}
 	time.Sleep(time.Second) // the limit of questions about unknown identities
-	if status, _, body, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 429 || !strings.Contains(body, tooManyRequests+": this run uses too many run identities at the same time; use one of them") {
+	if status, _, body, err := f.do(f.request(strings.NewReader(smallBody)).WithContext(ctx)); err != nil || status != 429 || !strings.Contains(body, tooManyRequests+": this run uses too many run identities at the same time; use one of them") {
 		t.Errorf("a third identity: %d %s, %v", status, body, err)
 	}
 	if got := f.door.RefusedRunIdentities(); got != 1 {
@@ -1764,10 +1774,26 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 			f.answerWith(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
 			hello(f)
 		}, []string{"request to anthropic-messages: "}},
-		{"a compressed answer", func(f *fixture) {
-			f.answerWith(func(w http.ResponseWriter, _ *http.Request) { w.Header().Set("Content-Encoding", "gzip") })
+		{"an encoded answer", func(f *fixture) {
+			f.answerWith(func(w http.ResponseWriter, _ *http.Request) { w.Header().Set("Content-Encoding", vendorKey) })
 			hello(f)
-		}, []string{`anthropic-messages answered with status 200 and content encoding "gzip", which MAGS cannot pass on`}},
+		}, []string{"anthropic-messages answered with status 200 and with a content encoding: true; MAGS cannot pass that on"}},
+		{"an answer that is not HTTP", func(f *fixture) {
+			f.answerWith(func(w http.ResponseWriter, _ *http.Request) {
+				connection, _, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_, _ = io.WriteString(connection, vendorKey+"\r\n\r\n")
+				connection.Close()
+			})
+			hello(f)
+		}, []string{"request to anthropic-messages: the vendor's answer breaks the rules of HTTP"}},
+		{"a count with a strange name", func(f *fixture) {
+			f.answerWith(streams(startEvent + strings.Replace(deltaEvent, "output_tokens", vendorKey, 1) + stopEvent))
+			hello(f)
+		}, []string{"a request of " + runID + " is charged in full: the answer "}},
 		{"a broken answer", func(f *fixture) {
 			f.answerWith(func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = io.WriteString(w, startEvent)

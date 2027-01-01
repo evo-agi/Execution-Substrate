@@ -7,9 +7,11 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1284,6 +1286,74 @@ func TestWhetherOneMoreRunHasRoom(t *testing.T) {
 	store.folder = filepath.Join(folder, "missing")
 	clock.add(lookInterval)
 	is(false, "the folder is missing")
+}
+
+// The owner's limit can be larger than what the disk has left.
+func TestADiskWithoutRoomForOneMoreRun(t *testing.T) {
+	t.Parallel()
+
+	clock := newClock()
+	folder := t.TempDir()
+	store, err := Open(folder, room, clock.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	// The disk of a system folder has no room for anybody.
+	full := map[string]string{"linux": "/sys", "darwin": "/dev"}[runtime.GOOS]
+	store.folder, store.maxBytes = full, math.MaxInt64
+	if err := store.checkRoom(); !errors.Is(err, errDiskFull) {
+		t.Errorf("the room in %s: %v", full, err)
+	}
+	store.folder, store.maxBytes = folder, room
+
+	left, broken := int64(MaxLedgerBytes+4<<10), error(nil)
+	store.hasSpace = func(of string, bytes int64) (bool, error) {
+		if of != folder {
+			t.Errorf("asked about %s", of)
+		}
+		return bytes <= left, broken
+	}
+	begin := func() error {
+		request, err := store.Begin(Run{ID: "run-1", Scope: "agents", ExpiresAt: clock.now().Add(time.Hour), Address: home}, budget)
+		if err == nil {
+			request.Close()
+		}
+		return err
+	}
+	is := func(want bool, when string) {
+		t.Helper()
+		if got := store.HasRoom(); got != want {
+			t.Errorf("%s: %v, want %v", when, got, want)
+		}
+	}
+	is(true, "exactly enough")
+	left--
+	is(true, "one byte too little, before the next look")
+	clock.add(lookInterval)
+	is(false, "one byte too little")
+	if err := begin(); !errors.Is(err, errDiskFull) {
+		t.Errorf("a run without room: %v", err)
+	}
+	left++
+	is(true, "after a run found none, as soon as there is some")
+	broken = errors.New("a broken disk")
+	clock.add(lookInterval)
+	is(false, "a disk that does not say how much is left")
+	if err := begin(); !errors.Is(err, broken) {
+		t.Errorf("a run at a broken disk: %v", err)
+	}
+	if files, err := filepath.Glob(filepath.Join(folder, "run-1*")); err != nil || len(files) != 0 {
+		t.Errorf("the refused run left %v, %v", files, err)
+	}
+	broken = nil
+	if err := begin(); err != nil {
+		t.Errorf("a run with room: %v", err)
+	}
+	left = 0
+	if err := begin(); err != nil {
+		t.Errorf("a run that has its ledger: %v", err)
+	}
 }
 
 // What a file of the folder counts for, by what is in it. The lock counts for

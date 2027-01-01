@@ -733,8 +733,6 @@ func TestQuestionsAboutUnknownIdentitiesAreLimited(t *testing.T) {
 	})
 }
 
-// Each question costs the platform work and a line in the log, so quick answers
-// do not make room for more of them.
 func TestARunHasQuestionsAboutTwoIdentitiesAtATime(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
 		p, runs := begin(t)
@@ -845,6 +843,8 @@ func TestOneRunTakesNoQuestionsOfTheOthers(t *testing.T) {
 	})
 }
 
+// Each question costs the platform work and a line in the log, so quick answers
+// do not make room for more of them.
 func TestQuickAnswersMakeNoRoomForAFlood(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
 		p, runs := begin(t)
