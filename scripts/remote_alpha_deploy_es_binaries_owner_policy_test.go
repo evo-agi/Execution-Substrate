@@ -228,7 +228,7 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 	nothing := func(esBinaryDeploymentFixture) error { return nil }
 	const holds = "es.service has <database> open, as an ES that started under an owner policy does"
 	const runsWithout = "es.service runs and is not seen to have <database> open, so the check cannot tell whether the new ES would start, " +
-		"and nothing is installed: stop es.service, then run the check again"
+		"and nothing is installed: run the check again, and if it says the same, stop es.service only once the new es policy show names a policy, and check once more"
 	const tooNew = "<database> has format 4, and the new ES reads formats up to 3, so it would not start, and nothing is installed: deploy an ES that reads it"
 	const noPolicy = "<database> has no owner policy, so the new ES would not start, and nothing is installed: " + firstOwnerPolicyAdvice
 	const notADatabase = "<database> is not an installation database, so the new ES would not start, and nothing is installed"
@@ -293,7 +293,7 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 			}
 		}, classification: "blocker", summary: "could not read <database>, so nothing is installed: ", blockers: "owner_policy"},
 		"no state.dir": {host: configured(func(config map[string]any) { delete(config, "state") }),
-			classification: "blocker", summary: "<es.json> names no state.dir, so the new ES would not start, and nothing is installed: set it", blockers: "owner_policy"},
+			classification: "blocker", summary: "<es.json> names no state.dir, so the new ES would not start, and nothing is installed: keep a copy of it, then set state.dir", blockers: "owner_policy"},
 		"a state.dir that is no text": {host: configured(func(config map[string]any) { config["state"] = map[string]any{"dir": 1} }),
 			classification: "blocker", summary: "<es.json> names no state.dir, ", blockers: "owner_policy"},
 		"an es.json that cannot be read": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
@@ -496,7 +496,7 @@ func TestRemoteAlphaESBinaryDeploymentAppliesOnceTheOwnerPolicyIsInstalled(t *te
 		}
 		return nil
 	})
-	if running.err == nil || running.summary["overall_classification"] != "blocker" || !strings.Contains(fmt.Sprint(running.summary["blockers"]), "stop es.service, then run the check again") ||
+	if running.err == nil || running.summary["overall_classification"] != "blocker" || !strings.Contains(fmt.Sprint(running.summary["blockers"]), "run the check again, and if it says the same, stop es.service only once the new es policy show names a policy") ||
 		readIfExists(running.fixture.MutationLogPath) != "<missing>" || readIfExists(running.fixture.LiveESBinaryPath) != "old es live binary\n" {
 		t.Fatalf("apply beside a running ES without the database: %v\n%s", running.err, running.output)
 	}

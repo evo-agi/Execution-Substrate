@@ -884,6 +884,8 @@ def check_owner_policy(payload, service):
     later without one, so it is enough that es.service's main process has this
     database open. The format alone says nothing: es state init makes such a
     database without a policy, and an ES that does not use it runs on beside it.
+    That ES may not start again with this es.json, and one that has just started
+    does not have the database open yet, so the blocker says to stop neither.
     While ES is stopped, the payload's es policy show says it, run as ES's user,
     because root's own files are not in state.dir."""
     advice = 'install the first owner policy as .docs/system_overview/configuration.md says, ES, "The owner policy"'
@@ -897,7 +899,8 @@ def check_owner_policy(payload, service):
         state_dir = config["state"]["dir"]
         database = os.path.join(state_dir, STATE_DATABASE_NAME)
     except (KeyError, TypeError):
-        return make_status("blocker", f"{CONFIG_PATH} names no state.dir, so the new ES would not start, and nothing is installed: set it")
+        return make_status("blocker", f"{CONFIG_PATH} names no state.dir, so the new ES would not start, and nothing is installed: "
+                           "keep a copy of it, then set state.dir")
     try:
         found = state_database_format(database)
     except FileNotFoundError:
@@ -916,7 +919,8 @@ def check_owner_policy(payload, service):
         if process_has_open(service["main_pid"], database):
             return make_status("pass", f"es.service has {database} open, as an ES that started under an owner policy does")
         return make_status("blocker", f"es.service runs and is not seen to have {database} open, so the check cannot tell whether the new ES would start, "
-                           "and nothing is installed: stop es.service, then run the check again")
+                           "and nothing is installed: run the check again, and if it says the same, stop es.service only once the new es policy show names a policy, "
+                           "and check once more")
     if service["active_state"] not in ("inactive", "failed"):
         return make_status("not_observed", "es.service neither runs nor is stopped, so the owner policy was not looked for")
     user, group = CURRENT_SUPPORTED_SERVICE_IDENTITY
@@ -975,9 +979,10 @@ def compute_check_summary():
                 }
             )
 
-    # The first owner policy is installed while ES is stopped, and the old ES
-    # does not start after that. So a stopped es.service is no blocker when it is
-    # its one fault, the new ES finds its policy, and apply restarts the unit.
+    # An old ES that uses the database is stopped while the first owner policy is
+    # installed, and does not start after that. So a stopped es.service is no
+    # blocker when it is its one fault, the new ES finds its policy, and apply
+    # restarts the unit.
     if (deployment_needed and owner_policy_status["classification"] == "pass"
             and service_status["active_state"] in ("inactive", "failed") and len(service_status["blockers"]) == 1):
         service_status.update(make_status("warning", "es.service is stopped, and apply starts it with the new ES", blockers=[]))

@@ -311,21 +311,26 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 	assertContainsAll(t, "deployment of the binaries to the Remote Alpha host", compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")),
 		"The new ES does not start without an owner policy, so check-only and apply look for one in the installation database that `state.dir` in `es.json` names. "+
 			"A database without one is the blocker `owner_policy`, unless an ES is just starting on it (below), and apply then installs nothing and restarts nothing. "+
-			"The way out is the first policy, installed with the new `es` while `es.service` is stopped, as `.docs/system_overview/configuration.md` says (ES, \"The owner policy\", \"On a host with an ES from before the owner policy\"). "+
-			"An old ES that uses the database refuses it after that, so leave `es.service` stopped and run check-only and apply again: apply installs the new ES and starts it. "+
+			"The way out is the first policy, installed with the new `es` as `.docs/system_overview/configuration.md` says (ES, \"The owner policy\", \"On a host with an ES from before the owner policy\"). "+
+			"An old ES that uses the database is stopped for that and refuses the database after it, so leave `es.service` stopped and run check-only and apply again: apply installs the new ES and starts it. "+
 			"A stopped `es.service` is a blocker otherwise. It is only a warning when nothing else is wrong with the unit, there is something to install, "+
 			"and the payload's `es policy show`, which the check then runs as the user `es`, names a policy that the new ES takes. "+
 			"A start also writes to the database, and the check does not try that: on a disk that takes no write the new ES does not start. "+
-			"While `es.service` runs, ES holds the database, and nothing else can read the policy. "+
+			"An ES that uses the database holds it while it runs, and nothing else can read the policy then. "+
 			"The check then passes only when the unit's main process has this database open, in a format that holds the owner policy, "+
 			"because an ES does not run on such a database without a policy. It does not tell whether the new ES takes the rules. "+
-			"A running ES that does not have this database open, such as an ES from before it, is the blocker `owner_policy` too: stop `es.service` and run the check again. "+
+			"A running ES that does not have this database open is the blocker `owner_policy` too. "+
+			"An ES that has just started does not have it open yet, so run the check again first. "+
+			"If the blocker stays, that ES does not use this database, such as an ES from before it. Do not stop it yet: it may not start again with this `es.json`. "+
+			"It does not hold the database, so while it runs the new `es policy show` says whether a policy is there, and the first one can be installed. "+
+			"Stop `es.service` after that, and run the check again. "+
 			"An ES that is still starting opens the database before it looks for a policy, and with a long record of admission decisions it can take about a minute to get there. "+
 			"Until that ES refuses to start, the check can pass. "+
 			"Apply then replaces an ES that did not work either. "+
 			"A database of a format that the new ES does not read is the blocker `owner_policy`, whether ES runs or not. "+
 			"The backup that apply makes holds the two binaries and not the installation database. "+
-			"Going back to an ES from before the owner policy needs a copy of the folder that `state.dir` names from before the first policy was installed (`.docs/system_overview/configuration.md`, ES, \"state\").",
+			"Going back to an ES from before the owner policy needs a copy of the folder that `state.dir` names from before the first policy was installed (`.docs/system_overview/configuration.md`, ES, \"state\"). "+
+			"Going back to one from before the database needs a copy of its `es.json`.",
 	)
 	for _, script := range []string{"scripts/01_bringup.sh", "scripts/10_health_check.sh"} {
 		assertContainsAll(t, script+", which the operator's procedures say waits 30 seconds", mustRead(t, script), `READY_TIMEOUT_SECONDS="${READY_TIMEOUT_SECONDS:-30}"`)

@@ -1201,7 +1201,8 @@ they also run on a machine without an ES, such as the one with the keys.
 
 **On a host with an ES from before the owner policy**, install the first policy
 before you replace that ES. A new ES without a policy does not start, but it leaves
-the database as it was, so until the install the older ES can start again:
+the database as it was, so until the install an older ES that uses the database can
+start again:
 
 1. Remove `admission_policy.configured_static_script_literal_deny` from `es.json`
    if it is there, because the new ES and its commands refuse it. The older ES
@@ -1218,6 +1219,13 @@ the database as it was, so until the install the older ES can start again:
 
 Where the new ES is already in place and does not start, leave it stopped and go
 through the same steps, or put the older `es` back first.
+
+An ES from before the installation database ("state", above) refuses an `es.json`
+that has `state`. So keep a copy of its `es.json` before you add `state`: with the
+new `es.json` in place that ES runs on, but it starts again only with the copy. It
+does not hold the database, so do not stop it in steps 2 and 4. While it runs, make
+the database with the new `es` (`es state init`, above), which prints the
+installation ID, and install the policy. Stop it after that, for step 5.
 
 **New rules.** Draft the next revision from the newest one, sign it with one
 everyday key, and install it with ES stopped:
