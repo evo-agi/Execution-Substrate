@@ -2548,10 +2548,9 @@ has no result. Otherwise the supervisor does the same however the workload ends:
 
 A workload process is any process of the workload user `10000:10000`. One signal
 that the supervisor sends with that user's rights reaches all of them at once,
-also those that left the workload's session or process group, and no other
-process. When one of the steps 2 to 4 fails, for example because a
-workload process is still there 5 seconds after `SIGKILL`, the supervisor writes
-no marker.
+also those that left the workload's session or process group. When one of the
+steps 2 to 4 fails, for example because a workload process is still there 5
+seconds after `SIGKILL`, the supervisor writes no marker.
 
 The marker says how the workload ended:
 
@@ -2706,8 +2705,8 @@ with a test that uses a result with such a setting.
     answers `404 result_not_found` when the supervisor recorded no start, for
     example because the run was cancelled before Nomad placed it, or because its
     image could not be pulled.
-  - When `status` answers `terminal` and the run left a marker but nothing in
-    `/execution/run/result`, `result` answers `404 result_not_found`, however
+  - When `status` answers `terminal` and the run left a valid marker but nothing
+    in `/execution/run/result`, `result` answers `404 result_not_found`, however
     its workload ended.
   - These answers go by what ES finds in the run's staging folder. When somebody
     has deleted or changed that folder, they can be different, for example
@@ -2749,7 +2748,8 @@ with a test that uses a result with such a setting.
   `result` answers `409 result_too_large`. The files stay in the run's
   staging tree. A result does not shrink after the run has ended, so asking
   again gives the same answer. A bundle that was retained before these limits
-  existed stays readable.
+  existed stays readable. A result that the supervisor cannot hand back, for
+  example because its paths are too long, is lost instead.
 - If no retained bundle exists yet, `result` uses the same bounded Nomad-backed terminal observation model as `status` to decide whether retention can be attempted. The marker then decides whether there is a result to retain.
 - Result availability is evidence/projection for the ES-retained output surface. `result_not_found` means ES has no retained bundle for that `run_id`; it is not, by itself, Control Plane workflow failure, review failure, checkpoint failure, finalization failure, or Temporal run-control truth.
 
@@ -2848,8 +2848,8 @@ mac=<64 lowercase hex digits>
 (section 4, run submitter), taken from the job's run submitter after the
 caller was checked against it; retention happens only after that check.
 `workload_end` is the end from the hand-back marker, or `not_recorded` for a
-marker of version 1. Because the HMAC covers it, nobody without the key can
-make an incomplete result look complete.
+marker of version 1. The marker carries no key: somebody with the rights of ES
+or root on the host can change what it says before ES has kept the result.
 Version 2, `result.commit.v2` with first line `es-retained-result-commit-v2`,
 is version 3 without the `workload_end` line. ES still reads it, with the end
 `not_recorded`, and no longer writes it. An ES from before version 3 cannot read
@@ -2893,10 +2893,10 @@ visible-path identity alone is insufficient. No final and no record retains
 the existing terminal lookup/retention behavior. A final
 without a valid record, a record without a matching final, altered bytes or
 malformed/forged/context-mismatched evidence returns fixed `409
-result_unavailable` without Nomad-backed endorsement or repair. Genuine
-terminal no-output retains `404 result_not_found`. A record that became valid
-before a publisher error may still authorize a matching read. This protocol
-authenticates bytes but is not anti-rollback or a lifecycle truth source.
+result_unavailable` without Nomad-backed endorsement or repair. A record that
+became valid before a publisher error may still authorize a matching read. This
+protocol authenticates bytes but is not anti-rollback or a lifecycle truth
+source.
 Legacy unmarked finals and crash-interrupted final-only states stay unavailable
 until a separately selected migration/recovery policy exists.
 
