@@ -230,8 +230,9 @@ add-on tests them.
    with `wait=15` open. It stops at once when ES says that the run is not
    active, and at `expires_at`. It does not rely on the run's connection to
    end.
-4. It never asks twice about one run identity within one second. A platform
-   that does not know `wait` answers at once.
+4. It does not begin two questions about one run identity within one second. A
+   platform that does not know `wait` answers at once. Only a question whose
+   connection breaks before the answer may go out again at once.
 5. When it gets no answer about a run, it goes on only for a run that ES has
    already called active, and only for a time that the owner has set. It
    refuses a run that it does not know.
@@ -241,14 +242,14 @@ add-on tests them.
    identity causes no question.
 7. It counts and records under the `run.id` that ES named, never under
    something that the run says about itself.
-8. It serves a run at one network address only: the one of the first request
-   that it may serve for the run under rule 1. It keeps that address with what
-   it records about the run, so that from the first record on a restart changes
-   nothing, and refuses the identity from every other address until the run
-   ends. It compares the address before it counts anything for the run. A
-   runtime gives a run one address for as long as it lasts
-   (`.docs/system_overview/egress_lanes.md`, section 4, item 3). Should it
-   change all the same, the add-on refuses the run from then on and says why.
+8. It serves a run at one network address only: that of the request with which
+   it begins its record of the run, or first tries to. It keeps that address in
+   the record, so that from the first record on a restart changes nothing, and
+   refuses the identity from every other address until the run ends. It compares
+   the address before it counts anything for the run. A runtime gives a run one
+   address for as long as it lasts (`.docs/system_overview/egress_lanes.md`,
+   section 4, item 3). Should it change all the same, the add-on refuses the run
+   from then on and says why.
 
 ## 8. What ES does not take on
 
