@@ -78,7 +78,7 @@ func runLogTestLines(count int) string {
 // TestRunLogIsCompleteOrRefusedOnRealNomadAndDocker reads the logs of runs whose
 // output went through a real Docker and a real Nomad.
 func TestRunLogIsCompleteOrRefusedOnRealNomadAndDocker(t *testing.T) {
-	requireRuntimeIdentityCapabilities(t)
+	requireHealthyDockerBackedNomadClient(t)
 	stack := startSubmitStackWithOptions(t, submitStackOptions{agentProfile: esconfig.AgentRuntimeProfileConfig{
 		Enabled:           true,
 		Image:             pinnedTestImage(t, "alpine:3.20"),

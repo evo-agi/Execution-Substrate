@@ -52,9 +52,6 @@ type service struct {
 	notOnHost, onlyOnHost []string
 }
 
-// caFileOfES is the trusted path that ES takes from its environment.
-const caFileOfES = "environment variable SSL_CERT_FILE"
-
 var services = []service{
 	{name: "ars", config: arsconfig.Config{}, load: func(path string) ([]pathtrust.Path, func() error, error) {
 		cfg, err := arsconfig.Load(path)
@@ -77,12 +74,8 @@ var services = []service{
 		},
 		notTrusted: map[string]string{
 			"state.dir": "es/controlstate holds it to the same rule and more",
-			"execution.spire_workload_api_socket_path": "ES mounts it into runs and does not open it",
 		},
-		noField: map[string]string{
-			caFileOfES: "SystemCABundleFile",
-		},
-		notOnHost:  []string{"execution.runtime_support_binary", caFileOfES},
+		notOnHost:  []string{"execution.runtime_support_binary"},
 		onlyOnHost: []string{"state.dir"},
 	},
 }
@@ -96,8 +89,7 @@ func (s service) upper() string { return strings.ToUpper(s.name) }
 
 // hostConfig is the service's example config, with each path that it names
 // replaced by one of its own, in a folder of its own below dir. The paths
-// exist: folders where the field is a folder's, else files. SSL_CERT_FILE
-// names a file of the same kind.
+// exist: folders where the field is a folder's, else files.
 type hostConfig struct {
 	path  string
 	paths map[string]string
@@ -147,7 +139,6 @@ func newHostConfig(t *testing.T, s service) hostConfig {
 		return value
 	}
 	h.write(t, place("", doc))
-	t.Setenv("SSL_CERT_FILE", place(caFileOfES, "/").(string))
 	return h
 }
 
@@ -248,31 +239,6 @@ func TestARSRefusesAnIndexInASharedFolder(t *testing.T) {
 	}
 }
 
-// ES takes the CA file for the bundles of its runs from SSL_CERT_FILE, once,
-// when it loads its config, and before it judges where the paths lie.
-func TestESTakesACAFileFromItsEnvironment(t *testing.T) {
-	es := services[3]
-	h := newHostConfig(t, es)
-	named := h.paths[caFileOfES]
-	for value, want := range map[string][]string{named: {named}, " " + named + "\t": {named}, "": nil, "  ": nil, "ca.pem": {"ca.pem"}} {
-		t.Setenv("SSL_CERT_FILE", value)
-		paths, _ := h.trusted(t, es)
-		var got []string
-		for _, path := range paths {
-			if path.Name == caFileOfES {
-				got = append(got, path.Value)
-			}
-		}
-		if !slices.Equal(got, want) {
-			t.Errorf("SSL_CERT_FILE=%q: ES trusts %q, want %q", value, got, want)
-		}
-	}
-	t.Setenv("SSL_CERT_FILE", filepath.Join(h.paths["execution.staging_root_dir"], "ca.pem"))
-	if _, _, err := es.load(h.path); err == nil || !strings.HasPrefix(err.Error(), caFileOfES+" must be outside execution.staging_root_dir") {
-		t.Errorf("a CA file in the staging root: %v", err)
-	}
-}
-
 // environmentReads are the places where the four services read their
 // environment, or use something of Go that takes a path from it when it is
 // not told otherwise, in the packages of this module that they are built
@@ -285,8 +251,6 @@ func TestESTakesACAFileFromItsEnvironment(t *testing.T) {
 // empty, the time zone (TZ), and what the packages of Go and of other modules
 // read for themselves.
 var environmentReads = map[string]string{
-	`es/config: os.Getenv("SSL_CERT_FILE")`: "TrustedPaths holds the file",
-
 	`ags/app: tls.Config without RootCAs`: "of a server: it trusts ClientCAs",
 	`ars/app: tls.Config without RootCAs`: "of a server: it trusts ClientCAs",
 	`egs/app: tls.Config without RootCAs`: "of a server: it trusts ClientCAs",
@@ -586,7 +550,6 @@ var noPath = strings.Fields(`
 	nomad.server_name
 	nomad.server_spki_sha256
 	publication.version
-	runtime_config.workload_zone_vault_config_ref.digest
 	runtime_trust.artifact_policy.revoked_artifacts
 	runtime_trust.signer_policy.allowed_signers
 	runtime_trust.signer_policy.revoked_signers
@@ -613,7 +576,6 @@ var noPath = strings.Fields(`
 	verification.workload_identity_binding.algorithm
 	verification.workload_identity_binding.key_id
 	verification.workload_identity_binding.public_key_hex
-	workload_vault_auth.default_mode
 `)
 
 // Every field of a config that holds text is a path that the service trusts,

@@ -32,7 +32,7 @@ import (
 // helper knows whose Vault answers, and ".ends" says what goes wrong once the
 // guard is there (see vaultResetEnds).
 type vaultResetHost struct {
-	bin, config, raft, ca, calls, summary string
+	bin, config, raft, ca, calls string
 	// lock is the folder that a run locks.
 	lock string
 	// typed is what the operator types.
@@ -116,19 +116,13 @@ func newVaultResetHost(t *testing.T) vaultResetHost {
 	t.Helper()
 	dir := t.TempDir()
 	h := vaultResetHost{
-		bin:     t.TempDir(),
-		config:  filepath.Join(dir, "vault.hcl"),
-		raft:    filepath.Join(dir, "raft"),
-		ca:      filepath.Join(dir, "ca.pem"),
-		calls:   filepath.Join(dir, "calls"),
-		summary: filepath.Join(dir, "summary", "vault-workload-auth-summary.json"),
-		lock:    t.TempDir(),
-		typed:   "RESET DISPOSABLE REMOTE ALPHA VAULT\n\n\n\n",
-	}
-	// The helper reads a summary only below folders that nobody else can
-	// change, whatever the umask of the test run.
-	if err := os.Chmod(dir, 0o755); err != nil {
-		t.Fatal(err)
+		bin:    t.TempDir(),
+		config: filepath.Join(dir, "vault.hcl"),
+		raft:   filepath.Join(dir, "raft"),
+		ca:     filepath.Join(dir, "ca.pem"),
+		calls:  filepath.Join(dir, "calls"),
+		lock:   t.TempDir(),
+		typed:  "RESET DISPOSABLE REMOTE ALPHA VAULT\n\n\n\n",
 	}
 	if err := os.Mkdir(h.raft, 0o700); err != nil {
 		t.Fatal(err)
@@ -253,17 +247,6 @@ func (h vaultResetHost) writeConfig(t *testing.T, apiAddr, listenerLines string)
 	}
 }
 
-// writeSummary writes the last recorded status of Vault.
-func (h vaultResetHost) writeSummary(t *testing.T) {
-	t.Helper()
-	if err := os.Mkdir(filepath.Dir(h.summary), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(h.summary, []byte(`{"checked_at":"then","vault":{"sealed":true}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // status is the line in calls for one look at Vault with the CA file h.ca.
 func (h vaultResetHost) status() string {
 	return "vault status -format=json" + vaultCLISettings(vaultResetAddr, h.ca, vaultResetLookLimit)
@@ -314,7 +297,6 @@ func (h vaultResetHost) run(t *testing.T, env []string, args ...string) (output 
 	t.Helper()
 	program := "set -euo pipefail\n" + vaultResetEnds + `
 source "$HELPER"
-VAULT_WORKLOAD_AUTH_SUMMARY_PATH="$SUMMARY"
 [[ "$VAULT_RUN_LOCK" == /run/systemd/system ]] || exit 99
 VAULT_RUN_LOCK="$LOCK"
 [[ "$VAULT_GUARD_CLOCK" == /proc/uptime ]] || exit 99
@@ -340,7 +322,7 @@ main "$@"
 		"PATH=" + h.bin + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"HOME=" + cmd.Dir,
 		"HELPER=" + filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_reset_disposable_vault.sh"),
-		"CONFIG=" + h.config, "CALLS=" + h.calls, "SUMMARY=" + h.summary, "LOCK=" + h.lock, "AT_STOP=" + h.atStop,
+		"CONFIG=" + h.config, "CALLS=" + h.calls, "LOCK=" + h.lock, "AT_STOP=" + h.atStop,
 	}, env...)
 	for i, command := range h.atQuestion {
 		cmd.Env = append(cmd.Env, fmt.Sprintf("AT_QUESTION_%d=%s", i+1, command))
@@ -438,13 +420,12 @@ func TestRemoteAlphaResetDisposableVaultRunsNoVaultCommandWithoutACertificateChe
 					t.Parallel()
 					h := newVaultResetHost(t)
 					args, want := tc.prepare(t, h)
-					h.writeSummary(t)
 					output, ok, calls := h.run(t, env, append([]string{mode}, args...)...)
 					if calls != "" {
 						t.Fatalf("the helper went on without a certificate check:\n%s\n%s", calls, output)
 					}
 					if mode == "--dry-run" {
-						want := "[WARN] Vault status not checked: " + want + "\n[WARN] Latest workload-auth summary observed checked_at=then initialized=unknown sealed=true "
+						want := "[WARN] Vault status not checked: " + want + "\n[WARN] Health-check path missing: "
 						if !ok || !strings.Contains(output, want) || !strings.Contains(output, "[INFO] Dry-run complete; no host mutation was performed.\n") {
 							t.Fatalf("got ok=%v\n%s\nwant a complete dry-run with %q", ok, output, want)
 						}
@@ -586,13 +567,12 @@ func TestRemoteAlphaResetDisposableVaultAsksForNoKeyWhenVaultDoesNotAnswer(t *te
 			}},
 		{"dry-run", "--dry-run", "inactive", true, vaultResetHost.status,
 			func(h vaultResetHost) string {
-				return "[WARN] Vault status is unavailable from the CLI at " + vaultResetAddr + "\n[WARN] Latest workload-auth summary observed checked_at=then initialized=unknown sealed=true "
+				return "[WARN] Vault status is unavailable from the CLI at " + vaultResetAddr + "\n[WARN] Health-check path missing: "
 			}},
 	} {
 		t.Run(strings.ReplaceAll(tc.name, " ", "_"), func(t *testing.T) {
 			t.Parallel()
 			h := newVaultResetHost(t)
-			h.writeSummary(t)
 			h.mark(t, ".down", "")
 			output, ok, calls := h.run(t, []string{"ACTIVE_STATE=" + tc.activeState}, tc.mode, "--vault-cacert", h.ca)
 			if want := tc.calls(h); ok != tc.ok || h.oneLook(calls) != want {
@@ -1292,7 +1272,7 @@ func writeFileAtOnce(path, text string) error {
 func TestRemoteAlphaResetDisposableVaultDocsNameTheCertificateRule(t *testing.T) {
 	t.Parallel()
 
-	section := compactDocSection(t, mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"), "### Disposable Vault reset/rebootstrap helper", "### Remote Vault evidence")
+	section := compactDocSection(t, mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"), "### Disposable Vault reset/rebootstrap helper", "### Remote Vault service-user migration")
 	assertContainsAll(t, "reset helper docs section", section,
 		"run the Vault CLI only against an `https://` address and with a CA file that the operator can read, so that Vault's certificate is always checked before the CLI sends anything.",
 		"The CA file is the one named by `--vault-cacert`, else by `VAULT_CACERT`, else by `tls_client_ca_file` or `tls_ca_file` in Vault's config.",

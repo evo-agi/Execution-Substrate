@@ -46,12 +46,12 @@ func TestRemoteAlphaUpgradeESPartialServiceStateIsNotHealthy(t *testing.T) {
 		services           map[string]any
 	}{
 		{"no answer", `echo "Failed to connect to bus: Connection refused" >&2; exit 1`,
-			"services: systemctl is-active answered for 0 of 9 services: Failed to connect to bus: Connection refused", map[string]any{}},
+			"services: systemctl is-active answered for 0 of 7 services: Failed to connect to bus: Connection refused", map[string]any{}},
 		{"three answers", `printf 'active\nactive\nactive\n'; echo "Failed to retrieve unit state: Connection timed out" >&2; exit 1`,
-			"services: systemctl is-active answered for 3 of 9 services: Failed to retrieve unit state: Connection timed out",
+			"services: systemctl is-active answered for 3 of 7 services: Failed to retrieve unit state: Connection timed out",
 			map[string]any{"ars": "active", "egs": "active", "ags": "active"}},
 		{"no answer and no message", `exit 4`,
-			"services: systemctl is-active answered for 0 of 9 services: exit code 4 and no message", map[string]any{}},
+			"services: systemctl is-active answered for 0 of 7 services: exit code 4 and no message", map[string]any{}},
 	} {
 		tc := tc
 		wantState := func(t *testing.T, label string, raw any, health any) {
@@ -318,13 +318,15 @@ func TestRemoteAlphaUpgradeESLastLookDecides(t *testing.T) {
 	const answer = "rm -f \"$FAKE_STATE/services-cut-short\"\n"
 	const notReady = "ES's and AGS's /health do not both answer ready, or ES's contract does not answer 200"
 	states := func(word string) string {
-		// ES is the fourth of the nine.
-		return "printf 'active\\nactive\\nactive\\n" + word + "\\nactive\\nactive\\nactive\\nactive\\nactive\\n'; exit 3"
+		// ES is the fourth of the seven.
+		return "printf 'active\\nactive\\nactive\\n" + word + "\\nactive\\nactive\\nactive\\n'; exit 3"
 	}
 	for _, tc := range []struct{ name, actions, problem string }{
 		{"Docker is down", answer + `touch "$FAKE_STATE/inactive-docker"`, "not every service is active (docker)"},
-		{"Vault and the SPIRE agent are down", answer + `touch "$FAKE_STATE/inactive-vault" "$FAKE_STATE/inactive-spire-agent"`,
-			"not every service is active (vault, spire-agent)"},
+		{"Vault and Docker are down", answer + `touch "$FAKE_STATE/inactive-vault" "$FAKE_STATE/inactive-docker"`,
+			"not every service is active (vault, docker)"},
+		{"the SPIRE agent has failed", answer + `printf 'LoadState=loaded\nActiveState=failed\nUnitFileState=enabled\n' > "$FAKE_STATE/unit-spire-agent.service"`,
+			`SPIRE is neither on nor switched off (what to do is under "spire" in the report)`},
 		{"ES has ended", answer + `touch "$FAKE_STATE/inactive-es"`, "not every service is active (es)"},
 		{"Nomad has ended", answer + `touch "$FAKE_STATE/inactive-nomad"`, "not every service is active (nomad)"},
 		{"ES has failed", states("failed"), "not every service is active (es)"},
@@ -334,9 +336,9 @@ func TestRemoteAlphaUpgradeESLastLookDecides(t *testing.T) {
 		{"ES's contract answers 503", answer + `echo 503 > "$FAKE_STATE/es-contract-code"`, notReady},
 		{"Nomad has lost its leader", answer + `touch "$FAKE_STATE/no-leader"`, "Nomad is active but names no leader"},
 		{"systemd does not answer", `echo "Failed to connect to bus: Connection refused" >&2; exit 1`,
-			"the host's state could not be read in full (services: systemctl is-active answered for 0 of 9 services: Failed to connect to bus: Connection refused)"},
+			"the host's state could not be read in full (services: systemctl is-active answered for 0 of 7 services: Failed to connect to bus: Connection refused)"},
 		{"systemd answers ten times", "printf 'active\\n%.0s' 1 2 3 4 5 6 7 8 9 10; exit 0",
-			"the host's state could not be read in full (services: systemctl is-active answered for 10 of 9 services: exit code 0 and no message)"},
+			"the host's state could not be read in full (services: systemctl is-active answered for 10 of 7 services: exit code 0 and no message)"},
 	} {
 		tc := tc
 		check := func(t *testing.T, state map[string]any, nomad, stdout, stderr, line string) {
@@ -418,7 +420,7 @@ func TestRemoteAlphaUpgradeESLastLookDecides(t *testing.T) {
 // still not a good end, and each of the nine services counts.
 func TestRemoteAlphaUpgradeESTheReportedLookIsTheOneJudged(t *testing.T) {
 	t.Parallel()
-	services := []string{"ars", "ags", "egs", "es", "vault", "spire-server", "spire-agent", "nomad", "docker"}
+	services := []string{"ars", "ags", "egs", "es", "vault", "nomad", "docker"}
 	for _, down := range services {
 		var words []string
 		for _, name := range services {

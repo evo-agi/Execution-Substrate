@@ -96,7 +96,8 @@ if mode & 0o077:
     sys.exit(
         f"remote alpha user identity lock: the lock file {path} can be opened by other accounts (mode {mode:04o}), "
         "and any of them could hold it and keep this step, the user identity helper, the ES upgrade, the service upgrade, "
-        "the signing key rotation, the host updates, the ES config/TLS preparation, the ARS and EGS hardening and the recovery reissue "
+        "the signing key rotation, the host updates, the ES config/TLS preparation, the ARS and EGS hardening, the "
+        "recovery reissue and the SPIRE switch "
         f"out; nothing was changed. Once none of them runs (fuser -v {path} lists each process that has it open), "
         "remove it and run this again: the next run makes it 0600"
     )
@@ -110,8 +111,9 @@ except BlockingIOError:
         "(scripts/remote_alpha_rotate_signing_keys.sh), of the host updates (scripts/remote_alpha_host_updates.sh), "
         "of the ES config/TLS preparation "
         "(scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS hardening "
-        "(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) or of the recovery "
-        f"reissue, or a shell opened at step 6 of the user identity runbook (Network access), holds {path}; nothing was "
+        "(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh), of the recovery "
+        "reissue or of the SPIRE switch (scripts/remote_alpha_identity_services.sh), or a shell opened at step 6 of "
+        f"the user identity runbook (Network access), holds {path}; nothing was "
         f"changed. Run this again once it has finished (fuser -v {path} lists each process that has it open)"
     )
 REMOTE_ALPHA_USER_IDENTITY_LOCK_PY
@@ -626,7 +628,6 @@ result = {
     "local_state_paths": {
         "staging_root_dir": "",
         "results_root_dir": "",
-        "spire_workload_api_socket_path": "",
     },
     "log_sink": "journald/stdout",
 }
@@ -670,7 +671,6 @@ for key in ("base_url", "client_cert_file", "client_key_file", "root_ca_file"):
 execution = payload.get("execution") or {}
 result["local_state_paths"]["staging_root_dir"] = str(execution.get("staging_root_dir") or "").strip()
 result["local_state_paths"]["results_root_dir"] = str(execution.get("results_root_dir") or "").strip()
-result["local_state_paths"]["spire_workload_api_socket_path"] = str(execution.get("spire_workload_api_socket_path") or "").strip()
 
 required_paths = [
     result["tls"]["cert_file"],
@@ -1175,7 +1175,6 @@ allowed_paths = {
 tracked_state_paths = {
     "execution.staging_root_dir",
     "execution.results_root_dir",
-    "execution.spire_workload_api_socket_path",
 }
 
 changed_paths = []

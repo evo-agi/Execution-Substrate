@@ -23,34 +23,25 @@ import (
 	"execution-substrate/es/internal/runlimit"
 	"execution-substrate/internal/callerallowlist"
 	"execution-substrate/internal/callerauth"
-	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/knownkeys"
 	"execution-substrate/internal/pathtrust"
 	"execution-substrate/internal/timeoutlimit"
 )
 
 type Config struct {
-	HTTP              HTTPConfig              `json:"http"`
-	TLS               TLSConfig               `json:"tls"`
-	Security          SecurityConfig          `json:"security"`
-	Authorization     AuthorizationConfig     `json:"authorization"`
-	Dependencies      DependenciesConfig      `json:"dependencies"`
-	AdmissionPolicy   *AdmissionPolicyConfig  `json:"admission_policy,omitempty"`
-	RuntimeConfig     RuntimeConfigConfig     `json:"runtime_config"`
-	Verification      VerificationConfig      `json:"verification"`
-	WorkloadVaultAuth WorkloadVaultAuthConfig `json:"workload_vault_auth"`
-	Nomad             NomadConfig             `json:"nomad,omitempty"`
-	Execution         ExecutionConfig         `json:"execution,omitempty"`
+	HTTP            HTTPConfig             `json:"http"`
+	TLS             TLSConfig              `json:"tls"`
+	Security        SecurityConfig         `json:"security"`
+	Authorization   AuthorizationConfig    `json:"authorization"`
+	Dependencies    DependenciesConfig     `json:"dependencies"`
+	AdmissionPolicy *AdmissionPolicyConfig `json:"admission_policy,omitempty"`
+	Verification    VerificationConfig     `json:"verification"`
+	Nomad           NomadConfig            `json:"nomad,omitempty"`
+	Execution       ExecutionConfig        `json:"execution,omitempty"`
 	// State names the folder of ES's installation database, which holds the
 	// trust floor (.docs/system_overview/configuration.md, "state"). The
 	// loader accepts a config without it; ES does not start without it.
 	State StateConfig `json:"state,omitempty"`
-	// SystemCABundleFile is no field of es.json: Load takes it from
-	// SSL_CERT_FILE in ES's own environment. When it is set, ES reads the
-	// system's CAs for the TLS bundle of its runs from that file, and not
-	// from the usual files below /etc (es/admission, readSystemCABundle).
-	SystemCABundleFile string `json:"-"`
-
 	// documentDigest is the SHA-256 of the file Load read (DocumentDigest).
 	documentDigest *[sha256.Size]byte
 }
@@ -97,10 +88,6 @@ type AuthorizationConfig struct {
 type DependenciesConfig struct {
 	ArtifactRegistry    DependencyConfig `json:"artifact_registry"`
 	ExecutionGovernance DependencyConfig `json:"execution_governance"`
-}
-
-type RuntimeConfigConfig struct {
-	WorkloadZoneVaultConfigRef runtimeconfig.WorkloadZoneVaultConfigRef `json:"workload_zone_vault_config_ref"`
 }
 
 type DependencyConfig struct {
@@ -184,14 +171,12 @@ type NomadConfig struct {
 }
 
 type ExecutionConfig struct {
-	StagingRootDir             string                   `json:"staging_root_dir"`
-	ResultsRootDir             string                   `json:"results_root_dir"`
-	RetainedResultAuth         RetainedResultAuthConfig `json:"retained_result_auth"`
-	BaseImage                  string                   `json:"base_image"`
-	RuntimeIdentityTmpfsSize   int64                    `json:"runtime_identity_tmpfs_size,omitempty"`
-	RuntimeSupportBinary       string                   `json:"runtime_support_binary,omitempty"`
-	SPIREWorkloadAPISocketPath string                   `json:"spire_workload_api_socket_path,omitempty"`
-	RuntimeProfiles            RuntimeProfilesConfig    `json:"runtime_profiles,omitempty"`
+	StagingRootDir       string                   `json:"staging_root_dir"`
+	ResultsRootDir       string                   `json:"results_root_dir"`
+	RetainedResultAuth   RetainedResultAuthConfig `json:"retained_result_auth"`
+	BaseImage            string                   `json:"base_image"`
+	RuntimeSupportBinary string                   `json:"runtime_support_binary,omitempty"`
+	RuntimeProfiles      RuntimeProfilesConfig    `json:"runtime_profiles,omitempty"`
 }
 
 type RetainedResultAuthConfig struct {
@@ -241,9 +226,6 @@ const (
 	minimumAgentMaxProcesses      = 32
 	maximumAgentMaxProcesses      = 32768
 	maximumAgentMaxTimeoutSeconds = 24 * 60 * 60
-
-	defaultRuntimeIdentityTmpfsSizeBytes int64 = 1 << 20
-	maxRuntimeIdentityTmpfsSizeBytes     int64 = 8 << 20
 )
 
 type VerificationConfig struct {
@@ -257,25 +239,6 @@ type SignerVerifierConfig struct {
 	Algorithm    string `json:"algorithm"`
 	KeyID        string `json:"key_id"`
 	PublicKeyHex string `json:"public_key_hex"`
-}
-
-type WorkloadVaultAuthMode string
-
-const (
-	WorkloadVaultAuthModeVaultIdentityJWT WorkloadVaultAuthMode = "vault_identity_jwt"
-)
-
-type WorkloadVaultAuthConfig struct {
-	DefaultMode WorkloadVaultAuthMode `json:"default_mode"`
-}
-
-type ResolvedWorkloadVaultAuthPlan struct {
-	Mode        WorkloadVaultAuthMode
-	Address     string
-	AuthMount   string
-	AuthRole    string
-	JWTAudience string
-	CABundlePEM string
 }
 
 func Load(path string) (Config, error) {
@@ -301,8 +264,6 @@ func Load(path string) (Config, error) {
 	if err := refuseAmbiguousKeys(document, cfg); err != nil {
 		return Config{}, fmt.Errorf("decode config: %w", err)
 	}
-
-	cfg.SystemCABundleFile = strings.TrimSpace(os.Getenv("SSL_CERT_FILE"))
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -371,9 +332,6 @@ func (c Config) Validate() error {
 			return err
 		}
 	}
-	if err := c.RuntimeConfig.Validate(); err != nil {
-		return err
-	}
 
 	if err := c.Verification.TrustModel.Validate("verification.trust_model"); err != nil {
 		return err
@@ -393,9 +351,6 @@ func (c Config) Validate() error {
 		}
 	}
 
-	if err := c.WorkloadVaultAuth.Validate(); err != nil {
-		return err
-	}
 	if c.SubmitConfigured() {
 		if err := c.Nomad.Validate("nomad"); err != nil {
 			return err
@@ -433,11 +388,9 @@ func (c Config) Validate() error {
 
 // TrustedPaths are the paths of c that ES holds to the parent-folder rule
 // when it starts (internal/pathtrust): each file and folder of es.json that
-// is a secret, a trust anchor, state or code ES runs, and the CA file that
-// its environment names. Three paths are not here: state.dir, which
-// es/controlstate holds to the same rule and more each time it opens the
-// database, the SPIRE socket, which ES does not open but mounts into every
-// run with an identity, and the config file itself, which cmd/es checks.
+// is a secret, a trust anchor, state or code ES runs. Two paths are not here:
+// state.dir, which es/controlstate holds to the same rule and more each time
+// it opens the database, and the config file itself, which cmd/es checks.
 func (c Config) TrustedPaths() []pathtrust.Path {
 	paths := []pathtrust.Path{
 		{Name: "tls.cert_file", Value: c.TLS.CertFile},
@@ -452,9 +405,6 @@ func (c Config) TrustedPaths() []pathtrust.Path {
 	}
 	if !c.SubmitConfigured() {
 		return paths
-	}
-	if c.SystemCABundleFile != "" {
-		paths = append(paths, pathtrust.Path{Name: "environment variable SSL_CERT_FILE", Value: c.SystemCABundleFile})
 	}
 	return append(paths,
 		pathtrust.Path{Name: "nomad.root_ca_file", Value: c.Nomad.RootCAFile},
@@ -474,16 +424,13 @@ func cleanRoot(root string) string {
 
 // validatePlacement keeps state.dir and every trusted path but the execution
 // roots themselves out of the folders that runs can reach, and those folders
-// out of them: the execution roots, which hold what runs read and write, and
-// the folder of the SPIRE Workload API socket, which every run with an
-// identity mounts. It compares the names of the paths, so an operator names the
-// socket by a path with no link in it; the check of the trusted paths refuses
-// links in those.
+// out of them: the execution roots, which hold what runs read and write. It
+// compares the names of the paths; the check of the trusted paths refuses
+// links in all of them.
 func (c Config) validatePlacement() error {
 	reachable := []struct{ name, path string }{
 		{"execution.staging_root_dir", cleanRoot(c.Execution.StagingRootDir)},
 		{"execution.results_root_dir", cleanRoot(c.Execution.ResultsRootDir)},
-		{"the folder of execution.spire_workload_api_socket_path", filepath.Dir(cleanRoot(c.Execution.SPIREWorkloadAPISocketPath))},
 	}
 	for _, path := range append(c.TrustedPaths(), pathtrust.Path{Name: "state.dir", Value: c.State.Dir}) {
 		if path.MadeAtStart {
@@ -527,13 +474,6 @@ func (c StateConfig) Validate(field string) error {
 
 func (c AuthorizationConfig) Validate(field string) error {
 	return callerallowlist.ValidatePrefixes(field+".allowed_spiffe_path_prefixes", c.AllowedSPIFFEPathPrefixes)
-}
-
-func (c RuntimeConfigConfig) Validate() error {
-	if err := c.WorkloadZoneVaultConfigRef.Validate(); err != nil {
-		return fmt.Errorf("runtime_config.workload_zone_vault_config_ref: %w", err)
-	}
-	return nil
 }
 
 func (c DependencyConfig) Validate(field string) error {
@@ -799,18 +739,6 @@ func (c ExecutionConfig) Validate(field string) error {
 	if !filepath.IsAbs(strings.TrimSpace(c.RuntimeSupportBinary)) {
 		return fmt.Errorf("%s.runtime_support_binary must be an absolute path", field)
 	}
-	if strings.TrimSpace(c.SPIREWorkloadAPISocketPath) == "" {
-		return fmt.Errorf("%s.spire_workload_api_socket_path is required", field)
-	}
-	if !filepath.IsAbs(strings.TrimSpace(c.SPIREWorkloadAPISocketPath)) {
-		return fmt.Errorf("%s.spire_workload_api_socket_path must be an absolute path", field)
-	}
-	if c.RuntimeIdentityTmpfsSize < 0 {
-		return fmt.Errorf("%s.runtime_identity_tmpfs_size must be greater than or equal to 0", field)
-	}
-	if c.RuntimeIdentityTmpfsSize > maxRuntimeIdentityTmpfsSizeBytes {
-		return fmt.Errorf("%s.runtime_identity_tmpfs_size must not exceed %d bytes", field, maxRuntimeIdentityTmpfsSizeBytes)
-	}
 	if err := c.RuntimeProfiles.Validate(field + ".runtime_profiles"); err != nil {
 		return err
 	}
@@ -928,13 +856,6 @@ func pathsOverlap(left string, right string) bool {
 	return false
 }
 
-func (c ExecutionConfig) EffectiveRuntimeIdentityTmpfsSize() int64 {
-	if c.RuntimeIdentityTmpfsSize <= 0 {
-		return defaultRuntimeIdentityTmpfsSizeBytes
-	}
-	return c.RuntimeIdentityTmpfsSize
-}
-
 func (s SignerVerifierConfig) Validate(field string) error {
 	if strings.TrimSpace(s.Algorithm) != "ed25519" {
 		return fmt.Errorf("%s.algorithm must be ed25519", field)
@@ -971,38 +892,6 @@ func (s SignerVerifierConfig) Ed25519Key() (string, ed25519.PublicKey, error) {
 	return strings.TrimSpace(s.KeyID), ed25519.PublicKey(publicKey), nil
 }
 
-func (c WorkloadVaultAuthConfig) Validate() error {
-	if !isValidAuthMode(c.DefaultMode) {
-		return fmt.Errorf("workload_vault_auth.default_mode must be vault_identity_jwt")
-	}
-	return nil
-}
-
-func isValidAuthMode(value WorkloadVaultAuthMode) bool {
-	switch value {
-	case WorkloadVaultAuthModeVaultIdentityJWT:
-		return true
-	default:
-		return false
-	}
-}
-
-func (c WorkloadVaultAuthConfig) Resolve(vault runtimeconfig.WorkloadZoneVaultConfig) (ResolvedWorkloadVaultAuthPlan, error) {
-	normalized := vault.Normalized()
-	if err := normalized.Validate(); err != nil {
-		return ResolvedWorkloadVaultAuthPlan{}, err
-	}
-
-	return ResolvedWorkloadVaultAuthPlan{
-		Mode:        c.DefaultMode,
-		Address:     normalized.Address,
-		AuthMount:   normalized.AuthMount,
-		AuthRole:    normalized.AuthRole,
-		JWTAudience: normalized.JWTAudience,
-		CABundlePEM: normalized.CABundlePEM,
-	}, nil
-}
-
 func (c Config) ReadTimeout() time.Duration {
 	return time.Duration(c.HTTP.ReadTimeoutSeconds) * time.Second
 }
@@ -1027,7 +916,6 @@ func (c Config) SubmitConfigured() bool {
 		c.Execution.ResultsRootDir != "" ||
 		c.Execution.BaseImage != "" ||
 		c.Execution.RuntimeSupportBinary != "" ||
-		c.Execution.SPIREWorkloadAPISocketPath != "" ||
 		c.Execution.RuntimeProfiles.Agent.Enabled
 }
 
@@ -1042,7 +930,6 @@ func (c Config) submitOnlyFieldSet() string {
 		{"execution.retained_result_auth.store_id", c.Execution.RetainedResultAuth.StoreID != ""},
 		{"execution.retained_result_auth.key_id", c.Execution.RetainedResultAuth.KeyID != ""},
 		{"execution.retained_result_auth.key_file", c.Execution.RetainedResultAuth.KeyFile != ""},
-		{"execution.runtime_identity_tmpfs_size", c.Execution.RuntimeIdentityTmpfsSize != 0},
 	} {
 		if field.set {
 			return field.name

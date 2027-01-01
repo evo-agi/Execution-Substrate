@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
@@ -217,6 +218,7 @@ const esRulesInspectPrelude = `
 m.HOST_ROOT = sys.argv[2]
 payload, commit = sys.argv[3], sys.argv[4]
 m.services_active = lambda: {name: "active" for name in m.SERVICES}
+m.read_spire_state = lambda: ("on", {}, [])
 m.es_unit_problems = lambda: []
 m.service_health = lambda: {u: ("ready" if u.endswith("/health") else "200") for u in m.health_urls()}
 m.nomad_leader_named = lambda addr: True
@@ -305,14 +307,6 @@ func TestRemoteAlphaUpgradeESRulesMigrateConfigRefusesBadInputsAndGrants(t *test
 				},
 				pin:  upgradeTestPin,
 				says: "es.json has no verification.provenance.key_id",
-			},
-			{
-				name: "missing workload_vault_auth anchor",
-				edit: func(doc map[string]any) {
-					delete(doc, "workload_vault_auth")
-				},
-				pin:  upgradeTestPin,
-				says: "expected key 'workload_vault_auth' is missing",
 			},
 		}
 		for _, tc := range cases {
@@ -752,17 +746,16 @@ func TestRemoteAlphaUpgradeESRulesRestoreNamespaceAndIdentityBounds(t *testing.T
 	esJSON := "etc/execution-substrate/es.json"
 	userSHA := strings.Repeat("a", 64)
 	writeConfig := func(h *upgradeHost, allowlist []string) {
-		var doc map[string]any
-		if err := json.Unmarshal(boxStartESConfig(t, "http://127.0.0.1:4646"), &doc); err != nil {
-			t.Fatal(err)
-		}
+		// Without a retired setting: restore has more checks for a backup of
+		// nothing but an es.json that has one.
+		doc := exampleESConfig(t)
 		doc["security"].(map[string]any)["namespace_issuers"] = []any{
 			map[string]any{
 				"path_prefix":               "user",
 				"issuer_certificate_sha256": userSHA,
 			},
 		}
-		doc["authorization"].(map[string]any)["allowed_spiffe_path_prefixes"] = allowlist
+		doc["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": allowlist}
 		out, err := json.MarshalIndent(doc, "", "  ")
 		if err != nil {
 			t.Fatal(err)
@@ -986,6 +979,7 @@ print(json.dumps(answer))
 def leader(addr):
     raise Exception("not text")
 m.nomad_leader_named = leader
+m.read_spire_state = lambda: ("on", {}, [])
 m.service_health = lambda: {"https://es/health": "ready"}
 m.services_answer = lambda: ({name: "active" for name in m.SERVICES}, None)
 state = m.host_state()
@@ -994,6 +988,44 @@ print(json.dumps({"error": state.get("error"), "problem": m.state_problem(state)
 		want := "the host's state could not be read in full (nomad: not text)"
 		if got["error"] != "nomad: not text" || got["problem"] != want {
 			t.Fatalf("host_state after a leader answer that can't be read: %v, want the problem %q", got, want)
+		}
+	})
+
+	t.Run("a SPIRE that is switched off is no problem, one that is neither on nor off is, and so is no answer", func(t *testing.T) {
+		got := esRulesProbe[map[string]map[string]any](t, `
+m.live_nomad_addr = lambda: "http://nomad"
+m.nomad_leader_named = lambda addr: True
+m.service_health = lambda: {"https://es/health": "ready"}
+m.healthy = lambda health: True
+def no_answer():
+    raise m.Refusal("systemctl show did not finish")
+answers = {
+    "off": lambda: ("off", {"spire-agent.service": "off"}, []),
+    "mixed": lambda: ("mixed", {"spire-agent.service": "failed and enabled"}, []),
+    "none": no_answer,
+}
+got = {}
+for name, answer in answers.items():
+    m.services_answer = lambda: ({name: "active" for name in m.SERVICES}, None)
+    m.read_spire_state = answer
+    state = m.host_state()
+    got[name] = {"spire": state.get("spire"), "error": state.get("error"), "unit": state["services"].get("spire-agent.service"), "problem": m.state_problem(state)}
+print(json.dumps(got))
+`)
+		want := map[string]map[string]any{
+			"off": {"spire": nil, "error": nil, "unit": "off", "problem": nil},
+			"mixed": {
+				"spire": "SPIRE is neither on nor switched off (spire-agent.service: failed and enabled); run sudo scripts/remote_alpha_identity_services.sh off --apply or on --apply",
+				"error": nil, "unit": "failed and enabled",
+				"problem": `SPIRE is neither on nor switched off (what to do is under "spire" in the report)`,
+			},
+			"none": {
+				"spire": nil, "error": "spire: systemctl show did not finish", "unit": nil,
+				"problem": "the host's state could not be read in full (spire: systemctl show did not finish)",
+			},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("host_state with SPIRE off, neither and unread:\n%v\nwant\n%v", got, want)
 		}
 	})
 
@@ -1038,12 +1070,12 @@ print(json.dumps({"ok": ok, "state": state, "calls": len(calls)}))
 def health():
     raise m.Refusal("healthcheck.env is missing")
 m.service_health = health
-m.services_answer = lambda: ({"es": "active"}, "systemctl is-active answered for 1 of 9 services")
+m.services_answer = lambda: ({"es": "active"}, "systemctl is-active answered for 1 of 7 services")
 m.wait_for = lambda predicate, seconds, step=2: predicate()
 ok, state = m.health_after_restore()
 print(json.dumps({"ok": ok, "state": state}))
 `)
-		want := "services: systemctl is-active answered for 1 of 9 services; health: healthcheck.env is missing"
+		want := "services: systemctl is-active answered for 1 of 7 services; health: healthcheck.env is missing"
 		if got.OK || got.State["error"] != want {
 			t.Fatalf("health_after_restore after a failed wait returned %v, want the last look's error %q", got, want)
 		}
@@ -2612,8 +2644,8 @@ print(json.dumps({"error": error, "lock": m.USER_IDENTITY_LOCK}))
 				want := fmt.Sprintf(
 					"the lock file %[1]s can be opened by other accounts (mode %[2]s), and any of them "+
 						"could hold it and keep the ES upgrade, the user identity helper, the signing key rotation, "+
-						"the service upgrade, the ES config/TLS preparation, the ARS and EGS hardening and the recovery "+
-						"reissue out; nothing was changed. Once none of them runs "+
+						"the service upgrade, the ES config/TLS preparation, the ARS and EGS hardening, the recovery "+
+						"reissue and the SPIRE switch out; nothing was changed. Once none of them runs "+
 						"(fuser -v %[1]s lists each process that has it open), remove it and run this again: "+
 						"the next run makes it 0600",
 					got.Lock,
@@ -3020,6 +3052,9 @@ then
             echo active
         fi
     done
+elif [[ "$1" == "show" && "$2" == *spire* ]]
+then
+    printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nMainPID=0\n'
 elif [[ "$1" == "show" ]]
 then
     printf 'User=es\n'

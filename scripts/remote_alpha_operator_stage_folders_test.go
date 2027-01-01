@@ -30,7 +30,6 @@ var remoteAlphaOperatorStageRoutes = []remoteAlphaOperatorStageRoute{
 	{"REMOTE_ALPHA_VAULT_UNSEAL_STAGE_ROOT", "REMOTE_ALPHA_VAULT_UNSEAL_PREPARE", "REMOTE_ALPHA_VAULT_UNSEAL_CLEANUP", false},
 	{"REMOTE_ALPHA_VAULT_RESET_DRY_RUN_STAGE_ROOT", "REMOTE_ALPHA_VAULT_RESET_DRY_RUN_PREPARE", "REMOTE_ALPHA_VAULT_RESET_DRY_RUN_CLEANUP", false},
 	{"REMOTE_ALPHA_VAULT_RESET_EXECUTE_STAGE_ROOT", "REMOTE_ALPHA_VAULT_RESET_DRY_RUN_PREPARE", "REMOTE_ALPHA_VAULT_RESET_DRY_RUN_CLEANUP", false},
-	{"REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_STAGE_ROOT", "REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_PREPARE", "REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_CLEANUP", true},
 	{"REMOTE_ALPHA_OPERATOR_HEALTHCHECK_TLS_RENEW_STAGE_ROOT", "REMOTE_ALPHA_OPERATOR_HEALTHCHECK_TLS_PREPARE", "REMOTE_ALPHA_ES_SERVICE_TLS_CLEANUP", true},
 }
 
@@ -148,7 +147,7 @@ func TestRemoteAlphaOperatorStagingRefusesAPlantedStageFolder(t *testing.T) {
 func TestRemoteAlphaOperatorStageCleanupRemovesOnlyItsOwnFolder(t *testing.T) {
 	t.Parallel()
 	operator := mustRead(t, filepath.Join(remoteAlphaOperatorRepoRoot(), "scripts", "remote_alpha_operator.sh"))
-	for _, tag := range []string{"REMOTE_ALPHA_VAULT_UNSEAL_CLEANUP", "REMOTE_ALPHA_VAULT_RESET_DRY_RUN_CLEANUP", "REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_BOOTSTRAP_CLEANUP", "REMOTE_ALPHA_ES_SERVICE_TLS_CLEANUP"} {
+	for _, tag := range []string{"REMOTE_ALPHA_VAULT_UNSEAL_CLEANUP", "REMOTE_ALPHA_VAULT_RESET_DRY_RUN_CLEANUP", "REMOTE_ALPHA_ES_SERVICE_TLS_CLEANUP"} {
 		cleanup := remoteAlphaOperatorHeredoc(t, operator, tag)
 		base := t.TempDir()
 
@@ -258,10 +257,9 @@ func TestRemoteAlphaOperatorStagingStopsAtTheFirstFailedStep(t *testing.T) {
 	t.Parallel()
 	operator := mustRead(t, filepath.Join(remoteAlphaOperatorRepoRoot(), "scripts", "remote_alpha_operator.sh"))
 	stages := map[string]int{
-		"recovery_session_vault_workload_auth_bootstrap_stage_remote": 2,
-		"recovery_session_vault_unseal_existing_stage_remote":         1,
-		"recovery_session_vault_reset_disposable_stage_remote":        1,
-		"recovery_session_operator_healthcheck_tls_stage_remote":      2,
+		"recovery_session_vault_unseal_existing_stage_remote":    1,
+		"recovery_session_vault_reset_disposable_stage_remote":   1,
+		"recovery_session_operator_healthcheck_tls_stage_remote": 2,
 	}
 	for name, copies := range stages {
 		body := remoteAlphaOperatorShellFunction(t, operator, name)
@@ -289,10 +287,9 @@ func TestRemoteAlphaOperatorStagingStopsAtTheFirstFailedStep(t *testing.T) {
 	}
 
 	runs := map[string]int{
-		"recovery_session_vault_workload_auth_bootstrap_run_remote": 1,
-		"recovery_session_vault_unseal_existing_run_remote":         1,
-		"recovery_session_vault_reset_disposable_run_remote":        2,
-		"recovery_session_operator_healthcheck_tls_run_remote":      1,
+		"recovery_session_vault_unseal_existing_run_remote":    1,
+		"recovery_session_vault_reset_disposable_run_remote":   2,
+		"recovery_session_operator_healthcheck_tls_run_remote": 1,
 	}
 	guarded := 0
 	for name, want := range runs {
@@ -314,8 +311,8 @@ func TestRemoteAlphaOperatorStagingStopsAtTheFirstFailedStep(t *testing.T) {
 			t.Errorf("%s builds %d run commands, want %d", name, commands, want)
 		}
 	}
-	if guarded != 5 {
-		t.Errorf("%d run commands check their stage folder, want 5", guarded)
+	if guarded != 4 {
+		t.Errorf("%d run commands check their stage folder, want 4", guarded)
 	}
 }
 
@@ -349,12 +346,6 @@ var remoteAlphaOperatorFakeStageRoutes = []struct {
 		h := setupFakeRemoteAlphaResetDryRunHarness(t)
 		return remoteAlphaOperatorFakeStageRoute{h.localBin, h.remoteRoot, h.sshLogPath, h.scpLogPath, h.helperLog, func(t *testing.T) (string, error) {
 			return runRemoteAlphaOperatorWithPTY(t, h.env(), "recovery-session", "vault-reset-disposable", "--ssh-target", "ds@m75q-test", "--execute-reset", "--interactive-tty")
-		}}
-	}},
-	{"vault-workload-auth-bootstrap", func(t *testing.T) remoteAlphaOperatorFakeStageRoute {
-		h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
-		return remoteAlphaOperatorFakeStageRoute{h.localBin, h.remoteRoot, h.sshLogPath, h.scpLogPath, h.helperLog, func(t *testing.T) (string, error) {
-			return runRemoteAlphaOperatorWithPTY(t, h.env(), "recovery-session", "vault-workload-auth-bootstrap", "--ssh-target", "ds@m75q-test", "--execute-bootstrap", "--interactive-tty")
 		}}
 	}},
 	{"operator-healthcheck-tls-status", func(t *testing.T) remoteAlphaOperatorFakeStageRoute {

@@ -121,14 +121,13 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (_ SubmitResul
 
 	// Every post-claim return closes descriptors and retains the visible run
 	// root. Close errors never replace the primary failure or a successful Nomad
-	// receipt. The reserved runtime-identity workspace is provisioned as tmpfs
-	// and is not host-backed by the submit path.
+	// receipt.
 
 	stage, stageErr := materializeExecutionInputs(ctx, custody, run, resolved.material)
 	if stageErr != nil {
 		return SubmitResult{}, stageErr
 	}
-	authorityHandoff := buildResolvedExecutionAuthorityHandoff(run.authorityHandoff)
+	authorityHandoff := buildExecutionAuthorityHandoff(run.authority.runtimeProfileName)
 	jobSpec := buildNomadJobSpec(run.nomadJobProjection(stage.mounts))
 	if err := custody.revalidateBeforeHandoff(ctx); err != nil {
 		if ctx.Err() != nil {
@@ -239,7 +238,7 @@ func resolveTaskResources(resources *ExecutionResources) (cpu int, memoryMB int)
 }
 
 func buildNomadJobSpec(projection resolvedNomadJobProjection) map[string]any {
-	jobMeta := executionAuthorityMetadata(projection.authorityMetadata)
+	jobMeta := executionAuthorityMetadata(projection.authority)
 	jobMeta["run_id"] = projection.runID
 	jobMeta[runSubmitterMetaKey] = projection.submitter.Principal()
 
@@ -251,7 +250,7 @@ func buildNomadJobSpec(projection resolvedNomadJobProjection) map[string]any {
 		"security_opt": copyStringSlice(projection.jobEnvelope.securityOptions),
 	}
 
-	taskConfig["mounts"] = projection.layout.runtimeMountSpecs(projection.runtimeMountInputs, projection.stagedMounts)
+	taskConfig["mounts"] = projection.layout.runtimeMountSpecs(projection.stagedMounts)
 	taskConfig["network_mode"] = projection.networkMode
 
 	task := map[string]any{

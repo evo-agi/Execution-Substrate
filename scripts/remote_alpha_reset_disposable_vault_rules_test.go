@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"execution-substrate/internal/testutil"
 )
 
 // mustResetVaultRulesTempDir is a temporary directory whose path has no symbolic
@@ -518,6 +520,19 @@ func readResetVaultRulesUserAndGroup(t *testing.T) (string, string) {
 	return current.Username, group.Name
 }
 
+// resetHelperCheckout returns the scripts folder of a checkout that holds only
+// the reset helper.
+func resetHelperCheckout(t *testing.T) string {
+	t.Helper()
+	scripts := filepath.Join(t.TempDir(), "es", "scripts")
+	if err := os.MkdirAll(scripts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const name = "remote_alpha_reset_disposable_vault.sh"
+	testutil.WriteExecutable(t, filepath.Join(scripts, name), []byte(mustRead(t, repoPath("scripts/"+name))), 0o755)
+	return scripts
+}
+
 func setupResetVaultRulesRaftFixture(t *testing.T) (base, raft, backup, oldPath string) {
 	t.Helper()
 	base = mustResetVaultRulesTempDir(t)
@@ -548,18 +563,14 @@ func TestResetVaultRulesDefaults(t *testing.T) {
 	}
 	env := buildResetVaultRulesEnv(t, fakeBin, "HOME="+home, "RESET_RULES_CALLS="+filepath.Join(base, "calls"))
 	program := `printf 'MODE=%s\n' "$MODE"
-printf 'POST=%s\n' "$POST_UNSEAL_CHECK"
 printf 'DEFAULT_SERVICE=%s\n' "$DEFAULT_SERVICE_NAME"
-printf 'SUMMARY=%s\n' "$VAULT_WORKLOAD_AUTH_SUMMARY_PATH"
 printf 'HEALTH=%s\n' "$REMOTE_HEALTH_CHECK_PATH"`
 	stdout, stderr, code := runResetVaultRulesShell(t, helper, program, "", env)
 	if code != 0 {
 		t.Fatalf("sourcing helper failed: exit=%d\n%s\n%s", code, stdout, stderr)
 	}
 	want := "MODE=dry-run\n" +
-		"POST=false\n" +
 		"DEFAULT_SERVICE=vault\n" +
-		"SUMMARY=/var/tmp/execution-substrate-remote-alpha/vault-workload-auth-summary.json\n" +
 		"HEALTH=" + filepath.Join(home, "es-service-bringup-check", "10_health_check.sh") + "\n"
 	if stdout != want {
 		t.Fatalf("defaults = %q, want %q", stdout, want)
@@ -568,8 +579,7 @@ printf 'HEALTH=%s\n' "$REMOTE_HEALTH_CHECK_PATH"`
 
 func TestResetVaultRulesDryRunReadOnlyAndReportsState(t *testing.T) {
 	t.Parallel()
-	scripts := resetHelperCheckout(t)
-	helper := filepath.Join(scripts, "remote_alpha_reset_disposable_vault.sh")
+	helper := filepath.Join(resetHelperCheckout(t), "remote_alpha_reset_disposable_vault.sh")
 	base := mustResetVaultRulesTempDir(t)
 	raft := filepath.Join(base, "opt-vault", "raft")
 	if err := os.MkdirAll(raft, 0o700); err != nil {
@@ -625,7 +635,6 @@ main --dry-run`
 		"Vault CLI address: https://config-vault.test:8200",
 		"Vault CLI CA path: " + ca,
 		"Vault initialized=true sealed=false",
-		"Workload-auth checker: " + filepath.Join(scripts, "remote_alpha_vault_workload_auth_check.sh"),
 		"Health-check path present: " + health,
 		"Dry-run complete; no host mutation was performed.",
 	} {
@@ -649,9 +658,7 @@ main --dry-run`
 
 func TestResetVaultRulesEnvironmentOverrides(t *testing.T) {
 	t.Parallel()
-	scripts := resetHelperCheckout(t)
-	other := resetHelperCheckout(t)
-	helper := filepath.Join(scripts, "remote_alpha_reset_disposable_vault.sh")
+	helper := filepath.Join(resetHelperCheckout(t), "remote_alpha_reset_disposable_vault.sh")
 	base := mustResetVaultRulesTempDir(t)
 	config := filepath.Join(base, "env-vault.hcl")
 	raft := filepath.Join(base, "env-raft")
@@ -660,7 +667,6 @@ func TestResetVaultRulesEnvironmentOverrides(t *testing.T) {
 		t.Fatalf("write ca: %v", err)
 	}
 	writeResetVaultRulesConfig(t, config, filepath.Join(base, "config-ignored"), "https://config-ignored:8200", filepath.Join(base, "ignored-ca"))
-	otherChecker := filepath.Join(other, "remote_alpha_vault_workload_auth_check.sh")
 	calls := filepath.Join(base, "calls")
 	env := buildResetVaultRulesEnv(t, setupResetVaultRulesFakeBin(t),
 		"HOME="+filepath.Join(base, "home"),
@@ -671,7 +677,6 @@ func TestResetVaultRulesEnvironmentOverrides(t *testing.T) {
 		"VAULT_RAFT_PATH="+raft,
 		"VAULT_ADDR=https://env-vault.test:8200",
 		"VAULT_CACERT="+ca,
-		"REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER="+otherChecker,
 		"RESET_RULES_SYSTEMCTL_ActiveState=inactive",
 		"RESET_RULES_SYSTEMCTL_FragmentPath=/etc/systemd/system/env-unit.service",
 		"RESET_RULES_SYSTEMCTL_DropInPaths=",
@@ -690,7 +695,6 @@ func TestResetVaultRulesEnvironmentOverrides(t *testing.T) {
 		"Vault raft path detected: " + raft,
 		"Vault CLI address: https://env-vault.test:8200",
 		"Vault CLI CA path: " + ca,
-		"Workload-auth checker: " + otherChecker,
 	} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("dry-run with environment overrides missing %q:\n%s", want, stdout)
@@ -713,9 +717,7 @@ func TestResetVaultRulesEnvironmentOverrides(t *testing.T) {
 
 func TestResetVaultRulesCLIFlags(t *testing.T) {
 	t.Parallel()
-	scripts := resetHelperCheckout(t)
-	other := resetHelperCheckout(t)
-	helper := filepath.Join(scripts, "remote_alpha_reset_disposable_vault.sh")
+	helper := filepath.Join(resetHelperCheckout(t), "remote_alpha_reset_disposable_vault.sh")
 	base := mustResetVaultRulesTempDir(t)
 	config := filepath.Join(base, "flag-vault.hcl")
 	ca := filepath.Join(base, "flag-ca.pem")
@@ -723,7 +725,6 @@ func TestResetVaultRulesCLIFlags(t *testing.T) {
 		t.Fatalf("write ca: %v", err)
 	}
 	writeResetVaultRulesConfig(t, config, filepath.Join(base, "config-ignored"), "https://config-ignored:8200", filepath.Join(base, "ignored-ca"))
-	checker := filepath.Join(other, "remote_alpha_vault_workload_auth_check.sh")
 	calls := filepath.Join(base, "calls")
 	env := buildResetVaultRulesEnv(t, setupResetVaultRulesFakeBin(t),
 		"HOME="+filepath.Join(base, "home"),
@@ -744,7 +745,6 @@ func TestResetVaultRulesCLIFlags(t *testing.T) {
 		"--vault-raft-path", "/opt/flag-raft",
 		"--vault-addr", "https://flag-vault.test:8200",
 		"--vault-cacert", ca,
-		"--workload-auth-checker", checker,
 	}
 	stdout, stderr, code := runResetVaultRulesMain(t, helper, args, "", "", env)
 	if code != 0 {
@@ -756,7 +756,6 @@ func TestResetVaultRulesCLIFlags(t *testing.T) {
 		"Vault raft path detected: /opt/flag-raft",
 		"Vault CLI address: https://flag-vault.test:8200",
 		"Vault CLI CA path: " + ca,
-		"Workload-auth checker: " + checker,
 	} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("dry-run with flags missing %q:\n%s", want, stdout)
@@ -858,15 +857,6 @@ func TestResetVaultRulesUnitAndConfigDiscovery(t *testing.T) {
 		t.Fatalf("mkdir raft: %v", err)
 	}
 	writeResetVaultRulesConfig(t, config, raft, "https://api-config.test:8200", caFile)
-	summaryDir := filepath.Join(base, "summary")
-	if err := os.MkdirAll(summaryDir, 0o755); err != nil {
-		t.Fatalf("mkdir summary: %v", err)
-	}
-	summaryFile := filepath.Join(summaryDir, "vault-workload-auth-summary.json")
-	summaryContent := `{"vault":{"address":"https://summary-vault.test:8200"}}`
-	if err := os.WriteFile(summaryFile, []byte(summaryContent), 0o600); err != nil {
-		t.Fatalf("write summary: %v", err)
-	}
 	cases := []struct {
 		name, program, want string
 		env                 []string
@@ -965,12 +955,6 @@ func TestResetVaultRulesUnitAndConfigDiscovery(t *testing.T) {
 			program: "detect_vault_addr no",
 			env:     []string{"REMOTE_ALPHA_VAULT_CONFIG_PATH=" + filepath.Join(base, "absent.hcl")},
 			want:    "https://127.0.0.1:8200",
-		},
-		{
-			name:    "address from summary",
-			program: "VAULT_WORKLOAD_AUTH_SUMMARY_PATH=" + strconv.Quote(summaryFile) + "\ndetect_vault_addr no",
-			env:     []string{"REMOTE_ALPHA_VAULT_CONFIG_PATH=" + filepath.Join(base, "absent.hcl")},
-			want:    "https://summary-vault.test:8200",
 		},
 		{
 			name:    "cacert explicit override",
@@ -1462,25 +1446,15 @@ func TestResetVaultRulesVaultStatusJSONAndFields(t *testing.T) {
 	}
 }
 
-func TestResetVaultRulesPrintVaultStatusUsesSummaryEvidence(t *testing.T) {
+func TestResetVaultRulesPrintVaultStatus(t *testing.T) {
 	t.Parallel()
 	helper := filepath.Join(resetHelperCheckout(t), "remote_alpha_reset_disposable_vault.sh")
 	base := mustResetVaultRulesTempDir(t)
-	summaryDir := filepath.Join(base, "summary")
-	if err := os.MkdirAll(summaryDir, 0o755); err != nil {
-		t.Fatalf("mkdir summary: %v", err)
-	}
-	summary := filepath.Join(summaryDir, "vault-workload-auth-summary.json")
-	content := `{"checked_at":"2026-01-02T03:04:05Z","vault":{"initialized":true,"sealed":false,"health_http_status":503}}`
-	if err := os.WriteFile(summary, []byte(content), 0o600); err != nil {
-		t.Fatalf("write summary: %v", err)
-	}
 	ca := filepath.Join(base, "ca.pem")
 	if err := os.WriteFile(ca, []byte("ca\n"), 0o644); err != nil {
 		t.Fatalf("write ca: %v", err)
 	}
-	program := `VAULT_WORKLOAD_AUTH_SUMMARY_PATH=` + strconv.Quote(summary) + `
-print_vault_status`
+	const program = "print_vault_status"
 	env := buildResetVaultRulesEnv(t, setupResetVaultRulesFakeBin(t),
 		"HOME="+filepath.Join(base, "home"),
 		"RESET_RULES_CALLS="+filepath.Join(base, "calls"),
@@ -1493,24 +1467,8 @@ print_vault_status`
 	if code != 1 {
 		t.Fatalf("print_vault_status with unavailable CLI: exit=%d\n%s\n%s", code, stdout, stderr)
 	}
-	for _, want := range []string{
-		"Vault status is unavailable from the CLI at https://status.test:8200",
-		"checked_at=2026-01-02T03:04:05Z initialized=true sealed=false health_http_status=503",
-		"evidence only and may be stale",
-	} {
-		if !strings.Contains(stderr, want) {
-			t.Fatalf("unavailable status output missing %q:\n%s", want, stderr)
-		}
-	}
-	partial := filepath.Join(summaryDir, "partial.json")
-	if err := os.WriteFile(partial, []byte(`{"vault":{"sealed":true}}`), 0o600); err != nil {
-		t.Fatalf("write partial summary: %v", err)
-	}
-	program = `VAULT_WORKLOAD_AUTH_SUMMARY_PATH=` + strconv.Quote(partial) + `
-print_vault_status || true`
-	stdout, stderr, code = runResetVaultRulesShell(t, helper, program, "", env)
-	if code != 0 || !strings.Contains(stderr, "sealed=true") {
-		t.Fatalf("partial summary evidence: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	if want := "[WARN] Vault status is unavailable from the CLI at https://status.test:8200\n"; stdout != "" || stderr != want {
+		t.Fatalf("unavailable status: stdout=%q stderr=%q, want %q", stdout, stderr, want)
 	}
 	availableCa := filepath.Join(base, "available-ca.pem")
 	if err := os.WriteFile(availableCa, []byte("ca\n"), 0o644); err != nil {
@@ -1524,65 +1482,9 @@ print_vault_status || true`
 		"VAULT_CACERT="+availableCa,
 		`RESET_RULES_VAULT_STATUS_DEFAULT={"initialized":true,"sealed":false}`,
 	)
-	program = `print_vault_status`
 	stdout, stderr, code = runResetVaultRulesShell(t, helper, program, "", availableEnv)
 	if code != 0 || !strings.Contains(stdout, "initialized=true sealed=false") {
 		t.Fatalf("available status: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
-	}
-}
-
-func TestResetVaultRulesSummaryField(t *testing.T) {
-	t.Parallel()
-	helper := filepath.Join(resetHelperCheckout(t), "remote_alpha_reset_disposable_vault.sh")
-	base := mustResetVaultRulesTempDir(t)
-	summaryDir := filepath.Join(base, "summary")
-	if err := os.MkdirAll(summaryDir, 0o755); err != nil {
-		t.Fatalf("mkdir summary: %v", err)
-	}
-	summary := filepath.Join(summaryDir, "summary.json")
-	content := `{"checked_at":"2026-01-02T03:04:05Z","flag":true,"off":false,"count":200,"vault":{"address":"https://summary.test:8200"}}`
-	if err := os.WriteFile(summary, []byte(content), 0o600); err != nil {
-		t.Fatalf("write summary: %v", err)
-	}
-	program := `VAULT_WORKLOAD_AUTH_SUMMARY_PATH=` + strconv.Quote(summary) + `
-summary_field "$FIELD"`
-	env := buildResetVaultRulesEnv(t, setupResetVaultRulesFakeBin(t),
-		"HOME="+filepath.Join(base, "home"),
-		"RESET_RULES_CALLS="+filepath.Join(base, "calls"),
-		"RESET_RULES_REAL_PYTHON3="+mustResetVaultRulesRealPython(t),
-	)
-	cases := []struct {
-		field, want string
-		code        int
-	}{
-		{field: "vault.address", want: "https://summary.test:8200\n"},
-		{field: "checked_at", want: "2026-01-02T03:04:05Z\n"},
-		{field: "flag", want: "true\n"},
-		{field: "off", want: "false\n"},
-		{field: "count", want: "200\n"},
-		{field: "vault.missing", code: 1},
-		{field: "vault.address.deeper", code: 1},
-	}
-	for _, tc := range cases {
-		tc := tc
-		t.Run(tc.field, func(t *testing.T) {
-			stdout, stderr, code := runResetVaultRulesShell(t, helper, program, "", append(env, "FIELD="+tc.field))
-			if code != tc.code || stdout != tc.want {
-				t.Fatalf("summary_field %s: exit=%d stdout=%q stderr=%q, want exit=%d stdout=%q", tc.field, code, stdout, stderr, tc.code, tc.want)
-			}
-		})
-	}
-	if os.Geteuid() != 0 {
-		unreadable := filepath.Join(summaryDir, "unreadable.json")
-		if err := os.WriteFile(unreadable, []byte(content), 0o000); err != nil {
-			t.Fatalf("write unreadable summary: %v", err)
-		}
-		program := `VAULT_WORKLOAD_AUTH_SUMMARY_PATH=` + strconv.Quote(unreadable) + `
-summary_field checked_at`
-		stdout, stderr, code := runResetVaultRulesShell(t, helper, program, "", env)
-		if code == 0 || stdout != "" || stderr != "" {
-			t.Fatalf("unreadable summary: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
-		}
 	}
 }
 
@@ -1671,14 +1573,13 @@ func overrideResetVaultRulesEnv(env []string, entries ...string) []string {
 }
 
 type ResetVaultRulesModeSetup struct {
-	scripts, helper, base, config, ca, raft, oldFile, calls, fakeBin, username, group string
-	env                                                                               []string
+	helper, base, config, ca, raft, oldFile, calls, fakeBin, username, group string
+	env                                                                      []string
 }
 
 func setupResetVaultRulesMode(t *testing.T) ResetVaultRulesModeSetup {
 	t.Helper()
-	scripts := resetHelperCheckout(t)
-	helper := filepath.Join(scripts, "remote_alpha_reset_disposable_vault.sh")
+	helper := filepath.Join(resetHelperCheckout(t), "remote_alpha_reset_disposable_vault.sh")
 	base := mustResetVaultRulesTempDir(t)
 	parent := filepath.Join(base, "opt-vault")
 	raft := filepath.Join(parent, "raft")
@@ -1718,7 +1619,7 @@ func setupResetVaultRulesMode(t *testing.T) ResetVaultRulesModeSetup {
 		`RESET_RULES_VAULT_STATUS_DEFAULT={"initialized":true,"sealed":false}`,
 	)
 	return ResetVaultRulesModeSetup{
-		scripts: scripts, helper: helper, base: base, config: config, ca: ca, raft: raft,
+		helper: helper, base: base, config: config, ca: ca, raft: raft,
 		oldFile: oldFile, calls: calls, fakeBin: fakeBin, username: username, group: group, env: env,
 	}
 }
@@ -1742,7 +1643,6 @@ func TestResetVaultRulesUnsealOnlyActiveVault(t *testing.T) {
 		"vault.service is already active",
 		"Vault already reports sealed=false; no unseal prompt needed.",
 		"Vault sealed=false verified.",
-		"Post-unseal workload-auth checker skipped",
 		"remote-alpha-live-refresh",
 	} {
 		if !strings.Contains(stdout, want) {
@@ -1939,19 +1839,6 @@ func TestResetVaultRulesUnsealOnlyRefusals(t *testing.T) {
 			t.Fatalf("unseal ran before enter:\n%s", log)
 		}
 	})
-	t.Run("post-unseal checker runs", func(t *testing.T) {
-		t.Parallel()
-		f := setupResetVaultRulesMode(t)
-		stdout, stderr, code := runResetVaultRulesMain(t, f.helper, []string{"--unseal-only", "--post-unseal-check"}, "require_tty() { :; }", "", f.env)
-		if code != 0 {
-			t.Fatalf("post-unseal checker run: exit=%d\n%s\n%s", code, stdout, stderr)
-		}
-		checker := filepath.Join(f.scripts, "remote_alpha_vault_workload_auth_check.sh")
-		log := readResetVaultRulesCalls(t, f.calls)
-		if !strings.Contains(log, "sudo "+checker+"\n") {
-			t.Fatalf("post-unseal checker was not run with sudo:\n%s", log)
-		}
-	})
 	t.Run("interactive sudo config read", func(t *testing.T) {
 		t.Parallel()
 		f := setupResetVaultRulesMode(t)
@@ -2055,7 +1942,6 @@ func TestResetVaultRulesExecuteResetCompletesAndPreservesBackup(t *testing.T) {
 		"Starting vault.service",
 		"Vault sealed=false verified.",
 		"Old raft storage backup: " + backup,
-		"Post-unseal workload-auth checker skipped",
 		"remote-alpha-live-refresh",
 	} {
 		if !strings.Contains(stdout, want) {
@@ -2436,25 +2322,6 @@ func TestResetVaultRulesExecuteResetRefusals(t *testing.T) {
 		backup := f.raft + ".remote-alpha-reset-backup-20260102T030405Z"
 		if got := mustRead(t, filepath.Join(backup, "raft.db")); got != "old raft bytes\n" {
 			t.Fatalf("shadow config execute lost old data: %q", got)
-		}
-	})
-	t.Run("post-unseal checker runs", func(t *testing.T) {
-		t.Parallel()
-		f := setupResetVaultRulesMode(t)
-		env := overrideResetVaultRulesEnv(f.env, "RESET_RULES_SYSTEMCTL_ActiveState=inactive")
-		args := []string{"--execute-reset", "--post-unseal-check"}
-		stdin := "RESET DISPOSABLE REMOTE ALPHA VAULT\n\n\n\n"
-		stdout, stderr, code := runResetVaultRulesMain(t, f.helper, args, "require_tty() { :; }", stdin, env)
-		if code != 0 {
-			t.Fatalf("post-unseal checker execute: exit=%d\n%s\n%s", code, stdout, stderr)
-		}
-		checker := filepath.Join(f.scripts, "remote_alpha_vault_workload_auth_check.sh")
-		log := readResetVaultRulesCalls(t, f.calls)
-		if !strings.Contains(log, "sudo "+checker+"\n") {
-			t.Fatalf("execute did not run post-unseal checker:\n%s", log)
-		}
-		if !strings.Contains(stdout, "Running repo-supported workload-auth checker with sudo: "+checker) {
-			t.Fatalf("execute did not announce checker:\n%s", stdout)
 		}
 	})
 	t.Run("no terminal", func(t *testing.T) {
@@ -3110,60 +2977,6 @@ func TestResetVaultRulesRequireOwnedRaftDirectory(t *testing.T) {
 	})
 }
 
-func TestResetVaultRulesCheckerReportPreview(t *testing.T) {
-	t.Parallel()
-	t.Run("lists first five problems", func(t *testing.T) {
-		scripts := resetHelperCheckout(t)
-		helper := filepath.Join(scripts, "remote_alpha_reset_disposable_vault.sh")
-		for i := 0; i < 6; i++ {
-			path := filepath.Join(scripts, fmt.Sprintf("w%d", i))
-			if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0o775); err != nil {
-				t.Fatalf("write %s: %v", path, err)
-			}
-			if err := os.Chmod(path, 0o775); err != nil {
-				t.Fatalf("chmod %s: %v", path, err)
-			}
-		}
-		base := mustResetVaultRulesTempDir(t)
-		env := buildResetVaultRulesEnv(t, setupResetVaultRulesFakeBin(t),
-			"HOME="+filepath.Join(base, "home"),
-			"RESET_RULES_CALLS="+filepath.Join(base, "calls"),
-			"RESET_RULES_REAL_PYTHON3="+mustResetVaultRulesRealPython(t),
-		)
-		stdout, stderr, code := runResetVaultRulesShell(t, helper, "report_workload_auth_checker", "", env)
-		if code != 0 || stdout != "" {
-			t.Fatalf("report preview: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
-		}
-		if got := strings.Count(stderr, "is writable by its group or others"); got != 5 {
-			t.Fatalf("report preview listed %d problems, want 5:\n%s", got, stderr)
-		}
-		if strings.Contains(stderr, "w5 is writable") {
-			t.Fatalf("report preview included sixth problem:\n%s", stderr)
-		}
-	})
-	t.Run("directory checker is refused", func(t *testing.T) {
-		scripts := resetHelperCheckout(t)
-		helper := filepath.Join(scripts, "remote_alpha_reset_disposable_vault.sh")
-		checker := filepath.Join(scripts, "remote_alpha_vault_workload_auth_check.sh")
-		if err := os.Remove(checker); err != nil {
-			t.Fatalf("remove checker: %v", err)
-		}
-		if err := os.Mkdir(checker, 0o755); err != nil {
-			t.Fatalf("mkdir checker path: %v", err)
-		}
-		base := mustResetVaultRulesTempDir(t)
-		env := buildResetVaultRulesEnv(t, setupResetVaultRulesFakeBin(t),
-			"HOME="+filepath.Join(base, "home"),
-			"RESET_RULES_CALLS="+filepath.Join(base, "calls"),
-			"RESET_RULES_REAL_PYTHON3="+mustResetVaultRulesRealPython(t),
-		)
-		stdout, stderr, code := runResetVaultRulesShell(t, helper, "report_workload_auth_checker", "", env)
-		if code != 0 || stdout != "" || !strings.Contains(stderr, "would be refused") || !strings.Contains(stderr, "is not an executable file") {
-			t.Fatalf("directory checker report: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
-		}
-	})
-}
-
 func TestResetVaultRulesHelpAndUnknownArguments(t *testing.T) {
 	t.Parallel()
 	script := repoPath("scripts/remote_alpha_reset_disposable_vault.sh")
@@ -3178,9 +2991,9 @@ func TestResetVaultRulesHelpAndUnknownArguments(t *testing.T) {
 		t.Fatalf("help: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 	for _, want := range []string{
-		"--dry-run", "--execute-reset", "--unseal-only", "--post-unseal-check",
+		"--dry-run", "--execute-reset", "--unseal-only",
 		"--service-name <name>", "--vault-config-path <path>", "--vault-raft-path <path>",
-		"--vault-addr <url>", "--vault-cacert <path>", "--workload-auth-checker <path>", "--help",
+		"--vault-addr <url>", "--vault-cacert <path>", "--help",
 	} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("help missing %q:\n%s", want, stdout)

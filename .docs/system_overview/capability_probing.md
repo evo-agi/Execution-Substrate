@@ -261,20 +261,23 @@ reclamation policy or a runtime read probe.
 
 ## Example: Runtime Identity
 
-For the bounded slice-1 runtime-identity delivery slice:
+No run has a workload identity today, so ES checks only what every run needs:
 
-- static validation must prove:
-  - caller mounts do not overlap the reserved runtime-identity workspace and paths
-  - the configured runtime-support binary path is absolute and readable
-  - the configured SPIRE Workload API socket path is absolute in config
-- startup-only runtime capability probes may prove:
-  - the platform-owned helper can bind and serve the public endpoint inside the reserved runtime workspace
-  - separately selected startup/readiness validation can prove the configured host SPIRE Workload API path refers to a local Unix socket before submit-ready is claimed; the retired Remote Alpha service-user route supplies no such proof
-  - the actual runtime mount form in use can carry the helper-private SPIRE source directory into the container so the helper can reach the mounted unix socket
-  - the helper-private SPIRE socket remains reachable to the helper and not workload-readable after the runtime boundary is established
-  - the workload launch model can drop to the fixed non-root UID/GID with no supplemental groups and no privilege-escalation path
-- long-lived ES startup does not need direct read/traverse authority on the raw host SPIRE socket; it only needs the configured path string so submit can build the helper-private mount model
-- these checks must still fail closed instead of degrading to workload-owned SPIRE access
+- static validation proves that caller mounts do not overlap the reserved
+  runtime-identity path and that the configured runtime-support binary path is
+  absolute and readable
+- the workload launch drops to the fixed non-root UID/GID with no supplemental
+  groups and no privilege-escalation path, or the run fails
+
+The change that gives a run an identity again (`named_workload_identities.md`,
+section 6) also has to prove, by behavior:
+
+- the platform-owned helper can bind and serve the public endpoint inside the reserved runtime workspace
+- the configured host SPIRE Workload API path refers to a local Unix socket before submit-ready is claimed
+- the runtime mount form in use can carry the helper-private SPIRE source directory into the container so the helper can reach the mounted unix socket
+- the helper-private SPIRE socket remains reachable to the helper and not workload-readable after the runtime boundary is established
+
+These checks fail closed instead of degrading to workload-owned SPIRE access.
 
 This keeps the slice behavior-based, deterministic, and consistent across environments without introducing OS-based branching.
 
@@ -374,14 +377,14 @@ Tranche B was not blocked on this native evidence.
 
 ## Test Harness Use
 
-`es/app` integration tests that exercise submitted Nomad/Docker allocations through the current runtime-identity helper path use the same behavior-based capability shape as a test-harness gate.
+`es/app` integration tests that exercise submitted Nomad/Docker allocations use the same behavior-based capability shape as a test-harness gate.
 
-The gate proves the local test substrate can run Docker/Nomad allocations and can carry the SPIRE Workload API socket source directory into the workload container so the helper can reach the mounted Unix socket. Unsupported hosts skip those allocation-dependent tests with an explicit runtime-identity capability reason instead of letting expected substrate limitations appear as noisy workload failures.
+The gate proves the local test substrate can run Docker/Nomad allocations. Unsupported hosts skip those allocation-dependent tests with an explicit capability reason instead of letting expected substrate limitations appear as noisy workload failures.
 
 The native installed-source identity witness also requires a direct Unix socket
 at `/var/run/docker.sock`, rather than a symlink substitute, and a readable,
 nonempty host boot ID at `/proc/sys/kernel/random/boot_id`. Its test checks
-these static resources and the existing behavioral runtime-identity capability
+these static resources and the existing behavioral capability to run allocations
 before validating the source envelope. A missing capability produces an
 explicit skip and leaves installed-source identity, native witness success,
 source binding, runtime readiness, and product authority unqualified. On a
@@ -393,7 +396,7 @@ capable host, the unchanged envelope validator still requires authentic
 Missing envelope values alone do not justify a skip. Capability selection uses
 behavior and static resources, not OS labels or fallback identity.
 
-This is test hygiene only. It does not change ES public contracts, readiness semantics, startup validation, runtime identity ownership, or runtime failure semantics. Tests that cover prepare-only behavior, caller authorization, static submit/job-spec shape, or submit-time validation without requiring helper socket reachability do not use this gate.
+This is test hygiene only. It does not change ES public contracts, readiness semantics, startup validation, runtime identity ownership, or runtime failure semantics. Tests that cover prepare-only behavior, caller authorization, static submit/job-spec shape, or submit-time validation do not use this gate.
 
 Every test binary of the module runs its tests under a temporary directory
 whose path holds no symbolic link. ES refuses a symbolic link in any component

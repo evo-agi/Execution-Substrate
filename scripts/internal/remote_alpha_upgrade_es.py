@@ -27,26 +27,32 @@ host steps:
                   before anything stops, a backup whose es.json would leave
                   ES trusting a CA without its namespace binding or would
                   admit a user name again, or that holds a client CA file
-  drop-retired-profile
-                  (root) back up the installed es.json and take the runtime
-                  profile current ES no longer has out of it, with the
-                  workload grants for that profile and nothing else
+  drop-retired-settings
+                  (root) back up the installed es.json and take the retired
+                  settings, which current ES refuses, out of it, and nothing
+                  else: the retired runtime profile, with the workload grants
+                  for it, and the settings of the workload identity that all
+                  runs shared; an ES that still has that identity does not
+                  start on the result
 
 and the host-independent pieces they are built on:
 
   migrate-config  turn an es.json that reaches Nomad over plain HTTP into
                   the one current ES needs: add the Nomad TLS keys and
-                  today's workload grants, and take the retired runtime
-                  profile out
+                  today's workload grants, and take the retired settings
+                  out
   provision-key   create the retained-result key file, or accept an
                   existing one that already meets ES's rules (check and
                   apply use it to verify the key the first upgrade made)
   backup          copy named files, with owner, mode and SHA-256, into a
                   new root-only backup directory
   restore         put every file of such a backup back exactly, with the
-                  same refusal as rollback
+                  same refusal as rollback; refuse also the es.json that
+                  drop-retired-settings backed up once es.json has changed
+                  since or a newer such backup differs, because the old
+                  file would undo the change
 
-apply, rollback, restore and drop-retired-profile hold the user identity
+apply, rollback, restore and drop-retired-settings hold the user identity
 helper's lock from their first read of es.json to their last write, and refuse
 while another run holds it.
 
@@ -169,7 +175,7 @@ def migrate_config(doc, spki_sha256, expected_source_paths=None):
     one reaches it at the HTTPS address, trusting only Nomad's CA for
     Nomad's server name, and pins spki_sha256, the SHA-256 of the server
     certificate's public key. When expected_source_paths is given, the
-    input's key paths, the retired runtime profile's aside, must equal it
+    input's key paths, those of the retired settings aside, must equal it
     exactly, so an es.json with any key this upgrade was not written for is
     refused.
 
@@ -194,9 +200,8 @@ def migrate_config(doc, spki_sha256, expected_source_paths=None):
                 "es.json already has Nomad TLS settings with other values; "
                 "it was changed by something other than this upgrade"
             )
-        if drop_retired_runtime_profile(doc)[1]:
-            raise Refusal(f"es.json still has the retired runtime profile {RETIRED_RUNTIME_PROFILE}; "
-                          "drop-retired-profile takes it out")
+        if drop_retired_settings(doc)[1]:
+            raise Refusal("es.json still has retired settings; drop-retired-settings takes them out")
         if "admission_policy" not in doc:
             raise Refusal(
                 "es.json already reaches Nomad over HTTPS and has no workload grants, and this upgrade writes them only "
@@ -206,7 +211,7 @@ def migrate_config(doc, spki_sha256, expected_source_paths=None):
     if nomad["base_url"] != nomad_http_addr():
         raise Refusal(f"es.json's nomad.base_url is {nomad['base_url']!r}, not {nomad_http_addr()!r}")
 
-    new_doc, retired_changes = drop_retired_runtime_profile(doc)
+    new_doc, retired_changes = drop_retired_settings(doc)
     if expected_source_paths is not None:
         found = leaf_paths(new_doc)
         expected = set(expected_source_paths)
@@ -225,10 +230,40 @@ def migrate_config(doc, spki_sha256, expected_source_paths=None):
     return new_doc, ["nomad.base_url", *[f"nomad.{key}" for key in NOMAD_TLS_KEYS], *retired_changes, *grant_changes]
 
 
+def drop_retired_settings(doc):
+    """Return (new_doc, changes): doc without the retired settings, those of
+    something current ES no longer has: the retired runtime profile, and the
+    workload identity that all runs shared."""
+    changes = []
+    for step in (drop_retired_runtime_profile, drop_workload_identity_settings):
+        doc, made = step(doc)
+        changes += made
+    return doc, changes
+
+
+# The settings of the workload identity that all runs shared. Current ES gives
+# no run an identity and refuses an es.json that still has one of them. An ES
+# that still has the identity does not start without all but the last.
+WORKLOAD_IDENTITY_SETTINGS = ("runtime_config", "workload_vault_auth")
+WORKLOAD_IDENTITY_EXECUTION_SETTINGS = ("spire_workload_api_socket_path", "runtime_identity_tmpfs_size")
+
+
+def drop_workload_identity_settings(doc):
+    """Return (new_doc, changes): doc without the settings of the shared
+    workload identity."""
+    changes = [f"{key} (removed)" for key in WORKLOAD_IDENTITY_SETTINGS if key in doc]
+    doc = {key: value for key, value in doc.items() if key not in WORKLOAD_IDENTITY_SETTINGS}
+    execution = doc.get("execution")
+    if isinstance(execution, dict):
+        changes += [f"execution.{key} (removed)" for key in WORKLOAD_IDENTITY_EXECUTION_SETTINGS if key in execution]
+        doc["execution"] = {key: value for key, value in execution.items() if key not in WORKLOAD_IDENTITY_EXECUTION_SETTINGS}
+    return doc, changes
+
+
 # The runtime profile ES had for a retired agent, Codex, and the execution
 # config it read. Current ES refuses an es.json that still has the config
 # block or a workload grant for the profile, so the migration takes both out,
-# and drop-retired-profile does it on a box that is already on HTTPS.
+# and drop-retired-settings does it on a box that is already on HTTPS.
 RETIRED_RUNTIME_PROFILE = "control-plane-normal-shell/v1"
 
 
@@ -312,7 +347,7 @@ def add_workload_grants(doc):
     returned unchanged; one with any other admission_policy is refused."""
     grants = today_workload_grants(doc)
     if "admission_policy" not in doc:
-        return insert_after(doc, "workload_vault_auth", "admission_policy", {"workload_grants": grants}), \
+        return insert_after(doc, "verification", "admission_policy", {"workload_grants": grants}), \
             ["admission_policy.workload_grants"]
     policy = doc["admission_policy"]
     if policy == {"workload_grants": grants}:
@@ -729,22 +764,22 @@ def take_user_identity_lock():
         raise Refusal(f"the lock file {USER_IDENTITY_LOCK} can be opened by other accounts "
                       f"(mode {stat.S_IMODE(st.st_mode):04o}), and any of them could hold it and keep the ES upgrade, "
                       "the user identity helper, the signing key rotation, the service upgrade, the ES config/TLS "
-                      "preparation, the ARS and EGS hardening and the recovery reissue out; nothing was changed. "
+                      "preparation, the ARS and EGS hardening, the recovery reissue and the SPIRE switch out; nothing was changed. "
                       f"Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each "
                       "process that has it open), remove it and run this again: the next run makes it 0600")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(fd)
-        raise Refusal(f"another apply, rollback, restore or drop-retired-profile of this upgrade, a run of the user "
+        raise Refusal(f"another apply, rollback, restore or drop-retired-settings of this upgrade, a run of the user "
                       f"identity helper "
                       f"(scripts/remote_alpha_user_identity.sh), of the signing key rotation "
                       f"(scripts/remote_alpha_rotate_signing_keys.sh), of the service upgrade "
                       f"(scripts/remote_alpha_upgrade_service.sh), of the host updates "
                       f"(scripts/remote_alpha_host_updates.sh), of the ES config/TLS preparation "
                       f"(scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS hardening "
-                      f"(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) "
-                      f"or of the recovery reissue, or a shell "
+                      f"(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh), "
+                      f"of the recovery reissue or of the SPIRE switch (scripts/remote_alpha_identity_services.sh), or a shell "
                       f"opened at step 6 of the user identity runbook (Network access), holds {USER_IDENTITY_LOCK}; "
                       f"nothing was changed. Run this again once it has finished (fuser -v {USER_IDENTITY_LOCK} lists "
                       "each process that has it open)")
@@ -851,11 +886,15 @@ def cmd_backup(args):
 
 def cmd_restore(args):
     take_user_identity_lock()
-    refuse_split_trust(load_backup(args.backup_dir), args.backup_dir)
+    manifest = load_backup(args.backup_dir)
+    refuse_split_trust(manifest, args.backup_dir)
+    refuse_lost_changes(manifest, args.backup_dir)
+    refuse_without_spire(manifest, args.backup_dir)
     result = restore_files(args.backup_dir)
     print(json.dumps(result))
     if result.get("failed"):
         raise Refusal(restore_failed_message(result["failed"]))
+
 
 
 def cmd_migrate_config(args):
@@ -917,7 +956,7 @@ STORE_ID = "remote-alpha"
 KEY_ID = "k1"
 BACKUP_ROOT = "/var/backups/execution-substrate-es-upgrade"
 ES_USER = "es"
-SERVICES = ("ars", "ags", "egs", "es", "vault", "spire-server", "spire-agent", "nomad", "docker")
+SERVICES = ("ars", "ags", "egs", "es", "vault", "nomad", "docker")
 PAYLOAD_FILES = ("es", "es-runtime-support", "esconfigcheck")
 PAYLOAD_PACKAGES = {"es": "./cmd/es", "es-runtime-support": "./cmd/es-runtime-support",
                     "esconfigcheck": "./scripts/internal/esconfigcheck"}
@@ -942,8 +981,9 @@ PLACEHOLDER_PIN = "0" * 64
 BOX_ES_COMMIT = "16cbf739eea8c6a673aef8048aefb69cebd5121b"
 
 # The key paths of the box's es.json: those the preflight read (ES build
-# 74748063) and the four that ES PR #54's upgrade added, without the five of
-# the retired runtime profile, which this upgrade takes out. Any other set is
+# 74748063) and the four that ES PR #54's upgrade added, without the eight of
+# the retired settings, which this upgrade takes out: five of the retired
+# runtime profile and three of the shared workload identity. Any other set is
 # refused.
 START_ES_PATHS = (
     "authorization.allowed_spiffe_path_prefixes[]",
@@ -953,21 +993,18 @@ START_ES_PATHS = (
     "execution.results_root_dir",
     *[f"execution.retained_result_auth.{field}" for field in ("key_file", "key_id", "store_id")],
     "execution.runtime_support_binary",
-    "execution.spire_workload_api_socket_path",
     "execution.staging_root_dir",
     *[f"http.{field}" for field in ("bind_address", "port", "read_timeout_seconds", "shutdown_timeout_seconds", "write_timeout_seconds")],
     "nomad.base_url",
     "nomad.datacenter",
     "nomad.timeout_seconds",
     "nomad.token_file",
-    "runtime_config.workload_zone_vault_config_ref.digest",
     "security.bootstrap_issuer_common_name",
     "tls.cert_file",
     "tls.client_ca_file",
     "tls.key_file",
     *[f"verification.{part}.{field}" for part in ("derivation_attestation", "provenance", "trust_model", "workload_identity_binding")
       for field in ("algorithm", "key_id", "public_key_hex")],
-    "workload_vault_auth.default_mode",
 )
 
 # SHA-256 of the box's nomad.hcl before ES PR #54's lock (529 bytes, Remote
@@ -1229,6 +1266,114 @@ def services_active():
     return services_answer()[0]
 
 
+# --- SPIRE's state ---
+# Whether SPIRE is on, switched off or neither on this host. The SPIRE agent
+# helper (scripts/internal/remote_alpha_spire_agent.py, which the SPIRE switch
+# uses), the ES upgrade (scripts/internal/remote_alpha_upgrade_es.py) and the
+# runtime security boundary checker
+# (scripts/internal/remote_alpha_runtime_security_boundary_check.sh) carry this
+# block word for word, and a test holds them together.
+SPIRE_UNITS = ("execution-substrate-spire-bundle-refresh.timer", "spire-agent.service", "spire-server.service")
+SPIRE_UNIT_PROPERTIES = ("LoadState", "ActiveState", "UnitFileState", "MainPID")
+SPIRE_PROGRAMS = ("spire-agent", "spire-server")
+SPIRE_ACCOUNT = "spire"
+
+
+def spire_unit_state(props):
+    """on, off, absent, or what systemd says when it is none of them. Off is
+    stopped and not started at boot. A unit that is stopped but still starts at
+    boot, or that failed, is not off: something else stopped it. A unit without
+    a file is absent only when it does not run either."""
+    active, enabled = props.get("ActiveState") or "unknown", props.get("UnitFileState") or "unknown"
+    if props.get("LoadState") == "not-found":
+        return "absent" if active == "inactive" else f"{active} without a unit file"
+    return {("active", "enabled"): "on", ("inactive", "disabled"): "off"}.get((active, enabled), f"{active} and {enabled}")
+
+
+def spire_may_own(proc_dir, pid, account):
+    """Whether root or SPIRE's account runs the process, on the host itself.
+    Every account, and a run in its container, can start a program under
+    SPIRE's name, but only these two can read SPIRE's data. status gives the
+    account, the real one first: a process can make its files in /proc belong
+    to root."""
+    with open(os.path.join(proc_dir, pid, "status"), "rb") as handle:
+        uid = next(int(line.split()[1]) for line in handle if line.startswith(b"Uid:"))
+    try:
+        accounts = (0, pwd.getpwnam(account).pw_uid)
+    except KeyError:
+        accounts = (0,)  # this host has no such account
+    if uid not in accounts:
+        return False
+    try:
+        namespace, host = (os.readlink(os.path.join(proc_dir, name, "ns", "pid")) for name in (pid, "self"))
+    except (FileNotFoundError, ProcessLookupError):
+        raise
+    except OSError:
+        return True  # only root may look; better one too many than one missed
+    return namespace == host
+
+
+def spire_processes(proc_dir, account):
+    """(PID, program) of each SPIRE agent and server that runs, whatever
+    started it. Their other commands, such as a health check, do not count."""
+    found = []
+    for pid in sorted((name for name in os.listdir(proc_dir) if name.isdigit()), key=int):
+        try:
+            with open(os.path.join(proc_dir, pid, "cmdline"), "rb") as handle:
+                argv = handle.read().split(b"\0")
+            program = os.path.basename(argv[0]).decode("utf-8", "replace")
+            if program in SPIRE_PROGRAMS and argv[1:2] == [b"run"] and spire_may_own(proc_dir, pid, account):
+                found.append((pid, program))
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # it ended in the meantime
+    return found
+
+
+def spire_state(show, units=SPIRE_UNITS, proc_dir="/proc", account=SPIRE_ACCOUNT):
+    """(state, units, strays). state is on, off, absent or, when it is none of
+    them, mixed. units has the state of each unit, and strays the SPIRE
+    programs that run outside the units: with one of those SPIRE is neither on
+    nor off, whatever systemd says. Without the server, the last of units, it is
+    not on. show(unit) gives SPIRE_UNIT_PROPERTIES."""
+    props = {unit: show(unit) for unit in units}
+    states = {unit: spire_unit_state(p) for unit, p in props.items()}
+    main = {p.get("MainPID") for p in props.values()}
+    strays = [(pid, program) for pid, program in spire_processes(proc_dir, account) if pid not in main]
+    kinds = set(states.values()) - {"absent"} or {"absent"}
+    state = "mixed" if strays or len(kinds) > 1 or not kinds <= {"on", "off", "absent"} else kinds.pop()
+    if state == "on" and states[units[-1]] == "absent":
+        state = "mixed"
+    return state, states, strays
+
+
+def spire_stray_text(strays):
+    """One line that names the programs and how to end them."""
+    return (", ".join(f"process {pid} runs {program}" for pid, program in strays) + " outside systemd's units; end "
+            f"{'it' if len(strays) == 1 else 'them'} with sudo kill -9 {' '.join(pid for pid, _ in strays)}")
+
+
+# --- end of SPIRE's state ---
+
+
+def read_spire_state():
+    """SPIRE's state. No ES run has a workload identity, so ES needs no SPIRE;
+    scripts/remote_alpha_identity_services.sh switches it off and on."""
+    def show(unit):
+        proc = run(["systemctl", "show", unit, "--property=" + ",".join(SPIRE_UNIT_PROPERTIES)])
+        return dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+    return spire_state(show, proc_dir=host("/proc"))
+
+
+def spire_problem(state, units, strays):
+    """Why SPIRE is neither on nor switched off, or None."""
+    if state != "mixed":
+        return None
+    if strays:
+        return "SPIRE is neither on nor switched off: " + spire_stray_text(strays)
+    return ("SPIRE is neither on nor switched off (" + ", ".join(f"{unit}: {said}" for unit, said in units.items())
+            + "); run sudo scripts/remote_alpha_identity_services.sh off --apply or on --apply")
+
+
 def es_unit_problems():
     proc = run(["systemctl", "show", "es.service", "-p", "User", "-p", "ExecStart"])
     props = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
@@ -1462,7 +1607,7 @@ def es_config_shape(doc, pin):
     execution = doc.get("execution") if isinstance(doc.get("execution"), dict) else {}
     if nomad.get("token_file") != ES_TOKEN_FILE or execution.get("retained_result_auth") != retained_result_auth():
         return None, "unknown (nomad.token_file or execution.retained_result_auth is not what ES PR #54's upgrade set)"
-    clean, retired = drop_retired_runtime_profile(doc)
+    clean, retired = drop_retired_settings(doc)
     if not all(key in nomad for key in NOMAD_TLS_KEYS):
         problem = es_config_key_problem(clean, START_ES_PATHS)
         if problem:
@@ -1471,11 +1616,10 @@ def es_config_shape(doc, pin):
             return "locked-http", f"locked-http (Nomad at {nomad_http_addr()})"
         return None, f"unknown (nomad.base_url {nomad.get('base_url')!r})"
     if retired:
-        # Where an upgrade before the profile was retired left the box,
-        # whatever grants the owner has written since. Current ES refuses the
-        # file.
-        return None, (f"https with the retired runtime profile {RETIRED_RUNTIME_PROFILE} (where an earlier upgrade left it; "
-                      "drop-retired-profile takes it out)")
+        # Where an upgrade to an ES that still had them left the box, whatever
+        # grants the owner has written since. Current ES refuses the file.
+        return None, ("https with retired settings (where an earlier upgrade left it; "
+                      "drop-retired-settings takes them out)")
     problem = es_config_key_problem({key: value for key, value in clean.items() if key != "admission_policy"},
                                     [*START_ES_PATHS, *[f"nomad.{key}" for key in NOMAD_TLS_KEYS]])
     if problem:
@@ -1582,10 +1726,13 @@ def inspect_host(payload_dir, commit):
     if shape is None:
         block("shape", "the host is in no shape this upgrade knows; it takes locked-http to https: " + describe_parts(parts))
 
-    active = services_active()
-    report["services"] = active
+    active, spire = services_active(), read_spire_state()
+    report["services"] = {**active, **spire[1]}
     if len(active) != len(SERVICES) or any(state != "active" for state in active.values()):
         block("services", "not every service is active")
+    problem = spire_problem(*spire)
+    if problem:
+        block("services", problem)
     for problem in es_unit_problems():
         block("es_unit", problem)
     try:
@@ -2009,6 +2156,19 @@ def host_state():
                 state["nomad_leader"] = f"none at {addr}"
         except Exception as exc:  # noqa: BLE001 - reported, never raised
             errors.append(f"nomad: {exc}")
+    # SPIRE may be switched off on purpose, so its units stand beside the
+    # services with "on" or "off". What to do about a SPIRE that is neither is
+    # named only then. A systemd that had no answer for a service is not asked
+    # again.
+    if all(name in state.get("services", {}) for name in SERVICES):
+        try:
+            spire = read_spire_state()
+            state["services"].update(spire[1])
+            problem = spire_problem(*spire)
+            if problem:
+                state["spire"] = problem
+        except Exception as exc:  # noqa: BLE001 - reported, never raised
+            errors.append(f"spire: {exc}")
     if errors:
         state["error"] = "; ".join(errors)
     return state
@@ -2027,6 +2187,8 @@ def state_problem(state):
         return NOT_READY
     if "nomad_leader" in state:
         return "Nomad is active but names no leader"
+    if "spire" in state:
+        return 'SPIRE is neither on nor switched off (what to do is under "spire" in the report)'
     return None
 
 
@@ -2233,6 +2395,76 @@ def cmd_apply(args):
     log("summary written to " + summary_path)
 
 
+DROPPED_BACKUP = "-drop-retired-settings"
+
+
+def newest_dropped_backup():
+    """The folder of the last backup that drop-retired-settings finished, or
+    None. The command replaces es.json only once its backup has a manifest, so
+    a folder without one holds nothing that was lost."""
+    root = host(BACKUP_ROOT)
+    names = os.listdir(root) if os.path.isdir(root) else []
+    done = [name for name in names if name.endswith(DROPPED_BACKUP)
+            and os.path.lexists(os.path.join(root, name, BACKUP_MANIFEST))]
+    return os.path.join(root, max(done)) if done else None
+
+
+def refuse_lost_changes(manifest, backup_dir):
+    """Refuse to put back an es.json that drop-retired-settings backed up when
+    that would undo what the owner changed since, such as a network grant taken
+    out. The file must be the one that the command found last, because the
+    command makes the same es.json of two old files that differ in a retired
+    setting. And es.json must still be that file, or what the command made of
+    it; what a missing one held is unknown. Reads only; raises Refusal."""
+    if [e["path"] for e in manifest["files"] if e["exists"]] != [host(ES_CONFIG)]:
+        return
+    copy = os.path.join(backup_dir, "files", next(e["copy"] for e in manifest["files"] if e["exists"]))
+    old = json.loads(read_regular_file(copy)[0])
+    made, retired = drop_retired_settings(old)
+    if not retired:
+        return
+
+    def text(doc):
+        # As text, because Python takes 1 and true for equal.
+        return json.dumps(doc, sort_keys=True)
+
+    newest = newest_dropped_backup()
+    if newest and not os.path.samefile(newest, backup_dir):
+        last = os.path.join(newest, "files", next(e["copy"] for e in load_backup(newest)["files"] if e["exists"]))
+        if text(json.loads(read_regular_file(last)[0])) != text(old):
+            raise Refusal(f"{newest} is a newer backup of drop-retired-settings with another es.json, and this older one "
+                          "would undo what changed between them, such as a network grant taken out; nothing was changed. "
+                          "Restore the newer one")
+    try:
+        now = json.loads(read_regular_file(host(ES_CONFIG))[0])
+    except FileNotFoundError:
+        now = None
+    if now is None or text(now) not in (text(old), text(made)):
+        raise Refusal(f"{ES_CONFIG} is gone or has changed since drop-retired-settings made this backup, and the old file "
+                      "could undo a change, such as a network grant taken out; nothing was changed. Only to go back to the "
+                      "ES from before that command: switch SPIRE on (sudo scripts/remote_alpha_identity_services.sh on "
+                      f"--apply), make the same change in a copy of {copy} and install the copy by hand")
+
+
+def runs_can_get_identities():
+    """Whether SPIRE is on with both its server and its agent; without either,
+    an ES that gives its runs a SPIRE identity starts none."""
+    state, units, _ = read_spire_state()
+    return state == "on" and units["spire-server.service"] == units["spire-agent.service"] == "on"
+
+
+def refuse_without_spire(manifest, backup_dir):
+    """Refuse a restore of an ES that mounts the SPIRE agent's socket into its
+    runs while SPIRE is off. Reads only; raises Refusal."""
+    copies = [e["copy"] for e in manifest["files"] if e["exists"] and e["path"] == host(ES_CONFIG)]
+    for copy in copies:
+        execution = json.loads(read_regular_file(os.path.join(backup_dir, "files", copy))[0]).get("execution")
+        if isinstance(execution, dict) and "spire_workload_api_socket_path" in execution \
+                and not runs_can_get_identities():
+            raise Refusal("the ES in this backup gives its runs a SPIRE identity, and SPIRE is not on; "
+                          "run sudo scripts/remote_alpha_identity_services.sh on --apply first; nothing was changed")
+
+
 def cmd_rollback(args):
     # A terminal that hangs up must not break off a restore halfway.
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
@@ -2243,7 +2475,9 @@ def cmd_rollback(args):
     # CA from its binding or admit a revoked name (apply's own rollback
     # cannot: apply refuses a box with a binding, holds the lock from its first
     # read, and its backup is its own).
-    refuse_split_trust(load_backup(args.backup_dir), args.backup_dir)
+    manifest = load_backup(args.backup_dir)
+    refuse_split_trust(manifest, args.backup_dir)
+    refuse_without_spire(manifest, args.backup_dir)
     try:
         result = restore_host(args.backup_dir, say)
     except RestoreFailed as exc:
@@ -2258,8 +2492,8 @@ def cmd_rollback(args):
         raise Refusal(f"{state_problem(after)}, after the rollback")
 
 
-def cmd_drop_retired_profile(args):
-    """Take the retired runtime profile, and nothing else, out of the installed
+def cmd_drop_retired_settings(args):
+    """Take the retired settings, and nothing else, out of the installed
     es.json. The running ES keeps the config it started with: this restarts
     nothing."""
     if not args.dry_run:
@@ -2271,11 +2505,15 @@ def cmd_drop_retired_profile(args):
         trust_view(data)
     except (OSError, ValueError) as exc:
         raise Refusal(f"cannot read {ES_CONFIG} ({exc}); nothing was changed")
-    new_doc, changes = drop_retired_runtime_profile(json.loads(data))
+    new_doc, changes = drop_retired_settings(json.loads(data))
     report = {"changes": changes}
     if changes and not args.dry_run:
-        report["backup_dir"] = os.path.join(backup_root_ready(),
-                                            time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-drop-retired-profile")
+        report["backup_dir"] = os.path.join(backup_root_ready(), time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + DROPPED_BACKUP)
+        newest = newest_dropped_backup()
+        if newest and report["backup_dir"] <= newest:
+            # restore takes the last name for the last backup.
+            raise Refusal(f"the clock is not past the last backup, {newest}; nothing was changed. Set the clock right and "
+                          "run this again")
         backup_files(report["backup_dir"], [path])
         atomic_replace(path, render_json(new_doc).encode(), st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
     say(json.dumps(report))
@@ -3291,9 +3529,9 @@ def main(argv):
     rb.add_argument("--backup-dir", required=True)
     rb.set_defaults(func=cmd_rollback)
 
-    dp = sub.add_parser("drop-retired-profile")
-    dp.add_argument("--dry-run", action="store_true")
-    dp.set_defaults(func=cmd_drop_retired_profile)
+    ds = sub.add_parser("drop-retired-settings")
+    ds.add_argument("--dry-run", action="store_true")
+    ds.set_defaults(func=cmd_drop_retired_settings)
 
     bd = sub.add_parser("build")
     bd.add_argument("--out", required=True)

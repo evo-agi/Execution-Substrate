@@ -43,9 +43,8 @@ const (
 // HTTP status and code; only the message names the integrity cause. None
 // carries a digest, a byte count or any received bytes.
 const (
-	artifactPayloadDigestMismatchMessage       = "artifact payload bytes do not match the signed payload digest"
-	artifactEvidenceDigestMismatchMessage      = "artifact evidence blob does not match its discovery digest"
-	workloadZoneVaultBlobDigestMismatchMessage = "artifact registry workload-zone vault blob does not match its configured digest"
+	artifactPayloadDigestMismatchMessage  = "artifact payload bytes do not match the signed payload digest"
+	artifactEvidenceDigestMismatchMessage = "artifact evidence blob does not match its discovery digest"
 )
 
 // errARSBlobDigestMismatch is the acquisition error carried for a digest

@@ -39,13 +39,10 @@ func newSigningKeyRenderSetup(t *testing.T) *signingKeyRenderSetup {
 		authKey: filepath.Join(workspace, "auth", "key"),
 		aclDir:  filepath.Join(workspace, "nomad-acl"),
 	}
-	for _, dir := range []string{s.proof, filepath.Join(s.proof, "tls", "vault-dev"), filepath.Join(s.proof, "ars-storage")} {
+	for _, dir := range []string{s.proof, filepath.Join(s.proof, "tls"), filepath.Join(s.proof, "ars-storage")} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := os.WriteFile(filepath.Join(s.proof, "tls", "vault-dev", "vault-ca.pem"), []byte("test CA\n"), 0o600); err != nil {
-		t.Fatal(err)
 	}
 	return s
 }
@@ -70,7 +67,7 @@ func (s *signingKeyRenderSetup) bash(script string, extraEnv ...string) (string,
 // render runs setup's renderer.
 func (s *signingKeyRenderSetup) render() (string, error) {
 	return s.bash(`SUPPORTED_LOCAL_NOMAD_SERVER_SPKI_SHA256="` + strings.Repeat("ab", 32) + `"
-write_runtime_blob_and_configs "$SUPPORTED_LOCAL_PROOF_DIR" "https://127.0.0.1:18460" "jwt" "service_execution" "vault"`)
+write_runtime_configs "$SUPPORTED_LOCAL_PROOF_DIR"`)
 }
 
 // refused renders and requires a refusal that says want and leaves no config.
@@ -235,7 +232,7 @@ func TestSupportedLocalSetupGivesAGSAndEGSTheirSecretStore(t *testing.T) {
 }
 
 // TestSupportedLocalRendererWritesEachValueWhereItBelongs renders the
-// configs with a value of its own in each setting. The renderer takes its 30
+// configs with a value of its own in each setting. The renderer takes its 24
 // values by position, so one that moved lands in another field. It also holds
 // the callers setup allows: AGS and ES admit the operator and nobody else,
 // and only the operator's own runs get a grant.
@@ -257,7 +254,7 @@ func TestSupportedLocalRendererWritesEachValueWhereItBelongs(t *testing.T) {
 	}
 	pin := strings.Repeat("cd", 32)
 	if output, err := s.bash(`SUPPORTED_LOCAL_NOMAD_SERVER_SPKI_SHA256="`+pin+`"
-write_runtime_blob_and_configs "$SUPPORTED_LOCAL_PROOF_DIR" "https://vault.test:1" "test-mount" "test-role" "test-audience"`,
+write_runtime_configs "$SUPPORTED_LOCAL_PROOF_DIR"`,
 		"SUPPORTED_LOCAL_PORT_BASE=21000", "SUPPORTED_LOCAL_PROOF_ID=test-proof", "SUPPORTED_LOCAL_ES_STATE_PARENT=/test-state",
 		"SUPPORTED_LOCAL_RUNTIME_SUPPORT_BINARY=/test-support", "SUPPORTED_LOCAL_NOMAD_PORT=21099", "SUPPORTED_LOCAL_NOMAD_CACERT=/test-nomad-ca.pem",
 	); err != nil {
@@ -285,43 +282,36 @@ write_runtime_blob_and_configs "$SUPPORTED_LOCAL_PROOF_DIR" "https://vault.test:
 		}
 		walk(name, config)
 	}
-	digestFile, err := os.ReadFile(filepath.Join(s.proof, "workload-zone-vault-config-digest.txt"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	digest := strings.TrimSpace(string(digestFile))
 	const ars, egs = "https://127.0.0.1:21002", "https://127.0.0.1:21003"
 	const arsHost, egsHost = "server.artifact-registry.internal", "server.execution-governance.internal"
 	for path, want := range map[string]any{
 		"ars.http.port": 21002.0, "egs.http.port": 21003.0, "ags.http.port": 21004.0, "es.http.port": 21005.0,
-		"ars.storage.root_dir":                                    filepath.Join(s.proof, "ars-storage"),
-		"ars.storage.index_file":                                  filepath.Join(s.proof, "ars-index", "artifact-index.json"),
-		"ags.dependencies.artifact_registry.base_url":             ars,
-		"ags.dependencies.artifact_registry.server_name":          arsHost,
-		"ags.secret_store.type":                                   "store-of-ags",
-		"ags.signer.key_name":                                     "key-of-ags",
-		"ags.signer.public_key_hex":                               agsKey,
-		"egs.secret_store.type":                                   "store-of-egs",
-		"egs.signer.key_name":                                     "key-of-egs",
-		"egs.signer.public_key_hex":                               egsKey,
-		"es.dependencies.artifact_registry.base_url":              ars,
-		"es.dependencies.artifact_registry.server_name":           arsHost,
-		"es.dependencies.execution_governance.base_url":           egs,
-		"es.dependencies.execution_governance.server_name":        egsHost,
-		"es.execution.staging_root_dir":                           filepath.Join(s.proof, "es-staging"),
-		"es.execution.results_root_dir":                           filepath.Join(s.proof, "es-results"),
-		"es.execution.spire_workload_api_socket_path":             filepath.Join(s.proof, "spire-agent", "public", "api.sock"),
-		"es.execution.runtime_support_binary":                     "/test-support",
-		"es.execution.retained_result_auth.store_id":              "stable_store",
-		"es.execution.retained_result_auth.key_id":                "stable_key",
-		"es.execution.retained_result_auth.key_file":              s.authKey,
-		"es.nomad.base_url":                                       "https://127.0.0.1:21099",
-		"es.nomad.server_name":                                    "server.global.nomad",
-		"es.nomad.root_ca_file":                                   "/test-nomad-ca.pem",
-		"es.nomad.server_spki_sha256":                             pin,
-		"es.nomad.token_file":                                     filepath.Join(s.aclDir, "es-token"),
-		"es.state.dir":                                            "/test-state/test-proof/es-state",
-		"es.runtime_config.workload_zone_vault_config_ref.digest": digest,
+		"ars.storage.root_dir":                             filepath.Join(s.proof, "ars-storage"),
+		"ars.storage.index_file":                           filepath.Join(s.proof, "ars-index", "artifact-index.json"),
+		"ags.dependencies.artifact_registry.base_url":      ars,
+		"ags.dependencies.artifact_registry.server_name":   arsHost,
+		"ags.secret_store.type":                            "store-of-ags",
+		"ags.signer.key_name":                              "key-of-ags",
+		"ags.signer.public_key_hex":                        agsKey,
+		"egs.secret_store.type":                            "store-of-egs",
+		"egs.signer.key_name":                              "key-of-egs",
+		"egs.signer.public_key_hex":                        egsKey,
+		"es.dependencies.artifact_registry.base_url":       ars,
+		"es.dependencies.artifact_registry.server_name":    arsHost,
+		"es.dependencies.execution_governance.base_url":    egs,
+		"es.dependencies.execution_governance.server_name": egsHost,
+		"es.execution.staging_root_dir":                    filepath.Join(s.proof, "es-staging"),
+		"es.execution.results_root_dir":                    filepath.Join(s.proof, "es-results"),
+		"es.execution.runtime_support_binary":              "/test-support",
+		"es.execution.retained_result_auth.store_id":       "stable_store",
+		"es.execution.retained_result_auth.key_id":         "stable_key",
+		"es.execution.retained_result_auth.key_file":       s.authKey,
+		"es.nomad.base_url":                                "https://127.0.0.1:21099",
+		"es.nomad.server_name":                             "server.global.nomad",
+		"es.nomad.root_ca_file":                            "/test-nomad-ca.pem",
+		"es.nomad.server_spki_sha256":                      pin,
+		"es.nomad.token_file":                              filepath.Join(s.aclDir, "es-token"),
+		"es.state.dir":                                     "/test-state/test-proof/es-state",
 	} {
 		if values[path] != want {
 			t.Errorf("%s = %v, want %v", path, values[path], want)
@@ -338,13 +328,5 @@ write_runtime_blob_and_configs "$SUPPORTED_LOCAL_PROOF_DIR" "https://vault.test:
 	}
 	if want := `[{"artifact_type":"static-script","caller_principal":"spiffe://execution.internal/operator/local","egress_lane":"unrestricted","id":"operator-local-default","publisher_principal":"spiffe://execution.internal/operator/local","runtime_profile":"static-script/default","signer_key_id":"` + values["ags.signer.key_id"].(string) + `"}]`; string(grants) != want {
 		t.Errorf("workload grants = %s, want %s", grants, want)
-	}
-
-	blob, err := os.ReadFile(filepath.Join(s.proof, "ars-storage", "sha256", digest[7:9], digest[9:11], digest))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := `{"vault_config":{"address":"https://vault.test:1","auth_mount":"test-mount","auth_role":"test-role","jwt_audience":"test-audience","ca_bundle_pem":"test CA\n"}}` + "\n"; string(blob) != want {
-		t.Errorf("Vault config = %s, want %s", blob, want)
 	}
 }

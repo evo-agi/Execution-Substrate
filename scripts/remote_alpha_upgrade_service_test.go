@@ -2043,8 +2043,8 @@ func TestAGSUpgradeTakesTheUserIdentityLock(t *testing.T) {
 		"of the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh), of the host updates " +
 		"(scripts/remote_alpha_host_updates.sh), of the ES config/TLS " +
 		"preparation (scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS hardening " +
-		"(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) or of the recovery " +
-		"reissue, or a shell opened at step 6 of the user identity runbook (Network access), holds " +
+		"(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh), of the recovery " +
+		"reissue or of the SPIRE switch (scripts/remote_alpha_identity_services.sh), or a shell opened at step 6 of the user identity runbook (Network access), holds " +
 		"/run/execution-substrate-remote-alpha-user-identity.lock; nothing was changed."
 
 	for _, how := range []struct {
@@ -2143,7 +2143,7 @@ func TestAGSUpgradeTakesTheUserIdentityLock(t *testing.T) {
 		h.write(agsUpgradeLock, nil, 0o644)
 		before := h.tree()
 		_, stderr, code := h.run("apply", "--payload", h.payload, "--commit", agsUpgradeCommit)
-		if code != 1 || !strings.Contains(stderr, "can be opened by other accounts (mode 0644), and any of them could hold it and keep this upgrade, the user identity helper, the ES upgrade, the signing key rotation, the ES config/TLS preparation, the ARS and EGS hardening and the recovery reissue out") {
+		if code != 1 || !strings.Contains(stderr, "can be opened by other accounts (mode 0644), and any of them could hold it and keep this upgrade, the user identity helper, the ES upgrade, the signing key rotation, the ES config/TLS preparation, the ARS and EGS hardening, the recovery reissue and the SPIRE switch out") {
 			t.Fatalf("apply: exit %d\n%s", code, stderr)
 		}
 		requireSameTree(t, "a refused apply", before, h.tree())

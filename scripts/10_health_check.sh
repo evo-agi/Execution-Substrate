@@ -8,7 +8,6 @@ source "${SCRIPT_DIR}/internal/bringup.sh"
 PROFILE="$(bringup_profile)"
 WAIT_FOR_READY="${WAIT_FOR_READY:-0}"
 READY_TIMEOUT_SECONDS="${READY_TIMEOUT_SECONDS:-30}"
-VERIFY_RUNTIME_CONFIG="${VERIFY_RUNTIME_CONFIG:-1}"
 
 validate_env() {
   local name
@@ -32,11 +31,6 @@ validate_env() {
     default_bringup_nomad_token_file
     require_env NOMAD_TOKEN_FILE
   fi
-
-  if [[ "${VERIFY_RUNTIME_CONFIG}" == "1" ]]; then
-    require_readable_env ES_CONFIG
-    resolve_ars_read_credentials >/dev/null
-  fi
 }
 
 check_service() {
@@ -59,15 +53,8 @@ check_service "execution-governance" "${EGS_URL}" "$(resolve_value EGS_RESOLVE)"
 check_service "artifact-governance" "${AGS_URL}" "$(resolve_value AGS_RESOLVE)"
 check_service "execution" "${ES_URL}" "$(resolve_value ES_RESOLVE)"
 
-prepare_ready_verified=0
 print_check_section "prepare readiness"
-if [[ "${VERIFY_RUNTIME_CONFIG}" == "1" ]]; then
-  check_workload_zone_vault_blob "${ES_CONFIG}" "$(resolve_value ARS_RESOLVE)"
-  prepare_ready_verified=1
-  echo "prepare-ready: true (ES admission surface is healthy and the workload-zone Vault runtime-config blob is readable and valid)"
-else
-  echo "prepare-ready: skipped (VERIFY_RUNTIME_CONFIG=0; workload-zone Vault runtime-config verification was not requested)"
-fi
+echo "prepare-ready: true (ES admission surface is healthy)"
 
 print_check_section "workload grants"
 if [[ -n "${ES_CONFIG:-}" ]]; then
@@ -90,11 +77,7 @@ if [[ "${PROFILE}" == "full" ]]; then
   check_runtime_profile_images_once "${ES_CONFIG}"
   check_runtime_profile_image_gc_policy_once "${ES_CONFIG}"
   supported_environment_line
-  if [[ "${prepare_ready_verified}" == "1" ]]; then
-    echo "submit-ready: true (prepare-ready, ES submit config, Docker, required runtime profile images, runtime image durability, Nomad client/leader, and Nomad pinned-identity checks all passed)"
-  else
-    echo "submit-ready: partial (Docker, required runtime profile images, runtime image durability, Nomad, and ES submit config passed, but prepare readiness was not fully verified)"
-  fi
+  echo "submit-ready: true (prepare-ready, ES submit config, Docker, required runtime profile images, runtime image durability, Nomad client/leader, and Nomad pinned-identity checks all passed)"
 else
   echo "submit-ready: skipped (BRINGUP_PROFILE=prepare-only)"
 fi

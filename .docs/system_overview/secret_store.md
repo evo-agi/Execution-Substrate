@@ -20,8 +20,9 @@ this paragraph. `scripts/vault_setup.sh` sets Vault up for this contract
 (section 7).
 
 This contract is about the secrets of the services. It is not about workloads:
-a run never reaches this store, and what a workload gets from Vault is
-described in [runtime identity handoff](runtime_identity_handoff.md).
+a run never reaches this store, and no run gets anything from a Vault until it
+has an identity of its own
+([named workload identities](named_workload_identities.md)).
 
 ## 2. What belongs in the store
 
@@ -364,17 +365,15 @@ operator are in the runbook
 - **An earlier Vault** on the host is stopped, and neither its data nor its
   configuration is deleted. A service that signs through it cannot sign any
   more, and does not start.
-- **Runs lose their Vault.** An ES whose `es.json` has the setting
-  `workload_vault_auth` gives its runs a login for the earlier Vault. The new
-  one has no login method, role or secret for runs, and no run can reach
-  `127.0.0.1` of the host. So a run of such an ES that reads a secret from
-  Vault fails. This is also true for an older ES that the rollback of an
-  upgrade brings back later: it starts and answers as ready, and only those
-  runs fail.
-- **Two Vaults, two sets of scripts.** The older scripts for the Vault of
-  Remote Alpha (`scripts/remote_alpha_reset_disposable_vault.sh` and
-  `scripts/remote_alpha_vault_workload_auth_bootstrap.sh`) are for that Vault
-  and must not be used on this one.
+- **Runs of an older ES lose their Vault.** An older ES, whose `es.json` still
+  has the setting `workload_vault_auth`, gives its runs a login for the earlier
+  Vault. The new one has no login method, role or secret for runs, and no run
+  can reach `127.0.0.1` of the host. So a run of such an ES that reads a secret
+  from Vault fails. The rollback of an upgrade can bring such an ES back later:
+  it starts and answers as ready, and only those runs fail.
+- **The reset helper is not for this Vault.**
+  `scripts/remote_alpha_reset_disposable_vault.sh` is for the earlier Vault of
+  a Remote Alpha host and must not be used on this one.
 
 ## 8. Another store
 

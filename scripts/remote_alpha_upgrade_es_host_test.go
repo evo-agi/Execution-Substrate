@@ -178,6 +178,12 @@ case "$1" in
       elif [[ -e "$s/inactive-$u" ]]; then echo inactive; else echo active; fi
     done ;;
   show)
+    # unit-<unit> holds what systemctl show says of one of SPIRE's units in
+    # place of a running one that starts at boot.
+    case "$2" in spire-server.service|spire-agent.service|execution-substrate-spire-bundle-refresh.timer)
+      if [[ -e "$s/unit-$2" ]]; then cat "$s/unit-$2"; else printf 'LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nMainPID=1%s\n' "${#2}"; fi
+      exit 0 ;;
+    esac
     printf 'User=%s\n' "$(cat "$s/es-user" 2>/dev/null || echo es)"
     printf 'ExecStart={ path=/usr/local/lib/execution-substrate/bin/es ; argv[]=%s ; ignore_errors=no }\n' \
       "$(cat "$s/es-argv" 2>/dev/null || echo '/usr/local/lib/execution-substrate/bin/es -config /etc/execution-substrate/es.json')" ;;
@@ -447,14 +453,16 @@ func (h *upgradeHost) marked(name string) bool {
 
 // boxStartESConfig is the box's es.json where this upgrade starts: the
 // example with a second allowed caller, Nomad at baseURL over plain HTTP, the
-// retired runtime profile's config, none of the Nomad TLS keys, no workload
-// grants and no state folder (the box's build predates both), and the Nomad
-// token file and retained-result auth that ES PR #54's upgrade set.
+// retired runtime profile's config and the workload identity settings, none of
+// the Nomad TLS keys, no workload grants and no state folder (the box's build
+// predates both), and the Nomad token file and retained-result auth that ES
+// PR #54's upgrade set.
 func boxStartESConfig(t *testing.T, baseURL string) []byte {
 	t.Helper()
 	doc := exampleESConfig(t)
 	doc["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": boxAllowedCallers}
 	addRetiredRuntimeProfile(doc)
+	addWorkloadIdentitySettings(doc)
 	delete(doc, "admission_policy")
 	delete(doc, "state")
 	nomad := doc["nomad"].(map[string]any)
@@ -471,6 +479,17 @@ func boxStartESConfig(t *testing.T, baseURL string) []byte {
 		t.Fatal(err)
 	}
 	return append(out, '\n')
+}
+
+// deleteSettingsCurrentESRefuses takes out of a box's es.json what
+// boxStartESConfig adds for the retired runtime profile and for workload
+// identity.
+func deleteSettingsCurrentESRefuses(doc map[string]any) {
+	delete(doc, "runtime_config")
+	delete(doc, "workload_vault_auth")
+	execution := doc["execution"].(map[string]any)
+	delete(execution, "runtime_profiles")
+	delete(execution, "spire_workload_api_socket_path")
 }
 
 // boxAllowedCallers is boxStartESConfig's allowlist.
@@ -610,6 +629,7 @@ func newUpgradeHost(t *testing.T, helper string) *upgradeHost {
 	h.mkdir("var/backups", 0o755)
 	// Where apply, rollback and restore take the user identity helper's lock.
 	h.mkdir("run", 0o755)
+	h.mkdir("proc", 0o755)
 	// Nomad runs, on plain HTTP, and enforces ACLs.
 	h.mark("locked", "")
 
@@ -869,6 +889,18 @@ func modeOf(t *testing.T, path string) os.FileMode {
 	return st.Mode().Perm()
 }
 
+// spireUnit sets what systemd says of one of SPIRE's units.
+func (h *upgradeHost) spireUnit(unit, load, active, enabled string) {
+	h.mark("unit-"+unit, fmt.Sprintf("LoadState=%s\nActiveState=%s\nUnitFileState=%s\n", load, active, enabled))
+}
+
+// spireOff switches SPIRE off.
+func (h *upgradeHost) spireOff() {
+	for _, unit := range identityServicesUnits {
+		h.spireUnit(unit, "loaded", "inactive", "disabled")
+	}
+}
+
 // onlyReads fails when the calls since the last clearCalls stopped or
 // started a service or ran the ACL setup.
 func onlyReads(t *testing.T, h *upgradeHost, label string) {
@@ -1021,7 +1053,8 @@ func TestRemoteAlphaUpgradeESCheckChangesNothing(t *testing.T) {
 		}
 	}
 	esConfig := report["es_config"].(map[string]any)
-	if fmt.Sprint(esConfig["changes"]) != "[nomad.base_url nomad.server_name nomad.root_ca_file nomad.server_spki_sha256 execution.runtime_profiles.control_plane_normal_shell (removed) admission_policy.workload_grants]" ||
+	if fmt.Sprint(esConfig["changes"]) != "[nomad.base_url nomad.server_name nomad.root_ca_file nomad.server_spki_sha256 execution.runtime_profiles.control_plane_normal_shell (removed) "+
+		"runtime_config (removed) workload_vault_auth (removed) execution.spire_workload_api_socket_path (removed) admission_policy.workload_grants]" ||
 		esConfig["new_es_accepts_migrated_config"] != true {
 		t.Fatalf("es_config report: %v", esConfig)
 	}
@@ -1064,7 +1097,7 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 			edit(doc)
 		})
 	}
-	const retiredProfileShape = "es.json: https with the retired runtime profile control-plane-normal-shell/v1 (where an earlier upgrade left it; drop-retired-profile takes it out)"
+	const retiredSettingsShape = "es.json: https with retired settings (where an earlier upgrade left it; drop-retired-settings takes them out)"
 	cases := []struct {
 		name   string
 		break_ func(h *upgradeHost)
@@ -1114,21 +1147,24 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 				nomad["base_url"], nomad["server_name"] = "https://127.0.0.1:4646", "server.global.nomad"
 				nomad["root_ca_file"], nomad["server_spki_sha256"] = "/etc/nomad.d/tls/ca.pem", strings.Repeat("a", 64)
 				doc["admission_policy"] = boxAdmissionPolicy(t)
-				delete(doc["execution"].(map[string]any), "runtime_profiles")
+				deleteSettingsCurrentESRefuses(doc)
 			})
 		}, "shape", "Nomad's TLS directory: absent; es.json: https keys, but nomad.server_spki_sha256 is not the key of the server certificate on disk"},
 		// The box's es.json as ES PR #60's upgrade left it on 2026-11-25: the
 		// start keys and the four Nomad TLS keys, no workload grants. This
 		// upgrade does not move it (it starts from locked-http).
-		{"es.json still has the retired runtime profile", func(h *upgradeHost) {
+		{"es.json still has all the retired settings", func(h *upgradeHost) {
 			writeHTTPSESConfig(h, func(doc map[string]any) {
 				if _, ok := doc["admission_policy"]; ok {
 					panic("the box's es.json has no admission_policy")
 				}
 			})
-		}, "shape", retiredProfileShape},
+		}, "shape", retiredSettingsShape},
 		{"es.json still has the retired runtime profile and its grants", func(h *upgradeHost) {
 			writeHTTPSESConfig(h, func(doc map[string]any) {
+				profiles := doc["execution"].(map[string]any)["runtime_profiles"]
+				deleteSettingsCurrentESRefuses(doc)
+				doc["execution"].(map[string]any)["runtime_profiles"] = profiles
 				policy := boxAdmissionPolicy(t)
 				grants := policy["workload_grants"].(map[string]any)
 				for _, rule := range grants["rules"].([]any) {
@@ -1136,33 +1172,46 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 				}
 				doc["admission_policy"] = policy
 			})
-		}, "shape", retiredProfileShape},
+		}, "shape", retiredSettingsShape},
 		{"es.json has a grant for the retired runtime profile alone", func(h *upgradeHost) {
 			writeHTTPSESConfig(h, func(doc map[string]any) {
 				policy := exampleWorkloadGrantsFor(t, "user/claude")
 				grants := policy["workload_grants"].(map[string]any)
 				grants["rules"] = []any{retiredProfileGrant(grants["rules"].([]any)[0].(map[string]any))}
 				doc["admission_policy"] = policy
+				deleteSettingsCurrentESRefuses(doc)
+			})
+		}, "shape", retiredSettingsShape},
+		{"es.json still has the workload identity settings", func(h *upgradeHost) {
+			writeHTTPSESConfig(h, func(doc map[string]any) {
+				doc["admission_policy"] = boxAdmissionPolicy(t)
 				delete(doc["execution"].(map[string]any), "runtime_profiles")
 			})
-		}, "shape", retiredProfileShape},
-		// The box's own es.json once the profile is out: the message names
-		// what this upgrade was not written for, never a retired key as
-		// missing.
+		}, "shape", retiredSettingsShape},
+		{"es.json still has one of the workload identity settings", func(h *upgradeHost) {
+			writeHTTPSESConfig(h, func(doc map[string]any) {
+				doc["admission_policy"] = boxAdmissionPolicy(t)
+				vaultAuth := doc["workload_vault_auth"]
+				deleteSettingsCurrentESRefuses(doc)
+				doc["workload_vault_auth"] = vaultAuth
+			})
+		}, "shape", retiredSettingsShape},
+		// The box's own es.json once these are out: the message names what
+		// this upgrade was not written for, never a retired key as missing.
 		{"es.json has a user's CA binding", func(h *upgradeHost) {
 			writeHTTPSESConfig(h, func(doc map[string]any) {
-				delete(doc["execution"].(map[string]any), "runtime_profiles")
+				deleteSettingsCurrentESRefuses(doc)
 				doc["security"].(map[string]any)["namespace_issuers"] = []any{map[string]any{"path_prefix": "user", "issuer_certificate_sha256": strings.Repeat("c", 64)}}
 			})
 		}, "shape", "es.json: unknown (keys: unexpected ['security.namespace_issuers[].issuer_certificate_sha256', 'security.namespace_issuers[].path_prefix'], missing [])"},
 		{"es.json has an empty admission policy", func(h *upgradeHost) {
 			writeHTTPSESConfig(h, func(doc map[string]any) {
-				delete(doc["execution"].(map[string]any), "runtime_profiles")
+				deleteSettingsCurrentESRefuses(doc)
 				doc["admission_policy"] = map[string]any{}
 			})
 		}, "shape", "es.json: unknown (es.json already has an admission_policy other than the workload grants this upgrade writes; it was changed by something other than this upgrade)"},
-		{"es.json without the retired runtime profile and without workload grants", func(h *upgradeHost) {
-			writeHTTPSESConfig(h, func(doc map[string]any) { delete(doc["execution"].(map[string]any), "runtime_profiles") })
+		{"es.json without the retired settings and without workload grants", func(h *upgradeHost) {
+			writeHTTPSESConfig(h, deleteSettingsCurrentESRefuses)
 		}, "shape", "es.json: https without workload grants (this upgrade starts from locked-http; the ES binary deployment moves ES from here)"},
 		{"es.json has workload grants this upgrade did not write", func(h *upgradeHost) {
 			writeESConfig(h, func(doc map[string]any) {
@@ -1173,7 +1222,7 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 				rules := policy["workload_grants"].(map[string]any)["rules"].([]any)
 				rules[0].(map[string]any)["artifact_type"] = "static-service"
 				doc["admission_policy"] = policy
-				delete(doc["execution"].(map[string]any), "runtime_profiles")
+				deleteSettingsCurrentESRefuses(doc)
 			})
 		}, "shape", "es.json: unknown (es.json already has an admission_policy other than the workload grants this upgrade writes; it was changed by something other than this upgrade)"},
 		{"the ES binaries are another build", func(h *upgradeHost) {
@@ -1220,6 +1269,43 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 
 		// Services and Nomad.
 		{"a service is down", func(h *upgradeHost) { h.mark("inactive-vault", "") }, "services", "not every service is active"},
+		{"Vault is down beside a SPIRE that is switched off", func(h *upgradeHost) {
+			h.mark("inactive-vault", "")
+			h.spireOff()
+		}, "services", "not every service is active"},
+		{"the SPIRE server stopped by itself", func(h *upgradeHost) {
+			h.spireUnit("spire-server.service", "loaded", "inactive", "enabled")
+		}, "services", "SPIRE is neither on nor switched off (execution-substrate-spire-bundle-refresh.timer: on, spire-agent.service: on, spire-server.service: inactive and enabled); " +
+			"run sudo scripts/remote_alpha_identity_services.sh off --apply or on --apply"},
+		{"only the SPIRE agent is switched off", func(h *upgradeHost) {
+			h.spireUnit("spire-agent.service", "loaded", "inactive", "disabled")
+		}, "services", "(execution-substrate-spire-bundle-refresh.timer: on, spire-agent.service: off, spire-server.service: on)"},
+		{"the SPIRE server runs although it is disabled", func(h *upgradeHost) {
+			h.spireUnit("spire-server.service", "loaded", "active", "disabled")
+			h.spireUnit("spire-agent.service", "loaded", "inactive", "disabled")
+		}, "services", "(execution-substrate-spire-bundle-refresh.timer: on, spire-agent.service: off, spire-server.service: active and disabled)"},
+		{"a switched off SPIRE had failed", func(h *upgradeHost) {
+			for _, service := range identityServicesUnits {
+				h.spireUnit(service, "loaded", "failed", "disabled")
+			}
+		}, "services", "(execution-substrate-spire-bundle-refresh.timer: failed and disabled, spire-agent.service: failed and disabled, spire-server.service: failed and disabled)"},
+		{"the SPIRE agent runs without a unit file", func(h *upgradeHost) {
+			h.spireOff()
+			h.spireUnit("spire-agent.service", "not-found", "active", "")
+		}, "services", "(execution-substrate-spire-bundle-refresh.timer: off, spire-agent.service: active without a unit file, spire-server.service: off)"},
+		{"only the refresh timer is still on", func(h *upgradeHost) {
+			h.spireOff()
+			h.spireUnit(identityServicesTimer, "loaded", "active", "enabled")
+		}, "services", "(execution-substrate-spire-bundle-refresh.timer: on, spire-agent.service: off, spire-server.service: off)"},
+		{"a SPIRE agent runs although SPIRE is switched off", func(h *upgradeHost) {
+			h.spireOff()
+			spireProcess(h.t, h.path("proc"), 4242, "/usr/local/bin/spire-agent", "run", "-config", "agent.conf")
+		}, "services", "SPIRE is neither on nor switched off: process 4242 runs spire-agent outside systemd's units; end it with sudo kill -9 4242"},
+		{"systemd says nothing of SPIRE", func(h *upgradeHost) {
+			for _, service := range identityServicesUnits {
+				h.mark("unit-"+service, "")
+			}
+		}, "services", "(execution-substrate-spire-bundle-refresh.timer: unknown and unknown, spire-agent.service: unknown and unknown, spire-server.service: unknown and unknown)"},
 		{"es.service runs ES as root", func(h *upgradeHost) { h.mark("es-user", "root") }, "es_unit", "runs as 'root'"},
 		{"es.service starts another binary", func(h *upgradeHost) {
 			h.mark("es-argv", "/opt/es -config /etc/execution-substrate/es.json")
@@ -1432,10 +1518,19 @@ func TestRemoteAlphaUpgradeESApply(t *testing.T) {
 	if _, kept := esConfig["execution"].(map[string]any)["runtime_profiles"]; kept {
 		t.Fatal("the installed es.json still has execution.runtime_profiles")
 	}
+	for _, gone := range []string{"runtime_config", "workload_vault_auth"} {
+		if _, kept := esConfig[gone]; kept {
+			t.Fatalf("the installed es.json still has %s", gone)
+		}
+	}
+	if _, kept := esConfig["execution"].(map[string]any)["spire_workload_api_socket_path"]; kept {
+		t.Fatal("the installed es.json still has execution.spire_workload_api_socket_path")
+	}
 	addRetiredRuntimeProfile(esConfig)
+	addWorkloadIdentitySettings(esConfig)
 	_ = json.Unmarshal(boxStartESConfig(t, "http://127.0.0.1:4646"), &startConfig)
 	if fmt.Sprint(esConfig) != fmt.Sprint(startConfig) {
-		t.Fatalf("apply changed more of es.json than Nomad's address and TLS keys, the retired runtime profile and the workload grants:\n%v\n%v", esConfig, startConfig)
+		t.Fatalf("apply changed more of es.json than Nomad's address and TLS keys, the retired runtime profile, the workload identity settings and the workload grants:\n%v\n%v", esConfig, startConfig)
 	}
 
 	for path, want := range map[string]os.FileMode{
@@ -1847,6 +1942,172 @@ func TestRemoteAlphaUpgradeESRollbackFailuresAreReported(t *testing.T) {
 		onlyReads(t, h, "a refused rollback")
 		assertRestored(t, migrated, h.snapshot())
 	})
+}
+
+// TestRemoteAlphaUpgradeESWithSPIRESwitchedOff: ES needs no SPIRE, so check
+// and apply go on without it and say that it is switched off. The ES in a
+// backup may need it: rollback asks for it before a service stops.
+func TestRemoteAlphaUpgradeESWithSPIRESwitchedOff(t *testing.T) {
+	helper := buildESConfigCheck(t)
+	set := func(h *upgradeHost, load, active, enabled string) {
+		for _, unit := range identityServicesUnits {
+			h.spireUnit(unit, load, active, enabled)
+		}
+	}
+	// want has one state for every unit, or one for each.
+	says := func(t *testing.T, what string, report any, want ...string) {
+		t.Helper()
+		states := report.(map[string]any)
+		for i, unit := range identityServicesUnits {
+			if states[unit] != want[i%len(want)] {
+				t.Errorf("%s: %s is %v, want %q", what, unit, states[unit], want[i%len(want)])
+			}
+		}
+		if states["es"] != "active" || states["vault"] != "active" {
+			t.Errorf("%s: %v", what, states)
+		}
+	}
+
+	t.Run("SPIRE is on, with its programs", func(t *testing.T) {
+		h := newUpgradeHost(t, helper)
+		for _, program := range []string{"spire-agent", "spire-server"} {
+			// The process that the fake systemctl gives for the unit.
+			spireProcess(t, h.path("proc"), 100+len(program+".service"), "/usr/local/bin/"+program, "run")
+		}
+		processOf(t, h.path("proc"), 4242, "65534\t65534\t65534\t65534", "host", "spire-agent", "run")
+		report, stderr, code := h.check()
+		if code != 0 {
+			t.Fatalf("check of a host with SPIRE: exit %d: %s", code, stderr)
+		}
+		says(t, "SPIRE on", report["services"], "on")
+	})
+	t.Run("a host without SPIRE, or without its agent", func(t *testing.T) {
+		h := newUpgradeHost(t, helper)
+		set(h, "not-found", "inactive", "")
+		report, stderr, code := h.check()
+		if code != 0 {
+			t.Fatalf("check of a host without SPIRE: exit %d: %s", code, stderr)
+		}
+		says(t, "no SPIRE", report["services"], "absent")
+		h.spireUnit("spire-server.service", "loaded", "active", "enabled")
+		if report, stderr, code = h.check(); code != 0 {
+			t.Fatalf("check of a host with only the SPIRE server: exit %d: %s", code, stderr)
+		}
+		says(t, "only the server", report["services"], "absent", "absent", "on")
+		h.spireUnit(identityServicesTimer, "loaded", "active", "enabled")
+		h.spireUnit("spire-server.service", "not-found", "inactive", "")
+		if report, stderr, code = h.check(); code != 1 || !strings.Contains(fmt.Sprint(report["blockers"]), "SPIRE is neither on nor switched off ("+identityServicesTimer+": on, spire-agent.service: absent, spire-server.service: absent)") {
+			t.Fatalf("check of a host with only the refresh timer: exit %d: %s\n%v", code, stderr, report["blockers"])
+		}
+	})
+	t.Run("check with SPIRE switched off", func(t *testing.T) {
+		h := newUpgradeHost(t, helper)
+		set(h, "loaded", "inactive", "disabled")
+		report, stderr, code := h.check()
+		if code != 0 || report["result"] != "ready" {
+			t.Fatalf("check: exit %d, result %v: %s", code, report["result"], stderr)
+		}
+		says(t, "check", report["services"], "off")
+	})
+	t.Run("apply and rollback with SPIRE switched off", func(t *testing.T) {
+		h := newUpgradeHost(t, helper)
+		set(h, "loaded", "inactive", "disabled")
+		if _, stderr, code := h.apply(); code != 0 {
+			t.Fatalf("apply exited %d: %s", code, stderr)
+		}
+		backupDir, summary := readSummary(t, h)
+		says(t, "apply", summary["after"].(map[string]any)["services"], "off")
+
+		// The backup's es.json names the SPIRE agent's socket.
+		const refusal = "the ES in this backup gives its runs a SPIRE identity, and SPIRE is not on; " +
+			"run sudo scripts/remote_alpha_identity_services.sh on --apply first; nothing was changed"
+		migrated := h.snapshot()
+		refused := func(what string) {
+			t.Helper()
+			h.clearCalls()
+			if _, stderr, code := h.run("rollback", "--backup-dir", backupDir); code != 1 || !strings.Contains(stderr, refusal) {
+				t.Fatalf("rollback with %s: exit %d: %s", what, code, stderr)
+			}
+			onlyReads(t, h, "a refused rollback")
+			assertRestored(t, migrated, h.snapshot())
+		}
+		refused("SPIRE switched off")
+		for _, unit := range identityServicesUnits {
+			set(h, "loaded", "active", "enabled")
+			h.spireUnit(unit, "loaded", "inactive", "disabled")
+			refused(unit + " switched off")
+		}
+		for _, unit := range identityServicesUnits[1:] {
+			set(h, "loaded", "active", "enabled")
+			h.spireUnit(unit, "not-found", "inactive", "")
+			refused("no " + unit)
+		}
+		set(h, "loaded", "active", "enabled")
+		h.spireUnit(identityServicesTimer, "not-found", "inactive", "")
+		stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
+		if code != 0 {
+			t.Fatalf("rollback with SPIRE on: exit %d: %s", code, stderr)
+		}
+		if !strings.Contains(mustRead(t, h.path("etc/execution-substrate/es.json")), "spire_workload_api_socket_path") {
+			t.Fatal("rollback did not put the older es.json back")
+		}
+		if !strings.Contains(stdout, `"spire-agent.service": "on"`) {
+			t.Fatalf("rollback does not report the SPIRE agent: %s", stdout)
+		}
+
+		// A backup of an ES that gives its runs no identity needs no SPIRE.
+		h = newUpgradeHost(t, helper)
+		if _, stderr, code := h.apply(); code != 0 {
+			t.Fatalf("apply exited %d: %s", code, stderr)
+		}
+		backupDir, _ = readSummary(t, h)
+		set(h, "loaded", "inactive", "disabled")
+		dropSPIRESocketFromBackup(t, backupDir)
+		if stdout, stderr, code = h.run("rollback", "--backup-dir", backupDir); code != 0 {
+			t.Fatalf("rollback to an ES without identities: exit %d: %s", code, stderr)
+		}
+		if !strings.Contains(stdout, `"spire-agent.service": "off"`) {
+			t.Fatalf("rollback does not say that the SPIRE agent is switched off: %s", stdout)
+		}
+	})
+}
+
+// dropSPIRESocketFromBackup makes a backup hold an es.json without the
+// SPIRE agent's socket, as the backup of a later ES does.
+func dropSPIRESocketFromBackup(t *testing.T, backupDir string) {
+	t.Helper()
+	manifestPath := filepath.Join(backupDir, "manifest.json")
+	var manifest map[string]any
+	if err := json.Unmarshal([]byte(mustRead(t, manifestPath)), &manifest); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range manifest["files"].([]any) {
+		entry := item.(map[string]any)
+		if !strings.HasSuffix(entry["path"].(string), "/es.json") {
+			continue
+		}
+		copyPath := filepath.Join(backupDir, "files", entry["copy"].(string))
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(mustRead(t, copyPath)), &doc); err != nil {
+			t.Fatal(err)
+		}
+		delete(doc["execution"].(map[string]any), "spire_workload_api_socket_path")
+		data, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(copyPath, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		entry["sha256"], entry["size"] = fmt.Sprintf("%x", sha256.Sum256(data)), len(data)
+	}
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // freeLoopbackPorts returns n TCP ports on 127.0.0.1 that were free a
@@ -2554,7 +2815,7 @@ around("refuse_split_trust", "the guard's first read")
 around("restore_files", "the restore's first write", "the restore's last write")
 around("inspect_host", "apply's first read")
 around("write_summary", "apply's last write")
-if "drop-retired-profile" in sys.argv:
+if "drop-retired-settings" in sys.argv:
     around("trust_view", "the profile's first read")
     around("atomic_replace", "the profile's first write", "the profile's last write")
 code = up.main(sys.argv[4:])
@@ -3261,13 +3522,13 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 		// that takes this lock and the runbook's hand edit, and how to find
 		// the holder (re-check 18, O18-1; AR #29 audit, N29-1; re-check 20,
 		// N20-1).
-		const heldBy = "another apply, rollback, restore or drop-retired-profile of this upgrade, a run of the user identity helper " +
+		const heldBy = "another apply, rollback, restore or drop-retired-settings of this upgrade, a run of the user identity helper " +
 			"(scripts/remote_alpha_user_identity.sh), of the signing key rotation " +
 			"(scripts/remote_alpha_rotate_signing_keys.sh), of the service upgrade (scripts/remote_alpha_upgrade_service.sh), " +
 			"of the host updates (scripts/remote_alpha_host_updates.sh), " +
 			"of the ES config/TLS preparation (scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS " +
-			"hardening (scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) " +
-			"or of the recovery reissue, or a shell opened at " +
+			"hardening (scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh), " +
+			"of the recovery reissue or of the SPIRE switch (scripts/remote_alpha_identity_services.sh), or a shell opened at " +
 			"step 6 of the user identity runbook (Network access), " + held + ". Run this again once it has finished " +
 			"(fuser -v /run/execution-substrate-remote-alpha-user-identity.lock lists each process that has it open)"
 		// The lock comes before the guard's first read (re-check 14, R14-1):
@@ -3376,7 +3637,7 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 		modeRefusal := func(mode os.FileMode) string {
 			return fmt.Sprintf("the lock file %[1]s can be opened by other accounts (mode %04[2]o), and any of them "+
 				"could hold it and keep the ES upgrade, the user identity helper, the signing key rotation, the service "+
-				"upgrade, the ES config/TLS preparation, the ARS and EGS hardening and the recovery reissue out; nothing was changed. Once none of them runs (fuser -v %[1]s "+
+				"upgrade, the ES config/TLS preparation, the ARS and EGS hardening, the recovery reissue and the SPIRE switch out; nothing was changed. Once none of them runs (fuser -v %[1]s "+
 				"lists each process that has it open), remove it and run this again: the next run makes it 0600",
 				helperLock[1], mode)
 		}

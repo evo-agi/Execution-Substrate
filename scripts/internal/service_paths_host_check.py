@@ -17,9 +17,8 @@ Usage: service_paths_host_check.py <service> <config> <UID the service runs as> 
 <service> is ars, egs, ags or es. The paths are the config file itself,
 every "*_file" of the config, ARS's storage.root_dir, storage.runtime_dir and
 the folder of its storage.index_file, and ES's state.dir and execution roots.
-Two paths that ES checks are not here: execution.runtime_support_binary,
-because ES runs the image's copy in its container, and the CA file that
-SSL_CERT_FILE names, because the launcher does not pass that variable on.
+One path that ES checks is not here: execution.runtime_support_binary,
+because ES runs the image's copy in its container.
 --list prints each path's name and value, separated by a tab, and checks
 nothing. --folder holds one folder that no config names to the same rule;
 scripts/01_bringup.sh up uses it for the BRINGUP_DIR that its caller names.

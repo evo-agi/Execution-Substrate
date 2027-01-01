@@ -44,10 +44,10 @@ step, on machines that the team itself runs.
 | Reader | What they must decide | What they need to see | What loses their trust |
 | --- | --- | --- | --- |
 | Economic buyer | Whether agents may do riskier work without adding exposure that nobody controls. | One run that was admitted and one that was refused, each with its reason, and a plain list of what ES does not do. | "Production-ready", "guaranteed safe agents", "compliance out of the box". |
-| Technical champion | Whether ES fits between the pipeline and the machine without replacing the tools they have. | Which part decides what: ES admits, Nomad schedules, Docker runs the container, Vault keeps the secrets. | "Replaces your scheduler", "replaces your identity provider", "replaces your observability". |
+| Technical champion | Whether ES fits between the pipeline and the machine without replacing the tools they have. | Which part decides what: ES admits, Nomad schedules, Docker runs the container. | "Replaces your scheduler", "replaces your identity provider", "replaces your observability". |
 | Day-to-day operator | What is running, who asked for it, and what to do when it must stop. | Status that says where it comes from, a cancel that is honest about being a request, and the steps to revoke a package. | "Cancel means stopped", "the log proves what happened". |
 | Security reviewer | Whether the gate can be bypassed, and what happens when a check cannot be made. | Refusals for a revoked package, for changed bytes, for a caller that is not allowed and for evidence that is missing. | "Full sandbox", "least privilege solved", any claim without its limit. |
-| Likely blocker | Whether this adds one more unclear authority or one more place that leaks secrets. | That ES does not handle the secrets a workload fetches from Vault, and that logs, reports and bundles decide nothing. | "Trust us", silent fallbacks, limits found only after asking. |
+| Likely blocker | Whether this adds one more unclear authority or one more place that leaks secrets. | That ES gives a run no secret, and that logs, reports and bundles decide nothing. | "Trust us", silent fallbacks, limits found only after asking. |
 
 ## 4. Failure mode hypothesis
 
@@ -59,7 +59,7 @@ own settings or instructions, and not by the owner of the machine it runs on.
 | --- | --- | --- | --- | --- |
 | An agent changes code or a build script, and the result runs somewhere. | Branch protection, code review, CI. | A review shows that a change was approved. It does not decide which exact bytes may start on a machine. | Admits a package only by its digest, with verified evidence from an allowed signer. | Judge whether the code is good, or read what the agent was asked to do. |
 | A package turns out to be bad after it was approved. | Reverting the change, rotating keys. | The old package can often still be started. | Refuses a revoked package or signer from the next request on. | Stop a run that has already started. Its submitter cancels it, or the operator stops its Nomad job. |
-| A task needs a credential. | A secret store, access logs. | The tool that starts the task often holds the secret too. | Hands the workload an identity, and the workload logs in to Vault itself. ES does not handle what it fetches there. | Separate one workload's secrets from another's: every run that gets an identity gets the same one today ([gap G-15](claim-ledger.md#6-gaps)). Open Vault alone: such a run gets the whole network ([gap G-14](claim-ledger.md#6-gaps)). |
+| A task needs a credential. | A secret store, access logs. | The tool that starts the task often holds the secret too. | Gives a run no secret, and no identity to fetch one with. So a run holds none that came from ES. | Help a task that needs a credential. An identity for each named workload, to fetch its own secrets with, is designed and not built ([gap G-15](claim-ledger.md#6-gaps)). |
 | A task reaches the network when it should not. | Firewalls, proxies. | Access is often given to the machine, not to the task. | Starts a run without a network unless the package asks for one and the owner's grant names both its publisher and its caller. | Limit which destinations a granted run can reach ([gap G-14](claim-ledger.md#6-gaps)). |
 | Someone must explain later what ran. | Pull requests, pipeline logs, tickets. | These show the change, and not always what then ran on the machine. | Reports status, logs and a retained result to the caller that submitted the run. Keeps a record of what it admits and refuses, which only the owner of the machine can read. | Sign that record or make it proof for anyone else ([claim B12](claim-ledger.md#3-claims)), or certify anything for an audit. |
 
@@ -85,7 +85,7 @@ later status shows that a run ended.
 | --- | --- | --- |
 | An AI agent | The first examples are about coding agents. | ES decides whether an agent's package may run. It adds no intelligence. |
 | A user interface | Demos need something to look at. | ES is an HTTP API and operator scripts. A client can put any interface on top; that interface decides nothing for ES. |
-| An identity provider | ES hands workloads an identity. | SPIRE issues that identity and Vault acts on it. ES connects them for one run. |
+| An identity provider | Identities for named workloads are part of the design. | No run has an identity today. In the design SPIRE issues it, and a grant of the owner decides which run gets it. |
 | A workflow engine | A run has a status and can be canceled. | ES starts one run for each submit. Planning, review, retries and acceptance belong to its client. |
 | An observability product | ES returns status, logs and results. | These are evidence about one run, for the caller that submitted it. |
 | A deployment platform | ES starts software on a machine. | ES admits and starts bounded runs. It does not keep services running. |

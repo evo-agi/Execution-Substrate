@@ -28,9 +28,10 @@ nomad has a named leader at http://127.0.0.1:4646
       "docker": "active",
       "egs": "active",
       "es": "active",
+      "execution-substrate-spire-bundle-refresh.timer": "on",
       "nomad": "active",
-      "spire-agent": "active",
-      "spire-server": "active",
+      "spire-agent.service": "on",
+      "spire-server.service": "on",
       "vault": "active"
     }
   },
@@ -249,7 +250,10 @@ exec "$(dirname "$0")/curl-original" "$@"
 func wantHostState(es, nomad string) map[string]any {
 	services := map[string]any{
 		"ags": "active", "ars": "active", "docker": "active", "egs": "active", "es": es,
-		"nomad": nomad, "spire-agent": "active", "spire-server": "active", "vault": "active",
+		"nomad": nomad, "vault": "active",
+	}
+	for _, unit := range identityServicesUnits {
+		services[unit] = "on"
 	}
 	esHealth, contract := "ready", "200"
 	if es != "active" {

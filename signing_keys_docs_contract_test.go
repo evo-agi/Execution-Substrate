@@ -12,7 +12,7 @@ func TestSigningKeysInTheStoreAreDocumented(t *testing.T) {
 		page, from, to string
 		sentences      []string
 	}{
-		{configuration, "### Paths a service trusts", "## Workload-Zone Vault Runtime Config", []string{
+		{configuration, "### Paths a service trusts", "## Runtime Identity Handoff", []string{
 			"AGS and EGS refuse a config that other users can read (see \"Signing keys\"), and other users can neither read nor write the key file of a `secret_store` group.",
 		}},
 		{configuration, "## AGS", "## EGS", []string{

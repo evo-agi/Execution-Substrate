@@ -297,8 +297,8 @@ func TestUserIdentityRefusesUnsafeStates(t *testing.T) {
 	lockModeRefusal := func(mode os.FileMode) string {
 		return fmt.Sprintf("lock file {lock} can be opened by other accounts (mode %04o), and any of them could hold "+
 			"it and keep this helper, the ES upgrade, the service upgrade, the signing key rotation, the ES "+
-			"config/TLS preparation, the ARS and EGS hardening and the recovery "+
-			"reissue out. Once none "+
+			"config/TLS preparation, the ARS and EGS hardening, the recovery "+
+			"reissue and the SPIRE switch out. Once none "+
 			"of them runs (fuser -v {lock} lists each process that has it open), remove it and run this again: the "+
 			"next run makes it 0600", mode)
 	}

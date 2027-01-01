@@ -299,7 +299,7 @@ func TestSupportedLocalSetupStopsTheEarlierSecretStore(t *testing.T) {
 for step in require_command detect_docker_bridge_gateway $(compgen -A function preflight_supported_local_setup_); do
   eval "${step}() { :; }"
 done
-stop_vault_dev_listener() { exit 0; }
+mkdir() { exit 0; } # the setup's next step
 setup`, "bash", repoPath("scripts"))
 	command.Dir = repoPath(".")
 	command.Env = append(os.Environ(), "SUPPORTED_LOCAL_PROOF_DIR="+proof)

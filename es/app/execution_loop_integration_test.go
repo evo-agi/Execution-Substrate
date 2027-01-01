@@ -45,7 +45,7 @@ type executionLoopResult struct {
 }
 
 func TestExecuteLoopScriptSuccessAndDeterministicDigests(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 
 	specPath := writeExecutionLoopSpec(
 		t,
@@ -107,7 +107,7 @@ echo "{\"status\":\"ok\",\"artifact_digest\":\"${EXEC_ARTIFACT_DIGEST}\"}"
 }
 
 func TestExecuteLoopScriptFailureSummary(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 
 	specPath := writeExecutionLoopSpec(
 		t,
@@ -164,7 +164,7 @@ exit 7
 // nothing, and ES still checks the spec's derivation spec and output ID
 // against the artifact's evidence.
 func TestExecuteLoopScriptRunsAPublishedArtifactByDigest(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStack(t)
+	stack := startSubmitStack(t)
 
 	specPath := writeExecutionLoopSpec(
 		t,

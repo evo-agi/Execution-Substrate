@@ -504,57 +504,6 @@ func setupTempFolderCleanupMigrateVaultServiceUser(t *testing.T) (func(*testing.
 	return run, verify
 }
 
-func setupTempFolderCleanupVaultWorkloadAuthCheck(t *testing.T) (func(*testing.T, string) tempFolderCleanupResult, func(*testing.T, tempFolderCleanupResult)) {
-	t.Helper()
-	base := t.TempDir()
-	fakeBin := filepath.Join(base, "bin")
-	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
-		t.Fatalf("mkdir fake bin: %v", err)
-	}
-	writeTempFolderCleanupMktemp(t, fakeBin)
-	jwt := buildJWT(t, "spiffe://execution.internal/workload", []string{"vault"})
-	server, _, ca := startFakeVault(
-		t, jwt, false, remoteAlphaDefaultProofReadPath,
-		remoteAlphaDefaultProofRuntimeSecretPath, remoteAlphaDefaultProofRuntimeSecretField,
-	)
-	configPath := filepath.Join(base, "workload-zone-vault-config.json")
-	writeWorkloadZoneConfig(t, configPath, server.URL, "jwt", "service_execution", "vault", ca)
-	run := func(t *testing.T, tmpDir string) tempFolderCleanupResult {
-		t.Helper()
-		summaryPath := filepath.Join(t.TempDir(), "summary.json")
-		body := workloadAuthStubShell + "\nset +e\n(\n  set -e\n"
-		body += "  remote_alpha_vault_workload_auth_check_main\n"
-		body += ")\nrc=$?\nexit \"$rc\"\n"
-		env := tempFolderCleanupEnv(envWithPath(fakeBin,
-			"REMOTE_ALPHA_VAULT_ADDRESS="+server.URL,
-			"REMOTE_ALPHA_WORKLOAD_ZONE_CONFIG_PATH="+configPath,
-			"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,
-			"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false",
-			"REMOTE_ALPHA_TEST_RAW_SPIRE_SOCKET_ACCESS_DS=false",
-			"REMOTE_ALPHA_TEST_RAW_SPIRE_SOCKET_ACCESS_UID_10000=false",
-			"STUB_JWT="+jwt,
-			"STUB_LISTENER="+strings.TrimPrefix(server.URL, "https://"),
-		), "TMPDIR="+tmpDir)
-		result := runTempFolderCleanupSourced(t, env, "scripts/internal/remote_alpha_vault_workload_auth_check.sh", body)
-		result.checks["summary_path"] = summaryPath
-		return result
-	}
-	verify := func(t *testing.T, result tempFolderCleanupResult) {
-		t.Helper()
-		if result.exitCode != 0 {
-			t.Fatalf("exit code = %d, want 0\nstderr=%s", result.exitCode, result.stderr)
-		}
-		summaryPath := result.checks["summary_path"]
-		if !strings.Contains(result.stdout, "wrote "+summaryPath+"\n") {
-			t.Fatalf("stdout does not name the summary %q:\n%s", summaryPath, result.stdout)
-		}
-		if _, err := os.Stat(summaryPath); err != nil {
-			t.Fatalf("summary was not written: %v", err)
-		}
-	}
-	return run, verify
-}
-
 func TestRemoteAlphaTempFolderCleanupForEveryHelper(t *testing.T) {
 	t.Parallel()
 	rows := []struct {
@@ -600,10 +549,6 @@ func TestRemoteAlphaTempFolderCleanupForEveryHelper(t *testing.T) {
 		{
 			name:  "migrate_vault_service_user",
 			setup: setupTempFolderCleanupMigrateVaultServiceUser,
-		},
-		{
-			name:  "vault_workload_auth_check",
-			setup: setupTempFolderCleanupVaultWorkloadAuthCheck,
 		},
 	}
 	for _, helper := range helpers {

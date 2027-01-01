@@ -79,7 +79,7 @@ var decisionRecordContract = []string{
 	"| `runtime` | `:submit` only: checking that ES is configured to submit to Nomad. |",
 	"| `trust_model` | Asking EGS for its trust model and judging the answer. |",
 	"| `artifact` | Reading the artifact's discovery record and evidence, verifying them, judging the signer and the artifact by the trust model, and checking the request against what the evidence declares. |",
-	"| `workload_vault` | Reading the workload-zone Vault configuration. |",
+	"| `workload_vault` | Reading the workload-zone Vault configuration. No run has an identity (section 14), so ES reads none and writes no entry with this stage. The name stays part of `v1`. |",
 	"| `network_grant` | Resolving the runtime profile the request names, and deciding the workload grants (section 5B). |",
 	"| `content_policy` | Reading the payload for the content policies and deciding them. |",
 	"| `execution` | Working out how to run the artifact. " +
@@ -262,7 +262,7 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 	)
 	assertContainsAll(t, "implementation", compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md")),
 		"| `es/admission/decision_record.go` | What ES puts into its record of admission decisions for one `:prepare` or `:submit`, the refusal when an entry cannot be stored, and the log line of each entry | How the record is stored, checked and trimmed (`es/controlstate/decision.go`), what a run does after its admission, any decision | This keeps admits and refusals in one record without letting an entry decide |",
-		"10. Store the admit in the record of admission decisions (contracts section 5C), then return the `PrepareResult`. "+
+		"7. Store the admit in the record of admission decisions (contracts section 5C), then return the `PrepareResult`. "+
 			"When the entry cannot be stored, refuse with `503 decision_record_unavailable`.",
 		"`Prepare` and `Submit` each begin one `decision` (`es/admission/decision_record.go`) and hand it down in the request's context. "+
 			"Each step above names its stage there and adds the facts it has established, so the entry of a refusal says where ES stopped and what it knew by then. "+

@@ -298,7 +298,7 @@ Then do step 8, which starts Vault and asks for the unseal key. If Vault does no
 - **`init` never deletes a Vault.** The data of each one is in a folder with the time in its name, `/var/lib/execution-substrate-vault/data-<time>`. The configuration that named the last one is kept as `/etc/execution-substrate/vault-server/vault.hcl.before-data-<time>`. Delete old ones by hand once you are sure. The one in use is named in `/etc/execution-substrate/vault-server/vault.hcl`.
 - **There is no root token to keep.** `configure` has Vault make one from the unseal key and revokes it before it ends.
 - **The audit log** is in the journal of `vault.service`: `sudo journalctl -u vault -o cat | grep '"type":"response"'`. It names who asked for what and when. Tokens, secrets and signatures appear only as hashes. One signature takes four lines. The journal drops its oldest lines when it is full, and every user of the host can fill it. Copy the log to another host if you need it for longer.
-- **Do not use the older Vault scripts** `scripts/remote_alpha_reset_disposable_vault.sh` and `scripts/remote_alpha_vault_workload_auth_bootstrap.sh` on this Vault. They are for the one that workloads log in to.
+- **Do not use the older Vault script** `scripts/remote_alpha_reset_disposable_vault.sh` on this Vault. It is for the earlier one.
 
 ## Test Evidence
 
