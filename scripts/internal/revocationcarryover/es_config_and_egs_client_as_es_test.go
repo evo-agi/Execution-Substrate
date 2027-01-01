@@ -735,7 +735,7 @@ const wantServedRevocations = `func servedRevocations(d esconfig.DependencyConfi
 	query := url.Values{egscontract.NoncedTrustModelNonceParameter: {nonce}}
 	response, err := client.Get(base.ResolveReference(&url.URL{Path: egscontract.NoncedTrustModelPath, RawQuery: query.Encode()}).String())
 	if err != nil {
-		return nil, fmt.Errorf("ask EGS for its list: cannot reach EGS at %s: %s", d.BaseURL, observability.ConnectionProblem(err, "EGS"))
+		return nil, fmt.Errorf("ask EGS for its list: cannot reach EGS at %s://%s: %s", base.Scheme, base.Host, observability.ConnectionProblem(err, "EGS"))
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusNotFound {

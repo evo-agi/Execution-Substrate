@@ -536,7 +536,9 @@ func loadHostESConfig(path string) (verifier, esconfig.DependencyConfig, error) 
 // sequence or lists are outside their rules. Unlike ES, it does not check
 // EGS's signature, for it reads no verification.trust_model: it relies on
 // EGS's TLS identity, as it did on the v1 route. An EGS that answers 404
-// predates the v2 route, and the command says to upgrade it.
+// predates the v2 route, and the command says to upgrade it. When it cannot
+// reach EGS, it names only the scheme and host of EGS's URL: the rest of the
+// URL can hold a secret.
 // TestReadsEGSsListExactlyWhenESDoes runs ES's own start beside it on the
 // same es.json, TestAppliesEveryEGSClientSettingOfES fails when ES's settings
 // gain a field, and TestBuildsItsEGSClientWithTheFieldsESSets fails when ES's
@@ -586,7 +588,7 @@ func servedRevocations(d esconfig.DependencyConfig) ([]string, error) {
 	query := url.Values{egscontract.NoncedTrustModelNonceParameter: {nonce}}
 	response, err := client.Get(base.ResolveReference(&url.URL{Path: egscontract.NoncedTrustModelPath, RawQuery: query.Encode()}).String())
 	if err != nil {
-		return nil, fmt.Errorf("ask EGS for its list: cannot reach EGS at %s: %s", d.BaseURL, observability.ConnectionProblem(err, "EGS"))
+		return nil, fmt.Errorf("ask EGS for its list: cannot reach EGS at %s://%s: %s", base.Scheme, base.Host, observability.ConnectionProblem(err, "EGS"))
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusNotFound {

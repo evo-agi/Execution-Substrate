@@ -91,6 +91,26 @@ func TestPrintsNothingFromACertificateItCannotVerify(t *testing.T) {
 	}
 }
 
+// TestPrintsOnlyTheSchemeAndHostOfEGSsURL: the rest of the URL in es.json can
+// hold a secret.
+func TestPrintsOnlyTheSchemeAndHostOfEGSsURL(t *testing.T) {
+	for name, baseURL := range map[string]string{
+		"a user and a password": "https://some-user:some-password@127.0.0.1:1",
+		"a user":                "https://some-token@127.0.0.1:1",
+		"a path and a query":    "https://127.0.0.1:1/some-path?token=some-token#some-fragment",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.revoke(carriedOverRevocations...)
+			f.setEGSURL(baseURL)
+			code, out, errOut := f.run()
+			if want := "revocationcarryover: ask EGS for its list: cannot reach EGS at https://127.0.0.1:1: dial tcp 127.0.0.1:1: connect: connection refused\n" + stopped + "\n"; code != 2 || out != "" || errOut != want {
+				t.Errorf("exit %d, stdout %q, stderr %q, want 2, nothing and %q", code, out, errOut, want)
+			}
+		})
+	}
+}
+
 // TestPrintsAnUnexpectedArgumentOnItsOwnLine: the text is the user's own, and
 // follows the same rule.
 func TestPrintsAnUnexpectedArgumentOnItsOwnLine(t *testing.T) {
