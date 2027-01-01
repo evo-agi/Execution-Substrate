@@ -189,6 +189,7 @@ var retirementSentences = map[string][]string{
 		"With that older ES every run on `static-script/default` has the shared identity again, whoever submits it.",
 		"So whoever was let in since goes out of `es.json` first.",
 		"The command refuses while `es.json` has an allowlist entry, a workload grant or an egress lane that the older file does not have exactly so, and names it.",
+		"One that was only made narrower counts too.",
 		"Take a user name out with the user identity helper's `revoke`, and the rest by hand.",
 		"Where one of them has to stay, keep the current ES.",
 		"An older ES refuses a setting that it does not know, and does not start.",

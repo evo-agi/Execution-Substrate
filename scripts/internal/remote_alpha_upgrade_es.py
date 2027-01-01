@@ -38,8 +38,8 @@ host steps:
                   (root) before such an ES comes back: take the settings of
                   that identity, and nothing else, from a backup of
                   drop-retired-settings into the installed es.json; refuse
-                  while es.json lets in a caller, or has a workload grant,
-                  that the backup's does not
+                  while es.json has a caller, a workload grant or an egress
+                  lane that the backup's does not have exactly so
 
 and the host-independent pieces they are built on:
 
@@ -288,8 +288,8 @@ def put_back_identity_settings(doc, old):
     identity that old has and doc lacks. Everything doc has stays as it is:
     old is an earlier es.json, and may lack a limit the owner has set since or
     allow what the owner has taken away since. An ES that reads the result gives
-    every run on the default profile that identity, so a doc that lets in
-    anyone old does not is refused."""
+    every run on the default profile that identity, so a doc with an
+    allowlist entry, grant or lane that old does not have is refused."""
     old_execution = old.get("execution") if isinstance(old.get("execution"), dict) else {}
     settings = {key: old[key] for key in WORKLOAD_IDENTITY_SETTINGS if key in old}
     execution_settings = {key: old_execution[key] for key in WORKLOAD_IDENTITY_EXECUTION_SETTINGS if key in old_execution}

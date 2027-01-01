@@ -8844,20 +8844,21 @@ With that older ES every run on `static-script/default` has the shared identity
 again, whoever submits it. So whoever was let in since goes out of `es.json`
 first. The command refuses while `es.json` has an allowlist entry, a workload
 grant or an egress lane that the older file does not have exactly so, and names
-it. Take a user name out with the user identity helper's `revoke`, and the rest
-by hand. Where one of them has to stay, keep the current ES.
+it. One that was only made narrower counts too. Take a user name out with the
+user identity helper's `revoke`, and the rest by hand. Where one of them has to
+stay, keep the current ES.
 
 An older ES refuses a setting that it does not know, and does not start. Do not
 take only that setting out of `es.json`: it can be a limit, and the older ES
 would then run without it. Take out with it whatever it limits, such as a
 caller, a grant or a client CA, and put nothing in its place. Apart from the
 shared identity, nobody may be allowed more than the current `es.json` allows;
-where that is not possible, keep the current ES. One case is an ES from before `security.namespace_issuers`:
-without that setting it accepts a certificate for the operator that the user CA
-signed. For such an ES, first revoke every user name and run
-`revoke --remove-ca` ("ES upgrade rollback interaction" above), and only then
-`put-back-identity-settings`. `revoke --remove-ca` takes the user CA out of
-ES's client CA file, and then its binding out of `es.json`.
+where that is not possible, keep the current ES. One case is an ES from before
+`security.namespace_issuers`: without that setting it accepts a certificate for
+the operator that the user CA signed. For such an ES, first revoke every user
+name and run `revoke --remove-ca` ("ES upgrade rollback interaction" above),
+and only then `put-back-identity-settings`. `revoke --remove-ca` takes the user
+CA out of ES's client CA file, and then its binding out of `es.json`.
 
 `migrate-config`, the step of `apply` that writes the grants, changes nothing
 in an `es.json` that already reaches Nomad over HTTPS: it refuses one that
