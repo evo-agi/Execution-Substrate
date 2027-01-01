@@ -8863,13 +8863,13 @@ The copy may lack these, and may differ in nothing else:
   `admission_policy.workload_grants.rules` or `.egress_lanes`;
 - the agent runtime profile, the whole of `execution.runtime_profiles.agent`.
 
-Without one of them a caller or a run gets less. Every other difference is
-refused and named, and then nothing is changed: an entry that the current
-`es.json` does not have exactly so, a setting that is left out, added or
-changed, and one that `narrow-config` does not know. So it never lifts the
-limit on a client CA (`security.namespace_issuers`) or an entry of the deny
-list, and never gives runs an identity. When the older ES needs such a change,
-keep the newer ES.
+Without one of them a caller or a run gets less. The order of the entries
+doesn't count. Every other difference is refused and named, and then nothing is
+changed: an entry that the current `es.json` does not have exactly so, or not
+as often, a setting that is left out, added or changed, and one that
+`narrow-config` does not know. So it never lifts the limit on a client CA
+(`security.namespace_issuers`) or an entry of the deny list, and never gives
+runs an identity. When the older ES needs such a change, keep the newer ES.
 
 It compares with the installed file at the moment it runs, so what the owner
 limited a minute ago counts. It can't see a change that was made in the
@@ -8902,8 +8902,11 @@ kept off it.
 
 It copies the database to a new folder beside `state.dir` and runs
 `es state restore` of the installed ES on that, as ES's user. So first install
-the ES that is to run on it. Only when that succeeds does it rename the folder
-in use to `<state.dir>.replaced-<UTC time>`, which keeps its record of admission
+the ES that is to run on it. The trust floor of the database in use it reads
+from a copy too, also as ES's user: that user can write the files beside a
+database, and SQLite does what they say, so root only copies them. Only when
+the restore step succeeds does it rename the folder in use to
+`<state.dir>.replaced-<UTC time>`, which keeps its record of admission
 decisions, and the new one to `state.dir`. It changes neither the copy nor
 `es.json`. It prints the kept folder and what ES said: set
 `publication.update_revision` in the current `egs.json` above the trust floor in
@@ -8919,14 +8922,15 @@ It refuses, and puts nothing in place:
   them. It can't see a higher revision that only the record off the host knows;
 - when a folder above `state.dir` is a link, belongs to anyone but root, or can
   be written by others and has no sticky bit: root works there;
-- when the copy or the database in it is a link, or `--from` is the folder in
-  use;
+- when the copy is a link, also one written with a slash at its end, or is the
+  folder in use;
+- when a file of either database is a link, or belongs to another account than
+  the folder it is in, unless that folder is root's;
 - when `es state restore` fails; the refusal gives ES's own words.
 
-It needs room for one more copy of the database beside `state.dir`, and for a
-moment for one in `/var/backups`. A run that is cut off can leave a folder
-`<state.dir>.putting-back-<random>`, or a `trust-floor-<random>` in
-`/var/backups/execution-substrate-es-upgrade`, which nothing uses: remove it.
+It needs room beside `state.dir` for a copy of each of the two databases. A run
+that is cut off can leave a folder `<state.dir>.putting-back-<random>`, which
+nothing uses: remove it.
 When the host stops between the two renames, `state.dir` is missing and ES does
 not start: give the kept folder its name again, and run the command again. It
 holds the user identity helper's lock as `narrow-config` does.
@@ -8964,7 +8968,10 @@ changed and added one at a time.
 `scripts/remote_alpha_upgrade_es_put_back_state_test.go` runs `put-back-state`
 with the ES of this tree on databases that it made, also on one that a crash left
 in the middle of a write, and on each refusal; the change to ES's user is a
-stand-in there.
+stand-in there. One test, which CI runs as root, changes to another account and
+lets that account's folder hold a journal that names `es.json`, a link to it, a
+second name of it and a damaged write-ahead log: `es.json` stays as it is. Its ES
+is a stand-in.
 `TestRemoteAlphaUpgradeESMovesARealNomadToHTTPS` runs `check`, `apply`, the
 in-place check and `rollback` against a real Nomad agent started on the
 box's own `nomad.hcl` (with a data folder, free ports and the TLS paths under

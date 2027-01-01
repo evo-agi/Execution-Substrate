@@ -283,6 +283,12 @@ skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESDropRetiredProf
 # another account needs root, so the test skips itself in the step "Test".
 skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESNarrowConfigKeepsTheOwnerAsRoot
 
+# Scripts package: what ES's user puts in the folder of the installation
+# database changes nothing that isn't that user's when put-back-state runs
+# (scripts/remote_alpha_upgrade_es_put_back_state_test.go). Running a program
+# as another account needs root, so the test skips itself in the step "Test".
+skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESPutBackStateActsOnNothingESsUserPlantsAsRoot
+
 # Scripts package: the host updates refuse a host where one of Nomad's or the
 # update window's files or folders is not root's alone
 # (scripts/remote_alpha_host_updates_layout_test.go). Giving them to another

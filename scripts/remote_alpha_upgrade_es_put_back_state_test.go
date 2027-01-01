@@ -3,6 +3,7 @@ package scripts_test
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -234,12 +235,12 @@ func TestRemoteAlphaUpgradeESPutBackState(t *testing.T) {
 			if err != nil || len(names) != 2 {
 				t.Errorf("beside the two folders there is more: %v (%v)", names, err)
 			}
-			if left, err := os.ReadDir(h.path("var/backups/execution-substrate-es-upgrade")); err != nil || len(left) != 0 {
+			if left, err := os.ReadDir(h.path("var/backups")); err != nil || len(left) != 0 {
 				t.Errorf("a copy of the database stayed behind: %v (%v)", left, err)
 			}
 
 			// The newer ES's database goes back the same way.
-			again := h.putBack("--from", report.Replaced, "--trust-floor", "13")
+			again := h.putBack("--from", report.Replaced+"/", "--trust-floor", "13")
 			if got := stateOf(t, h.path(putBackStateDir)); got != "epoch 3, floor 13" {
 				t.Errorf("after the way back to the newer ES: %s (%s)", got, again.ES)
 			}
@@ -330,6 +331,7 @@ func TestRemoteAlphaUpgradeESPutBackStateRefusals(t *testing.T) {
 		{"no egs.json", func(t *testing.T, h *putBackStateHost) []string { remove(t, h.path(putBackStateEGSConfig)); return nil }, "cannot read /etc/execution-substrate/egs.json ("},
 		{"egs.json publishes nothing", setEGS(`{}`), noRevision},
 		{"egs.json's revision is text", setEGS(`{"publication": {"update_revision": "12"}}`), noRevision},
+		{"egs.json has its revision under a key that Go takes too", setEGS(`{"publication": {"update_revision": 12, "Update_revision": 20}}`), "cannot read /etc/execution-substrate/egs.json (it has the key 'Update_revision'"},
 		{"egs.json's revision is true", setEGS(`{"publication": {"update_revision": true}}`), noRevision},
 		{"no es.json", func(t *testing.T, h *putBackStateHost) []string { remove(t, h.path(dropProfileESConfig)); return nil }, "cannot read /etc/execution-substrate/es.json ("},
 		{"es.json without state", setState(nil), noState},
@@ -357,24 +359,44 @@ with sqlite3.connect(sys.argv[1]) as db:
     db.execute("INSERT INTO es_floor VALUES ('egs_trust_sequence', 'nine')")
 `, filepath.Join(h.path(putBackStateDir), database))
 			return nil
-		}, "cannot read the trust floor of the database in /var/lib/es-state (invalid literal"},
+		}, "cannot read the trust floor of the database in /var/lib/es-state (\"invalid literal"},
 		{"a damaged database in use", func(t *testing.T, h *putBackStateHost) []string {
 			h.write(putBackStateDir+"/"+database, strings.Repeat("x", 5000), 0o600)
 			return nil
-		}, "cannot read the trust floor of the database in /var/lib/es-state (file is not a database)"},
+		}, "cannot read the trust floor of the database in /var/lib/es-state ('file is not a database')"},
 		{"a database in use without a floor", func(t *testing.T, h *putBackStateHost) []string {
 			remove(t, filepath.Join(h.path(putBackStateDir), database))
 			python(t, `import sqlite3, sys; sqlite3.connect(sys.argv[1]).execute("CREATE TABLE es_floor (name, value)")`, filepath.Join(h.path(putBackStateDir), database))
 			return nil
-		}, "cannot read the trust floor of the database in /var/lib/es-state ("},
+		}, "cannot read the trust floor of the database in /var/lib/es-state (\"'NoneType' object is not subscriptable\")"},
+		{"a link beside the database in use", func(t *testing.T, h *putBackStateHost) []string {
+			if err := os.Symlink(h.path(dropProfileESConfig), filepath.Join(h.path(putBackStateDir), database+"-journal")); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		}, "cannot put "},
+		{"a pipe beside the database in use", func(t *testing.T, h *putBackStateHost) []string {
+			if err := syscall.Mkfifo(filepath.Join(h.path(putBackStateDir), database+"-wal"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		}, database + "-wal is not a regular file"},
 		{"the folder in use as the copy", func(_ *testing.T, h *putBackStateHost) []string {
-			return []string{"--from", h.path(putBackStateDir) + "/.", "--trust-floor", "12"}
+			return []string{"--from", h.path("var/lib") + "/../lib/es-state", "--trust-floor", "12"}
 		}, "is state.dir itself"},
 		{"no copy", func(t *testing.T, h *putBackStateHost) []string { remove(t, h.copy); return nil }, "No such file or directory"},
 		{"the copy is a file", func(t *testing.T, h *putBackStateHost) []string {
 			return []string{"--from", filepath.Join(h.copy, database), "--trust-floor", "12"}
 		}, database + " is not a folder"},
 		{"the copy is a link", func(t *testing.T, h *putBackStateHost) []string { link(t, h.copy); return nil }, "es-state is not a folder"},
+		{"the copy is a link with a slash behind it", func(t *testing.T, h *putBackStateHost) []string {
+			link(t, h.copy)
+			return []string{"--from", h.copy + "/", "--trust-floor", "12"}
+		}, "es-state is not a folder"},
+		{"the copy is a link with more behind it", func(t *testing.T, h *putBackStateHost) []string {
+			link(t, h.copy)
+			return []string{"--from", h.copy + "//.//", "--trust-floor", "12"}
+		}, "es-state is not a folder"},
 		{"no database in the copy", func(t *testing.T, h *putBackStateHost) []string {
 			remove(t, filepath.Join(h.copy, database))
 			return nil
@@ -425,7 +447,7 @@ with sqlite3.connect(sys.argv[1]) as db:
 				t.Errorf("the refusal is %q, want %q in it", stderr, c.want)
 			}
 			after := h.snapshot()
-			for _, shared := range []string{"var/backups", "var/backups/execution-substrate-es-upgrade", "run", dropProfileLock} {
+			for _, shared := range []string{"run", dropProfileLock} {
 				delete(before, shared)
 				delete(after, shared)
 			}
@@ -449,7 +471,7 @@ with sqlite3.connect(sys.argv[1]) as db:
 
 // putBackStateDriver runs the tool with one of its parts replaced.
 const putBackStateDriver = `
-import importlib.util, os, signal, sys
+import importlib.util, os, signal, stat, sys
 tool, how = sys.argv[1:3]
 spec = importlib.util.spec_from_file_location("upgrade", tool)
 up = importlib.util.module_from_spec(spec)
@@ -465,9 +487,10 @@ def watched(source, target):
         for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             os.kill(os.getpid(), signum)
 os.rename = watched
-if how == "as root":
+if how in ("as root", "with an account for ES"):
     ids = os.getuid(), os.getgid()
-    up.test_mode, up.root_ids, up.user_ids = (lambda: False), (lambda: ids), (lambda name: ids if name == "es" else None)
+    es_ids = ids if how == "as root" else (65534, 65534)
+    up.test_mode, up.root_ids, up.user_ids = (lambda: False), (lambda: ids), (lambda name: es_ids if name == "es" else None)
     chown = os.chown
 
     def told(path, uid, gid, **options):
@@ -475,25 +498,53 @@ if how == "as root":
             print(os.path.basename(path), options, file=log)
         chown(path, uid, gid, **options)
     os.chown = told
+if how == "short time limits":
+    run = up.run
+    up.run = lambda args, timeout=120: run(args, timeout=min(timeout, 1))
 if how == "another account's parents":
     up.root_ids = lambda: (os.getuid() + 1, os.getgid())
-sys.exit(up.main(sys.argv[3:]))
+if how == "a swap":
+    mkdir, source = os.mkdir, sys.argv[sys.argv.index("--from") + 1]
+
+    def swap(path, *mode):
+        mkdir(path, *mode)
+        if os.path.basename(path) == "state":
+            rename(source, source + ".real")
+            os.symlink(source + ".real", source)
+    os.mkdir = swap
+if how == "another account's folder":
+    fstat = os.fstat
+
+    def other(fd):
+        st = fstat(fd)
+        return os.stat_result([*st[:4], st.st_uid + stat.S_ISDIR(st.st_mode), *st[5:10]])
+    os.fstat = other
+code = up.main(sys.argv[3:])
+if "sqlite3" in sys.modules:
+    sys.exit("root's own process loaded SQLite")
+sys.exit(code)
 `
+
+// drivePutBackState runs the command on h through the driver.
+func drivePutBackState(t *testing.T, h *putBackStateHost, how string) (string, int) {
+	t.Helper()
+	python := "python3"
+	if how == "with an account for ES" {
+		python = "/usr/bin/python3" // the one that the wrapper runs, with its SQLite
+	}
+	cmd := exec.Command(python, "-I", "-B", "-c", putBackStateDriver, repoPath(upgradeESPython), how,
+		"--host-root", h.root, "put-back-state", "--from", h.copy, "--trust-floor", "12")
+	cmd.Dir, cmd.Env = h.state, h.environ()
+	out, _ := cmd.CombinedOutput()
+	return string(out), cmd.ProcessState.ExitCode()
+}
 
 func TestRemoteAlphaUpgradeESPutBackStateExchange(t *testing.T) {
 	es := buildES(t)
-	drive := func(t *testing.T, h *putBackStateHost, how string) (string, int) {
-		t.Helper()
-		cmd := exec.Command("python3", "-I", "-B", "-c", putBackStateDriver, repoPath(upgradeESPython), how,
-			"--host-root", h.root, "put-back-state", "--from", h.copy, "--trust-floor", "12")
-		cmd.Dir, cmd.Env = h.state, h.environ()
-		out, _ := cmd.CombinedOutput()
-		return string(out), cmd.ProcessState.ExitCode()
-	}
 	t.Run("the second rename fails", func(t *testing.T) {
 		h := newPutBackStateHost(t, es)
 		inUse := filesIn(t, h.path(putBackStateDir))
-		if out, code := drive(t, h, "second rename fails"); code != 1 || !strings.Contains(out, "nothing was changed") {
+		if out, code := drivePutBackState(t, h, "second rename fails"); code != 1 || !strings.Contains(out, "nothing was changed") {
 			t.Errorf("exit %d: %s", code, out)
 		}
 		if got := filesIn(t, h.path(putBackStateDir)); !reflect.DeepEqual(got, inUse) {
@@ -503,7 +554,7 @@ func TestRemoteAlphaUpgradeESPutBackStateExchange(t *testing.T) {
 	t.Run("the way back fails too", func(t *testing.T) {
 		h := newPutBackStateHost(t, es)
 		inUse := filesIn(t, h.path(putBackStateDir))
-		out, code := drive(t, h, "every later rename fails")
+		out, code := drivePutBackState(t, h, "every later rename fails")
 		named := regexp.MustCompile(`refused: /var/lib/es-state is missing now \(no\), and ES does not start without it: rename (\S+) to (\S+)\n$`).FindStringSubmatch(out)
 		if code != 1 || named == nil || named[2] != h.path(putBackStateDir) || strings.Contains(out, "nothing was changed") {
 			t.Fatalf("exit %d: %s", code, out)
@@ -512,9 +563,18 @@ func TestRemoteAlphaUpgradeESPutBackStateExchange(t *testing.T) {
 			t.Error("the folder that the refusal names is not the one that was in use")
 		}
 	})
+	t.Run("ES never finishes", func(t *testing.T) {
+		h := newPutBackStateHost(t, es)
+		h.write(putBackStateESBinary, "#!/bin/sh\nexec sleep 60\n", 0o755)
+		before := h.snapshot()
+		if out, code := drivePutBackState(t, h, "short time limits"); code != 1 || !strings.HasSuffix(out, "/es state restore did not finish within 1 s; nothing was changed\n") {
+			t.Errorf("exit %d: %s", code, out)
+		}
+		assertRestored(t, before, h.snapshot())
+	})
 	t.Run("signals between the renames", func(t *testing.T) {
 		h := newPutBackStateHost(t, es)
-		if out, code := drive(t, h, "signals"); code != 0 {
+		if out, code := drivePutBackState(t, h, "signals"); code != 0 {
 			t.Errorf("exit %d: %s", code, out)
 		}
 		if got := stateOf(t, h.path(putBackStateDir)); got != "epoch 2, floor 12" {
@@ -530,30 +590,176 @@ func TestRemoteAlphaUpgradeESPutBackStateExchange(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if out, code := drive(t, h, how); code != 1 || !strings.Contains(out, "/var/lib, above state.dir, must be a folder of root's") {
+		if out, code := drivePutBackState(t, h, how); code != 1 || !strings.Contains(out, "/var/lib, above state.dir, must be a folder of root's") {
 			t.Errorf("exit %d: %s", code, out)
 		}
 	})
-	// ES holds the database to its own user, so on a host ES runs as es. The
-	// fake setpriv stands in for the change of the account.
+	// Its owner can put a link in the copy's place after the first look at it.
+	t.Run("the copy becomes a link", func(t *testing.T) {
+		h := newPutBackStateHost(t, es)
+		before := h.snapshot()
+		if out, code := drivePutBackState(t, h, "a swap"); code != 1 || !strings.Contains(out, "refused: cannot put ") || !strings.HasSuffix(out, "nothing was changed\n") {
+			t.Errorf("exit %d: %s", code, out)
+		}
+		assertRestored(t, before, h.snapshot())
+	})
+	// ES's user can't put another account's file in its folder, except as a
+	// hard link where the kernel lets it (fs.protected_hardlinks).
+	t.Run("a file of another account", func(t *testing.T) {
+		h := newPutBackStateHost(t, es)
+		before := h.snapshot()
+		if out, code := drivePutBackState(t, h, "another account's folder"); code != 1 || !strings.Contains(out, "/es-state.sqlite3 does not belong to the owner of its folder; nothing was changed") {
+			t.Errorf("exit %d: %s", code, out)
+		}
+		assertRestored(t, before, h.snapshot())
+	})
+	// ES holds the database to its own user, and SQLite does what the files
+	// beside a database say, so on a host both programs that open one run as es.
+	// The fake setpriv stands in for the change of the account.
 	t.Run("as ES's user", func(t *testing.T) {
 		h := newPutBackStateHost(t, es)
-		fake := "#!/bin/sh\necho \"$*\" > \"$FAKE_STATE/setpriv\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"
+		fake := "#!/bin/sh\necho \"$*\" >> \"$FAKE_STATE/setpriv\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"
 		if err := os.WriteFile(filepath.Join(h.bin, "setpriv"), []byte(fake), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if out, code := drive(t, h, "as root"); code != 0 {
+		if out, code := drivePutBackState(t, h, "as root"); code != 0 {
 			t.Fatalf("exit %d: %s", code, out)
 		}
-		want := fmt.Sprintf("--reuid=%d --regid=%d --init-groups -- %s state restore -config ", os.Getuid(), os.Getgid(), h.path(putBackStateESBinary))
-		if got := mustRead(t, filepath.Join(h.state, "setpriv")); !strings.HasPrefix(got, want) {
+		account := fmt.Sprintf("--reuid=%d --regid=%d --init-groups -- ", os.Getuid(), os.Getgid())
+		want := regexp.MustCompile(`(?s)^` + account + `\S*python\S* -I -c \nimport contextlib, sqlite3, sys\n.*/in-use/es-state\.sqlite3\n` +
+			account + regexp.QuoteMeta(h.path(putBackStateESBinary)) + ` state restore -config \S+ -trust-floor 12\n$`)
+		if got := mustRead(t, filepath.Join(h.state, "setpriv")); !want.MatchString(got) {
 			t.Errorf("setpriv got %q, want %q", got, want)
 		}
 		// Once ES's user has the folder, that user can put a link in it.
-		if got, want := mustRead(t, filepath.Join(h.state, "chown")), "\nes-state.sqlite3 {'follow_symlinks': False}\nstate {'follow_symlinks': False}\n"; !strings.Contains(got, want) {
-			t.Errorf("the new folder got its owner in this order:\n%s\nwant %q in it", got, want)
+		const database, asItIs = "es-state.sqlite3 {'follow_symlinks': False}\n", " {'follow_symlinks': False}\n"
+		order := regexp.MustCompile(`^es-state\.putting-back-\S+ \{\}\n` + regexp.QuoteMeta(database+"in-use"+asItIs+database+"state"+asItIs+"es.json {}\n") + `$`)
+		if got := mustRead(t, filepath.Join(h.state, "chown")); !order.MatchString(got) {
+			t.Errorf("the new folders got their owner in this order:\n%s\nwant %s", got, order)
 		}
 	})
+}
+
+// ES's user owns the folder in use and the one that the command keeps, so that
+// user can put any file in them. None of it may reach a file that isn't that
+// user's: here es.json, which is root's. The ES of this test only opens the
+// database, because the step that runs the tests as root has no Go.
+func TestRemoteAlphaUpgradeESPutBackStateActsOnNothingESsUserPlantsAsRoot(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("only root can run a program as another account")
+	}
+	const esUser = 65534
+	database := esStateDatabaseName(t)
+	// journal is an unfinished write of several databases at once: its end names
+	// a file that SQLite then opens and deletes.
+	journal := func(t *testing.T, path, named string) {
+		python(t, `
+import struct, sys
+magic = bytes.fromhex("d9d505f920a163d7")
+name = sys.argv[2].encode()
+with open(sys.argv[1], "xb") as out:
+    out.write((magic + struct.pack(">IIIII", 0, 0, 2, 512, 4096)).ljust(512, b"\0"))
+    out.write(struct.pack(">I", 1) + name + struct.pack(">II", len(name), sum(name)) + magic)
+`, path, named)
+	}
+	// Newer releases of SQLite leave alone what a journal like this names.
+	const done = `"es": "as 65534 65534"`
+	for _, c := range []struct {
+		name  string
+		plant func(t *testing.T, beside, esJSON string)
+		want  string
+	}{
+		{"nothing", func(*testing.T, string, string) {}, done},
+		{"a folder that is root's", func(t *testing.T, beside, _ string) {
+			if err := os.Chown(filepath.Dir(beside), 0, 0); err != nil {
+				t.Fatal(err)
+			}
+		}, done},
+		{"a journal that names es.json", func(t *testing.T, beside, esJSON string) { journal(t, beside+"-journal", esJSON) }, done + "|unable to open database file.*nothing was changed\n$"},
+		{"a write-ahead log that is none", func(t *testing.T, beside, _ string) {
+			if err := os.WriteFile(beside+"-wal", []byte(strings.Repeat("x", 9000)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, done},
+		{"a link to es.json", func(t *testing.T, beside, esJSON string) {
+			if err := os.Symlink(esJSON, beside+"-journal"); err != nil {
+				t.Fatal(err)
+			}
+		}, "cannot put .*nothing was changed\n$"},
+		{"es.json under a second name", func(t *testing.T, beside, esJSON string) {
+			if err := os.Link(esJSON, beside+"-journal"); err != nil {
+				t.Fatal(err)
+			}
+		}, database + "-journal does not belong to the owner of its folder; nothing was changed\n$"},
+	} {
+		for _, where := range []string{"in use", "in the copy"} {
+			t.Run(c.name+" "+where, func(t *testing.T) {
+				h := &putBackStateHost{upgradeHost: dropProfileHost(t, `{"state": {"dir": "/`+putBackStateDir+`"}}`), copy: filepath.Join(t.TempDir(), "es-state")}
+				h.write(putBackStateEGSConfig, `{"publication": {"update_revision": 12}}`, 0o640)
+				h.write(putBackStateESBinary, `#!/usr/bin/python3 -I
+import json, os, sqlite3, sys
+db = sqlite3.connect(json.load(open(sys.argv[4]))["state"]["dir"] + "/`+database+`")
+try:
+    with db:
+        db.execute("UPDATE es_floor SET value = ?", sys.argv[6:])
+except sqlite3.Error as exc:
+    sys.exit(str(exc))
+print("as", os.getuid(), os.getgid())
+`, 0o755)
+				h.bin = t.TempDir()
+				if err := os.WriteFile(filepath.Join(h.bin, "systemctl"), []byte("#!/bin/sh\necho inactive\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				// The test's own folders are closed to other accounts.
+				if err := os.Chmod(filepath.Dir(h.root), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				h.mkdir("var/lib", 0o755)
+				for folder, floor := range map[string]string{h.path(putBackStateDir): "9", h.copy: "3"} {
+					if err := os.MkdirAll(folder, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					python(t, `
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("CREATE TABLE es_floor (name, value)")
+    db.execute("INSERT INTO es_floor VALUES ('egs_trust_sequence', ?)", (int(sys.argv[2]),))
+`, filepath.Join(folder, database), floor)
+					for _, path := range []string{filepath.Join(folder, database), folder} {
+						if err := os.Chown(path, esUser, esUser); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				planted := h.path(putBackStateDir)
+				if where == "in the copy" {
+					planted = h.copy
+				}
+				c.plant(t, filepath.Join(planted, database), h.path(dropProfileESConfig))
+				if info, err := os.Lstat(filepath.Join(planted, database+"-journal")); err == nil && info.Mode().IsRegular() && info.Sys().(*syscall.Stat_t).Nlink == 1 {
+					if err := os.Chown(filepath.Join(planted, database+"-journal"), esUser, esUser); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Lchown(filepath.Join(planted, database+"-wal"), esUser, esUser); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+
+				before := h.snapshot()
+				out, code := drivePutBackState(t, h, "with an account for ES")
+				after := h.snapshot()
+				if code > 1 || !regexp.MustCompile(c.want).MatchString(out) {
+					t.Errorf("exit %d: %s, want %q", code, out, c.want)
+				}
+				if code == 0 {
+					inStateDir := func(name, _ string) bool { return strings.HasPrefix(name, putBackStateDir) }
+					maps.DeleteFunc(before, inStateDir)
+					maps.DeleteFunc(after, inStateDir)
+				}
+				assertRestored(t, before, after)
+			})
+		}
+	}
 }
 
 // The helper that revokes a user writes es.json under the same lock, and only

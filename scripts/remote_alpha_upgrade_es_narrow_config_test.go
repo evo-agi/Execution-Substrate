@@ -217,6 +217,23 @@ func TestRemoteAlphaUpgradeESNarrowConfigAgainAndAgain(t *testing.T) {
 	}
 }
 
+// ES does not start on a file that has a grant twice. The second one goes out
+// like any other.
+func TestRemoteAlphaUpgradeESNarrowConfigTakesOutAGrantThatStandsTwice(t *testing.T) {
+	doc := narrowESConfig(t)
+	want := jsonText(t, doc)
+	grants := at(doc, "admission_policy", "workload_grants")
+	grants["rules"] = append(grants["rules"].([]any), grants["rules"].([]any)[0])
+	h := dropProfileHost(t, jsonText(t, doc))
+	report := narrowConfig(t, h, "--from", narrowConfigCopy(t, want))
+	if changes := []string{"the workload grant 'operator-local-default' (taken out)"}; !slices.Equal(report.Changes, changes) {
+		t.Errorf("reported %q, want %q", report.Changes, changes)
+	}
+	if got := mustRead(t, h.path(dropProfileESConfig)); got != want {
+		t.Errorf("es.json after the command:\n%s", got)
+	}
+}
+
 // A copy that says the same in other words is no change, and then the command
 // writes nothing.
 func TestRemoteAlphaUpgradeESNarrowConfigWritesNothingForTheSame(t *testing.T) {
@@ -264,14 +281,14 @@ func TestRemoteAlphaUpgradeESNarrowConfigRefusesAnOlderESConfig(t *testing.T) {
 		{"a caller lost the network", func(doc map[string]any) {
 			grants := at(doc, "admission_policy", "workload_grants")
 			grants["rules"] = withoutEntry(grants["rules"], 2)
-		}, "the workload grant 'user-bob-default' (es.json does not have it exactly so)"},
+		}, "the workload grant 'user-bob-default' (es.json does not have it exactly so, or not as often)"},
 		{"a caller's grant lost its lane", func(doc map[string]any) {
 			delete(at(doc, "admission_policy", "workload_grants")["rules"].([]any)[2].(map[string]any), "egress_lane")
-		}, "the workload grant 'user-bob-default' (es.json does not have it exactly so)"},
+		}, "the workload grant 'user-bob-default' (es.json does not have it exactly so, or not as often)"},
 		{"a caller was revoked", func(doc map[string]any) {
 			authorization := at(doc, "authorization")
 			authorization["allowed_spiffe_path_prefixes"] = withoutEntry(authorization["allowed_spiffe_path_prefixes"], 2)
-		}, "the caller 'user/bob' (es.json does not have it exactly so)"},
+		}, "the caller 'user/bob' (es.json does not have it exactly so, or not as often)"},
 		{"a client CA got its limit", func(doc map[string]any) {
 			at(doc, "security")["namespace_issuers"] = append(at(doc, "security")["namespace_issuers"].([]any),
 				map[string]any{"path_prefix": "service", "issuer_certificate_sha256": strings.Repeat("d", 64)})
@@ -458,6 +475,7 @@ func TestRemoteAlphaUpgradeESNarrowConfigRefusals(t *testing.T) {
 		}, "is /etc/execution-substrate/es.json itself"},
 		{"no copy", func(_ *testing.T, _ *upgradeHost, source string) string { return source + ".gone" }, "es.json.gone ([Errno 2] No such file or directory"},
 		{"the copy is a link", func(t *testing.T, _ *upgradeHost, source string) string { link(t, source); return source }, "es.json is a symbolic link"},
+		{"the copy is a link with a slash behind it", func(t *testing.T, _ *upgradeHost, source string) string { link(t, source); return source + "/" }, "es.json is a symbolic link"},
 		{"es.json is a link", func(t *testing.T, h *upgradeHost, source string) string {
 			link(t, h.path(dropProfileESConfig))
 			return source
@@ -474,7 +492,20 @@ func TestRemoteAlphaUpgradeESNarrowConfigRefusals(t *testing.T) {
 		}, "the key 'http' is repeated"},
 		{"the copy has a key in another case", func(t *testing.T, _ *upgradeHost, _ string) string {
 			return narrowConfigCopy(t, strings.Replace(narrower(t), "\"runtime_profiles\": {\n", "\"runtime_profiles\": {\n      \"Agent\": {},\n", 1))
-		}, "execution.runtime_profiles.'Agent' (es.json does not have it)"},
+		}, "(it has the key 'Agent'; only lower-case ASCII keys are read)"},
+		// ES refuses a grant or a lane that stands twice, and would not start.
+		{"a grant twice", func(t *testing.T, _ *upgradeHost, _ string) string {
+			doc := narrowESConfig(t)
+			grants := at(doc, "admission_policy", "workload_grants")
+			grants["rules"] = append(withoutEntry(grants["rules"], 2), grants["rules"].([]any)[0])
+			return narrowConfigCopy(t, jsonText(t, doc))
+		}, "taken out: the workload grant 'operator-local-default' (es.json does not have it exactly so, or not as often); nothing"},
+		{"a lane twice", func(t *testing.T, _ *upgradeHost, _ string) string {
+			doc := narrowESConfig(t)
+			grants := at(doc, "admission_policy", "workload_grants")
+			grants["egress_lanes"] = append(grants["egress_lanes"].([]any), grants["egress_lanes"].([]any)[0])
+			return narrowConfigCopy(t, jsonText(t, doc))
+		}, "the egress lane 'unrestricted' (es.json does not have it exactly so, or not as often)"},
 		{"the copy says 1.0 for 1", func(t *testing.T, _ *upgradeHost, _ string) string {
 			return narrowConfigCopy(t, strings.Replace(narrower(t), "\"port\": 8445", "\"port\": 8445.0", 1))
 		}, "http.port (changed)"},
@@ -483,9 +514,12 @@ func TestRemoteAlphaUpgradeESNarrowConfigRefusals(t *testing.T) {
 			at(doc, "admission_policy", "workload_grants")["egress_lanes"] = map[string]any{"unrestricted": true}
 			return narrowConfigCopy(t, jsonText(t, doc))
 		}, "admission_policy.workload_grants.egress_lanes (changed)"},
-		{"more differences than fit on a line", func(t *testing.T, _ *upgradeHost, _ string) string {
+		{"an empty copy", func(t *testing.T, _ *upgradeHost, _ string) string {
 			return narrowConfigCopy(t, "{}")
-		}, "dependencies (left out), execution.base_image (left out), execution.results_root_dir (left out), execution.retained_result_auth (left out) and 1"},
+		}, "taken out: admission_policy.configured_static_script_literal_deny (left out), dependencies (left out), execution.base_image (left out), " +
+			"execution.results_root_dir (left out), execution.retained_result_auth (left out), execution.runtime_support_binary (left out), " +
+			"execution.spire_workload_api_socket_path (left out), execution.staging_root_dir (left out), http (left out), nomad (left out), " +
+			"runtime_config (left out), security (left out), state (left out), tls (left out), verification (left out), workload_vault_auth (left out); nothing"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := dropProfileHost(t, jsonText(t, narrowESConfig(t)))

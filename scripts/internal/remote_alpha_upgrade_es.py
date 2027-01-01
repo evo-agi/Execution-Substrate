@@ -78,7 +78,6 @@ import pwd
 import re
 import shutil
 import signal
-import sqlite3
 import stat
 import struct
 import subprocess
@@ -2277,12 +2276,7 @@ def cmd_drop_retired_profile(args):
     if not args.dry_run:
         take_user_identity_lock()
     path = host(ES_CONFIG)
-    try:
-        data, st = read_regular_file(path)
-        # Refuses what Go could read otherwise than json.loads does.
-        trust_view(data)
-    except (OSError, ValueError) as exc:
-        raise Refusal(f"cannot read {ES_CONFIG} ({exc}); nothing was changed")
+    data, st = read_config(ES_CONFIG, path)
     new_doc, changes = drop_retired_runtime_profile(json.loads(data))
     report = {"changes": changes}
     if changes and not args.dry_run:
@@ -2308,11 +2302,20 @@ NARROWING_BLOCK = ("execution", "runtime_profiles", "agent")
 _ABSENT = object()
 
 
+def _go_keys(pairs):
+    for key, _ in pairs:
+        if not _GO_FIELD_KEY.match(key):
+            raise ValueError(f"it has the key {key!r}; only lower-case ASCII keys are read")
+    return dict(pairs)
+
+
 def read_config(shown, path):
-    """(bytes, stat) of a config that Go reads as json.loads does."""
+    """(bytes, stat) of a config that Go reads as json.loads does. trust_view
+    looks only at the keys of the parts that it returns."""
     try:
         data, st = read_regular_file(path)
         trust_view(data)
+        json.loads(data, object_pairs_hook=_go_keys)
     except (OSError, ValueError, Refusal) as exc:
         raise Refusal(f"cannot read {shown} ({exc}); nothing was changed")
     return data, st
@@ -2324,13 +2327,24 @@ def canonical_json(value):
     return json.dumps(value, sort_keys=True)
 
 
+def entries_more(these, those):
+    """The entries of these that those does not have, or not as often."""
+    left, more = [canonical_json(entry) for entry in those or []], []
+    for entry in these or []:
+        if canonical_json(entry) in left:
+            left.remove(canonical_json(entry))
+        else:
+            more.append(entry)
+    return more
+
+
 def config_differences(now, then, path=()):
     """(taken, other): what then, a changed copy of the es.json now, takes out
     as the tables above allow, as (name, path, value), and the name of every
     other difference."""
     if now is not _ABSENT and then is not _ABSENT and canonical_json(now) == canonical_json(then):
         return [], []
-    name = ".".join(key if _GO_FIELD_KEY.match(key) else repr(key) for key in path)
+    name = ".".join(path)
     # Go reads null as the setting left out.
     before, after = (None if value is _ABSENT else value for value in (now, then))
     if path in NARROWING_LISTS and all(value is None or isinstance(value, list) for value in (before, after)):
@@ -2339,10 +2353,8 @@ def config_differences(now, then, path=()):
         def named(entry):
             return f"the {what} {entry[label]!r}" if isinstance(entry, dict) and label in entry else f"the {what} {entry!r}"
 
-        had, has = ({canonical_json(entry) for entry in value or []} for value in (before, after))
-        return ([(named(entry), name, entry) for entry in before or [] if canonical_json(entry) not in has],
-                [f"{named(entry)} (es.json does not have it exactly so)" for entry in after or []
-                 if canonical_json(entry) not in had])
+        return ([(named(entry), name, entry) for entry in entries_more(before, after)],
+                [f"{named(entry)} (es.json does not have it exactly so, or not as often)" for entry in entries_more(after, before)])
     if path == NARROWING_BLOCK and after is None:
         return ([] if before is None else [(name, name, before)]), []
     leads_to_one = any(len(path) < len(known) and known[:len(path)] == path for known in (*NARROWING_LISTS, NARROWING_BLOCK))
@@ -2386,9 +2398,8 @@ def cmd_narrow_config(args):
     except RecursionError:
         raise Refusal(f"{args.source} is nested too deeply to compare; nothing was changed")
     if other:
-        more = f" and {len(other) - 5} more" if len(other) > 5 else ""
-        raise Refusal(f"{args.source} differs from {ES_CONFIG} in more than what may be taken out: {', '.join(other[:5])}"
-                      f"{more}; nothing was changed. Only a whole caller, workload grant or egress lane, or the whole agent "
+        raise Refusal(f"{args.source} differs from {ES_CONFIG} in more than what may be taken out: {', '.join(other)}; "
+                      "nothing was changed. Only a whole caller, workload grant or egress lane, or the whole agent "
                       "runtime profile, may go. If the older ES does not start on such a file, keep the newer ES")
     report = {"changes": [f"{name} (taken out)" for name, _, _ in taken]}
     if taken and not args.dry_run:
@@ -2411,33 +2422,70 @@ STATE_DATABASE = "es-state.sqlite3"
 STATE_FILES = tuple(STATE_DATABASE + end for end in ("", "-journal", "-wal", "-shm"))
 
 
-def copy_state_files(source, folder):
-    """Copy the installation database in source into folder, following no
-    link: ES's user owns source and could put one there."""
-    for name in STATE_FILES:
-        try:
-            fd = os.open(os.path.join(source, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:
-            if name == STATE_DATABASE:
-                raise Refusal(f"{source} has no {STATE_DATABASE}; nothing was changed")
-            continue
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            os.close(fd)
-            raise Refusal(f"{os.path.join(source, name)} is not a regular file; nothing was changed")
-        with os.fdopen(fd, "rb") as handle, open(os.path.join(folder, name), "xb") as out:
-            os.fchmod(out.fileno(), 0o600)
-            shutil.copyfileobj(handle, out)
-            out.flush()
-            os.fsync(out.fileno())
+# SQLite acts on what the files beside a database say, and ES's user can write
+# those. So this runs as that user, and root never opens a database.
+READ_TRUST_FLOOR = """
+import contextlib, sqlite3, sys
+try:
+    with contextlib.closing(sqlite3.connect(sys.argv[1])) as database:
+        print(int(database.execute("SELECT value FROM es_floor WHERE name = 'egs_trust_sequence'").fetchone()[0]))
+except (sqlite3.Error, TypeError, ValueError) as exc:
+    sys.exit(str(exc))
+"""
 
 
-def trust_floor_in(source):
+def copy_state_for_es(source, folder, uid, gid):
+    """Copy the installation database in source into the new folder and give it
+    to ES's user. That user can own source, so this follows no link, and takes
+    no file that the owner of source does not own (a hard link to one)."""
+    os.mkdir(folder, 0o700)
+    source_fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        owner = os.fstat(source_fd).st_uid
+        for name in STATE_FILES:
+            path = os.path.join(source, name)
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source_fd)
+            except FileNotFoundError:
+                if name == STATE_DATABASE:
+                    raise Refusal(f"{source} has no {STATE_DATABASE}; nothing was changed")
+                continue
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise Refusal(f"{path} is not a regular file; nothing was changed")
+                if owner not in (root_ids()[0], st.st_uid):
+                    raise Refusal(f"{path} does not belong to the owner of its folder; nothing was changed")
+                with open(fd, "rb", closefd=False) as handle, open(os.path.join(folder, name), "xb") as out:
+                    os.fchmod(out.fileno(), 0o600)
+                    shutil.copyfileobj(handle, out)
+                    out.flush()
+                    os.fsync(out.fileno())
+            finally:
+                os.close(fd)
+    finally:
+        os.close(source_fd)
+    # The folder last: once ES's user has it, that user can put a link in it.
+    for path in (*(entry.path for entry in os.scandir(folder)), folder):
+        os.chown(path, uid, gid, follow_symlinks=False)
+
+
+def run_as_es(uid, gid, args, timeout):
+    account = [] if test_mode() else ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--"]
+    try:
+        return run([*account, *args], timeout=timeout)
+    except Refusal as exc:
+        raise Refusal(f"{exc}; nothing was changed")
+
+
+def trust_floor_in(source, folder, uid, gid):
     """The trust floor that the installation database in source holds. SQLite
     may have to take an unfinished write back first, so it reads a copy."""
-    with tempfile.TemporaryDirectory(dir=backup_root_ready(), prefix="trust-floor-") as folder:
-        copy_state_files(source, folder)
-        with contextlib.closing(sqlite3.connect(os.path.join(folder, STATE_DATABASE))) as database:
-            return int(database.execute("SELECT value FROM es_floor WHERE name = 'egs_trust_sequence'").fetchone()[0])
+    copy_state_for_es(source, folder, uid, gid)
+    done = run_as_es(uid, gid, [sys.executable, "-I", "-c", READ_TRUST_FLOOR, os.path.join(folder, STATE_DATABASE)], 120)
+    if done.returncode != 0:
+        raise ValueError(repr(done.stderr.strip()[-400:]))
+    return int(done.stdout)
 
 
 def refuse_shared_parents(folder):
@@ -2483,32 +2531,26 @@ def cmd_put_back_state(args):
                 raise Refusal(f"{path} is not a folder; nothing was changed")
         if os.path.samefile(folder, args.source):
             raise Refusal(f"{args.source} is state.dir itself; nothing was changed")
+        # Beside state.dir, so that one rename moves the folder.
+        stage = tempfile.mkdtemp(prefix=f"{os.path.basename(folder)}.putting-back-", dir=os.path.dirname(folder))
+        os.chown(stage, root_ids()[0], gid)
+        os.chmod(stage, 0o750)
         try:
-            floor = trust_floor_in(folder)
-        except (sqlite3.Error, TypeError, ValueError) as exc:
+            floor = trust_floor_in(folder, os.path.join(stage, "in-use"), uid, gid)
+        except ValueError as exc:
             raise Refusal(f"cannot read the trust floor of the database in {state_dir} ({exc}); nothing was changed")
         for value, where in ((floor, f"the trust floor of the database in {state_dir}"),
                              (revision, f"publication.update_revision in {EGS_CONFIG}")):
             if args.trust_floor < value:
                 raise Refusal(f"--trust-floor {args.trust_floor} is below {value}, {where}: give the highest "
                               "publication.update_revision that EGS ever had on this host; nothing was changed")
-        # Beside state.dir, so that one rename moves the folder.
-        stage = tempfile.mkdtemp(prefix=f"{os.path.basename(folder)}.putting-back-", dir=os.path.dirname(folder))
-        os.chown(stage, root_ids()[0], gid)
-        os.chmod(stage, 0o750)
         new, config = os.path.join(stage, "state"), os.path.join(stage, "es.json")
-        os.mkdir(new, 0o700)
-        copy_state_files(args.source, new)
-        # The folder last: once ES's user has it, that user can put a link in it.
-        for path in (*(entry.path for entry in os.scandir(new)), new):
-            os.chown(path, uid, gid, follow_symlinks=False)
+        copy_state_for_es(args.source, new, uid, gid)
         doc["state"]["dir"] = new
         write_new_file(config, render_json(doc))
         os.chown(config, root_ids()[0], gid)
         os.chmod(config, ES_CONFIG_MODE)
-        as_es = [] if test_mode() else ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--"]
-        done = run([*as_es, host(ES_BINARY), "state", "restore", "-config", config, "-trust-floor", str(args.trust_floor)],
-                   timeout=600)
+        done = run_as_es(uid, gid, [host(ES_BINARY), "state", "restore", "-config", config, "-trust-floor", str(args.trust_floor)], 600)
         if done.returncode != 0:
             raise Refusal(f"es state restore of the installed ES failed on a copy of {args.source}: "
                           f"{(done.stderr or done.stdout).strip()[:400]}; nothing was changed")
@@ -2525,7 +2567,7 @@ def cmd_put_back_state(args):
             except OSError:
                 raise Refusal(f"{state_dir} is missing now ({exc}), and ES does not start without it: rename {kept} to {folder}")
             raise
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except OSError as exc:
         raise Refusal(f"cannot put {args.source} in the place of {state_dir} ({exc}); nothing was changed")
     finally:
         if stage is not None:
@@ -2536,6 +2578,14 @@ def cmd_put_back_state(args):
     finally:
         os.close(dir_fd)
     say(json.dumps({"state_dir": folder, "replaced": kept, "es": done.stdout.strip()}))
+
+
+def source_argument(text):
+    """A path without the slashes at its end: behind one, the system follows a
+    link."""
+    while text.endswith(("/", "/.")) and text != "/":
+        text = text[:-1]
+    return text
 
 
 def trust_floor_argument(text):
@@ -3559,12 +3609,12 @@ def main(argv):
     dp.set_defaults(func=cmd_drop_retired_profile)
 
     nc = sub.add_parser("narrow-config")
-    nc.add_argument("--from", dest="source", required=True)
+    nc.add_argument("--from", dest="source", type=source_argument, required=True)
     nc.add_argument("--dry-run", action="store_true")
     nc.set_defaults(func=cmd_narrow_config)
 
     ps = sub.add_parser("put-back-state")
-    ps.add_argument("--from", dest="source", required=True)
+    ps.add_argument("--from", dest="source", type=source_argument, required=True)
     ps.add_argument("--trust-floor", type=trust_floor_argument, required=True)
     ps.set_defaults(func=cmd_put_back_state)
 
