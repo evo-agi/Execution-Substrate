@@ -416,7 +416,7 @@ var egressLanesOnAHostText = []string{
 	"- `/etc/subuid` is where the host keeps who may take which user numbers. The tool does not see those that come from a directory (`subid` in `/etc/nsswitch.conf`).",
 	"- The host's resolvers are those in `/etc/resolv.conf` at the time of `apply`. When they change, the service cannot ask the new ones until `apply` runs again, and `check` says that the rules differ.",
 	"- Who is root on the host can take everything here away, for example with `nft flush ruleset`. `check` finds that. It is the check that the contract asks for before each run (section 4, item 7).",
-	"- The rules stop what begins while they are there. A connection that began before `apply` ran for the first time, or while the rules were missing, can go on. So start the service after `apply`. When rules were missing, end the runs and start the service again.",
+	"- A connection that the service itself opened before `apply` ran for the first time, or while the rules were missing, goes on once they are there. So start the service after `apply`, and start it again when the rules were missing.",
 }
 
 // laneContractRuntimeTerm matches the names of runtimes, schedulers and host

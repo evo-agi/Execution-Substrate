@@ -139,7 +139,6 @@ while these commands run, and none gets through.
 - Who is root on the host can take everything here away, for example with
   `nft flush ruleset`. `check` finds that. It is the check that the contract
   asks for before each run (section 4, item 7).
-- The rules stop what begins while they are there. A connection that began before
-  `apply` ran for the first time, or while the rules were missing, can go on. So
-  start the service after `apply`. When rules were missing, end the runs and start
-  the service again.
+- A connection that the service itself opened before `apply` ran for the first
+  time, or while the rules were missing, goes on once they are there. So start
+  the service after `apply`, and start it again when the rules were missing.
