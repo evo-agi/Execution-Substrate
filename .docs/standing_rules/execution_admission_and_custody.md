@@ -1020,6 +1020,7 @@ decisions that the
 [Workstream D decision record](workstream_decisions.md#workstream-d-decision-record)
 accepts is not such a store: it says what ES decided, not what a run did
 (`.docs/execution_lifecycle/contracts.md`, section 5C). The
-[run record](../execution_lifecycle/run_record.md), accepted and not implemented,
-does say what a run did. It is a narrow exception to that prohibition: it holds
-how a run began and how it ended, and no state in between.
+[run record](../execution_lifecycle/run_record.md) does say what a run did. It is
+a narrow exception to that prohibition: it holds how a run began and how it
+ended, and no state in between. How a run began is implemented, and how it ended
+is not.

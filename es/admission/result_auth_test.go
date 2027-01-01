@@ -2,7 +2,6 @@ package admission
 
 import (
 	"bytes"
-	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -17,6 +16,7 @@ import (
 	"testing"
 
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/controlstate"
 	"execution-substrate/es/internal/ownershipnorm"
 	"golang.org/x/sys/unix"
 )
@@ -416,28 +416,40 @@ func TestRetainedResultAuthPublicReaderRejectsIncompleteAndAlteredPairs(t *testi
 			s.resultAuth.key[0] ^= 1
 		}},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			service, locator, _ := newResultTestService(t)
-			writeRetainedResultBundleBytes(t, service, locator, []byte("synthetic committed bytes"))
-			test.mutate(t, service, locator)
-			// Only the run's submitter, shown by the live job, learns that
-			// the pair is invalid; ES looks the job up and asks Nomad
-			// nothing else, so it neither retains nor repairs the pair.
-			var lookups atomic.Int32
-			service.nomadClient = submitterJobNomad(t, testGrantCaller, &lookups)
-			bundle, err := service.Result(testCallerContext(), locator.RunID)
-			if err == nil || err.Status != http.StatusConflict || err.Code != codeResultUnavailable || len(bundle.Payload) != 0 {
-				t.Fatalf("incomplete or altered pair was served: bundle=%q err=%+v", bundle.Payload, err)
-			}
-			if got := lookups.Load(); got != 1 {
-				t.Fatalf("the submitter's read looked the job up %d times, want 1", got)
-			}
-			// Any other caller gets the answer for a run that does not exist.
-			bundle, err = service.Result(callerContext(context.Background(), testOtherCaller), locator.RunID)
-			if !reflect.DeepEqual(err, executionNotFoundError()) || len(bundle.Payload) != 0 {
-				t.Fatalf("another caller's read of an invalid pair: bundle=%q err=%+v, want execution_not_found", bundle.Payload, err)
-			}
-		})
+		for _, handoff := range []controlstate.RunHandoff{"", controlstate.HandoffConfirmed, controlstate.HandoffNotConfirmed} {
+			t.Run(test.name+map[bool]string{true: "/no run record", false: "/" + string(handoff)}[handoff == ""], func(t *testing.T) {
+				service, locator, _ := newResultTestService(t)
+				writeRetainedResultBundleBytes(t, service, locator, []byte("synthetic committed bytes"))
+				test.mutate(t, service, locator)
+				// The submitter is the one in the run record, and without a
+				// record the one that the live job shows.
+				if handoff != "" {
+					records := newAccessRunRecords()
+					records.put(accessRecord(locator.RunID, testGrantCaller, handoff))
+					service.runs = records
+				}
+				// Only the run's submitter learns that the pair is invalid; ES
+				// looks the job up and asks Nomad nothing else, so it neither
+				// retains nor repairs the pair.
+				var lookups atomic.Int32
+				service.nomadClient = submitterJobNomad(t, testGrantCaller, &lookups)
+				bundle, err := service.Result(testCallerContext(), locator.RunID)
+				settleRunHandoffs(t, service)
+				if err == nil || err.Status != http.StatusConflict || err.Code != codeResultUnavailable || len(bundle.Payload) != 0 {
+					t.Fatalf("incomplete or altered pair was served: bundle=%q err=%+v", bundle.Payload, err)
+				}
+				if got := lookups.Load(); got != 1 {
+					t.Fatalf("the submitter's read looked the job up %d times, want 1", got)
+				}
+				// Any other caller gets the answer for a run that does not exist.
+				for who, caller := range notTheSubmitter {
+					bundle, err = service.Result(contextOf(caller), locator.RunID)
+					if !reflect.DeepEqual(err, executionNotFoundError()) || len(bundle.Payload) != 0 {
+						t.Fatalf("the read of an invalid pair by %s: bundle=%q err=%+v, want execution_not_found", who, bundle.Payload, err)
+					}
+				}
+			})
+		}
 	}
 }
 

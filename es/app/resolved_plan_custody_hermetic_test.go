@@ -296,6 +296,30 @@ func writeCleanRunEnd(t *testing.T, stack *submitStack, runID string, allocation
 	}
 }
 
+// leaveHermeticResult leaves in the run's staging folder what a run that ended
+// well leaves there: a result, the marker of a finished hand-back, the
+// supervisor's record of the log, which is hermeticRunLog, and the record of the
+// end.
+func leaveHermeticResult(t *testing.T, stack *submitStack, runID string) {
+	t.Helper()
+	resultPath := filepath.Join(stack.rootDir, "es-stage", runID, "run", "result", "summary.txt")
+	if err := os.WriteFile(resultPath, []byte("synthetic result\n"), 0o640); err != nil {
+		t.Fatalf("write synthetic staged result: %v", err)
+	}
+	platformDir := filepath.Join(stack.rootDir, "es-stage", runID, "run", "platform")
+	marker := mustMarshalJSON(t, ownershipnorm.NewNormalizedMarker(runID, os.Geteuid(), os.Getegid(), ownershipnorm.WorkloadExited, time.Now()))
+	if err := os.WriteFile(ownershipnorm.MarkerPath(platformDir), marker, 0o640); err != nil {
+		t.Fatalf("write synthetic marker: %v", err)
+	}
+	log := runlog.NewDockerLog()
+	_, _ = log.Write([]byte(hermeticRunLog))
+	record := mustMarshalJSON(t, runlog.NewRecord(runID, "alloc-success", log.End()))
+	if err := os.WriteFile(filepath.Join(platformDir, runlog.RecordFileName), record, 0o640); err != nil {
+		t.Fatalf("write synthetic record of the run's log: %v", err)
+	}
+	writeCleanRunEnd(t, stack, runID, "alloc-success")
+}
+
 func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *hermeticNomadReads) {
 	t.Helper()
 	nomad := &hermeticNomadReads{}
@@ -359,24 +383,7 @@ func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *
 	if err := json.NewDecoder(response.Body).Decode(&submitted); err != nil || submitted.RunID == "" {
 		t.Fatalf("decode receipt: run=%q err=%v", submitted.RunID, err)
 	}
-	resultPath := filepath.Join(stack.rootDir, "es-stage", submitted.RunID, "run", "result", "summary.txt")
-	if err := os.WriteFile(resultPath, []byte("synthetic result\n"), 0o640); err != nil {
-		t.Fatalf("write synthetic staged result: %v", err)
-	}
-	// The run's supervisor leaves the marker of a finished hand-back and the
-	// record of what the run printed.
-	platformDir := filepath.Join(stack.rootDir, "es-stage", submitted.RunID, "run", "platform")
-	marker := mustMarshalJSON(t, ownershipnorm.NewNormalizedMarker(submitted.RunID, os.Geteuid(), os.Getegid(), ownershipnorm.WorkloadExited, time.Now()))
-	if err := os.WriteFile(ownershipnorm.MarkerPath(platformDir), marker, 0o640); err != nil {
-		t.Fatalf("write synthetic marker: %v", err)
-	}
-	log := runlog.NewDockerLog()
-	_, _ = log.Write([]byte(hermeticRunLog))
-	record := mustMarshalJSON(t, runlog.NewRecord(submitted.RunID, "alloc-success", log.End()))
-	if err := os.WriteFile(filepath.Join(platformDir, runlog.RecordFileName), record, 0o640); err != nil {
-		t.Fatalf("write synthetic record of the run's log: %v", err)
-	}
-	writeCleanRunEnd(t, stack, submitted.RunID, "alloc-success")
+	leaveHermeticResult(t, stack, submitted.RunID)
 	first := executionResultRequestWithCaller(t, stack, submitted.RunID, "operator/local")
 	resultBytes := mustReadBody(t, first.Body)
 	_ = first.Body.Close()

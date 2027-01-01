@@ -21,7 +21,7 @@ func TestRunStartsOnceAndLostIsNoEndAreDocumented(t *testing.T) {
 	assertContainsAll(t, "status contract's bounded slice", compactDocSection(t, document, "## 7. Status contract", "## 8. Logs contract"),
 		"- The projected-allocation list response uses the 256 KiB one-document compatible JSON boundary. Unknown provider fields remain accepted; non-success bodies are not read for diagnostics.")
 	assertContainsAll(t, "failure matrix", compactDocSection(t, document, "## 13. Failure and status-code matrix", "## 14. Runtime identity and lifecycle edge"),
-		"| Nomad unavailable or malformed runtime response, or a run folder or end record that ES cannot read (section 12) | `status`, `logs`, `result` when it still needs terminal lookup, `cancel`, and submit runtime path | `503` |")
+		"| Nomad unavailable or malformed runtime response, or a run folder or end record (section 12) or a run record (section 4, run submitter) that ES cannot read | `status`, `logs`, `result` when it still needs terminal lookup, `cancel`, and submit runtime path | `503` |")
 	assertContainsAll(t, "logs contract", compactDocSection(t, document, "## 8. Logs contract", "## 9. Result contract"),
 		"- If logs observes that the run is over (section 12), ES first attempts idempotent retention of any files under `/execution/run/result`.",
 		"- Lookup through one allocation only is a bounded rule.")

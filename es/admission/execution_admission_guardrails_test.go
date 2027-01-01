@@ -2521,14 +2521,18 @@ func TestExecutionSubstrateProductionHasNoA3LeaseRegistryOrPoisonDesign(t *testi
 		"execution-substrate/es/admission/internal/reliablesubmit:recordProviderEffectIntentRequest.progress:*reliablesubmit.progressAccessState",
 		"execution-substrate/es/admission/internal/reliablesubmit:recordReconciliationEvidenceRequest.progress:*reliablesubmit.progressAccessState",
 		"execution-substrate/es/admission/internal/reliablesubmit:recordStagingEvidenceRequest.progress:*reliablesubmit.progressAccessState",
+		"execution-substrate/es/admission:Service.handoffs:admission.runHandoffs",
 		"execution-substrate/es/admission:Service.mu:sync.RWMutex",
 		"execution-substrate/es/admission:Service.trustModelOwner:*admission.Service",
+		"execution-substrate/es/admission:decision.handoffs:*admission.runHandoffs",
 		"execution-substrate/es/admission:handoffOwner.mu:sync.Mutex",
 		"execution-substrate/es/admission:handoffOwner.service:*admission.Service",
 		"execution-substrate/es/admission:liveSender.owner:*admission.handoffOwner",
 		"execution-substrate/es/admission:liveSender.self:*admission.liveSender",
+		"execution-substrate/es/admission:runHandoffs.mu:sync.Mutex",
 		"execution-substrate/es/app:App.mu:sync.RWMutex",
 		"execution-substrate/es/controlstate:sqliteStore.mu:sync.Mutex",
+		"execution-substrate/es/controlstate:sqliteStore.runsMu:sync.RWMutex",
 		"execution-substrate/es/runtimehelper:helperServer.mu:sync.RWMutex",
 	}
 	packageStateSet := make(map[string]bool)
@@ -2608,10 +2612,22 @@ func TestExecutionSubstrateProductionHasNoA3LeaseRegistryOrPoisonDesign(t *testi
 		"execution-substrate/es/admission:liveSender.self:*admission.liveSender",
 	}
 	// How many entries each caller has in the record of admission decisions,
-	// counted from the record each time it is opened. It is no lease, registry
-	// or run state (.docs/execution_lifecycle/es_execution_admission_model.md,
-	// section 7.4).
-	wantMapsBesideSynchronization := append(wantHeldStageReferences, "execution-substrate/es/controlstate:sqliteStore.entriesOf:map[string]int64")
+	// counted from the record each time it is opened. Neither it nor the two
+	// maps about run records is a lease, a registry or a run state
+	// (.docs/execution_lifecycle/es_execution_admission_model.md, section 7.4).
+	wantMapsBesideSynchronization := append(wantHeldStageReferences,
+		// The runs whose handoff is being stored, so that each has one write, and
+		// the fields that lead to them, two of them through their Service.
+		"execution-substrate/es/admission:Service.handoffs:admission.runHandoffs",
+		"execution-substrate/es/admission:Service.trustModelOwner:*admission.Service",
+		"execution-substrate/es/admission:decision.handoffs:*admission.runHandoffs",
+		"execution-substrate/es/admission:handoffOwner.service:*admission.Service",
+		"execution-substrate/es/admission:runHandoffs.waiting:map[string]bool",
+		"execution-substrate/es/controlstate:sqliteStore.entriesOf:map[string]int64",
+		// The run records as the database has them, read each time it is opened.
+		"execution-substrate/es/controlstate:sqliteStore.runs:map[string]controlstate.RunRecord",
+	)
+	sort.Strings(wantMapsBesideSynchronization)
 	if !reflect.DeepEqual(mapsBesideSynchronization, wantMapsBesideSynchronization) {
 		t.Fatalf("structural map references beside synchronization changed: got %v want %v", mapsBesideSynchronization, wantMapsBesideSynchronization)
 	}
@@ -2993,6 +3009,26 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 		{"Service", "decisions", map[string]int{service + "NewService|initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 2, "es/admission/decision_record.go:Service.checkDecisionRecord|read": 2}},
 		{"Service", "decisionConfig", map[string]int{service + "NewService|initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 1}},
 		{"Service", "decisionRelease", map[string]int{service + "NewService|assignment": 1, service + "NewService|zero-initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 1}},
+		// The port to the run records is set once by NewService from the
+		// installation database. A decision reads it once when it begins, so that
+		// the admit and the handoff of a :submit write to it without reading live
+		// Service state after the request is frozen. The lifecycle routes read it
+		// in their access check, and to confirm a handoff.
+		{"Service", "runs", map[string]int{
+			service + "NewService|initializer":                               1,
+			"es/admission/decision_record.go:Service.beginDecision|read":     1,
+			"es/admission/run_record_access.go:Service.accessRunRecord|read": 1,
+			"es/admission/run_record_access.go:Service.fetchRunJob|read":     1,
+		}},
+		// The set of the runs whose handoff is being stored. Its methods alone
+		// read and change it, under its own lock. A decision keeps its address
+		// for the handoff of a :submit, and the lifecycle routes confirm a
+		// handoff through it.
+		{"Service", "handoffs", map[string]int{
+			service + "NewService|zero-initializer":                         1,
+			"es/admission/decision_record.go:Service.beginDecision|address": 1,
+			"es/admission/run_record_access.go:Service.fetchRunJob|address": 1,
+		}},
 		// What a confirmation, a commission and an advance ask, with which key
 		// each verifies the answer, and what commissioning reads its content
 		// from. Each is set once, by the literal in NewService.
@@ -8734,6 +8770,12 @@ func planExpectedPostFreezeInventory(target productionBuildTarget) planPostFreez
 	if target.goos != "darwin" && target.goos != "linux" {
 		return planPostFreezeInventory{}
 	}
+	// The run record port adds the AdmitRun call with its detached context, on
+	// which it stores after the caller left; the SetHandoff call in a closure of
+	// its own, which runs beside the request, with the lock and the set of the
+	// runs whose handoff is being stored and one log line for a handoff that
+	// could not be stored; and the recover and panic of the defer that leaves a
+	// panic out of the never_taken rule.
 	inventory := planPostFreezeInventory{
 		reachable: planInventoryWords(`
 es/admission/authorityhandoff.go:buildResolvedExecutionAuthorityHandoff
@@ -8744,6 +8786,8 @@ es/admission/decision_record.go:decision.at
 es/admission/decision_record.go:decision.notConfirmed
 es/admission/decision_record.go:decision.write
 es/admission/decision_record.go:decisionRecordUnavailableError
+es/admission/decision_record.go:logDecisionEntry
+es/admission/decision_record.go:logDecisionWriteFailure
 es/admission/execution_roots.go:classifyExecutionRootCoordinateRelation
 es/admission/execution_roots.go:classifyExecutionRootPlatformObservations
 es/admission/execution_roots.go:classifyVisibleExecutionRootAncestry
@@ -8793,6 +8837,10 @@ es/admission/resolved_execution_plan.go:mountArtifactDigestsMeta
 es/admission/resolved_execution_plan.go:newResolvedRunProjection
 es/admission/resolved_execution_plan.go:resolvedRunProjection.nomadJobProjection
 es/admission/resource_limits.go:readBoundedResponseBody
+es/admission/run_record_handoff.go:runHandoffs.store
+es/admission/run_record_submit.go:decision.hasRunRecords
+es/admission/run_record_submit.go:decision.setRunHandoff
+es/admission/run_record_submit.go:decision.writeAdmit
 es/admission/runtimeidentity.go:runtimeIdentityHandoff.endpointPath
 es/admission/runtimeidentity.go:runtimeIdentityHandoff.internalDir
 es/admission/runtimeidentity.go:runtimeIdentityHandoff.spireSourceDirPath
@@ -8860,13 +8908,16 @@ es/admission/submit.go:stagingClaimSubmissionError
 		external: planInventoryOccurrences(`
 builtin.append 20
 builtin.copy 3
-builtin.delete 3
+builtin.delete 4
 builtin.len 39
 builtin.make 9
 builtin.max 2
+builtin.panic 1
+builtin.recover 1
 bytes:bytes.NewReader 1
+context:context.Background 1
 context:context.Cause 1
-context:context.WithoutCancel 1
+context:context.WithoutCancel 2
 crypto/rand:crypto/rand.Read 1
 crypto/subtle:crypto/subtle.ConstantTimeCompare 1
 encoding/hex:encoding/hex.EncodeToString 1
@@ -8895,7 +8946,7 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Syscall 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Write 1
 io/fs:(io/fs.FileMode).Perm 8
 io:io.ReadAll 1
-log:log.Printf 4
+log:log.Printf 5
 net/http:(*net/http.Client).Do 3
 net/http:(net/http.Header).Set 3
 net/http:net/http.NewRequestWithContext 3
@@ -8931,6 +8982,8 @@ strings:strings.NewReader 1
 strings:strings.Split 6
 strings:strings.TrimPrefix 3
 strings:strings.TrimSpace 8
+sync:(*sync.Mutex).Lock 2
+sync:(*sync.Mutex).Unlock 2
 `),
 		dynamic: planInventoryOccurrences(`
 es/admission/decision_record.go:decision.write->execution-substrate/es/controlstate:(execution-substrate/es/controlstate.DecisionRecord).AppendDecision 1
@@ -8940,6 +8993,8 @@ es/admission/mounts.go:materializeValidatedMountEntries->context:(context.Contex
 es/admission/mounts.go:materializeValidatedRuntimeMounts-><builtin>:(error).Error 1
 es/admission/mounts.go:materializeValidatedRuntimeMounts->context:(context.Context).Err 1
 es/admission/nomad_access.go:nomadClient.verifyAccessControl->io:(io.Closer).Close 2
+es/admission/run_record_handoff.go:runHandoffs.store->execution-substrate/es/controlstate:(execution-substrate/es/controlstate.RunRecords).SetHandoff 1
+es/admission/run_record_submit.go:decision.writeAdmit->execution-substrate/es/controlstate:(execution-substrate/es/controlstate.RunRecords).AdmitRun 1
 es/admission/stable_mount_table.go:readStableMountTable->call-through-equal 1
 es/admission/stable_mount_table.go:readStableMountTable->call-through-read 2
 es/admission/staging_custody.go:claimRunRoot->call-through-failAfterCreation 11
@@ -8970,6 +9025,8 @@ es/admission/staging_custody.go:stagingCustody.reopenStagedFile:func-literal
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff:func-literal
 es/admission/staging_custody.go:stagingCustody.revalidateDirectoryChildren:func-literal
 es/admission/staging_custody.go:stagingCustody.revalidateExpectedChildAt:func-literal
+es/admission/run_record_handoff.go:runHandoffs.store:func-literal
+es/admission/submit.go:Service.Submit#post-freeze:func-literal
 es/admission/submit.go:Service.Submit#post-freeze:func-literal
 es/admission/submit.go:Service.Submit#post-freeze:func-literal
 `),
@@ -9016,14 +9073,17 @@ es/admission/execution_roots_linux.go:validateLinuxStatxIdentity
 		inventory.external = planInventoryOccurrences(`
 builtin.append 22
 builtin.copy 3
-builtin.delete 3
+builtin.delete 4
 builtin.len 48
 builtin.make 13
 builtin.max 2
+builtin.panic 1
+builtin.recover 1
 bytes:bytes.NewReader 1
 bytes:bytes.Split 1
+context:context.Background 1
 context:context.Cause 1
-context:context.WithoutCancel 1
+context:context.WithoutCancel 2
 crypto/rand:crypto/rand.Read 1
 crypto/subtle:crypto/subtle.ConstantTimeCompare 1
 encoding/hex:encoding/hex.EncodeToString 1
@@ -9055,7 +9115,7 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Statx 2
 golang.org/x/sys/unix:golang.org/x/sys/unix.Write 1
 io/fs:(io/fs.FileMode).Perm 8
 io:io.ReadAll 1
-log:log.Printf 4
+log:log.Printf 5
 net/http:(*net/http.Client).Do 3
 net/http:(net/http.Header).Set 3
 net/http:net/http.NewRequestWithContext 3
@@ -9092,6 +9152,8 @@ strings:strings.NewReader 1
 strings:strings.Split 6
 strings:strings.TrimPrefix 5
 strings:strings.TrimSpace 8
+sync:(*sync.Mutex).Lock 2
+sync:(*sync.Mutex).Unlock 2
 `)
 		sort.Strings(inventory.reachable)
 		sort.Strings(inventory.external)
@@ -10473,7 +10535,7 @@ func validateResolvedPlanSemanticCallFlow(pkg *typedProductionPackage) error {
 		want       map[string]int
 	}{
 		{label: "submit resolver", definition: semanticCallDefinition{receiver: "Service", name: "resolveExecutionForSubmit"}, want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_replay_private.go:Service.composePrivateSyntheticReplay": 1, "es/admission/reliable_submit_operational_handoff.go:Service.composeOperationalOriginal": 1}},
-		{label: "execution locator", definition: semanticCallDefinition{name: "newExecutionLocator"}, want: map[string]int{"es/admission/submit.go:Service.Submit": 1}},
+		{label: "execution locator", definition: semanticCallDefinition{name: "newExecutionLocator"}, want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/run_record_access.go:Service.accessRunRecord": 1}},
 		{label: "run projection", definition: semanticCallDefinition{name: "newResolvedRunProjection"}, want: map[string]int{"es/admission/submit.go:Service.Submit": 1, "es/admission/reliable_submit_operational_handoff.go:Service.advanceOperational": 1, "es/admission/reliable_submit_operational_handoff.go:operationalDomain.operationalJobOf": 1, "es/admission/reliable_submit_operational_provider.go:operationalProvider.fits": 1}},
 		{label: "Nomad registration", definition: semanticCallDefinition{receiver: "nomadClient", name: "submitJob"}, want: map[string]int{"es/admission/submit.go:Service.Submit": 1}},
 		{label: "semantic plan freeze", definition: semanticCallDefinition{name: "newResolvedExecutionPlan"}, want: map[string]int{"es/admission/resolved_execution_plan.go:Service.resolveExecutionForSubmit": 1, "es/admission/reliable_submit_replay_hydration.go:decodePrivateReplayOriginal": 1, "es/admission/reliable_submit_operational_format.go:verifyOperationalOriginal": 1}},

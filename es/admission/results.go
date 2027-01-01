@@ -61,6 +61,12 @@ func (s *Service) result(ctx context.Context, runID string, allowIncomplete bool
 	if err != nil {
 		return ExecutionResultBundle{}, err
 	}
+	access, err := s.accessRunRecord(ctx, locator)
+	if err != nil {
+		return ExecutionResultBundle{}, err
+	}
+
+	locator = access.run
 
 	submitter := runSubmitterFrom(ctx)
 	bundle, retained, runPair, retainedErr := s.readRetainedResultPair(locator, submitter)
@@ -74,20 +80,20 @@ func (s *Service) result(ctx context.Context, runID string, allowIncomplete bool
 		return ExecutionResultBundle{}, retainedErr
 	}
 	// No retained record shows that the caller submitted the run, so answer
-	// as for a run_id without a retained bundle until the live job shows it:
-	// a caller that is not the run's submitter gets exactly the answer for a
-	// run that does not exist (contracts section 4, run submitter). An
-	// invalid pair of this run is answered only to its submitter, after the
-	// job lookup and nothing else: ES neither retains nor repairs it.
+	// as for a run_id without a retained bundle. Unless the run record named
+	// the caller, that lasts until the live job shows it (contracts section 4,
+	// run submitter). An invalid pair of this run
+	// is answered only to its submitter, after the job lookup and nothing
+	// else: ES neither retains nor repairs it.
 	if err := s.lifecycleRuntimeUnavailableError(); err != nil {
 		return ExecutionResultBundle{}, err
 	}
 
-	job, err := s.nomadClient.fetchJob(ctx, locator.JobID())
+	job, err := s.fetchRunJob(ctx, access)
 	if err != nil {
 		return ExecutionResultBundle{}, err
 	}
-	if err := runSubmitterError(ctx, job); err != nil {
+	if err := access.submitterError(ctx, job); err != nil {
 		return ExecutionResultBundle{}, err
 	}
 	if retainedErr != nil {
@@ -243,10 +249,10 @@ func (s *Service) maybeRetainTerminalResult(locator executionLocator, submitter 
 }
 
 // retainTerminalResult retains the run's result for submitter, whom the
-// caller has already checked against the run's job (runSubmitterError): the
-// record it publishes binds the result to that submitter. The run must be over
-// (observeRun): only then does a missing hand-back marker mean that no result
-// can come.
+// caller has already checked against the run's job (runSubmitterError) or the
+// run record (runRecordAccess.submitterError): the record it publishes binds
+// the result to that submitter. The run must be over (observeRun): only then
+// does a missing hand-back marker mean that no result can come.
 func (s *Service) retainTerminalResult(locator executionLocator, submitter runSubmitter) (bool, error) {
 	return s.retainTerminalResultWithHooks(locator, submitter, retainedResultInstallHooks{})
 }
