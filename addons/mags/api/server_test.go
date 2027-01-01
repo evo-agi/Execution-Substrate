@@ -17,25 +17,37 @@ func scopes() []Scope {
 	}
 }
 
-func always(is bool) func() bool                     { return func() bool { return is } }
-func alwaysReady(is bool) func(context.Context) bool { return func(context.Context) bool { return is } }
+func always(is bool) func() bool { return func() bool { return is } }
+
+// checks are true all four, but for those that a test changes.
+func checks(change ...func(*Checks)) Checks {
+	all := Checks{IsStarted: always(true), HasKeys: func(context.Context) bool { return true }, HasRoom: always(true), HasPrices: always(true)}
+	for _, one := range change {
+		one(&all)
+	}
+	return all
+}
 
 func TestHealth(t *testing.T) {
 	t.Parallel()
 
 	const counts = `"scopes":[{"name":"coding","refused_run_identities":7},{"name":"research","refused_run_identities":0}]`
+	const ready, not = `{"status":"healthy","ready":true`, `{"status":"unhealthy","ready":false`
 	for _, test := range []struct {
-		started, keys bool
-		want          string
+		name, answer, readiness string
+		change                  func(*Checks)
 	}{
-		{true, true, `{"status":"healthy","ready":true,"service":"model-access-governance","additional_properties":{"readiness":{"server_started":true,"vendor_keys":"ready"},` + counts + `}}`},
-		{true, false, `{"status":"unhealthy","ready":false,"service":"model-access-governance","additional_properties":{"readiness":{"server_started":true,"vendor_keys":"unavailable"},` + counts + `}}`},
-		{false, true, `{"status":"unhealthy","ready":false,"service":"model-access-governance","additional_properties":{"readiness":{"server_started":false,"vendor_keys":"ready"},` + counts + `}}`},
+		{"all is there", ready, `"server_started":true,"vendor_keys":"ready","spend_records":"ready","model_prices":"ready"`, func(*Checks) {}},
+		{"not started", not, `"server_started":false,"vendor_keys":"ready","spend_records":"ready","model_prices":"ready"`, func(c *Checks) { c.IsStarted = always(false) }},
+		{"a key is missing", not, `"server_started":true,"vendor_keys":"unavailable","spend_records":"ready","model_prices":"ready"`, func(c *Checks) { c.HasKeys = func(context.Context) bool { return false } }},
+		{"no room for a ledger", not, `"server_started":true,"vendor_keys":"ready","spend_records":"unavailable","model_prices":"ready"`, func(c *Checks) { c.HasRoom = always(false) }},
+		{"no current price", not, `"server_started":true,"vendor_keys":"ready","spend_records":"ready","model_prices":"unavailable"`, func(c *Checks) { c.HasPrices = always(false) }},
 	} {
 		response := httptest.NewRecorder()
-		NewServer(scopes(), alwaysReady(test.keys), always(test.started)).Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health", nil))
-		if got := strings.TrimSpace(response.Body.String()); response.Code != 200 || got != test.want {
-			t.Errorf("started %v, keys %v: %d %s", test.started, test.keys, response.Code, got)
+		NewServer(scopes(), checks(test.change)).Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health", nil))
+		want := test.answer + `,"service":"model-access-governance","additional_properties":{"readiness":{` + test.readiness + `},` + counts + `}}`
+		if got := strings.TrimSpace(response.Body.String()); response.Code != 200 || got != want {
+			t.Errorf("%s: %d %s, want %s", test.name, response.Code, got, want)
 		}
 	}
 }
@@ -43,7 +55,7 @@ func TestHealth(t *testing.T) {
 func TestThereIsNoOtherRoute(t *testing.T) {
 	t.Parallel()
 
-	handler := NewServer(scopes(), alwaysReady(true), always(true)).Handler()
+	handler := NewServer(scopes(), checks()).Handler()
 	for target, want := range map[string]int{
 		"POST /health": 405, "GET /": 404, "GET /health/": 404, "PUT /v1/allowances/run-0123456789abcdef": 404, "POST /v1/messages": 404,
 	} {
@@ -60,10 +72,9 @@ func TestThereIsNoOtherRoute(t *testing.T) {
 func TestHealthAnswersBeforeTheServerGivesUp(t *testing.T) {
 	t.Parallel()
 
-	server := httptest.NewUnstartedServer(NewServer(scopes(), func(ctx context.Context) bool {
-		<-ctx.Done()
-		return false
-	}, always(true)).Handler())
+	server := httptest.NewUnstartedServer(NewServer(scopes(), checks(func(c *Checks) {
+		c.HasKeys = func(ctx context.Context) bool { <-ctx.Done(); return false }
+	})).Handler())
 	server.Config.WriteTimeout = time.Second
 	server.Start()
 	defer server.Close()
@@ -86,7 +97,7 @@ func TestACallerThatHangsUpEndsNothing(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	response := httptest.NewRecorder()
-	NewServer(scopes(), func(ctx context.Context) bool { return ctx.Err() == nil }, always(true)).Handler().
+	NewServer(scopes(), checks(func(c *Checks) { c.HasKeys = func(ctx context.Context) bool { return ctx.Err() == nil } })).Handler().
 		ServeHTTP(response, httptest.NewRequestWithContext(ctx, http.MethodGet, "/health", nil))
 	if !strings.Contains(response.Body.String(), `"ready":true`) {
 		t.Errorf("%s", response.Body)

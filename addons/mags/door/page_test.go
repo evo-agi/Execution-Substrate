@@ -49,5 +49,6 @@ func TestTheLimitsOnTheContractPage(t *testing.T) {
 		"| Idle connection | 2 minutes |",
 		"| Bodies that MAGS checks at the same time, over all runs | 4. More wait |",
 		"| Connections at the same time for one scope | 64, of which one address has at most 16 |",
+		"| Identities of one run that MAGS works for at the same time | 2 |",
 	)
 }

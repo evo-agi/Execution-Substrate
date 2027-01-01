@@ -90,8 +90,10 @@ gives a meaning to, with the same rule as `name`. ES hands it on unread.
 - Otherwise ES starts no run and answers `503` with the code
   `addon_unavailable`. Its message names the add-on. This is an unavailable
   dependency, not a refused grant, and nothing of the run is left behind.
-- An add-on is ready only when it could serve a run now. MAGS is not ready
-  while it cannot use a key that one of its scopes needs.
+- An add-on is ready only while nothing that it can check keeps it from serving
+  a new run. MAGS checks that it has every key that its scopes need, that the
+  ledger of one more run fits, and that every scope has a model with a current
+  price.
 - The answer opens nothing. When an add-on wrongly says that it is ready, the
   run starts and reaches a service that does not serve it.
 
@@ -108,13 +110,14 @@ nothing and makes no token (`.docs/system_overview/architecture.md`, section
 - Only ES reads it. An add-on treats it as text without a meaning and asks ES.
   So another runtime can bring an identity in another form, and no add-on
   changes.
+- ES accepts it only as the runtime wrote it. The same value in another
+  spelling is none, so one identity is one text, and an add-on can count by it.
 - ES takes the signature algorithm from its own list, which the code keeps in
   one place, and never from the identity alone. A new algorithm is one more
   entry, and an old one is taken out the same way, without a change to this
   contract. ES accepts an identity of up to 16 KiB, so that the longer
   signatures of algorithms that resist quantum computers fit.
-- It is a secret. What it is worth to another run that gets it is in section 9,
-  and only there.
+- It is a secret: whoever gets it can use it (section 9).
 - ES and an add-on never write it into a log, a record, an answer or an error
   themselves.
 - The scheduler may accept it for something of its own. So ES stores nothing in
@@ -171,7 +174,7 @@ An active run gets `200` with its facts:
 | `active` | Whether the add-on may still do something for this run |
 | `run.id` | The run, as in every answer of ES: 1 to 63 lower-case letters, digits and hyphens, with no hyphen at either end. So an add-on can use it as the name of a file |
 | `scope` | The scope that the run's lane named when ES started the run, in the same form |
-| `expires_at` | The time by which the runtime ends the run at the latest, in UTC and whole seconds |
+| `expires_at` | The time at which the runtime begins to end the run at the latest, in UTC and whole seconds |
 
 Everything else gets `200` with `{"active": false}` and no more. That is the
 one answer for an identity that is made up, changed, badly signed or for
@@ -203,9 +206,9 @@ None of these says that a run is active or that it is not. ES never answers
 
 With `wait`, ES holds the answer "still active" back and gives it when the time
 is over. Every other answer comes at once: `{"active": false}` as soon as the
-run is stopped, ends or reaches its `expires_at`, and `503` as soon as ES can no
-longer tell. So an add-on that always has one question waiting learns of the
-end of a run within a second.
+run is stopped, ends or reaches its `expires_at`, and `503` as soon as ES
+notices that it can no longer tell. So an add-on that always has one question
+waiting learns of the end of a run within a second.
 
 - A waiting question has its own time limit for the answer, so it does not
   change the one of ES's other routes.
@@ -238,15 +241,17 @@ add-on tests them.
 5. When it gets no answer about a run, it goes on only for a run that ES has
    already called active, and only for a time that the owner has set. It
    refuses a run that it does not know.
-6. It limits how many questions one scope and one address can cause. A value
-   that is too long or cannot be an identity causes none.
+6. It limits how many questions one run, one scope and one address can cause,
+   because all its runs share the 256 questions of section 6. A run that shows
+   several identities is one run. A value that is too long or cannot be an
+   identity causes no question.
 7. It counts and records under the `run.id` that ES named, never under
    something that the run says about itself.
-8. It serves a run at one network address only: the one from which the run's
-   identity first came to it. It keeps that address with what it records about
-   the run, so that a restart changes nothing, and refuses the identity from
-   every other address until the run ends. It compares the address before it
-   counts anything for the run. A runtime gives a run one address for
+8. It serves a run at one network address only: the one of the first request
+   that it may serve for the run under rule 1. It keeps that address with what
+   it records about the run, so that a restart changes nothing, and refuses the
+   identity from every other address until the run ends. It compares the address
+   before it counts anything for the run. A runtime gives a run one address for
    as long as it lasts (`.docs/system_overview/egress_lanes.md`, section 4, item
    3). Should it change all the same, the add-on refuses the run from then on
    and says why.
@@ -283,29 +288,6 @@ bring an identity in another form, and no add-on changes.
 - Every process of a run can use its identity, and a run can give it away: in a
   request to the endpoint, in its output, or in any other way that data
   leaves a run. The rules of section 7 limit what it is worth then, not the
-  leak. The table below says what is left.
+  leak. This page does not say how far they do.
 - An add-on that is taken over can use the identities of the runs that call it,
   while they last. It can ask about them, and nothing else, at ES.
-
-### A run identity that was given away
-
-The first run is the one that the identity names. The other run got the identity
-from it. It can use it only from a lane whose endpoint serves the scope of
-the first run (section 7, rule 1, and `.docs/system_overview/egress_lanes.md`,
-section 4, item 5).
-
-| The first run | Is the other run served? | Does it show? |
-| --- | --- | --- |
-| has used the add-on | No, at no other address | Yes: the add-on refuses the other run and says why |
-| has used it and has ended, and the other run was given its address | Yes, for the time below | It can stay unseen: nobody is refused |
-| has not used it yet, and calls later | Yes, until the first run has ended, and then for the time below | Once it calls: the add-on refuses the first run and says why |
-| never uses it | Yes, as in the line above | It can stay unseen: nobody is refused. The add-on's record has the other run's address, but ES keeps no record of the address that a run had |
-
-| After the first run has ended | The identity still works |
-| --- | --- |
-| while ES answers | for up to 15 seconds (section 7, rule 2) |
-| while ES gives no answer | until the last answer is as old as the owner allows (section 7, rule 5) |
-
-It never works past the `expires_at` of the first run. What the other run uses
-counts toward the limits that the add-on has for the first run. Its own limits
-stay beside them.
