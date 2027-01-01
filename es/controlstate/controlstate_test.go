@@ -316,8 +316,10 @@ func TestInitRefusesAFolderThatHoldsADatabaseOrOneOfItsFiles(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, FileName+suffix), nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := Init(ctx, dir, 0); !errors.Is(err, ErrExists) {
-				t.Fatalf("init beside a left %s file: %v", suffix, err)
+			want := "the folder holds a file of an installation database that is not there: " + filepath.Join(dir, FileName+suffix) +
+				"; find that database, or move this file to another folder and run es state init again"
+			if _, _, err := Init(ctx, dir, 0); !errors.Is(err, ErrLeftover) || errors.Is(err, ErrExists) || err.Error() != want {
+				t.Fatalf("init beside a left %s file: %v, want %q", suffix, err, want)
 			}
 			if _, err := os.Lstat(filepath.Join(dir, FileName)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("a refused init left a database")
@@ -403,15 +405,16 @@ func TestOpenRunsWithTheDurableExclusiveSettings(t *testing.T) {
 }
 
 // RT5-2: settle refuses a connection that lacks any one of those settings,
-// so a driver that drops one of dsn's pragmas cannot open the database.
-// Each case opens the database with dsn's pragmas but one of them set the
-// other way, and settle must answer ErrUnavailable naming that setting.
+// so a driver that drops one of dsn's pragmas cannot open the database, nor can
+// a database that does not take one of readingSettings. Each case opens the
+// database with the same settings but one of them set the other way, and settle
+// must answer ErrUnavailable naming that setting.
 func TestSettleRefusesAConnectionWithoutADurableSetting(t *testing.T) {
 	for _, test := range []struct{ pragma, other, refusal string }{
 		{"locking_mode(EXCLUSIVE)", "locking_mode(NORMAL)", `PRAGMA locking_mode is "normal", not "exclusive"`},
-		{"journal_mode(PERSIST)", "journal_mode(DELETE)", `PRAGMA journal_mode is "delete", not "persist"`},
+		{"journal_mode = PERSIST", "journal_mode = DELETE", `PRAGMA journal_mode is "delete", not "persist"`},
 		{"journal_size_limit(1048576)", "journal_size_limit(-1)", `PRAGMA journal_size_limit is "-1", not "1048576"`},
-		{"synchronous(FULL)", "synchronous(NORMAL)", `PRAGMA synchronous is "1", not "2"`},
+		{"synchronous = FULL", "synchronous = NORMAL", `PRAGMA synchronous is "1", not "2"`},
 		{"fullfsync(ON)", "fullfsync(OFF)", `PRAGMA fullfsync is "0", not "1"`},
 		{"checkpoint_fullfsync(ON)", "checkpoint_fullfsync(OFF)", `PRAGMA checkpoint_fullfsync is "0", not "1"`},
 		{"trusted_schema(OFF)", "trusted_schema(ON)", `PRAGMA trusted_schema is "1", not "0"`},
@@ -425,14 +428,21 @@ func TestSettleRefusesAConnectionWithoutADurableSetting(t *testing.T) {
 				t.Fatal(err)
 			}
 			query := uri.Query()
-			pragmas, found := query["_pragma"], false
-			for i, pragma := range pragmas {
-				if pragma == test.pragma {
-					pragmas[i], found = test.other, true
+			settings := append([]string(nil), readingSettings...)
+			before := readingSettings
+			readingSettings = settings
+			defer func() { readingSettings = before }()
+			found := 0
+			for _, list := range [][]string{query["_pragma"], settings} {
+				for i, pragma := range list {
+					if pragma == test.pragma {
+						list[i] = test.other
+						found++
+					}
 				}
 			}
-			if !found {
-				t.Fatalf("dsn has no pragma %s: %v", test.pragma, pragmas)
+			if found != 1 {
+				t.Fatalf("%d settings are %s: %v and %v", found, test.pragma, query["_pragma"], settings)
 			}
 			uri.RawQuery = query.Encode()
 			db, err := sql.Open("sqlite", uri.String())
@@ -1484,10 +1494,11 @@ func readUsedFile(t *testing.T, file *os.File) []byte {
 }
 
 // TestWritesRefuseWhenAnotherFileTakesTheDatabasePath checks each write of an
-// open database: once another file, link or folder takes the database's path,
-// or the folder is reached through a new link, the write is refused with
-// ErrReplaced and neither the old file nor the copy is changed. The lock stays on
-// the old file, and putting the old path back lets the next write work again.
+// open database: once another file, link or folder takes the path of the
+// database or of its -journal file, or the folder is reached through a new link,
+// the write is refused with ErrReplaced and neither the old file nor the copy is
+// changed. The lock stays on the old file, and putting the old path back lets the
+// next write work again.
 func TestWritesRefuseWhenAnotherFileTakesTheDatabasePath(t *testing.T) {
 	ctx := context.Background()
 	const admitRunID = "run-0123456789abcdef"
@@ -1618,6 +1629,9 @@ func TestWritesRefuseWhenAnotherFileTakesTheDatabasePath(t *testing.T) {
 			"folder replaced by another one with a copy",
 			"folder removed",
 			"folder reached through a new link",
+			"journal replaced by another one",
+			"journal removed",
+			"journal replaced by a link to the old one",
 		} {
 			t.Run(call.name+"/"+scenario, func(t *testing.T) {
 				dir := newFolder(t)
@@ -1799,6 +1813,30 @@ func TestWritesRefuseWhenAnotherFileTakesTheDatabasePath(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
+				default:
+					journal := dbPath + "-journal"
+					backup := filepath.Join(parent, "old-journal")
+					changedPath = journal
+					mustDo(t, os.Rename(journal, backup))
+					there := fs.FileMode(0)
+					switch scenario {
+					case "journal replaced by another one":
+						mustDo(t, os.Rename(filepath.Join(crashedDatabase(t), FileName+"-journal"), journal))
+					case "journal replaced by a link to the old one":
+						mustDo(t, os.Symlink(backup, journal))
+						there = fs.ModeSymlink
+					}
+					checkExchange = func(t *testing.T) {
+						info, err := os.Lstat(journal)
+						if scenario == "journal removed" {
+							if !errors.Is(err, fs.ErrNotExist) {
+								t.Fatalf("the journal's path after removal: %v", err)
+							}
+						} else if err != nil || info.Mode().Type() != there {
+							t.Fatalf("what took the journal's path: %v, %v", info, err)
+						}
+					}
+					restore = func(t *testing.T) { mustDo(t, os.Rename(backup, journal)) }
 				}
 				err = write(ctx)
 				t.Logf("%s after %s: %v", call.name, scenario, err)
@@ -2336,8 +2374,9 @@ func TestOpenRefusesWhenTheDatabaseChangesWhileItOpens(t *testing.T) {
 						if err != nil {
 							t.Fatalf("%s after question %d: read the folder: %v", mode, ask, err)
 						}
-						if len(entries) != 0 {
-							t.Fatalf("%s after question %d left %d entries in the folder", mode, ask, len(entries))
+						// ES makes the -journal file before SQLite opens the database.
+						if len(entries) != 1 || entries[0].Name() != FileName+"-journal" {
+							t.Fatalf("%s after question %d left %v in the folder", mode, ask, entries)
 						}
 					}
 					refused++
@@ -2622,6 +2661,9 @@ func TestControlStateChildProcess(t *testing.T) {
 // with the trust floor at 7. "read" opens the database file with SQLite
 // itself, as another program would, reads the floor in a transaction it
 // keeps open, writes "start", and holds that read until it is killed.
+// "no room" opens dir while the system refuses each write into a file, as a
+// full disk does, writes "start", what it reads and what a raise answers, and
+// keeps the database open until it is killed.
 // "probe" opens the database file with SQLite itself, tries to read the
 // floor in a transaction, and writes "held" when that fails and "free" when
 // it reads the floor.
@@ -2687,6 +2729,24 @@ func runChild(mode, dir string) int {
 				return 4
 			}
 			fmt.Printf("ok %d\n", floor.Value)
+		}
+	case "no room":
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{}); err != nil {
+			fmt.Printf("set the limit: %v\n", err)
+			return 3
+		}
+		store, err := Open(ctx, dir)
+		if err != nil {
+			fmt.Printf("open: %v\n", err)
+			return 3
+		}
+		fmt.Println("start")
+		floor, err := store.Floor(ctx, FloorTrustSequence)
+		fmt.Printf("floor %d (%v)\n", floor.Value, err)
+		_, err = store.RaiseFloor(ctx, FloorTrustSequence, floor.Revision, floor.Value+1, digestOf(1))
+		fmt.Printf("raise refused by the disk: %t\n", errors.Is(err, errWriteRefused))
+		for {
+			time.Sleep(time.Hour)
 		}
 	case "confirm":
 		store, err := Open(ctx, dir)
@@ -2924,7 +2984,7 @@ func TestAnInterruptedInitLeavesTheWholeDatabaseOrNone(t *testing.T) {
 	t.Logf("what an interrupted init left: %v", seen)
 }
 
-const interruptedInitAdvice = "as an interrupted es state init of an older ES left it: remove the files in the state folder and run es state init again"
+const interruptedInitAdvice = "as an interrupted es state init of an older ES left it: move the files in the state folder to another folder and run es state init again"
 
 // RT160-6. Open and Restore of a file with no installation in it, what an
 // interrupted es state init leaves, say what to do next; a database of
@@ -3438,7 +3498,7 @@ func TestMapErrorGivesEachFailureItsKind(t *testing.T) {
 	if got := mapError(nil); got != nil {
 		t.Fatalf("mapError(nil) = %v, want nil", got)
 	}
-	for _, own := range []error{ErrNotFound, ErrExists, ErrHeld, ErrNoFloor, ErrStale, ErrNotHigher, ErrCommitUnknown,
+	for _, own := range []error{ErrNotFound, ErrExists, ErrLeftover, ErrHeld, ErrNoFloor, ErrStale, ErrNotHigher, ErrCommitUnknown,
 		ErrUnsafe, ErrReplaced, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed} {
 		if got := mapError(fmt.Errorf("wrapped: %w", own)); !errors.Is(got, own) {
 			t.Errorf("mapError of %v = %v, want its kind kept", own, got)

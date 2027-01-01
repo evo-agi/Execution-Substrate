@@ -56,6 +56,7 @@ var modelErrors = []struct {
 }{
 	{"ErrNotFound", ErrNotFound},
 	{"ErrExists", ErrExists},
+	{"ErrLeftover", ErrLeftover},
 	{"ErrHeld", ErrHeld},
 	{"ErrNoFloor", ErrNoFloor},
 	{"ErrStale", ErrStale},
@@ -128,8 +129,8 @@ type stateModel struct {
 // floor that Init or Restore may set: from 0 to maxTrustFloor. Its refusal
 // has none of this package's kinds: the caller gave a value out of range,
 // and no database is damaged."
-// controlstate.go, ErrExists: "Init found an installation database, or a
-// file of one, in the folder."
+// controlstate.go, ErrExists: "Init found an installation database in the
+// folder."
 // controlstate.go, ErrUnavailable: "the database could not be read or
 // written."
 func (m *stateModel) init(trustFloor int64, ended bool) (Installation, Floor, error) {

@@ -985,22 +985,28 @@ installation is to join this database rather than a second store.
   macOS with `F_FULLFSYNC` as ARS does, before it uses it; while it writes, `es-state.sqlite3-journal`
   holds what the next open needs to undo a write that a crash cut short. Copy
   or move the folder only while ES is stopped, and after a crash leave
-  `es-state.sqlite3-journal` where it is. That file stays when ES stops, and
-  then holds nothing to undo.
+  `es-state.sqlite3-journal` where it is. That file stays when ES stops. When
+  the last write went through, it holds nothing to undo; after a disk error it
+  can, so always copy or move the two files together.
 - When ES refuses a write with `something else is at <path> now` or `nothing is
-  at <path> now`, the database file or its folder was replaced or removed while
-  ES was running. ES then stores nothing, and so admits nothing, until what it
-  opened is back at that path; after that it goes on by itself. Do not stop ES
-  before you know where its file is: a file that was removed, or whose name
-  another file took, is gone for good once ES ends, and it holds the newest
-  trust floor, decisions and runs.
-  1. When you moved the file or the folder, move it back.
-  2. Otherwise save the file while ES still runs. On Linux, as root,
+  at <path> now`, the database file, its `-journal` file or their folder was
+  replaced or removed while ES was running. ES then stores nothing, and so
+  admits nothing, until what it opened is back, both files at their paths; after
+  that it goes on by itself, unless its log says to restart it, as when this
+  happened while ES started. Do not stop ES before you know where its files are:
+  a file that was removed, or whose name another file took, is gone for good
+  once ES ends, and it holds the newest trust floor, decisions and runs.
+  1. When you moved the files or the folder, first move what is there now to
+     another folder, a `-journal` file too, and then move both files or the
+     folder back. The next start applies the `-journal` file that it finds: one
+     of another database can lower the trust floor.
+  2. Otherwise save the files while ES still runs. On Linux, as root,
      `ls -l /proc/<pid>/fd | grep es-state.sqlite3` shows `es-state.sqlite3` and
      `es-state.sqlite3-journal`, each behind a number, and
      `cp /proc/<pid>/fd/<number> <other folder>/<name>` saves each under its own
      name. `<pid>` is ES's process on the host; for ES in a container,
-     `docker inspect -f '{{.State.Pid}}' <container>` prints it.
+     `docker inspect -f '{{.State.Pid}}' <container>` prints it. On macOS an
+     open file without a name cannot be saved: treat it as lost.
   3. Then stop ES, move what is in `state.dir` to another folder, and put the
      right database there with its own `-journal` file, if it has one, both with
      ES's user as the owner and mode `0600`. When that is the database you
@@ -1008,6 +1014,14 @@ installation is to join this database rather than a second store.
   4. When it is another one, or the file that ES had open is lost, follow the
      restore rule below before you start ES: the other one can hold an older
      trust floor.
+- When ES or an `es state` command opens the database, it looks at the path
+  right before SQLite looks for a `-journal` file there, and again once SQLite
+  has that file open. Another database that comes to the path between these two
+  looks can be damaged, and the one that was being opened too: SQLite applies
+  the `-journal` file that it finds to the database file that it has open, and
+  clears it. The refusal then says `it came while the database was being
+  opened`. Put a copy of the right database there, made before, and follow the
+  restore rule below.
 - ES in a container notices another file in `state.dir`, but not another folder
   or volume that takes the path of `state.dir` on the host: it goes on writing
   into the folder that the container was given at its start, and the next start
@@ -1090,7 +1104,9 @@ installation is to join this database rather than a second store.
   replaces, changes or removes a database that is there already or comes there
   meanwhile. When it is stopped part-way, it leaves the whole database or none;
   files whose names begin with `es-state.sqlite3.init-` are what it did not
-  finish, and nothing uses them: remove them.
+  finish, and nothing uses them: remove them. When the folder holds a file such
+  as `es-state.sqlite3-journal` without its database, `es state init` refuses,
+  because SQLite would apply that file to the new database.
 - Read the record of admission decisions with ES stopped, as the user ES runs
   as: `es state decisions -config <es.json> > <file>`. It writes the entries to
   standard output as they are stored, the oldest first, one JSON object on each

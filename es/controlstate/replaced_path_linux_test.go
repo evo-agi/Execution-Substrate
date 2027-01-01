@@ -6,9 +6,64 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
+
+// SQLite has both files of the database open once ES has opened it, before any
+// write and also on a disk that takes none. So nothing that comes to the path later
+// is opened by its name, and the operator finds both files to save.
+func TestESHasBothFilesOpenFromItsStart(t *testing.T) {
+	closed := func(t *testing.T) string {
+		dir := newFolder(t)
+		initAt(t, dir, 3)
+		store := openAt(t, dir)
+		appendTo(t, store, refused("before the stop"))
+		mustDo(t, store.Close())
+		return dir
+	}
+	opened := func(t *testing.T, dir string) int {
+		_ = openAt(t, dir)
+		return os.Getpid()
+	}
+	for name, test := range map[string]struct {
+		make func(t *testing.T) string
+		open func(t *testing.T, dir string) (pid int)
+	}{
+		"a new database": {func(t *testing.T) string {
+			dir := newFolder(t)
+			initAt(t, dir, 3)
+			return dir
+		}, opened},
+		"after a stop":  {closed, opened},
+		"after a crash": {crashedDatabase, opened},
+		"on a disk that takes no write": {closed, func(t *testing.T, dir string) int {
+			child := startChild(t, "no room", dir)
+			t.Cleanup(func() { child.kill(t) })
+			return child.cmd.Process.Pid
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := test.make(t)
+			folder := fmt.Sprintf("/proc/%d/fd", test.open(t, dir))
+			entries, err := os.ReadDir(folder)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var open []string
+			for _, entry := range entries {
+				if target, err := os.Readlink(filepath.Join(folder, entry.Name())); err == nil && filepath.Dir(target) == dir {
+					open = append(open, filepath.Base(target))
+				}
+			}
+			slices.Sort(open)
+			if want := []string{FileName, FileName + "-journal"}; !slices.Equal(open, want) {
+				t.Fatalf("ES has %v open, want %v", open, want)
+			}
+		})
+	}
+}
 
 // The file that a running ES has open can be saved as configuration.md says,
 // "state", also once it has no name any more, and the copy is the whole

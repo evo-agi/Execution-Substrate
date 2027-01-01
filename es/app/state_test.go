@@ -228,6 +228,19 @@ func TestStateRestoreThatFailsNamesTheNextAction(t *testing.T) {
 // holds the database refuses, and says what to do next: ES uses the
 // database as it is. It does not tell the operator to remove it.
 func TestStateInitOnAnExistingDatabaseNamesTheNextAction(t *testing.T) {
+	t.Run("only its journal", func(t *testing.T) {
+		dir := newESStateFolder(t)
+		journal := filepath.Join(dir, controlstate.FileName+"-journal")
+		if err := os.Rename(filepath.Join(dir, controlstate.FileName), journal); err != nil {
+			t.Fatal(err)
+		}
+		cfg := esconfig.Config{State: esconfig.StateConfig{Dir: dir}, AdmissionPolicy: nil}
+		want := "make the installation database in " + dir + ": the folder holds a file of an installation database that is not there: " + journal +
+			"; find that database, or move this file to another folder and run es state init again"
+		if _, err := esapp.InitState(context.Background(), cfg, 5); err == nil || err.Error() != want {
+			t.Fatalf("es state init beside a journal alone: %v, want %q", err, want)
+		}
+	})
 	dir := newESStateFolder(t)
 	cfg := esconfig.Config{State: esconfig.StateConfig{Dir: dir}, AdmissionPolicy: nil}
 	_, err := esapp.InitState(context.Background(), cfg, 5)

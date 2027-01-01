@@ -81,9 +81,11 @@ type Store interface {
 var (
 	// ErrNotFound: the folder holds no installation database.
 	ErrNotFound = errors.New("the installation database does not exist")
-	// ErrExists: Init found an installation database, or a file of one, in
-	// the folder.
+	// ErrExists: Init found an installation database in the folder.
 	ErrExists = errors.New("the installation database already exists")
+	// ErrLeftover: Init found a file in the folder that SQLite keeps beside an
+	// installation database, without that database.
+	ErrLeftover = errors.New("the folder holds a file of an installation database that is not there")
 	// ErrHeld: another process has the installation database open.
 	ErrHeld = errors.New("another process has the installation database open")
 	// ErrNoFloor: the database has no floor of that name.
@@ -98,7 +100,7 @@ var (
 	// (not ES's own, open to other users, a link, or another kind of file).
 	ErrUnsafe = errors.New("the installation database's folder or file is not safe to use")
 	// ErrReplaced: the path of the database no longer names the folder and
-	// the file that were opened: something else or nothing is there now.
+	// the files that were opened: something else or nothing is there now.
 	ErrReplaced = errors.New("the installation database was replaced or removed while it was open")
 	// ErrUnsupported: the database is not an installation database of a
 	// format this ES reads, a newer one among them.
