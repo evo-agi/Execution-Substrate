@@ -17,6 +17,7 @@ import (
 	"execution-substrate/ars/config"
 	"execution-substrate/ars/index"
 	"execution-substrate/ars/store"
+	"execution-substrate/internal/observability"
 	"execution-substrate/internal/pathtrust"
 )
 
@@ -83,7 +84,7 @@ func New(cfg config.Config) (*App, error) {
 		Handler:      server.Handler(),
 		ReadTimeout:  cfg.ReadTimeout(),
 		WriteTimeout: cfg.WriteTimeout(),
-		ErrorLog:     log.New(os.Stderr, "ars-http: ", log.LstdFlags),
+		ErrorLog:     observability.NewServerErrorLog("ars-http: "),
 	}
 
 	return app, nil

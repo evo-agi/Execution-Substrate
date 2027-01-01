@@ -27,6 +27,7 @@ import (
 
 	agsapp "execution-substrate/ags/app"
 	agsconfig "execution-substrate/ags/config"
+	"execution-substrate/internal/callerauth/callerauthtest"
 )
 
 func StartRulesCaptureStderr(t *testing.T) (func(want ...string) string, func() string) {
@@ -555,6 +556,8 @@ func TestStartRulesAGSTimeoutsAndLogs(t *testing.T) {
 			t.Error(closeErr)
 		}
 		waitForLog("ags-http: ", "http: TLS handshake error from ")
+		callerauthtest.SendCertificateNaming(t, service.Addr(), callerauthtest.ForgingName())
+		waitForLog("certificate signed by unknown authority")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := service.Shutdown(shutdownCtx); err != nil {
@@ -562,6 +565,7 @@ func TestStartRulesAGSTimeoutsAndLogs(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 		captured := finish()
+		callerauthtest.CheckRefusalLine(t, captured, "ags-http: ", "http: TLS handshake error from 127.0.0.1:")
 		if strings.Contains(captured, "ags serve error") {
 			t.Fatalf("clean shutdown logged a serve error: %q", captured)
 		}

@@ -295,17 +295,17 @@ func setPendingRegistration(artifactDigest string) {
 // starts, keeps it open, and overwrites it in place with a mark or a failure
 // padded to the same size: that write needs no new directory entry and no
 // permission on the directory, and on a memory file system no new block.
-// An ARS whose writes are stopped does not fill the record, so 0 bytes beside
-// such an ARS is normal. ARS holds an exclusive lock on the record while it
-// runs, because a second ARS would overwrite the first one's marks. The record
-// must be a regular file that ARS opens without following a symbolic link: a
-// link, to
-// /dev/null for example, would take a failure without holding it for a later
-// start. Neither the directory nor the record may be writable by group or
-// others, and both must belong to root or to ARS's user: another account that
-// could write either could clear a recorded failure, and ARS would write again
-// after a restart in the same boot. The directory's owner and the directories
-// above are checked with ARS's other paths (ars/config, TrustedPaths).
+// An ARS that starts with its writes stopped does not fill the record, so 0
+// bytes beside such an ARS is normal. ARS holds an exclusive lock on the
+// record while it runs, because a second ARS would overwrite the first one's
+// marks. The record must be a regular file that ARS opens without following a
+// symbolic link: a link, to /dev/null for example, would take a failure
+// without holding it for a later start. Neither the directory nor the record
+// may be writable by group or others, and both must belong to root or to ARS's
+// user: another account that could write either could clear a recorded failure,
+// and ARS would write again after a restart in the same boot. The directory's
+// owner and the directories above are checked with ARS's other paths
+// (ars/config, TrustedPaths).
 const (
 	runtimeRecordName = "ars-sync-state"
 	runtimeRecordSize = 4096
