@@ -67,8 +67,8 @@ func OwnerPolicyChain(ctx context.Context, database Database) (*ownerpolicy.Chai
 // revision of chain, with the rules that this ES takes. The error says why ES
 // does not start under it. floor is the floor FloorOwnerPolicy, and stateDir
 // the folder of the database, for the error. A start of ES and `es policy show`
-// both ask here, so show never says that ES decides by a policy that a start
-// refuses.
+// both ask here, so they judge a policy alike. A start then also writes the floor
+// again, which show does not.
 func OwnerPolicyToStart(chain *ownerpolicy.Chain, floor Floor, stateDir string) (ownerpolicy.Policy, error) {
 	newest, document, ok := chain.Current()
 	if !ok {

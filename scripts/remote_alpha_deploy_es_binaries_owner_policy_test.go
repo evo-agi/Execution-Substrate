@@ -183,6 +183,35 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 			host.write(t, f, config)
 		}
 	}
+	// laterFormat is a database of the format after this ES's own.
+	laterFormat := func(t *testing.T, f esBinaryDeploymentFixture) {
+		installed(t, f)
+		database := []byte(readIfExists(f.stateDatabase()))
+		database[63]++
+		if err := os.WriteFile(f.stateDatabase(), database, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// opens is a host whose running ES has another file open than the database
+	// that es.json names, or that one by another name.
+	opens := func(prepare func(*testing.T, esBinaryDeploymentFixture), open func(f esBinaryDeploymentFixture) error) func(*testing.T, esBinaryDeploymentFixture) {
+		return func(t *testing.T, f esBinaryDeploymentFixture) {
+			if prepare != nil {
+				prepare(t, f)
+			}
+			if err := os.Remove(f.ProcDatabasePath); err != nil {
+				t.Fatal(err)
+			}
+			if err := open(f); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	nothing := func(esBinaryDeploymentFixture) error { return nil }
+	const holds = "es.service has <database> open, as an ES that started under an owner policy does"
+	const runsWithout = "es.service runs and is not seen to have <database> open, so the check cannot tell whether the new ES would start, " +
+		"and nothing is installed: stop es.service, then run the check again"
+	const tooNew = "<database> has format 4, and the new ES reads formats up to 3, so it would not start, and nothing is installed: deploy an ES that reads it"
 	const noPolicy = "<database> has no owner policy, so the new ES would not start, and nothing is installed: " + firstOwnerPolicyAdvice
 	const notADatabase = "<database> is not an installation database, so the new ES would not start, and nothing is installed"
 	for name, tc := range map[string]struct {
@@ -268,7 +297,37 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 		}, state: "inactive/dead", classification: "not_observed", summary: "no payload, so the owner policy was not looked for",
 			blockers: "local_payload service_posture"},
 		// A running ES holds its database, so nothing is asked.
-		"a running ES with a policy": {host: installed, classification: "pass", summary: "es.service runs under an owner policy"},
+		"a running ES with a policy": {host: installed, classification: "pass", summary: holds},
+		"a running ES that opened its database by another name": {host: opens(installed, func(f esBinaryDeploymentFixture) error {
+			if err := os.Link(f.stateDatabase(), f.stateDatabase()+".other"); err != nil {
+				return err
+			}
+			return os.Symlink(f.stateDatabase()+".other", f.ProcDatabasePath)
+		}), classification: "pass", summary: holds},
+		// A file can be closed between the look at the folder and the look at it.
+		"a running ES that closes other files": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
+			installed(t, f)
+			for i := 10; i < 40; i++ {
+				if err := os.Symlink("closed", filepath.Join(filepath.Dir(f.ProcDatabasePath), fmt.Sprint(i))); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}, classification: "pass", summary: holds},
+		// es state init makes a database of the newest format without a policy. An
+		// ES that does not use it, such as one from before it, runs on beside it.
+		"a running ES beside a database that never had a policy": {host: opens(nil, nothing), classification: "blocker", summary: runsWithout, blockers: "owner_policy"},
+		"a running ES beside a database with a policy":           {host: opens(installed, nothing), classification: "blocker", summary: runsWithout, blockers: "owner_policy"},
+		"a running ES that holds a database no longer in place": {host: opens(nil, func(f esBinaryDeploymentFixture) error {
+			if err := os.Rename(f.stateDatabase(), f.ProcDatabasePath); err != nil {
+				return err
+			}
+			return os.WriteFile(f.stateDatabase(), []byte(readIfExists(f.ProcDatabasePath)), 0o600)
+		}), classification: "blocker", summary: runsWithout, blockers: "owner_policy"},
+		"a running unit without a main process": {host: installed, env: []string{"REMOTE_ALPHA_TEST_SYSTEMCTL_MAIN_PID=0"},
+			classification: "blocker", summary: runsWithout, blockers: "owner_policy"},
+		"a running ES with a database of a later ES": {host: laterFormat, classification: "blocker", summary: tooNew, blockers: "owner_policy"},
+		"a stopped ES with a database of a later ES": {host: laterFormat, state: "inactive/dead", classification: "blocker", summary: tooNew,
+			blockers: "service_posture owner_policy"},
 		"a stopped ES with a policy": {host: installed, state: "inactive/dead", classification: "pass",
 			summary: "es policy show: revision 1 of the owner policy of installation ", asked: true},
 		"a failed ES with a policy": {host: installed, state: "failed/failed", classification: "pass",
@@ -300,7 +359,7 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 			blockers: "service_posture owner_policy"},
 		"es policy show names a policy and fails": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
 			installed(t, f)
-			fakeSetpriv(t, f, "#!/bin/sh\necho 'revision 1; the newest one installed, which ES decides by' >&2\nexit 1\n")
+			fakeSetpriv(t, f, "#!/bin/sh\necho 'revision 1; the newest one installed, and this ES takes it' >&2\nexit 1\n")
 		}, state: "inactive/dead", classification: "blocker", summary: "the new ES would not start, so nothing is installed: revision 1; the newest one",
 			blockers: "service_posture owner_policy"},
 		"es policy show says too much": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
@@ -320,7 +379,7 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 		"a stopped ES of another user": {host: installed, state: "inactive/dead", env: []string{"REMOTE_ALPHA_TEST_SYSTEMCTL_USER=root"},
 			classification: "pass", summary: "es policy show: revision 1 ", blockers: "service_posture", asked: true},
 		"a running ES of another user": {host: installed, env: []string{"REMOTE_ALPHA_TEST_SYSTEMCTL_USER=root"},
-			classification: "pass", summary: "es.service runs under an owner policy", blockers: "service_posture"},
+			classification: "pass", summary: holds, blockers: "service_posture"},
 		// Apply starts nothing when it has nothing to install.
 		"a stopped ES that is the new one": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
 			installed(t, f)
@@ -394,8 +453,8 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 }
 
 // Apply on a host without a policy, or with one that the new ES does not start
-// under, installs and restarts nothing. After the first policy it starts the
-// stopped unit with the new ES.
+// under, installs and restarts nothing, also beside a running ES that does not use
+// the database. After the first policy it starts the stopped unit with the new ES.
 func TestRemoteAlphaESBinaryDeploymentAppliesOnceTheOwnerPolicyIsInstalled(t *testing.T) {
 	t.Parallel()
 	host := newOwnerPolicyHost(t)
@@ -419,6 +478,17 @@ func TestRemoteAlphaESBinaryDeploymentAppliesOnceTheOwnerPolicyIsInstalled(t *te
 	if refused.err == nil || refused.summary["overall_classification"] != "blocker" || !strings.Contains(fmt.Sprint(refused.summary["blockers"]), "but this ES does not start under it") ||
 		readIfExists(refused.fixture.MutationLogPath) != "<missing>" || readIfExists(refused.fixture.LiveESBinaryPath) != "old es live binary\n" {
 		t.Fatalf("apply under rules that the new ES does not take: %v\n%s", refused.err, refused.output)
+	}
+	running := runESBinaryDeploymentApply(t, "", func(f esBinaryDeploymentFixture) []string {
+		host.prepare(t, f)
+		if err := os.Remove(f.ProcDatabasePath); err != nil {
+			t.Fatal(err)
+		}
+		return nil
+	})
+	if running.err == nil || running.summary["overall_classification"] != "blocker" || !strings.Contains(fmt.Sprint(running.summary["blockers"]), "stop es.service, then run the check again") ||
+		readIfExists(running.fixture.MutationLogPath) != "<missing>" || readIfExists(running.fixture.LiveESBinaryPath) != "old es live binary\n" {
+		t.Fatalf("apply beside a running ES without the database: %v\n%s", running.err, running.output)
 	}
 	with := apply(t, func(f esBinaryDeploymentFixture) {
 		ownerpolicytest.Install(t, f.StateDir, ownerpolicytest.PermitEverything)

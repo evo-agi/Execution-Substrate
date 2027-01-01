@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 
 	esapp "execution-substrate/es/app"
@@ -195,7 +196,7 @@ func TestTheOwnerInstallsAndChangesThePolicy(t *testing.T) {
 	if code != 0 || stdout != string(first) || !strings.Contains(stderr, "es policy show: revision 1 of the owner policy") || !strings.HasSuffix(stderr, "not in force: the newest one installed is 3\n") {
 		t.Fatalf("show revision 1: exit %d, %q", code, stderr)
 	}
-	if code, _, stderr = runPolicy("show", "-config", h.config, "-revision", "3"); code != 0 || !strings.HasSuffix(stderr, "; the newest one installed, which ES decides by\n") {
+	if code, _, stderr = runPolicy("show", "-config", h.config, "-revision", "3"); code != 0 || !strings.HasSuffix(stderr, "; the newest one installed, and this ES takes it\n") {
 		t.Fatalf("show revision 3: exit %d, %q", code, stderr)
 	}
 	if code, stdout, stderr = runPolicy("show", "-config", h.config, "-revision", "4"); code != 1 || stdout != "" || stderr != "es policy show: revision 4 is not installed: the newest is 3\n" {
@@ -520,7 +521,7 @@ func TestARestoredHostGetsItsRevisionsBack(t *testing.T) {
 	if code != 0 || !strings.Contains(line, "; this ES does not start under it (revision 3 of the owner policy: the rules are not Cedar: ") || !strings.Contains(line, "): install a revision 4 that it takes; ") {
 		t.Fatalf("install revision 3: exit %d, %q %q", code, line, text)
 	}
-	if code, printed, text := runPolicy("show", "-config", h.config); code != 0 || printed == "" || strings.Contains(text, "ES decides by") ||
+	if code, printed, text := runPolicy("show", "-config", h.config); code != 0 || printed == "" || strings.Contains(text, "and this ES takes it") ||
 		!strings.Contains(text, "; the newest one installed, but this ES does not start under it: the owner policy in state.dir "+h.stateDir+": revision 3 of the owner policy: the rules are not Cedar: ") ||
 		!strings.HasSuffix(text, ": install a revision that this ES takes with es policy install\n") {
 		t.Fatalf("es policy show of revision 3: exit %d, %q", code, text)
@@ -536,7 +537,7 @@ func TestARestoredHostGetsItsRevisionsBack(t *testing.T) {
 		t.Fatalf("install revision 4: exit %d, %q %q", code, line, text)
 	}
 	h.requireNewest(t, "policy-4", 4, 4)
-	if code, _, text := runPolicy("show", "-config", h.config); code != 0 || !strings.HasSuffix(text, "; the newest one installed, which ES decides by\n") {
+	if code, _, text := runPolicy("show", "-config", h.config); code != 0 || !strings.HasSuffix(text, "; the newest one installed, and this ES takes it\n") {
 		t.Fatalf("es policy show of revision 4: exit %d, %q", code, text)
 	}
 }
@@ -700,7 +701,7 @@ func TestShowSaysWhenTheDatabaseCannotBeRead(t *testing.T) {
 		t.Fatalf("control: a good disk: %q, %v", printed, err)
 	}
 	// A start of ES refuses a policy that the floor does not name, so show does
-	// not say that ES decides by it.
+	// not say that this ES takes it.
 	digest := h.digest(t, "policy-1")
 	damaged := "; the newest one installed, but this ES does not start under it: the installation database is damaged: the owner policy in state.dir " + h.stateDir +
 		" is revision 1 with the digest " + digest + ", and its floor names revision "
@@ -708,9 +709,36 @@ func TestShowSaysWhenTheDatabaseCannotBeRead(t *testing.T) {
 		damaged + "1 with the digest sha256:":          func(floor *controlstate.Floor) { floor.Digest[0] ^= 1 },
 		damaged + "0 with the digest " + digest + "\n": func(floor *controlstate.Floor) { floor.Value = 0 },
 	} {
-		if printed, err := show(failingDatabase{changeFloor: change}); err != nil || !strings.Contains(printed, want) || strings.Contains(printed, "ES decides by") {
+		if printed, err := show(failingDatabase{changeFloor: change}); err != nil || !strings.Contains(printed, want) || strings.Contains(printed, "and this ES takes it") {
 			t.Fatalf("a changed floor: %q, %v, want %q", printed, err, want)
 		}
+	}
+}
+
+// The Remote Alpha deployment takes it from the open files of es.service that
+// this ES runs on the installation database, which no ES does without an owner
+// policy (check_owner_policy in scripts/internal/remote_alpha_deploy_es_binaries.sh).
+func TestARunningESHasItsInstallationDatabaseOpen(t *testing.T) {
+	stack := startStack(t, stackOptions{})
+	var database syscall.Stat_t
+	if err := syscall.Stat(filepath.Join(stack.stateDir, controlstate.FileName), &database); err != nil {
+		t.Fatal(err)
+	}
+	open := func() bool {
+		for fd := range 1024 {
+			var file syscall.Stat_t
+			if syscall.Fstat(fd, &file) == nil && file.Dev == database.Dev && file.Ino == database.Ino {
+				return true
+			}
+		}
+		return false
+	}
+	if !open() {
+		t.Fatal("a running ES does not have its installation database open")
+	}
+	stack.stopES(t)
+	if open() {
+		t.Fatal("control: ES has stopped, and its installation database is still open")
 	}
 }
 

@@ -30,6 +30,9 @@ type esBinaryDeploymentFixture struct {
 	// an ES that runs whatever that file holds.
 	ProcRoot    string
 	ProcExePath string
+	// ProcDatabasePath is the link there of the one file that the process has
+	// open. It leads to the installation database, as for an ES that runs on it.
+	ProcDatabasePath string
 	// ConfigCheckLog holds one line per run of a payload config check:
 	// its name and the config it judged.
 	ConfigCheckLog string
@@ -113,6 +116,7 @@ func setupESBinaryDeploymentFixture(t *testing.T, tmpDir string) esBinaryDeploym
 	procRoot := filepath.Join(tmpDir, "proc")
 	procExePath := filepath.Join(procRoot, "4242", "exe")
 	stateDir := filepath.Join(tmpDir, "es-state")
+	procDatabasePath := filepath.Join(procRoot, "4242", "fd", "7")
 
 	for _, dir := range []string{
 		payloadDir,
@@ -120,6 +124,7 @@ func setupESBinaryDeploymentFixture(t *testing.T, tmpDir string) esBinaryDeploym
 		filepath.Dir(configPath),
 		filepath.Dir(serviceUnitPath),
 		filepath.Dir(procExePath),
+		filepath.Dir(procDatabasePath),
 	} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", dir, err)
@@ -181,11 +186,15 @@ echo "%s config accepted"
 		},
 		"state": map[string]any{"dir": stateDir},
 	}
-	// The new ES's own installation database: a running ES has an owner policy.
+	// The new ES's own installation database. The running ES has it open, which
+	// it has not without an owner policy.
 	if err := os.Mkdir(stateDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := esapp.InitState(context.Background(), esconfig.Config{State: esconfig.StateConfig{Dir: stateDir}}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(stateDir, "es-state.sqlite3"), procDatabasePath); err != nil {
 		t.Fatal(err)
 	}
 	configBytes, err := json.MarshalIndent(configPayload, "", "  ")
@@ -214,6 +223,7 @@ echo "%s config accepted"
 		MutationLogPath:  mutationLogPath,
 		ProcRoot:         procRoot,
 		ProcExePath:      procExePath,
+		ProcDatabasePath: procDatabasePath,
 		ConfigCheckLog:   configCheckLog,
 		StateDir:         stateDir,
 	}

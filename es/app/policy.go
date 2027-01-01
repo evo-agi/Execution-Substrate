@@ -389,7 +389,8 @@ func showCommand(flags *flag.FlagSet) func() (stateWork, error) {
 
 // showPolicy writes the policy file of revision wanted in database, or of the
 // newest one when wanted is 0, on stdout and what it is on stderr. Of the newest
-// one it says whether ES starts under it, by the check that a start asks.
+// one it says whether this ES takes it, by the check that a start asks. It only
+// reads, so a start can still fail where it writes the floor again.
 // stateDir is the folder of database, for what it says.
 func showPolicy(ctx context.Context, database controlstate.Database, stateDir string, wanted int64, stdout, stderr io.Writer) error {
 	chain, err := controlstate.OwnerPolicyChain(ctx, database)
@@ -429,7 +430,7 @@ func showPolicy(ctx context.Context, database controlstate.Database, stateDir st
 	if _, err := stdout.Write(document); err != nil {
 		return fmt.Errorf("write the policy: %w", err)
 	}
-	place := "the newest one installed, which ES decides by"
+	place := "the newest one installed, and this ES takes it"
 	if shown.Revision != newest.Revision {
 		place = fmt.Sprintf("not in force: the newest one installed is %d", newest.Revision)
 	} else if _, err := controlstate.OwnerPolicyToStart(chain, floor, stateDir); err != nil {

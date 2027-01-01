@@ -388,14 +388,16 @@ CONFIG_CHECKS = (
     ("egs", "egsconfigcheck", os.path.join(os.path.dirname(CONFIG_PATH), "egs.json")),
 )
 # The installation database, which state.dir in es.json names: its file, the
-# application ID in its header, and the first format that holds the owner
-# policy (FileName, applicationID and ownerPolicyFormat in es/controlstate).
+# application ID in its header, the first format that holds the owner policy,
+# and the newest format that the payload's ES reads (FileName, applicationID,
+# ownerPolicyFormat and schemaVersion in es/controlstate).
 STATE_DATABASE_NAME = "es-state.sqlite3"
 STATE_DATABASE_ID = b"ESST"
 OWNER_POLICY_FORMAT = 3
-# How the last line of the payload's es policy show ends when ES starts under
-# the policy it names (showPolicy in es/app/policy.go).
-OWNER_POLICY_IN_FORCE = "; the newest one installed, which ES decides by"
+STATE_DATABASE_NEWEST_FORMAT = 3
+# How the last line of the payload's es policy show ends when that ES takes the
+# policy it names (showPolicy in es/app/policy.go).
+OWNER_POLICY_TAKEN = "; the newest one installed, and this ES takes it"
 # es policy show reads the whole record of admission decisions, which can take
 # about a minute.
 OWNER_POLICY_TIMEOUT_SECONDS = 180
@@ -857,11 +859,33 @@ def state_database_format(path):
     return int.from_bytes(header[60:64], "big")
 
 
+def process_has_open(pid, path):
+    """Whether process pid is seen to have the file at path open. /proc leads to
+    the file itself, also when the process opened it by another name."""
+    folder = os.path.join(PROC_ROOT, pid, "fd")
+    try:
+        wanted = os.lstat(path)
+        opened = os.listdir(folder)
+    except OSError:
+        return False
+    for name in opened:
+        try:
+            if os.path.samestat(os.stat(os.path.join(folder, name)), wanted):
+                return True
+        except OSError:
+            continue  # closed since the folder was listed
+    return False
+
+
 def check_owner_policy(payload, service):
     """Whether the new ES finds an owner policy, without which it does not
-    start. An ES that runs on a database of OWNER_POLICY_FORMAT has started
-    under one. While ES is stopped, the payload's es policy show says it, run
-    as ES's user, because root's own files are not in state.dir."""
+    start. A running ES holds the installation database, so nothing else can read
+    the policy. But an ES does not run on a database of OWNER_POLICY_FORMAT or
+    later without one, so it is enough that es.service's main process has this
+    database open. The format alone says nothing: es state init makes such a
+    database without a policy, and an ES that does not use it runs on beside it.
+    While ES is stopped, the payload's es policy show says it, run as ES's user,
+    because root's own files are not in state.dir."""
     advice = 'install the first owner policy as .docs/system_overview/configuration.md says, ES, "The owner policy"'
     if payload is None:
         return make_status("not_observed", "no payload, so the owner policy was not looked for")
@@ -885,8 +909,14 @@ def check_owner_policy(payload, service):
         return make_status("blocker", f"{database} is not an installation database, so the new ES would not start, and nothing is installed")
     if found < OWNER_POLICY_FORMAT:
         return make_status("blocker", f"{database} has no owner policy, so the new ES would not start, and nothing is installed: {advice}")
+    if found > STATE_DATABASE_NEWEST_FORMAT:
+        return make_status("blocker", f"{database} has format {found}, and the new ES reads formats up to {STATE_DATABASE_NEWEST_FORMAT}, "
+                           "so it would not start, and nothing is installed: deploy an ES that reads it")
     if service["active_state"] == "active":
-        return make_status("pass", "es.service runs under an owner policy")
+        if process_has_open(service["main_pid"], database):
+            return make_status("pass", f"es.service has {database} open, as an ES that started under an owner policy does")
+        return make_status("blocker", f"es.service runs and is not seen to have {database} open, so the check cannot tell whether the new ES would start, "
+                           "and nothing is installed: stop es.service, then run the check again")
     if service["active_state"] not in ("inactive", "failed"):
         return make_status("not_observed", "es.service neither runs nor is stopped, so the owner policy was not looked for")
     user, group = CURRENT_SUPPORTED_SERVICE_IDENTITY
@@ -898,7 +928,7 @@ def check_owner_policy(payload, service):
     except (OSError, subprocess.SubprocessError) as exc:
         return make_status("blocker", f"the new es policy show could not run, so nothing is installed: {exc}")
     said = proc.stderr.strip()
-    if proc.returncode == 0 and said.endswith(OWNER_POLICY_IN_FORCE):
+    if proc.returncode == 0 and said.endswith(OWNER_POLICY_TAKEN):
         return make_status("pass", said)
     return make_status("blocker", f"the new ES would not start, so nothing is installed: {said[-600:] or f'es policy show ended with {proc.returncode}'}")
 

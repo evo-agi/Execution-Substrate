@@ -80,12 +80,15 @@ func TestRemoteAlphaESBinaryDeploymentApplyWithTheBinariesInPlaceJudgesTheRunnin
 			blockers: []string{"running_es_binary: " + esBinaryRunsAnotherBinary},
 		},
 		{
-			name: "no main process",
-			prepare: func(*testing.T, esBinaryDeploymentFixture) []string {
-				return []string{"REMOTE_ALPHA_TEST_SYSTEMCTL_MAIN_PID=0"}
+			name: "a main process whose binary cannot be read",
+			prepare: func(t *testing.T, f esBinaryDeploymentFixture) []string {
+				if err := os.Remove(f.ProcExePath); err != nil {
+					t.Fatal(err)
+				}
+				return nil
 			},
 			calls: inPlaceCalls,
-			blockers: []string{"running_es_binary: could not read the binary of es.service's main process 0 (No such file or directory): " +
+			blockers: []string{"running_es_binary: could not read the binary of es.service's main process 4242 (No such file or directory): " +
 				"see systemctl status es.service, then run apply again"},
 		},
 		{
@@ -245,7 +248,8 @@ func TestRemoteAlphaESBinaryDeploymentSecondApplyAfterAFailedRestartDoesNotPass(
 }
 
 // The tool's own default for /proc, with a real process: replacing the file
-// a process was started from does not change what apply sees it run.
+// a process was started from does not change what apply sees it run. The
+// process has the installation database open, as ES has.
 func TestRemoteAlphaESBinaryDeploymentApplyReadsTheRunningBinaryFromProc(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS != "linux" {
@@ -273,7 +277,7 @@ func TestRemoteAlphaESBinaryDeploymentApplyReadsTheRunningBinaryFromProc(t *test
 			if restarted {
 				testutil.WriteExecutable(t, filepath.Join(fixture.PayloadDir, "es"), shell, 0o755)
 			}
-			main := exec.Command(fixture.LiveESBinaryPath, "-c", "read -r _")
+			main := exec.Command(fixture.LiveESBinaryPath, "-c", `exec 7<"$1" && read -r _`, "es", fixture.stateDatabase())
 			main.Dir = tmpDir
 			stdin, err := main.StdinPipe()
 			if err != nil {

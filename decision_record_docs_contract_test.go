@@ -314,8 +314,15 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 			"The way out is the first policy, installed with the new `es` while `es.service` is stopped, as `.docs/system_overview/configuration.md` says (ES, \"The owner policy\", \"On a host with an ES from before the owner policy\"). "+
 			"The old ES refuses the database after that, so leave `es.service` stopped and run check-only and apply again: apply installs the new ES and starts it. "+
 			"A stopped `es.service` is a blocker otherwise. It is only a warning when nothing else is wrong with the unit, there is something to install, "+
-			"and the payload's `es policy show`, which the check then runs as the user `es`, names a policy that the new ES starts under. "+
-			"While `es.service` runs, it holds the database. The check then knows only that this ES started under a policy, and not that the new one takes its rules. "+
+			"and the payload's `es policy show`, which the check then runs as the user `es`, names a policy that the new ES takes. "+
+			"A start also writes to the database, and the check does not try that: on a disk that takes no write the new ES does not start. "+
+			"While `es.service` runs, ES holds the database, and nothing else can read the policy. "+
+			"The check then passes only when the unit's main process has this database open, in a format that holds the owner policy, "+
+			"because an ES does not run on such a database without a policy. It does not tell whether the new ES takes the rules. "+
+			"A running ES that does not have this database open, such as an ES from before it, is the blocker `owner_policy` too: stop `es.service` and run the check again. "+
+			"An ES that is still starting opens the database before it looks for a policy, so the check can pass in the moment before that ES refuses to start. "+
+			"Apply then replaces an ES that did not work either. "+
+			"A database of a format that the new ES does not read is the blocker `owner_policy`, whether ES runs or not. "+
 			"The backup that apply makes holds the two binaries and not the installation database. "+
 			"Going back to an ES from before the owner policy needs a copy of the folder that `state.dir` names from before the first policy was installed (`.docs/system_overview/configuration.md`, ES, \"state\").",
 	)
