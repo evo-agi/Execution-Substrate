@@ -133,6 +133,13 @@ func replaceStateDatabase(t *testing.T, f esBinaryDeploymentFixture, write func(
 	write(path)
 }
 
+// withoutOwnerPolicy gives the host a new installation database, as es state init
+// makes it.
+func withoutOwnerPolicy(t *testing.T, f esBinaryDeploymentFixture) {
+	t.Helper()
+	replaceStateDatabase(t, f, func(string) { initStateDatabase(t, f.StateDir) })
+}
+
 // stateDatabaseSum names the bytes of the installation database, if it is a file.
 func stateDatabaseSum(t *testing.T, f esBinaryDeploymentFixture) string {
 	t.Helper()
@@ -166,11 +173,8 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 			})
 		}
 	}
-	withoutPolicy := func(t *testing.T, f esBinaryDeploymentFixture) {
-		replaceStateDatabase(t, f, func(string) { initStateDatabase(t, f.StateDir) })
-	}
 	untaken := func(t *testing.T, f esBinaryDeploymentFixture) {
-		withoutPolicy(t, f)
+		withoutOwnerPolicy(t, f)
 		ownerpolicytest.InstallUntaken(t, f.StateDir, unknownFact)
 	}
 	configured := func(change func(map[string]any)) func(*testing.T, esBinaryDeploymentFixture) {
@@ -311,7 +315,7 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 		}, classification: "pass", summary: holds},
 		// es state init makes a database of the newest format without a policy. An
 		// ES that does not use it, such as one from before it, runs on beside it.
-		"a running ES beside a database that never had a policy": {host: opens(withoutPolicy, nothing), classification: "blocker", summary: runsWithout, blockers: "owner_policy"},
+		"a running ES beside a database that never had a policy": {host: opens(withoutOwnerPolicy, nothing), classification: "blocker", summary: runsWithout, blockers: "owner_policy"},
 		"a running ES beside a database with a policy":           {host: opens(nil, nothing), classification: "blocker", summary: runsWithout, blockers: "owner_policy"},
 		"a running ES that holds a database no longer in place": {host: opens(nil, func(f esBinaryDeploymentFixture) error {
 			if err := os.Rename(f.stateDatabase(), f.ProcDatabasePath); err != nil {
@@ -328,7 +332,7 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 			summary: "es policy show: revision 1 of the owner policy of installation ", asked: true},
 		"a failed ES with a policy": {state: "failed/failed", classification: "pass",
 			summary: "es policy show: revision 1 of the owner policy of installation ", asked: true},
-		"a stopped ES that never had a policy": {host: withoutPolicy, state: "inactive/dead", classification: "blocker",
+		"a stopped ES that never had a policy": {host: withoutOwnerPolicy, state: "inactive/dead", classification: "blocker",
 			summary:  "the new ES would not start, so nothing is installed: es policy show: no owner policy is installed: make revision 1 with es policy draft -installation ",
 			blockers: "service_posture owner_policy", asked: true},
 		"a stopped ES that lacks a later revision": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
@@ -462,7 +466,7 @@ func TestRemoteAlphaESBinaryDeploymentAppliesOnceTheOwnerPolicyIsInstalled(t *te
 		t.Fatalf("apply without an owner policy: %v\n%s", without.err, without.output)
 	}
 	refused := apply(t, func(f esBinaryDeploymentFixture) {
-		replaceStateDatabase(t, f, func(string) { initStateDatabase(t, f.StateDir) })
+		withoutOwnerPolicy(t, f)
 		ownerpolicytest.InstallUntaken(t, f.StateDir, unknownFact)
 	})
 	if refused.err == nil || refused.summary["overall_classification"] != "blocker" || !strings.Contains(fmt.Sprint(refused.summary["blockers"]), "but this ES does not start under it") ||
@@ -471,7 +475,7 @@ func TestRemoteAlphaESBinaryDeploymentAppliesOnceTheOwnerPolicyIsInstalled(t *te
 	}
 	running := runESBinaryDeploymentApply(t, "", func(f esBinaryDeploymentFixture) []string {
 		host.prepare(t, f)
-		replaceStateDatabase(t, f, func(string) { initStateDatabase(t, f.StateDir) })
+		withoutOwnerPolicy(t, f)
 		if err := os.Remove(f.ProcDatabasePath); err != nil {
 			t.Fatal(err)
 		}
