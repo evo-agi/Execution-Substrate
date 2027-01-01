@@ -121,12 +121,13 @@ type entry struct {
 
 	question chan struct{} // closed at the end of the question that a request waits for
 	uses     map[*Use]struct{}
-	watched  bool          // watch runs
+	watched  bool // watch runs
 	// askedFor is where the request came from that caused question, and
-	// watchedFor the same for the requests that caused the last one of watch.
+	// watchedFor the same for the requests that caused the last one of watch. It
+	// is empty once watch has ended.
 	askedFor   netip.Addr
 	watchedFor []netip.Addr
-	changed  chan struct{} // wakes watch
+	changed    chan struct{} // wakes watch
 }
 
 func (e *entry) known() bool { return e.run.Active }
@@ -143,7 +144,7 @@ func (e *entry) wake() {
 // because of one.
 func (e *entry) worksFor(address netip.Addr) bool {
 	return slices.Contains(e.addresses(), address) ||
-		e.question != nil && e.askedFor == address || e.watched && slices.Contains(e.watchedFor, address)
+		e.question != nil && e.askedFor == address || slices.Contains(e.watchedFor, address)
 }
 
 // addresses are those from which the identity is in use.
@@ -273,7 +274,7 @@ func (r *Runs) Begin(ctx context.Context, identity string, scope Scope, address 
 	use.ctx, use.cancel = context.WithCancelCause(ctx)
 	e.uses[use] = struct{}{}
 	if !e.watched {
-		e.watched, e.watchedFor = true, nil
+		e.watched = true
 		r.wait.Go(func() { r.watch(e, identity) })
 	}
 	e.wake() // it has to end this use in time too
@@ -373,7 +374,7 @@ func (r *Runs) watch(e *entry, identity string) {
 		now := r.now()
 		next := r.cutOff(e, now)
 		if len(e.uses) == 0 && !pending || r.open.Err() != nil {
-			e.watched = false
+			e.watched, e.watchedFor = false, nil
 			r.mu.Unlock()
 			return
 		}

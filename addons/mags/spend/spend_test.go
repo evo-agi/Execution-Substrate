@@ -1542,10 +1542,14 @@ func TestADiskWithFewPlacesForFilesAsRoot(t *testing.T) {
 	}
 	for places := range 4 {
 		folder := t.TempDir()
-		if output, err := exec.Command("mount", "-t", "tmpfs", "-o", "size=200m,nr_inodes=20", "tmpfs", folder).CombinedOutput(); err != nil {
+		mount := exec.Command("mount", "-t", "tmpfs", "-o", "size=200m,nr_inodes=20", "tmpfs", folder)
+		mount.Dir = "/"
+		if output, err := mount.CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, output)
 		}
-		t.Cleanup(func() { _ = exec.Command("umount", "--lazy", folder).Run() })
+		unmount := exec.Command("umount", "--lazy", folder)
+		unmount.Dir = "/"
+		t.Cleanup(func() { _ = unmount.Run() })
 		f := newFixture(t) // with a run that has its ledger
 		content := f.ledger()
 		f.folder = folder
