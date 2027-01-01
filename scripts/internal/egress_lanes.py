@@ -317,6 +317,8 @@ def rules_text(L: Layout, services: tuple[Service, ...]) -> str:
         # through: an answer that opens a connection while the queue of the
         # listener is full, and what is left to send after the program closed its
         # end. The first must not leave. The service needs the second.
+        # The last rule cuts a connection to another program that opened while
+        # these rules were away.
         *(f"\t\tip saddr {e.address} tcp sport {e.port} {rest}" for s in services for e in s.endpoints for rest in (
             f"meta skuid {s.uid} goto service_{s.uid}", "tcp flags syn drop", f"meta skuid != {s.uid} drop")),
         *(f"\t\tmeta skuid {s.uid} goto service_{s.uid}" for s in services),

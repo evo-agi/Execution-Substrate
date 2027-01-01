@@ -1,10 +1,12 @@
 package scripts_test
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -411,6 +413,7 @@ with socket.create_server((address, port), family=family, backlog=0 if name == b
             if name == b"stranger": note(b"stranger got " + data)
             client.settimeout(10)
             client.sendall(b"x" * 3000000 if data == b"large" else name)
+            if data == b"stay": client.recv(1)
         except OSError: pass
         client.close()
 `
@@ -444,6 +447,18 @@ time.sleep(0.5)
 n = 0
 while data := s.recv(65536): n += len(data)
 print(n)
+`
+
+// egressOpened opens a connection, and asks once it is told to.
+const egressOpened = `
+import socket, sys
+s = socket.create_connection((sys.argv[1], 8080), 5)
+print("open", flush=True)
+sys.stdin.readline()
+s.settimeout(1)
+s.sendall(b"stay")
+try: print(s.recv(64).decode())
+except OSError: print("cut")
 `
 
 func hostCommand(name string, arguments ...string) *exec.Cmd {
@@ -796,6 +811,12 @@ fcntl.ioctl(socket.socket(), 0x8916, struct.pack("16sH2s4s8x", b"eth0", socket.A
 	if err != nil {
 		t.Fatal(err)
 	}
+	load := func(rules []byte) {
+		t.Helper()
+		changed := filepath.Join(t.TempDir(), "changed.nft")
+		writeFile(t, changed, rules, 0o600)
+		l.run("/usr/sbin/nft", "-f", changed)
+	}
 	type without struct {
 		rule string // a regular expression
 		egressTry
@@ -827,9 +848,7 @@ fcntl.ioctl(socket.socket(), 0x8916, struct.pack("16sH2s4s8x", b"eth0", socket.A
 			t.Errorf("no rule is like %s", without.rule)
 			continue
 		}
-		changed := filepath.Join(t.TempDir(), "changed.nft")
-		writeFile(t, changed, rule.ReplaceAll(whole, nil), 0o600)
-		l.run("/usr/sbin/nft", "-f", changed)
+		load(rule.ReplaceAll(whole, nil))
 		if got := l.ask(without.from, without.kind, without.address, without.port); got != without.want {
 			t.Errorf("without %s: %s, want %s", without.rule, got, without.want)
 		}
@@ -839,13 +858,54 @@ fcntl.ioctl(socket.socket(), 0x8916, struct.pack("16sH2s4s8x", b"eth0", socket.A
 		t.Fatalf("with one rule less, the stranger and nobody else has to get something: %q", left)
 	}
 	// A packet can leave although no answer comes back.
-	changed := filepath.Join(t.TempDir(), "changed.nft")
-	writeFile(t, changed, bytes.ReplaceAll(whole, []byte("\t\tiifname {"), []byte("\t\t# iifname {")), 0o600)
-	l.run("/usr/sbin/nft", "-f", changed)
+	load(bytes.ReplaceAll(whole, []byte("\t\tiifname {"), []byte("\t\t# iifname {")))
 	l.ask(l.runs[0], "udp", egressNeighbour, "443")
 	if l.left() == left {
 		t.Error("without the rule for what leaves a lane, nothing leaves it")
 	}
+
+	// A connection to a stranger that opened while the rules were away is cut
+	// once they are back. The last rule for the endpoint does that.
+	last := regexp.MustCompile(`(?m)^\t\tip saddr .* meta skuid != .*\n`)
+	for _, test := range []struct {
+		rules []byte
+		want  string
+	}{{whole, "cut"}, {last.ReplaceAll(whole, nil), "stranger"}} {
+		load(regexp.MustCompile(`(?m)^\t\tip saddr .*\n`).ReplaceAll(whole, nil))
+		if got := l.opened(l.runs[2], l.lanes[1]+".1", func() { load(test.rules) }); got != test.want {
+			t.Errorf("a connection from before the rules: %s, want %s", got, test.want)
+		}
+	}
+}
+
+// opened is what a run gets over a connection that it opened before then.
+func (l *egressLab) opened(run, address string, then func()) string {
+	l.t.Helper()
+	command := hostCommand(l.docker, "exec", "--interactive", run, l.python, "-I", "-S", "-c", egressOpened, address)
+	command.Stderr = os.Stderr
+	input, err := command.StdinPipe()
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	output, err := command.StdoutPipe()
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	if err := command.Start(); err != nil {
+		l.t.Fatal(err)
+	}
+	lines := bufio.NewScanner(output)
+	if !lines.Scan() || lines.Text() != "open" {
+		l.t.Errorf("no connection: %q", lines.Text())
+	}
+	then()
+	_, _ = io.WriteString(input, "\n")
+	lines.Scan()
+	got := lines.Text()
+	if err := command.Wait(); err != nil {
+		l.t.Errorf("the run: %v", err)
+	}
+	return got
 }
 
 // seesWhatIsWrong changes one thing after another behind the tool's back.
