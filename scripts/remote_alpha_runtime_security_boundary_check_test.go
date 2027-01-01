@@ -1118,6 +1118,8 @@ func TestRemoteAlphaRuntimeSecurityBoundaryValidateSummaryAllowsWordsThatOnlyLoo
   "first line\ntask-runner-for-the-nightly-build",
   "first line\r.containers-registries.conf",
   "containers.example-registry.internal",
+  "k8s.example-registry.internal",
+  "build-7sk-for-the-nightly-host",
   "hvs.short",
   "sk-learn-tools"
 ]}`
