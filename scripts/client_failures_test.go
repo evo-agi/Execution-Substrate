@@ -283,7 +283,7 @@ func TestResultOfARunThatDidNotFinishSaysWhatHelps(t *testing.T) {
 	for _, tc := range []struct{ code, advice, runbook string }{
 		{
 			"result_incomplete",
-			"The run's result may be incomplete, because the run was stopped or how it ended was not recorded, as the message says. To get what is there, send GET /v1/executions/<run_id>/result?allow_incomplete=true. ",
+			"The run's result may be incomplete, because its workload did not end by itself or how it ended was not recorded, as the message says. To get what is there, send GET /v1/executions/<run_id>/result?allow_incomplete=true. ",
 			"For `409 result_incomplete`, the result may be incomplete: ask with `GET /v1/executions/{run_id}/result?allow_incomplete=true` to get what is there.",
 		},
 		{

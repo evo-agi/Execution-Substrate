@@ -1613,10 +1613,10 @@ and hold no credential.
 Home and temporary folders. `HOME` is `/execution/run/home` and `TMPDIR` is
 `/execution/run/tmp`. The supervisor creates both, empty, for `10000:10000`
 only. They are on the run's staging disk, so programs built there can be
-started. After the workload ends, the supervisor takes both folders back to
-the platform state owner, closed to everyone else; what is in them is neither
-read, normalized nor retained as a result, and stays in the staging tree like
-everything else there.
+started. When the supervisor hands the run's files back (section 9), it also
+takes both folders back to the platform state owner, closed to everyone else;
+what is in them is neither read, normalized nor retained as a result, and stays
+in the staging tree like everything else there.
 
 Time to finish. At its time limit, and when it is told to stop, a run on this
 profile gets `SIGTERM` and then up to 20 seconds to finish its result, more than
@@ -2531,10 +2531,11 @@ result only after the supervisor has handed the run's files back. When something
 ends the supervisor before that, for example the kernel or a power cut, the run
 has no result. Otherwise the supervisor does the same however the workload ends:
 
-1. Unless the workload has ended by itself, the supervisor sends `SIGTERM` to
-   every workload process and gives them time to finish. It goes on as soon as
-   all of them have ended. A program that a shell script started has the whole
-   time, also when the shell ends first.
+1. When the run is `timed_out` or `stopped`, or is `identity_lost` while its
+   workload still runs, the supervisor sends `SIGTERM` to every workload process
+   and gives them time to finish. It goes on as soon as all of them have ended.
+   A program that a shell script started has the whole time, also when the shell
+   ends first.
 2. It sends `SIGKILL` to every workload process that is left, and waits until
    none is. A background process therefore never outlives the run and never
    changes a file while the files are handed back.
@@ -2563,10 +2564,10 @@ The marker says how the workload ended:
 | `identity_lost` | lost its identity: the identity helper ended, or had no token for it | `1` | has no identity | 5 seconds, or none needed when it has ended |
 
 - The exit codes in the table are those that the supervisor records (section
-  12A). Without its record status shows the code that Nomad reports, if any, and
-  that can be another one: for example `137` when the supervisor was killed after
-  it had written the marker, or `1` instead of `0` or `125` when it could not
-  write the record.
+  12A). Without its record status can show another one, which Nomad reports: for
+  example `137` when the supervisor was killed after it had written the marker,
+  or `1` instead of `0` or `125` when it could not write the record. ES does not
+  believe a `0` that only Nomad reports (section 12A).
 - The first cause counts. A run that is cancelled while it finishes after its
   time limit stays `timed_out`, and gets at most the time a cancel leaves it.
 - A stop counts before the workload's own end: a run that is told to stop at
@@ -2582,8 +2583,7 @@ The marker says how the workload ended:
 - The exit code alone does not tell the end: a workload can itself exit with
   `124` or `143`.
 - A workload has ended by itself once its first process has. The supervisor
-  waits for no background process, so the entrypoint has to: what a background
-  process had not written by then is missing from the result.
+  waits for no background process, so the entrypoint has to.
 - `exited` does not say that the work succeeded. A workload that fails as it
   starts has ended by itself too, and so has a shell script when a program it
   started failed or was killed. For that, read the exit code in status and what
@@ -2704,22 +2704,20 @@ with a test that uses a result with such a setting.
   - `404 result_not_found` when it recorded no start, for example because the
     run was cancelled before Nomad placed it, or because its image could not be
     pulled. The workload never ran.
-- When the run is over and ES cannot read its marker or its result, or cannot
-  keep the result, the answer is `409 result_unavailable` too, with the message
-  `execution result bundle is not available`.
+- `409 result_unavailable` can also be the answer when the run is over, for
+  example when ES cannot read the run's marker.
 - A plain `GET /v1/executions/{run_id}/result` returns only the result of a
   workload that ended by itself. For an incomplete result it answers
-  `409 result_incomplete`, with a message that says how the workload ended. A
-  client that knows nothing of incomplete results can therefore never take one
-  for a complete result.
+  `409 result_incomplete`, with a message that says how the workload ended, or
+  that this was not recorded. A client that knows nothing of incomplete results
+  can therefore never take one for a complete result.
 - `GET /v1/executions/{run_id}/result?allow_incomplete=true` returns the result
   however the workload ended. An `allow_incomplete` with any other value, or
   given more than once, is `400 invalid_request`, and so is a query that ES
   cannot read whole (section 8).
 - A run with a marker that left no file in `/execution/run/result` answers
-  `404 result_not_found`, however its workload ended. So does a run without a
-  kept result whose staging folder is gone. A `404` never says that the workload
-  finished; its exit code in status does not either.
+  `404 result_not_found`, however its workload ended. A `404` never says that the
+  workload finished; its exit code in status does not either.
 - The current route shape, public `run_id` lookup, `application/gzip` encoding, and successful outcome-evidence headers are the active bounded compatibility retrieval path for those ES-owned bundles.
 - Result retention is idempotent:
   - repeated terminal `status`, `logs`, and `result` calls are safe
@@ -2848,9 +2846,8 @@ make an incomplete result look complete.
 Version 2, `result.commit.v2` with first line `es-retained-result-commit-v2`,
 is version 3 without the `workload_end` line. ES still reads it, with the end
 `not_recorded`, and no longer writes it. An ES from before version 3 reads only
-version 2, so on such an ES a version 3 result answers `result_unavailable`
-until ES is upgraded again. A run with records of both versions has no valid
-record. Version 1 of the record, `result.commit.v1` with first line
+version 2, so it cannot read a version 3 result. A run with records of both
+versions has no valid record. Version 1 of the record, `result.commit.v1` with first line
 `es-retained-result-commit-v1`, at most 512 bytes, had no submitter line. ES no longer reads or
 writes it: a final with only a v1 record is a final without a valid record.
 All integer fields are unsigned, fixed-width hexadecimal, most significant
@@ -2951,7 +2948,7 @@ Successful response is:
 | `allow_incomplete` has a value other than `true`, or is given more than once, or ES cannot read the whole query | `400` | `invalid_request` |
 | Execution is not terminal, result is not retained yet, or the retained result or its storage is not readable or usable | `409` | `result_unavailable` |
 | The result is incomplete, and the request does not say `allow_incomplete=true` | `409` | `result_incomplete` |
-| The run is over and its files were never handed back | `409` | `result_lost` |
+| The run started, is over, and never handed its files back | `409` | `result_lost` |
 | The run's result is over a result limit | `409` | `result_too_large` |
 | Execution is terminal but no retained result bundle exists | `404` | `result_not_found` |
 | Nomad unavailable or unusable runtime response while the endpoint still needs terminal lookup | `503` | `execution_runtime_unavailable` |
@@ -3135,7 +3132,7 @@ Successful response is `200` JSON with these fields:
 | Logs of a run that has ended not complete, or not known to be | `logs` | `409` | JSON | `logs_incomplete` |
 | Result not ready, not retained yet, or not readable or usable | `result` | `409` | JSON | `result_unavailable` |
 | Incomplete result, asked for without `allow_incomplete=true` | `result` | `409` | JSON | `result_incomplete` |
-| Run over without handing its files back | `result` | `409` | JSON | `result_lost` |
+| Run started, over, and never handed its files back | `result` | `409` | JSON | `result_lost` |
 | Result over a result limit | `result` | `409` | JSON | `result_too_large` |
 | Terminal execution has no retained result bundle | `result` | `404` | JSON | `result_not_found` |
 | Aggregate artifact evidence unavailable after registration | `:prepare`, `:submit` | `503` | JSON | `artifact_evidence_unavailable` |

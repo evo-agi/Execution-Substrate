@@ -230,7 +230,7 @@ client_next_step_for_category() {
           printf '%s\n' "ES cannot show that the run's log is complete, and asking again gives the same answer. To see what there is of it, request /v1/executions/<run_id>/logs?allow_incomplete=true; to get all of it, run the work again with less output, or write the output to /execution/run/result. ${diagnostics} ${reference}"
           ;;
         result_incomplete)
-          printf '%s\n' "The run's result may be incomplete, because the run was stopped or how it ended was not recorded, as the message says. To get what is there, send GET /v1/executions/<run_id>/result?allow_incomplete=true. ${diagnostics} ${reference}"
+          printf '%s\n' "The run's result may be incomplete, because its workload did not end by itself or how it ended was not recorded, as the message says. To get what is there, send GET /v1/executions/<run_id>/result?allow_incomplete=true. ${diagnostics} ${reference}"
           ;;
         result_lost)
           printf '%s\n' "The run is over and never handed its files back, so asking again gives the same answer: if you still need the result, submit the run again. The files are still in the host staging folder execution.staging_root_dir/<run_id>. ${diagnostics} ${reference}"
