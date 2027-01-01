@@ -1007,7 +1007,7 @@ whole run-root reclamation, adoption, or alternate claim path is selected.
 ### 7.4 Exact synchronized mutable-state inventory
 
 The non-test production source under `./es/...` and `./cmd/es/...` contains
-58 structurally synchronization-bearing fields: nine direct lock fields,
+60 structurally synchronization-bearing fields: eleven direct lock fields,
 four `atomic.Bool` fields, and 45 transitive reference, request or wrapper
 fields. The private fixture code is included in this source inventory. The
 private replay path remains runtime-unwired.
@@ -1023,6 +1023,8 @@ protects proof configuration.
 | Lock | `es/admission/internal/admissionstate:state.mu:sync.RWMutex` | The one-shot operational view of one Service, its monotonic withdrawal and supersession latches, and the last confirmation time | `State.Install`, `State.Withdraw`, `State.Confirm` | `State.Commissioned`, `State.Installable`, `State.Confirmable`, `State.Current`, `State.Inspect` | Admission service instance |
 | Lock | `es/app:App.mu:sync.RWMutex` | `started bool`, `listener net.Listener` | `App.Start` writes both. `App.Shutdown` writes `started`. | `App.Started` reads `started`. `App.Addr` reads `listener`. | App instance |
 | Lock | `es/runtimehelper:helperServer.mu:sync.RWMutex` | `token cachedToken` | `helperServer.fetchAndStoreToken` | `helperServer.currentToken` | Runtime-helper process |
+| Lock | `es/internal/runidentity:Reader.mu:sync.Mutex` | `newest keys`: Nomad's public keys as it last gave them, and when | `Reader.Read` | `Reader.Read`, which takes them as its own copy and checks with that outside the lock | ES process. Keys that are too old are asked for again |
+| Lock | `es/internal/runwatch:Watch.mu:sync.Mutex` | `waiting map[*waiter]struct{}`, who waits for the end of a run; `stop`, which ends the one question to Nomad under way; `newest Running`, what runs by Nomad's last answer; `closed bool` | `Watch.Wait`, `Watch.Ended`, `Watch.Close`, `Watch.watch` | The same methods | ES process. Nothing but `closed` is left when nobody waits |
 | Lock | `es/admission/internal/reliablesubmit:privateSealPermit.mu:sync.Mutex` | One permit's `used bool` burn latch | `privateSealPermit.consume`, `privateSealPermit.burn` | `privateSealPermit.consume`, `privateSealPermit.matchesAllocation` | One reservation and publication attempt |
 | Lock | `es/admission/internal/reliablesubmit:PrivateReplayProgressCustody.mu:sync.RWMutex` | Scope-2 custody handle, its closed state and coordination with issuer qualification | `OpenPrivateReplayProgressCustody` initializes before publication. `PrivateReplayProgressCustody.Close` clears custody under the write lock. | The read-locked lookup, freeze, reserve, publish, establish, original load, confirmation, progress read and mutation paths qualify through `PrivateReplayProgressCustody.qualified` before using the handle. | One issuing custody handle |
 | Lock | `es/admission/internal/reliablesubmit:OperationalCustody.mu:sync.RWMutex` | Open custody and held original borrows | `OperationalCustody.Close` | `OperationalCustody.WithOperationalOriginal`, `OperationalCustody.EstablishOperational`, `OperationalCustody.ExpireOperational`, `OperationalCustody.operationalAdmissionWrite`, `OperationalCustody.ConfigureOperationalCommitFaultForProof`, `OperationalCustody.ConfigureOperationalPrestageProofForProof`, `OperationalCustody.ConfigureOperationalReleaseProofForProof` | One issuing custody handle. `WithOperationalOriginal`, `EstablishOperational`, `ExpireOperational` and `operationalAdmissionWrite` (commission, advance and withdrawal) hold it in read mode; `Close` and the three proof configuration methods hold it in write mode. The lock is not reentrant, so neither `operationalAdmissionWrite` nor `ExpireOperational` may be reached from a callback of a borrow on the same handle. The proof methods configure only nil-default, instance-scoped proof within the test lifetime |
@@ -1097,7 +1099,11 @@ allocator and permit preflight ordering.
 package map, `reservedRuntimeEnvKeys`, is static lookup vocabulary. There is no package-level synchronization authority. The structural map scan
 follows three invocation-local references into the existing descriptor tree:
 `handoffOwner.stage`, `liveSender.owner`, and `liveSender.self`. They retain
-the held stage for revalidation and do not introduce a stage registry. SQLite owns committed claim, progress, key and grant/use state.
+the held stage for revalidation and do not introduce a stage registry. It also
+finds four maps of the lookup of a run: `Reader.algorithms`, which is static,
+`Reader.newest`, `Watch.newest` and `Watch.waiting`. They hold what Nomad
+answered last and who waits for its next answer, and no admission reads them.
+SQLite owns committed claim, progress, key and grant/use state.
 The private primitives protect handle and invocation lifetimes and one-use
 consumption. Reference carriers convey those same protections without
 independent authority. These fields confer no durable run truth, process-global

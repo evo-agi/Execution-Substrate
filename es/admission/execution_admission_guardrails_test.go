@@ -2608,9 +2608,8 @@ func TestExecutionSubstrateProductionHasNoA3LeaseRegistryOrPoisonDesign(t *testi
 		"execution-substrate/es/admission:handoffOwner.stage:*admission.stagingCustody",
 		"execution-substrate/es/admission:liveSender.owner:*admission.handoffOwner",
 		"execution-substrate/es/admission:liveSender.self:*admission.liveSender",
-		// The lookup of a run keeps Nomad's public keys and its last answer
-		// about what runs, and knows who waits for the next one. None of it
-		// outlives the process, holds a path or decides about an admission.
+		// The lookup of a run keeps what Nomad answered last and knows who
+		// waits for its next answer. No admission reads it.
 		"execution-substrate/es/internal/runidentity:Reader.algorithms:map[jose.SignatureAlgorithm]func(key any) bool",
 		"execution-substrate/es/internal/runidentity:Reader.newest:runidentity.keys",
 		"execution-substrate/es/internal/runwatch:Watch.newest:runwatch.Running",

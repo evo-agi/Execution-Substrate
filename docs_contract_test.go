@@ -12866,8 +12866,8 @@ func TestPrivateReplayProgressSynchronizationInventoryDocsContract(t *testing.T)
 			}
 		}
 	}
-	if len(want) != 58 {
-		t.Fatalf("expected 58 exact structural fields, got %d", len(want))
+	if len(want) != 60 {
+		t.Fatalf("expected 60 exact structural fields, got %d", len(want))
 	}
 	admission := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
 	section := docSection(t, admission, "### 7.4 Exact synchronized mutable-state inventory", "### 7.5 Rejected A3 topology inventory")
@@ -12955,7 +12955,7 @@ func checkPrivateReplayProgressSynchronizationInventory(section string, want map
 			return fmt.Errorf("missing exact field %q", field)
 		}
 	}
-	if counts["Lock"] != 9 || counts["Atomic"] != 4 || counts["Reference"] != 45 {
+	if counts["Lock"] != 11 || counts["Atomic"] != 4 || counts["Reference"] != 45 {
 		return fmt.Errorf("synchronization category counts differ: %v", counts)
 	}
 	for field, roles := range permitRoles {
@@ -12966,7 +12966,7 @@ func checkPrivateReplayProgressSynchronizationInventory(section string, want map
 	text := compactText(section)
 	for _, rule := range []string{
 		"non-test production source under `./es/...` and `./cmd/es/...`",
-		"58 structurally synchronization-bearing fields: nine direct lock fields, four `atomic.Bool` fields, and 45 transitive reference, request or wrapper fields",
+		"60 structurally synchronization-bearing fields: eleven direct lock fields, four `atomic.Bool` fields, and 45 transitive reference, request or wrapper fields",
 		"private replay path remains runtime-unwired",
 		"SQLite owns committed claim, progress, key and grant/use state",
 		"no package-level synchronization authority",
