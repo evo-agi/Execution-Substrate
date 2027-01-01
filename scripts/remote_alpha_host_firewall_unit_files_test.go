@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const hostFirewallUnitFilesPass, hostFirewallUnitFilesFail = "the files that systemd reads for the firewall: pass\n", "the files that systemd reads for the firewall: FAIL\n  "
@@ -437,6 +438,87 @@ func TestRemoteAlphaHostFirewallConfirmCopiesTheInstalledFilesBeforeTheTimerStop
 	// With space again the same confirm goes through.
 	if stdout, stderr, code := runHostFirewall(t, env, "--confirm"); code != 0 || !strings.Contains(stdout, "RESULT: confirmed") {
 		t.Fatalf("confirm: exit %d\n%s\n%s", code, stdout, stderr)
+	}
+}
+
+// While one run changes something, a second one that would change something too
+// says so and does nothing, and the first one ends as if it were alone. The
+// modes that only read still answer.
+func TestRemoteAlphaHostFirewallOneRunAtATimeChangesSomething(t *testing.T) {
+	t.Parallel()
+	env, state, ruleset, listing := appliedHostFirewallFakes(t)
+	lock := hostFirewallEnvValue(t, env, "REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR") + ".lock"
+	asked, goOn := filepath.Join(state, "asked"), filepath.Join(state, "go-on")
+	type result struct {
+		stdout, stderr string
+		code           int
+	}
+	first := make(chan result, 1)
+	go func() {
+		stdout, stderr, code := runHostFirewall(t, hostFirewallEnvWith(env, fmt.Sprintf(
+			"FAKE_AT_ENABLED=[[ -e '%[1]s' ]] || { touch '%[1]s'; for i in {1..1200}; do [[ ! -e '%[2]s' ]] || break; sleep 0.05; done; }", asked, goOn)), "--confirm")
+		first <- result{stdout, stderr, code}
+	}()
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Lstat(asked); err == nil {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatal("the first confirm does not ask whether the unit is enabled")
+		}
+	}
+	before := readCalls(t, state)
+	for _, mode := range []string{"--apply", "--confirm", "--rollback"} {
+		stdout, stderr, code := runHostFirewall(t, env, mode)
+		if code != 1 || stdout != "" || stderr != "error: another run holds "+lock+"; wait until it ends, then run --status. This one changed nothing\n" {
+			t.Errorf("%s next to a confirm: exit %d\n%s\n%s", mode, code, stdout, stderr)
+		}
+	}
+	if after := readCalls(t, state); after != before {
+		t.Errorf("the runs that were refused called\n%s", strings.TrimPrefix(after, before))
+	}
+	if stdout, stderr, _ := runHostFirewall(t, env, "--status"); !strings.Contains(stdout, "RESULT: ") {
+		t.Errorf("status next to a confirm:\n%s\n%s", stdout, stderr)
+	}
+	writeFile(t, goOn, nil, 0o644)
+	if got := <-first; got.code != 0 || !strings.Contains(got.stdout, "RESULT: confirmed") {
+		t.Errorf("the first confirm: exit %d\n%s\n%s", got.code, got.stdout, got.stderr)
+	}
+	for _, path := range []string{ruleset, listing, hostFirewallEnvValue(t, env, "REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH"), filepath.Join(state, "enabled"), filepath.Join(state, "loaded")} {
+		if _, err := os.Lstat(path); err != nil {
+			t.Errorf("confirmed, and then gone: %v", err)
+		}
+	}
+	if stdout, _, code := runHostFirewall(t, env, "--status"); code != 0 {
+		t.Errorf("status: exit %d\n%s", code, stdout)
+	}
+	// The lock went with the first run, and nobody else can open its file.
+	if stdout, stderr, code := runHostFirewall(t, env, "--rollback"); code != 0 {
+		t.Errorf("rollback: exit %d\n%s\n%s", code, stdout, stderr)
+	}
+	if info, err := os.Lstat(lock); err != nil || info.Mode() != 0o600 || info.Size() != 0 {
+		t.Errorf("%s: %v (%v)", lock, info, err)
+	}
+}
+
+// A lock that cannot be opened stops the run before it changes anything.
+func TestRemoteAlphaHostFirewallNeedsItsLock(t *testing.T) {
+	t.Parallel()
+	env, state, _, _ := appliedHostFirewallFakes(t)
+	lock := hostFirewallEnvValue(t, env, "REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR") + ".lock"
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(lock, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	before := readCalls(t, state)
+	for _, mode := range []string{"--apply", "--confirm", "--rollback"} {
+		if stdout, stderr, code := runHostFirewall(t, env, mode); code != 1 || stdout != "" || !strings.HasSuffix(stderr, "error: could not open "+lock+", for the reason above; nothing was changed\n") {
+			t.Errorf("%s: exit %d\n%s\n%s", mode, code, stdout, stderr)
+		}
+	}
+	if after := readCalls(t, state); after != before {
+		t.Errorf("called\n%s", strings.TrimPrefix(after, before))
 	}
 }
 

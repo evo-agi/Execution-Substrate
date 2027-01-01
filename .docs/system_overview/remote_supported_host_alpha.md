@@ -8292,6 +8292,10 @@ What it owns, and nothing else:
   `--apply` refuse until `--rollback` runs. At boot the loaded tables are
   the installed ruleset (or none), while the unconfirmed sshd drop-in may
   still be in place
+- the empty file `/var/lib/es-host-firewall.lock`, for root only. `--apply`,
+  `--confirm` and `--rollback` each hold a lock on it while they run, so a
+  second one at the same time says so and changes nothing. `--rollback` leaves
+  the file
 
 It reloads sshd. It does not touch other sshd files, Vault, Nomad, Docker or
 ES, and reads no secrets.

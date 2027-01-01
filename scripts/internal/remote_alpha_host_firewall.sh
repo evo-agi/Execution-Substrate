@@ -290,8 +290,9 @@ Scope:
   login only from SSH_PASSWORD_SOURCES, no keyboard-interactive login, no X11
   forwarding), the records of an --apply in RUN_DIR (/var/lib/es-host-firewall
   by default; they survive a reboot, so --status and --apply can tell an
-  apply that was never confirmed) and a transient es-host-firewall-rollback
-  timer. It reloads
+  apply that was never confirmed), a transient es-host-firewall-rollback
+  timer, and the empty file RUN_DIR.lock, which lets only one --apply,
+  --confirm or --rollback run at a time and stays. It reloads
   sshd and does not touch Docker's, ufw's or any other rules, other sshd
   files, Vault, Nomad or ES. One chain in table inet es_host_firewall keeps
   the source address of the box's own connections to Vault (Docker's
@@ -322,6 +323,22 @@ remote_alpha_host_firewall_die() {
 remote_alpha_host_firewall_require_root() {
   if [[ "$(id -u)" != "0" ]]; then
     remote_alpha_host_firewall_die "this mode must run as root (sudo)"
+    return 1
+  fi
+}
+
+# Of the modes that change something, one runs at a time: two at once could
+# take each other's records and undo what the other one installs. The lock ends
+# with this run. Its empty file stays, for root only, since everyone who can
+# open it can hold the lock.
+remote_alpha_host_firewall_lock() {
+  local lock="${REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR%/}.lock"
+  if ! { mkdir -p "$(dirname "${lock}")" && (umask 077; : >>"${lock}") && exec 9<"${lock}"; }; then
+    remote_alpha_host_firewall_die "could not open ${lock}, for the reason above; nothing was changed"
+    return 1
+  fi
+  if ! python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null; then
+    remote_alpha_host_firewall_die "another run holds ${lock}; wait until it ends, then run --status. This one changed nothing"
     return 1
   fi
 }
@@ -1300,6 +1317,12 @@ remote_alpha_host_firewall_main() {
   remote_alpha_host_firewall_defaults
   remote_alpha_host_firewall_validate_numbers || return 2
   remote_alpha_host_firewall_require_commands python3 || return 1
+  case "${mode}" in
+    apply|confirm|rollback)
+      remote_alpha_host_firewall_require_root || return 1
+      remote_alpha_host_firewall_lock || return 1
+      ;;
+  esac
   case "${mode}" in
     render) remote_alpha_host_firewall_py render ;;
     plan) remote_alpha_host_firewall_plan ;;

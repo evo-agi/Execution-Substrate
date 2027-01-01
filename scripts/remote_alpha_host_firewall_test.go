@@ -1483,6 +1483,7 @@ func TestRemoteAlphaHostFirewallArgumentsAndRoot(t *testing.T) {
 		"whether\n              only root can change what systemd reads for the firewall and\n              enabling it does nothing else, the source Vault sees",
 		"records of an earlier --apply in\n              RUN_DIR",
 		"(/var/lib/es-host-firewall\n  by default",
+		"the empty file RUN_DIR.lock, which lets only one --apply,\n  --confirm or --rollback run at a time and stays",
 		"Not egress lanes",
 	)
 	if _, stderr, code := runHostFirewall(t, hostFirewallBaseEnv(t, ""), "--apply", "--confirm"); code != 2 || !strings.Contains(stderr, "at most one mode") {
@@ -1518,7 +1519,8 @@ func TestRemoteAlphaHostFirewallArgumentsAndRoot(t *testing.T) {
 // FAKE_SYSTEMCTL_FAIL each call that is these words, and FAKE_NFT_ROLLBACK_FAIL
 // the loading of the rules from before --apply. FAKE_SYSTEMCTL_UNIT_STATIC
 // gives the firewall's unit no [Install]. FAKE_AT_RELOAD is what someone does
-// when systemd reloads.
+// when systemd reloads, and FAKE_AT_ENABLED when the script asks whether the
+// unit is enabled.
 func hostFirewallFakes(t *testing.T, ssEstablished string) (string, string) {
 	t.Helper()
 	fakeBin := t.TempDir()
@@ -1575,7 +1577,8 @@ case "$1" in
     esac ;;
   daemon-reload) eval "${FAKE_AT_RELOAD:-}" ;;
   stop) [[ -n "${FAKE_SYSTEMCTL_STOP_FAIL:-}" ]] && exit 1; echo dead >"$state/timer" ;;
-  is-enabled) if [[ "$*" == *nftables.service* ]]; then [[ -n "${FAKE_SYSTEMCTL_NFTABLES_ENABLED:-}" ]]; else word=${FAKE_SYSTEMCTL_UNIT_STATIC:+static}; [[ ! -f "$state/enabled" ]] || word=enabled; [[ "$*" == *es-host-firewall.service* && -n "$word" ]] && { [[ "$*" == *--quiet* ]] || echo "$word"; }; fi ;;
+  is-enabled) answer=$([[ -f "$state/enabled" ]] && echo enabled); [[ "$*" != "is-enabled es-host-firewall.service" ]] || eval "${FAKE_AT_ENABLED:-}"
+    if [[ "$*" == *nftables.service* ]]; then [[ -n "${FAKE_SYSTEMCTL_NFTABLES_ENABLED:-}" ]]; else word=${FAKE_SYSTEMCTL_UNIT_STATIC:+static}; [[ -z "$answer" ]] || word=enabled; [[ "$*" == *es-host-firewall.service* && -n "$word" ]] && { [[ "$*" == *--quiet* ]] || echo "$word"; }; fi ;;
   enable) touch "$state/enabled" ;;
   disable) rm -f "$state/enabled" ;;
   restart)
@@ -3565,6 +3568,7 @@ func TestRemoteAlphaHostFirewallDocsContract(t *testing.T) {
 		"no container interface has a global or unique-local IPv6 address",
 		"The new connection must come from an address inside `SSH_SOURCES` and not from loopback",
 		"under `/var/lib/es-host-firewall`. They are on disk so that an apply cut short by a reboot (which also ends the timer) stays visible",
+		"the empty file `/var/lib/es-host-firewall.lock`, for root only. `--apply`, `--confirm` and `--rollback` each hold a lock on it while they run, so a second one at the same time says so and changes nothing. `--rollback` leaves the file",
 		"`/proc/sys/net/bridge/bridge-nf-call-iptables`, which exists whether it is a module or built in",
 		"a real UDP service on such a port is blocked like any other unlisted listener",
 		"the bound CIDR limits by network, not by workload",
