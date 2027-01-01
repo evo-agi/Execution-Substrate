@@ -2188,9 +2188,10 @@ func TestUserIdentityESUpgradeRestoreKeepsTheBinding(t *testing.T) {
 		b.mustOK(b.box("status"), "status after the refused restore")
 	})
 
-	// An ES from before the binding refuses it, and without it would trust the
-	// user CA for the operator. So the user CA goes before the settings that
-	// such an ES needs come back.
+	// An older ES gives every run an identity, so a user let in since goes out
+	// before the settings that it needs come back. An ES from before the
+	// binding also refuses the binding, and without it would trust the user CA
+	// for the operator, so for that one the user CA goes too.
 	t.Run("going back to an ES from before the binding", func(t *testing.T) {
 		t.Parallel()
 		b := newUserIdentityBox(t)
@@ -2206,23 +2207,31 @@ func TestUserIdentityESUpgradeRestoreKeepsTheBinding(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &dropped); code != 0 || err != nil || dropped.BackupDir == "" {
 			t.Fatalf("drop-retired-settings exited %d: %s", code, out)
 		}
-		putBack := func() {
-			t.Helper()
-			if out, code := upgrade(t, b, "put-back-identity-settings", "--backup-dir", dropped.BackupDir); code != 0 {
-				t.Fatalf("put-back-identity-settings exited %d: %s", code, out)
-			}
+		putBack := func() (string, int) {
+			return upgrade(t, b, "put-back-identity-settings", "--backup-dir", dropped.BackupDir)
 		}
 		b.mint("claude")
 		b.mustOK(b.box("allow", "--name", "claude", "--apply"), "allow")
+		before := b.snapshot()
+		if out, code := putBack(); code != 1 || !strings.Contains(out, "es.json has what the backup's does not: the caller user/claude; ") {
+			t.Fatalf("put-back-identity-settings with a user let in since exited %d: %s", code, out)
+		}
+		requireSameUserIdentitySnapshot(t, before, b.snapshot(), "a refused put-back-identity-settings")
+
+		b.mustOK(b.box("revoke", "--name", "claude", "--apply"), "revoke")
 		current := mustReadUserIdentityFile(t, b.esConfig)
-		putBack()
+		if out, code := putBack(); code != 0 {
+			t.Fatalf("put-back-identity-settings after revoke exited %d: %s", code, out)
+		}
 		if !bindsUserAlone(t, b.esConfig, b.userCASHA256()) {
 			t.Fatalf("the settings came back and the binding is gone: %s", mustReadUserIdentityFile(t, b.esConfig))
 		}
 		writeUserIdentityFile(t, b.esConfig, current, 0o640)
 
 		b.mustOK(b.box("revoke", "--name", "claude", "--remove-ca", "--apply"), "revoke --remove-ca")
-		putBack()
+		if out, code := putBack(); code != 0 {
+			t.Fatalf("put-back-identity-settings after revoke --remove-ca exited %d: %s", code, out)
+		}
 		b.requireUserCAGone("after revoke --remove-ca and the settings came back")
 		if got := parsedJSON(t, string(mustReadUserIdentityFile(t, b.esConfig))); !reflect.DeepEqual(got, older) {
 			t.Fatalf("es.json is not as the older ES had it:\n%s\nwant\n%s", jsonText(t, got), jsonText(t, older))

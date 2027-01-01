@@ -37,7 +37,9 @@ host steps:
   put-back-identity-settings
                   (root) before such an ES comes back: take the settings of
                   that identity, and nothing else, from a backup of
-                  drop-retired-settings into the installed es.json
+                  drop-retired-settings into the installed es.json; refuse
+                  while es.json lets in a caller, or has a workload grant,
+                  that the backup's does not
 
 and the host-independent pieces they are built on:
 
@@ -263,16 +265,42 @@ def drop_workload_identity_settings(doc):
     return doc, changes
 
 
+def let_in_since(doc, old):
+    """Name each allowlist entry, workload grant and egress lane that doc has
+    and old, an earlier es.json, does not have exactly so."""
+    def entries(config, *path):
+        for key in path:
+            config = config.get(key) if isinstance(config, dict) else None
+        return config if isinstance(config, list) else []
+
+    found = []
+    for what, label, path in (("caller", None, ("authorization", "allowed_spiffe_path_prefixes")),
+                              ("workload grant", "id", ("admission_policy", "workload_grants", "rules")),
+                              ("egress lane", "name", ("admission_policy", "workload_grants", "egress_lanes"))):
+        before = entries(old, *path)
+        found += [f"the {what} {entry.get(label) if isinstance(entry, dict) else entry}"
+                  for entry in entries(doc, *path) if entry not in before]
+    return found
+
+
 def put_back_identity_settings(doc, old):
     """Return (new_doc, changes): doc with the settings of the shared workload
     identity that old has and doc lacks. Everything doc has stays as it is:
     old is an earlier es.json, and may lack a limit the owner has set since or
-    allow what the owner has taken away since."""
+    allow what the owner has taken away since. An ES that reads the result gives
+    every run on the default profile that identity, so a doc that lets in
+    anyone old does not is refused."""
     old_execution = old.get("execution") if isinstance(old.get("execution"), dict) else {}
     settings = {key: old[key] for key in WORKLOAD_IDENTITY_SETTINGS if key in old}
     execution_settings = {key: old_execution[key] for key in WORKLOAD_IDENTITY_EXECUTION_SETTINGS if key in old_execution}
     if not settings and not execution_settings:
         raise Refusal("the backup's es.json has no setting of the shared workload identity; nothing was changed")
+    since = let_in_since(doc, old)
+    if since:
+        more = f" and {len(since) - 5} others" if len(since) > 5 else ""
+        raise Refusal(f"es.json has what the backup's does not: {', '.join(since[:5])}{more}; the older ES would give "
+                      "every run on the default profile the shared workload identity, so take these out first (a user "
+                      "with scripts/remote_alpha_user_identity.sh revoke) or keep the current ES; nothing was changed")
     changes = [f"{key} (put back)" for key in settings if key not in doc]
     doc = {**settings, **doc}
     if execution_settings:

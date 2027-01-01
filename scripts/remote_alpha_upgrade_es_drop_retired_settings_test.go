@@ -558,6 +558,21 @@ func TestRemoteAlphaUpgradeESPutBackIdentitySettingsRefusals(t *testing.T) {
 		addWorkloadIdentitySettings(doc)
 		return jsonText(t, doc)
 	}
+	withGrants := func(t *testing.T, callers ...any) string {
+		doc := httpsBoxESConfig(t)
+		addWorkloadIdentitySettings(doc)
+		doc["admission_policy"] = exampleWorkloadGrantsFor(t, callers...)
+		return jsonText(t, doc)
+	}
+	editESConfig := func(t *testing.T, h *upgradeHost, edit func(map[string]any)) {
+		doc := parsedJSON(t, mustRead(t, h.path(dropSettingsESConfig)))
+		edit(doc)
+		h.write(dropSettingsESConfig, jsonText(t, doc), 0o640)
+	}
+	letInSince := func(names string) string {
+		return "es.json has what the backup's does not: " + names + "; the older ES would give every run on the default profile the shared workload identity, " +
+			"so take these out first (a user with scripts/remote_alpha_user_identity.sh revoke) or keep the current ES; nothing was changed"
+	}
 	for _, c := range []struct {
 		name, older string
 		edit        func(t *testing.T, h *upgradeHost, backupDir string)
@@ -587,6 +602,32 @@ func TestRemoteAlphaUpgradeESPutBackIdentitySettingsRefusals(t *testing.T) {
 		{"an es.json with a repeated key", withIdentity(t), func(t *testing.T, h *upgradeHost, _ string) {
 			h.write(dropSettingsESConfig, strings.Replace(mustRead(t, h.path(dropSettingsESConfig)), "{\n", "{\n  \"http\": {},\n", 1), 0o640)
 		}, "cannot read /etc/execution-substrate/es.json (the key 'http' is repeated); nothing was changed"},
+		{"a caller let in since", withIdentity(t), func(t *testing.T, h *upgradeHost, _ string) {
+			editESConfig(t, h, func(doc map[string]any) {
+				authorization := doc["authorization"].(map[string]any)
+				authorization["allowed_spiffe_path_prefixes"] = append(authorization["allowed_spiffe_path_prefixes"].([]any), "service/new")
+			})
+		}, letInSince("the caller service/new")},
+		{"a workload grant added since", withIdentity(t), func(t *testing.T, h *upgradeHost, _ string) {
+			editESConfig(t, h, func(doc map[string]any) { doc["admission_policy"] = exampleWorkloadGrantsFor(t, "operator/local") })
+		}, letInSince("the workload grant operator-local-default, the egress lane unrestricted")},
+		{"a workload grant widened since", withGrants(t, "operator/local", "service/old"), func(t *testing.T, h *upgradeHost, _ string) {
+			editESConfig(t, h, func(doc map[string]any) {
+				grants := doc["admission_policy"].(map[string]any)["workload_grants"].(map[string]any)
+				grants["rules"].([]any)[1].(map[string]any)["caller_principal"] = "spiffe://execution.internal/operator/local"
+			})
+		}, letInSince("the workload grant service-old-default")},
+		{"an egress lane changed since", withGrants(t, "operator/local"), func(t *testing.T, h *upgradeHost, _ string) {
+			editESConfig(t, h, func(doc map[string]any) {
+				grants := doc["admission_policy"].(map[string]any)["workload_grants"].(map[string]any)
+				grants["egress_lanes"].([]any)[0].(map[string]any)["reaches_workload_vault"] = false
+			})
+		}, letInSince("the egress lane unrestricted")},
+		{"many let in since", withIdentity(t), func(t *testing.T, h *upgradeHost, _ string) {
+			editESConfig(t, h, func(doc map[string]any) {
+				doc["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"a/1", "a/2", "a/3", "a/4", "a/5", "a/6", "a/7"}}
+			})
+		}, letInSince("the caller a/1, the caller a/2, the caller a/3, the caller a/4, the caller a/5 and 2 others")},
 		{"no execution section", withIdentity(t), func(t *testing.T, h *upgradeHost, _ string) {
 			doc := parsedJSON(t, mustRead(t, h.path(dropSettingsESConfig)))
 			delete(doc, "execution")
