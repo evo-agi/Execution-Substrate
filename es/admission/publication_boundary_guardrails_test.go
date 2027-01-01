@@ -6,6 +6,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"maps"
 	"os"
 	"path/filepath"
@@ -27,7 +28,7 @@ func TestAdmissionVerifiesSignedEvidenceEnvelopeAndPackageIdentity(t *testing.T)
 	service := fixture.service()
 	request := fixture.prepareRequest()
 
-	artifact, err := service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifact{
+	artifact, err := service.prepareArtifactFromDiscovery(t.Context(), request, fixture.trustModel, discoveredArtifact{
 		discovery: fixture.discovery,
 		evidence:  fixture.evidence,
 	})
@@ -43,7 +44,7 @@ func TestAdmissionVerifiesSignedEvidenceEnvelopeAndPackageIdentity(t *testing.T)
 
 	tamperedEvidence := fixture.evidence
 	tamperedEvidence.Claims.Admission.Execution.Runtime.EnvironmentVariables = append(tamperedEvidence.Claims.Admission.Execution.Runtime.EnvironmentVariables, "TAMPERED_AFTER_SIGNING")
-	_, err = service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifact{
+	_, err = service.prepareArtifactFromDiscovery(t.Context(), request, fixture.trustModel, discoveredArtifact{
 		discovery: fixture.discovery,
 		evidence:  tamperedEvidence,
 	})
@@ -53,7 +54,7 @@ func TestAdmissionVerifiesSignedEvidenceEnvelopeAndPackageIdentity(t *testing.T)
 
 	mismatchedDiscovery := fixture.discovery
 	mismatchedDiscovery.Payload.Digest = labeledDigest("99")
-	_, err = service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifact{
+	_, err = service.prepareArtifactFromDiscovery(t.Context(), request, fixture.trustModel, discoveredArtifact{
 		discovery: mismatchedDiscovery,
 		evidence:  fixture.evidence,
 	})
@@ -77,7 +78,7 @@ func TestAdmissionUsesOnlyNarrowExecutionClaimsFromEvidence(t *testing.T) {
 		record.Claims.Admission.Execution.Access.NetworkAccess = false
 	})
 
-	artifact, err := service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, artifactEvidence))
+	artifact, err := service.prepareArtifactFromDiscovery(t.Context(), request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, artifactEvidence))
 	if err != nil {
 		t.Fatalf("expected narrow execution claims to prepare, got %+v", err)
 	}
@@ -97,7 +98,7 @@ func TestAdmissionUsesOnlyNarrowExecutionClaimsFromEvidence(t *testing.T) {
 	request.Invocation.Env = map[string]string{
 		"UNDECLARED_MODE": "test",
 	}
-	_, err = service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, artifactEvidence))
+	_, err = service.prepareArtifactFromDiscovery(t.Context(), request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, artifactEvidence))
 	if err == nil || err.Code != codeInvalidRequest || !strings.Contains(err.Message, "environment key is not allowed") {
 		t.Fatalf("expected evidence runtime env allowlist to guard request env, got %+v", err)
 	}
@@ -108,7 +109,7 @@ func TestAdmissionTreatsPublicationAsSignedButNotESGrammar(t *testing.T) {
 	service := fixture.service()
 	request := fixture.prepareRequest()
 
-	baseline, err := service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, fixture.evidence))
+	baseline, err := service.prepareArtifactFromDiscovery(t.Context(), request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, fixture.evidence))
 	if err != nil {
 		t.Fatalf("expected baseline evidence to prepare, got %+v", err)
 	}
@@ -129,7 +130,7 @@ func TestAdmissionTreatsPublicationAsSignedButNotESGrammar(t *testing.T) {
 			BuildLogDigest: labeledDigest("55"),
 		}
 	})
-	preparedWithVariedPublication, err := service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, variedPublication))
+	preparedWithVariedPublication, err := service.prepareArtifactFromDiscovery(t.Context(), request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, variedPublication))
 	if err != nil {
 		t.Fatalf("expected validly signed publication variation to prepare, got %+v", err)
 	}
@@ -138,17 +139,19 @@ func TestAdmissionTreatsPublicationAsSignedButNotESGrammar(t *testing.T) {
 	}
 
 	// The publisher principal is the one publication claim ES reads, as a
-	// workload grant match fact (.docs/execution_lifecycle/contracts.md,
-	// section 5B). Since claims schema v2 it is also an identity fact
+	// workload grant match fact and as the publisher that the record of
+	// admission decisions names (.docs/execution_lifecycle/contracts.md,
+	// sections 5B and 5C). Since claims schema v2 it is also an identity fact
 	// (claims.package.identity.publisher_principal, equal to it), so another
-	// publisher's copy is another artifact with another digest. It reaches
-	// that grant fact and the artifact digest, and nothing else.
+	// publisher's copy is another artifact with another digest. In the
+	// prepared artifact it reaches that grant fact and the artifact digest,
+	// and nothing else.
 	const otherPublisher = "spiffe://execution.internal/service/other-publisher"
 	publisherFixture := fixture.withPublisher(t, otherPublisher).resealed(t)
 	if publisherFixture.discovery.Artifact.ArtifactDigest == fixture.discovery.Artifact.ArtifactDigest {
 		t.Fatal("another publisher's copy of the artifact must have another artifact digest")
 	}
-	preparedWithVariedPublisher, err := service.prepareArtifactFromDiscovery(publisherFixture.prepareRequest(), fixture.trustModel, discoveredArtifactWithEvidence(t, publisherFixture.discovery, publisherFixture.evidence))
+	preparedWithVariedPublisher, err := service.prepareArtifactFromDiscovery(t.Context(), publisherFixture.prepareRequest(), fixture.trustModel, discoveredArtifactWithEvidence(t, publisherFixture.discovery, publisherFixture.evidence))
 	if err != nil {
 		t.Fatalf("expected a validly signed publisher variation to prepare, got %+v", err)
 	}
@@ -174,14 +177,14 @@ func TestAdmissionTreatsPublicationAsSignedButNotESGrammar(t *testing.T) {
 	// One publisher's record cannot stand in for another's artifact: the
 	// registry serving the other publisher's record under the first
 	// publisher's digest, for a request naming that digest, is refused.
-	_, err = service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, publisherFixture.evidence))
+	_, err = service.prepareArtifactFromDiscovery(t.Context(), request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, publisherFixture.evidence))
 	if err == nil || err.Code != codeInvalidRequest || !strings.Contains(err.Message, "artifact digest mismatch between request and artifact evidence") {
 		t.Fatalf("another publisher's record served for the first publisher's digest must be refused, got %+v", err)
 	}
 
 	tamperedPublication := variedPublication
 	tamperedPublication.Claims.Package.Publication.BuilderService = "tampered-after-signing"
-	_, err = service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, tamperedPublication))
+	_, err = service.prepareArtifactFromDiscovery(t.Context(), request, fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, tamperedPublication))
 	if err == nil || err.Code != codeArtifactEvidenceInvalid || !strings.Contains(err.Message, "signature verification failed") {
 		t.Fatalf("expected tampered signed publication bytes to fail evidence integrity, got %+v", err)
 	}
@@ -205,8 +208,9 @@ func TestAdmissionDTOsExcludePublicationARSSupportAndCPGrammar(t *testing.T) {
 		"publication",
 		"builder_service",
 		"invoker",
-		// Workload grants read the publisher principal only to match a
-		// grant (.docs/execution_lifecycle/contracts.md, section 5B).
+		// ES reads the publisher principal only to match a workload grant and
+		// for the record of admission decisions, which no route serves
+		// (.docs/execution_lifecycle/contracts.md, sections 5B and 5C).
 		"publisher",
 		"publisher_principal",
 		"policy_decisions",
@@ -741,9 +745,13 @@ func TestPublicationAllowRuleJudgesTheCodeNotTheLine(t *testing.T) {
 		"\treturn workloadGrantEvidenceFacts{\n\t\tpublisherPrincipal: artifactEvidence.Claims.Package.Publication.Invoker.Principal,\n" +
 		"\t\tsignerKeyID:        artifactEvidence.Seal.KeyID,\n\t}\n}\n\n" +
 		"func zzKey(f workloadGrantEvidenceFacts) string { return f.publisherPrincipal }\n"
+	const record = "package admission\n\n" +
+		"func (d *decision) evidenceVerified(facts workloadGrantEvidenceFacts) {\n" +
+		"\tif judged := d.judged(); judged != nil {\n\t\tjudged.Publisher = facts.publisherPrincipal\n\t}\n}\n"
 	for name, test := range map[string]struct{ file, source string }{
 		"the policy seam type and its constructors": {"policy.go", policy},
 		"the workload grant publisher read":         {"workload_grants.go", grants},
+		"the publisher in the decision record":      {"decision_record.go", record},
 	} {
 		t.Run("allowed: "+name, func(t *testing.T) {
 			if got := refused(test.file, test.source); len(got) != 0 {
@@ -806,6 +814,19 @@ func TestPublicationAllowRuleJudgesTheCodeNotTheLine(t *testing.T) {
 			"\nfunc zz() string { publisherPrincipal := \"\"; return publisherPrincipal }\n", "19:publisher"},
 		"a key of that name in a literal of another type": {"workload_grants.go", grants +
 			"\nvar zz = struct{ publisherPrincipal string }{publisherPrincipal: \"\"}\n", "19:publisher"},
+		"the decision record's publisher in another file": {"service.go", record, "5:Publisher"},
+		"the decision record's publisher in another method": {"decision_record.go", strings.Replace(record,
+			"evidenceVerified(", "evidenceRead(", 1), "5:Publisher"},
+		"the decision record's publisher in a method of another type": {"decision_record.go", strings.Replace(record,
+			"(d *decision)", "(d *Service)", 1), "5:Publisher"},
+		"the decision record's publisher in a function": {"decision_record.go", strings.Replace(record,
+			"func (d *decision) ", "func ", 1), "5:Publisher"},
+		"the decision record's publisher from another value": {"decision_record.go", strings.Replace(record,
+			"facts.publisherPrincipal", "d.claimed", 1), "5:Publisher"},
+		"the grant fact written elsewhere in the decision record": {"decision_record.go", strings.Replace(record,
+			"judged.Publisher =", "d.stage =", 1), "5:publisher"},
+		"the publisher read back from the decision record": {"decision_record.go", record +
+			"\nfunc zz(d *decision) string { return d.known.Artifact.Publisher }\n", "9:Publisher"},
 		"another publisher identifier in workload_grants.go": {"workload_grants.go", grants +
 			"\nvar zzPublisherName = 1\n", "19:Publisher"},
 	} {
@@ -1408,18 +1429,52 @@ func allowedPublicationOccurrence(occurrence publicationSourceOccurrence) bool {
 	case "Invoker":
 		return workloadGrantPublisherRead(occurrence)
 	case "Publisher", "publisher":
-		return workloadGrantPublisherField(occurrence)
+		return workloadGrantPublisherField(occurrence) || decisionRecordPublisher(occurrence)
 	}
 	return false
+}
+
+// The record of admission decisions names the publisher of the artifact ES
+// judged (.docs/execution_lifecycle/contracts.md, section 5C). One statement
+// of decision_record.go writes it, from the grant fact, and no other code that
+// the guard reads names it. The guard looks for names: code that prints,
+// encodes or compares a whole entry names none and passes.
+const (
+	decisionRecordFile          = "decision_record.go"
+	decisionRecordWriteMethod   = "evidenceVerified"
+	decisionRecordPublisherText = "judged.Publisher = facts.publisherPrincipal"
+)
+
+// decisionRecordPublisher allows Publisher and publisherPrincipal only as the
+// two selectors of that statement, in that method of decision.
+func decisionRecordPublisher(occurrence publicationSourceOccurrence) bool {
+	identifier, ok := occurrence.node.(*ast.Ident)
+	if !ok || occurrence.file != decisionRecordFile || occurrence.syntax == nil {
+		return false
+	}
+	ancestors := astAncestors(occurrence.syntax, identifier)
+	if len(ancestors) < 4 {
+		return false
+	}
+	// File > FuncDecl > ... > AssignStmt > SelectorExpr.
+	method, isMethod := ancestors[1].(*ast.FuncDecl)
+	assign, isAssign := ancestors[len(ancestors)-2].(*ast.AssignStmt)
+	selector, isSelector := ancestors[len(ancestors)-1].(*ast.SelectorExpr)
+	return isMethod && isAssign && isSelector && selector.Sel == identifier &&
+		method.Recv != nil && len(method.Recv.List) == 1 && types.ExprString(method.Recv.List[0].Type) == "*decision" &&
+		method.Name.Name == decisionRecordWriteMethod &&
+		len(assign.Lhs) == 1 && len(assign.Rhs) == 1 &&
+		types.ExprString(assign.Lhs[0])+" "+assign.Tok.String()+" "+types.ExprString(assign.Rhs[0]) == decisionRecordPublisherText
 }
 
 // Workload grants match on one AGS publication claim, the publisher
 // principal claims.package.publication.invoker.principal, and on nothing
 // else from claims.package.publication (.docs/execution_lifecycle/contracts.md,
 // section 5B). ES reads it in one function of workload_grants.go, and keeps
-// it in one field of one grant-facts type there. Nothing else is allowed:
-// not another publication claim, not the same read elsewhere, and not a
-// publisher field of any other type.
+// it in one field of one grant-facts type there. Besides these and the one
+// statement that decisionRecordPublisher allows, nothing is allowed: not
+// another publication claim, not the same read elsewhere, and not a publisher
+// field of any other type.
 const (
 	workloadGrantFile          = "workload_grants.go"
 	workloadGrantReadFunction  = "workloadGrantEvidenceFactsFrom"

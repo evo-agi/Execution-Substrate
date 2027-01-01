@@ -57,7 +57,7 @@ owns:
 | Says | What ES decided about one request, and on which facts | Where one run went and how it ended |
 | Covers | Admission decisions, refusals too | Only runs that ES admitted on a `:submit` |
 | Changes | Never, once written | Until it is closed (section 5); after that only when ES deletes output |
-| ES reads it | Never, for any decision or answer | To decide who may ask, to answer about the run, and to tell whether a `cancel` still has anything to stop |
+| ES reads it | Never to decide or answer by what an entry says; ES only counts the entries, to know whether there is room for one more | To decide who may ask, to answer about the run, and to tell whether a `cancel` still has anything to stop |
 
 The run record names its entry in the other record and repeats only the run ID
 and the submitter from it. It needs its own copy because access depends on the

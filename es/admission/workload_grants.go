@@ -38,8 +38,9 @@ type workloadGrantEvidenceFacts struct {
 
 // workloadGrantEvidenceFactsFrom reads the grant facts from evidence whose
 // seal ES has verified. The publisher principal is the one AGS publication
-// claim ES admission reads, and it reads it only to match workload grants:
-// it never becomes ES request or response grammar. The signed canonical
+// claim ES admission reads, and it reads it only to match workload grants and
+// to name the publisher in the record of admission decisions: it never becomes
+// ES request or response grammar. The signed canonical
 // forms of both values are trimmed, so the trimmed values are the ones the
 // evidence signature covers. A guard test allows the publication field names
 // in this function only.
@@ -212,8 +213,12 @@ func (s *Service) decideWorkloadGrants(ctx context.Context, req PrepareRequest, 
 	if profileErr != nil {
 		return workloadGrantDecision{}, profileErr
 	}
+	decision := decisionFrom(ctx)
+	decision.profile(profile.name, profile.limits(req))
 	facts := newWorkloadGrantFacts(grantcaller.From(ctx), profile.name, artifact)
-	return workloadGrantsFromConfig(s.cfg.AdmissionPolicy).decide(facts)
+	granted, refusal := workloadGrantsFromConfig(s.cfg.AdmissionPolicy).decide(facts)
+	decision.lane(granted.egressLane)
+	return granted, refusal
 }
 
 // networkAccessNotGrantedError is the denial of the network grant policy,
