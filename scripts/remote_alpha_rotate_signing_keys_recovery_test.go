@@ -32,6 +32,7 @@ func (h *rotationHost) runPausedAt(point string, during func(), args ...string) 
 	if err := cmd.Start(); err != nil {
 		h.t.Fatal(err)
 	}
+	h.pid = cmd.Process.Pid
 	h.t.Cleanup(func() { _ = cmd.Process.Kill() })
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()

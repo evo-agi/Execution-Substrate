@@ -511,6 +511,65 @@ func (h *rotationE2EHost) signer(name string) (keyID, keyName string) {
 	return doc.Signer.KeyID, doc.Signer.KeyName
 }
 
+// TestSigningKeyRotationRefusesWhileTheStoreIsAway: a running AGS that signs
+// through the store is not ready then, and both commands ask AGS. Nothing is
+// changed, and AGS needs no restart once the store is back.
+func TestSigningKeyRotationRefusesWhileTheStoreIsAway(t *testing.T) {
+	h := newRotationE2EHost(t)
+	files := []string{h.config("ags"), h.config("egs"), h.config("es"), h.path(rotationE2EIndex)}
+	var before [][]byte
+	for _, file := range files {
+		before = append(before, h.read(file))
+	}
+	f := h.stack.fixture
+	// The fake curl gives the rotation what AGS itself says now, and still says
+	// that ES is ready.
+	setStore := func(available bool) {
+		t.Helper()
+		f.agsStore.Memory.SetAvailable(available)
+		f.egsStore.Memory.SetAvailable(available)
+		response := doJSONRequest(t, h.stack.ags.Addr(), http.MethodGet, "/health",
+			f.clientTLSConfigForServer(t, f.agsServerName, operatorCallerPath, false), nil)
+		defer response.Body.Close()
+		body := strings.TrimSpace(string(mustReadBody(t, response.Body)))
+		curl := strings.Replace(rotationE2ECurl, "[[ \"${@: -1}\" == */health ]]",
+			fmt.Sprintf("[[ \"${@: -1}\" == *:%d/health ]] && printf '%%s\\n200' '%s' && exit\n[[ \"${@: -1}\" == */health ]]", h.ports["ags"], body), 1)
+		if err := os.WriteFile(filepath.Join(h.bin, "curl"), []byte(curl), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requireReady := func() {
+		t.Helper()
+		if report, stderr, code := h.run("check"); code != 0 || report["result"] != "ready" {
+			t.Fatalf("check exit %d result %v problems %v\nstderr %s", code, report["result"], report["problems"], stderr)
+		}
+	}
+
+	setStore(true)
+	requireReady()
+	setStore(false)
+	for _, command := range []string{"check", "apply"} {
+		report, stderr, code := h.run(command)
+		problems, _ := report["problems"].([]any)
+		if code != 1 || len(problems) != 1 || !strings.HasPrefix(fmt.Sprint(problems[0]), "ARS, EGS, AGS and ES must all run, ") {
+			t.Fatalf("%s exit %d problems %v, want only that the services must run\nstderr %s", command, code, problems, stderr)
+		}
+	}
+	for i, file := range files {
+		if !bytes.Equal(h.read(file), before[i]) {
+			t.Errorf("%s changed", file)
+		}
+	}
+	if calls := string(h.read(filepath.Join(h.state, "calls.log"))); strings.Contains(calls, "stop") || strings.Contains(calls, "start") {
+		t.Errorf("a service was stopped or started:\n%s", calls)
+	}
+	if backups, err := os.ReadDir(h.path("var/backups/execution-substrate-signing-keys")); err == nil && len(backups) != 0 {
+		t.Errorf("there are %d backups, want none", len(backups))
+	}
+	setStore(true)
+	requireReady()
+}
+
 // TestSigningKeyRotationEndToEnd publishes artifact X, rotates the keys,
 // and restarts the four services from the rotated files. ES refuses a
 // record sealed with the old AGS key and an EGS that still signs with the
