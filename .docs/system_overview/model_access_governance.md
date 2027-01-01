@@ -409,9 +409,9 @@ The ledger is also the access record. It is a file of JSON lines. The first
 line names the format, the run, its address, its scope and its end. A request
 with a reservation has one line when it is reserved and one when it ends, also
 when nothing could be sent. Where the second one is missing, the request is
-still going on, or MAGS has not written its end. After a crash, for example, it
-is missing until the run's identity is shown again, and for a run that is over
-it stays missing. A request that MAGS refuses before that has one line:
+still going on, or MAGS has not written its end. After a crash, for example,
+MAGS writes it only before the next line of that ledger, and for a run that is
+over it stays missing. A request that MAGS refuses before that has one line:
 
 ```jsonl
 {"schema":{"name":"model-access-governance.spend-ledger","version":"v1"},"run":{"id":"run-0123456789abcdef","address":"10.0.0.7"},"scope":"anthropic-coding","expires_at":"2027-01-02T16:04:05Z"}
