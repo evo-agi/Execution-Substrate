@@ -4045,6 +4045,28 @@ func TestOperationalAdmissionBuildWithoutReleaseCannotCommissionOrAdvance(t *tes
 	}
 }
 
+// Without the owner's policy a Service has no admission content: the content
+// names the rules it enforces, and it would have none to name.
+func TestOperationalAdmissionWithoutTheOwnersPolicyHasNoContent(t *testing.T) {
+	f := makeOperationalFixture(t, "")
+	before := operationalAdmissionRowAt(t, f)
+	service, _ := operationalUncommissionedService(t, f, func(s *Service) { s.ownerPolicy = nil })
+	if content, ok := service.operationalAdmissionContent(); ok || content.OwnerPolicy != nil {
+		t.Fatal("a Service without the owner's policy has admission content")
+	}
+	if err := service.commissionOperationalAdmission(context.Background(), f.domain); err == nil {
+		t.Fatal("a Service without the owner's policy commissioned")
+	}
+	if row := operationalAdmissionRowAt(t, f); row != before || operationalInstalledView(service).Installed() {
+		t.Fatalf("a Service without the owner's policy changed the row or holds a view: %+v -> %+v", before, row)
+	}
+	// Control: the same Service with the fixture's policy joins.
+	service.ownerPolicy = f.service.ownerPolicy
+	if err := service.commissionOperationalAdmission(context.Background(), f.domain); err != nil {
+		t.Fatalf("control: the same Service with the owner's policy did not join: %v", err)
+	}
+}
+
 // A token that names a realm and a digest comes only from the store, so the
 // package admissionstate cannot test its own Install and its confirmation of
 // equal content. This test does, with the token and the content of the
