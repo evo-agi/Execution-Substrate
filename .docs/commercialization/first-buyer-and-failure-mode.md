@@ -16,11 +16,12 @@ right.
 ## 2. Positioning hypothesis
 
 For engineering teams that let AI agents work on their systems, ES is a gate
-between their pipeline and their machines. The owner of the machine decides
-whose signed packages may run there, who may start them, and whether they get a
-network. The owner can also revoke one exact package. ES checks the exact
-package against that before anything starts, refuses when a check fails or
-cannot be made, and reports what is actually known about the run.
+between their pipeline and their machines. The owner of the machine decides, in
+rules that the owner signs, whose signed packages may run there, who may start
+them, and whether they get a network. The owner can also revoke one exact
+package. ES checks the exact package against that before anything starts,
+refuses when a check fails or cannot be made, and reports what is actually known
+about the run.
 
 Always say with it:
 
@@ -29,8 +30,8 @@ Always say with it:
 - ES works today on one Linux machine, with Nomad and Docker on that machine.
   It is not production-ready.
 - ES decides what may start. It does not make an admitted workload safe.
-- The owner does not approve each package yet
-  ([gap G-18](claim-ledger.md#6-gaps)).
+- The owner's rules do not see what is in a package, and they approve one exact
+  package only where a rule names it ([claim B13](claim-ledger.md#3-claims)).
 - ES keeps a record of what it admits and refuses, for the owner of the machine
   only. The record is not signed and is no proof to anyone else
   ([claim B12](claim-ledger.md#3-claims)).
@@ -57,18 +58,18 @@ own settings or instructions, and not by the owner of the machine it runs on.
 
 | Situation | What usually exists already | What stays open | What ES does about it today | What ES does not do |
 | --- | --- | --- | --- | --- |
-| An agent changes code or a build script, and the result runs somewhere. | Branch protection, code review, CI. | A review shows that a change was approved. It does not decide which exact bytes may start on a machine. | Admits a package only by its digest, with verified evidence from an allowed signer. | Judge whether the code is good, or read what the agent was asked to do. |
+| An agent changes code or a build script, and the result runs somewhere. | Branch protection, code review, CI. | A review shows that a change was approved. It does not decide which exact bytes may start on a machine. | Admits a package only by its digest, with verified evidence from an allowed signer, and only for a run that a rule of the owner permits. | Judge whether the code is good, or read what the agent was asked to do. |
 | A package turns out to be bad after it was approved. | Reverting the change, rotating keys. | The old package can often still be started. | Refuses a revoked package or signer from the next request on. | Stop a run that has already started. Its submitter cancels it, or the operator stops its Nomad job. |
 | A task needs a credential. | A secret store, access logs. | The tool that starts the task often holds the secret too. | Hands the workload an identity, and the workload logs in to Vault itself. ES does not handle what it fetches there. | Separate one workload's secrets from another's: every run that gets an identity gets the same one today ([gap G-15](claim-ledger.md#6-gaps)). Open Vault alone: such a run gets the whole network ([gap G-14](claim-ledger.md#6-gaps)). |
-| A task reaches the network when it should not. | Firewalls, proxies. | Access is often given to the machine, not to the task. | Starts a run without a network unless the package asks for one and the owner's grant names both its publisher and its caller. | Limit which destinations a granted run can reach ([gap G-14](claim-ledger.md#6-gaps)). |
+| A task reaches the network when it should not. | Firewalls, proxies. | Access is often given to the machine, not to the task. | Starts a run without a network unless the package asks for one, the owner's grant names both its publisher and its caller, and a rule of the owner permits it. | Limit which destinations a granted run can reach ([gap G-14](claim-ledger.md#6-gaps)). |
 | Someone must explain later what ran. | Pull requests, pipeline logs, tickets. | These show the change, and not always what then ran on the machine. | Reports status, logs and a retained result to the caller that submitted the run. Keeps a record of what it admits and refuses, which only the owner of the machine can read. | Sign that record or make it proof for anyone else ([claim B12](claim-ledger.md#3-claims)), or certify anything for an audit. |
 
 ## 5. What ES promises each reader
 
-**Security.** For runs that go through ES, the owner's configuration and signed
-trust decide what may start, and a check that fails or cannot be made refuses
-the run. Say with it: this covers only runs that go through ES, and an admitted
-workload can still do harm within its access.
+**Security.** For runs that go through ES, the owner's configuration, signed
+rules and signed trust decide what may start, and a check that fails or cannot be
+made refuses the run. Say with it: this covers only runs that go through ES, and
+an admitted workload can still do harm within its access.
 
 **Platform.** ES sits in front of the scheduler and the container runtime that
 the team already understands. It has a small HTTP interface: prepare, submit,

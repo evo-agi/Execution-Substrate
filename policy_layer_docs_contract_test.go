@@ -92,7 +92,7 @@ var ownerPolicyContract = []string{
 	"| `mount` | Each mount of the run. | `:submit` only, because `:prepare` does not read mount artifacts |",
 	"A question that no rule answers is a no, so a rule for `run` alone never gives a network or a mount, and an effect that a later ES asks about is refused until the owner permits it. " +
 		"A `:prepare` that succeeds says nothing about the mounts.",
-	"A yes to `run` includes the shared workload identity that every run gets today (section 5B). " +
+	"A yes to `run` includes the shared workload identity that every run but one on `agent/v1` gets today (section 5B). " +
 		"A named identity gets a question of its own here, in the change that lets ES hand one out.",
 	"This is the whole Cedar schema of what ES tells the rules. " +
 		"The facts are ES's own: the caller is the one it authenticated on the connection, the package is as its verified evidence describes it, and the limits are those the job gets.",
