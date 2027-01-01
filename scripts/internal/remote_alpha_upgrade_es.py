@@ -476,6 +476,11 @@ BACKUP_MANIFEST = "manifest.json"
 # also holds directory owners and modes that this restore does not put
 # back, so it is refused here; the script at 16cbf739 restores it.
 BACKUP_SCHEMA = "execution-substrate.remote-alpha.es-upgrade-backup.v2"
+# The backup of drop-retired-settings: an older es.json and no ES binary to go
+# with it. It has a schema of its own, so that no restore puts it back whole,
+# whatever its folder is called: that would undo what the owner has limited or
+# taken away in es.json since.
+DROPPED_BACKUP_SCHEMA = "execution-substrate.remote-alpha.es-upgrade-dropped-settings-backup.v1"
 
 
 def sha256_bytes(data):
@@ -558,7 +563,7 @@ def file_record(path):
     }, data
 
 
-def backup_files(backup_dir, paths):
+def backup_files(backup_dir, paths, schema=BACKUP_SCHEMA):
     """Copy each path into a new backup directory and write its manifest.
 
     The directory must not exist yet; it is created 0700. A path that does
@@ -581,7 +586,7 @@ def backup_files(backup_dir, paths):
                 os.fsync(handle.fileno())
             record["copy"] = copy
         entries.append(record)
-    manifest = {"schema": BACKUP_SCHEMA, "files": entries}
+    manifest = {"schema": schema, "files": entries}
     fd = os.open(os.path.join(backup_dir, BACKUP_MANIFEST), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(json.dumps(manifest, indent=2) + "\n")
@@ -590,13 +595,17 @@ def backup_files(backup_dir, paths):
     return manifest
 
 
-def load_backup(backup_dir):
+def load_backup(backup_dir, schemas=(BACKUP_SCHEMA,)):
     st = os.lstat(backup_dir)
     if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o700 or st.st_uid != os.geteuid():
         raise Refusal("the backup directory must be a 0700 directory owned by the user running the restore")
     data, _ = read_regular_file(os.path.join(backup_dir, BACKUP_MANIFEST))
     manifest = json.loads(data)
-    if manifest.get("schema") != BACKUP_SCHEMA:
+    schema = manifest.get("schema")
+    if schema not in schemas:
+        if schema == DROPPED_BACKUP_SCHEMA:
+            raise Refusal("this backup of drop-retired-settings holds an older es.json, which does not go back whole; "
+                          "put-back-identity-settings takes the settings an older ES needs from it; nothing was changed")
         raise Refusal("the backup manifest has an unknown schema")
     for entry in manifest["files"]:
         if not entry["exists"]:
@@ -908,21 +917,7 @@ def cmd_backup(args):
     print(json.dumps({"backup_dir": args.backup_dir, "files": len(manifest["files"])}))
 
 
-# How the name of drop-retired-settings' backup folder ends.
-DROPPED_BACKUP = "-drop-retired-settings"
-
-
-def refuse_dropped_backup(backup_dir):
-    """Refuse to put a backup of drop-retired-settings back whole. It holds an
-    older es.json and no ES binary to go with it, so whatever the owner has
-    limited or taken away in es.json since would be undone."""
-    if os.path.basename(os.path.realpath(backup_dir)).endswith(DROPPED_BACKUP):
-        raise Refusal("this backup of drop-retired-settings holds an older es.json, which does not go back whole; "
-                      "put-back-identity-settings takes the settings an older ES needs from it; nothing was changed")
-
-
 def cmd_restore(args):
-    refuse_dropped_backup(args.backup_dir)
     take_user_identity_lock()
     refuse_split_trust(load_backup(args.backup_dir), args.backup_dir)
     result = restore_files(args.backup_dir)
@@ -2306,7 +2301,6 @@ def cmd_apply(args):
 def cmd_rollback(args):
     # A terminal that hangs up must not break off a restore halfway.
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    refuse_dropped_backup(args.backup_dir)
     # Held to the end, so no allow or revoke lands between the check below and
     # the restore's writes.
     take_user_identity_lock()
@@ -2330,8 +2324,8 @@ def cmd_rollback(args):
 
 
 def read_es_config(path, name):
-    """(document, stat) of an es.json. Refuses what Go could read otherwise
-    than json.loads does."""
+    """(document, stat) of an es.json that is not a link. Refuses what
+    trust_view cannot read."""
     try:
         data, st = read_regular_file(path)
         trust_view(data)
@@ -2352,8 +2346,8 @@ def cmd_drop_retired_settings(args):
     report = {"changes": changes}
     if changes and not args.dry_run:
         report["backup_dir"] = os.path.join(backup_root_ready(),
-                                            time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + DROPPED_BACKUP)
-        backup_files(report["backup_dir"], [path])
+                                            time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-drop-retired-settings")
+        backup_files(report["backup_dir"], [path], DROPPED_BACKUP_SCHEMA)
         atomic_replace(path, render_json(new_doc).encode(), st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
     say(json.dumps(report))
 
@@ -2364,7 +2358,8 @@ def cmd_put_back_identity_settings(args):
     backup: drop-retired-settings takes them out again. It restarts nothing."""
     take_user_identity_lock()
     path = host(ES_CONFIG)
-    copies = [e["copy"] for e in load_backup(args.backup_dir)["files"] if e["exists"] and e["path"] == path]
+    backup = load_backup(args.backup_dir, (DROPPED_BACKUP_SCHEMA, BACKUP_SCHEMA))
+    copies = [e["copy"] for e in backup["files"] if e["exists"] and e["path"] == path]
     if len(copies) != 1:
         raise Refusal(f"the backup does not hold {ES_CONFIG} once; nothing was changed")
     old, _ = read_es_config(os.path.join(args.backup_dir, "files", copies[0]), "the backup's es.json")

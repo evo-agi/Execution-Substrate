@@ -93,7 +93,12 @@ func TestNoRunIsHandedAnIdentityOrAVault(t *testing.T) {
 				t.Errorf("the job has the keys %q, which are not in runJobKeys: if one of them hands the run something, this test has to check what", unknown)
 			}
 			networkMode := map[bool]string{false: "none", true: "bridge"}[test.networkAccess]
-			config := decoded.(map[string]any)["Job"].(map[string]any)["TaskGroups"].([]any)[0].(map[string]any)["Tasks"].([]any)[0].(map[string]any)["Config"].(map[string]any)
+			groups := decoded.(map[string]any)["Job"].(map[string]any)["TaskGroups"].([]any)
+			tasks := groups[0].(map[string]any)["Tasks"].([]any)
+			if len(groups) != 1 || len(tasks) != 1 {
+				t.Fatalf("the job has %d groups and %d tasks in the first, want one of each: this test looks at no other", len(groups), len(tasks))
+			}
+			config := tasks[0].(map[string]any)["Config"].(map[string]any)
 			if config["network_mode"] != networkMode {
 				t.Fatalf("the run has network mode %v, want %s", config["network_mode"], networkMode)
 			}

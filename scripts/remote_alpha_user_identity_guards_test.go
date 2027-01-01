@@ -2188,6 +2188,47 @@ func TestUserIdentityESUpgradeRestoreKeepsTheBinding(t *testing.T) {
 		b.mustOK(b.box("status"), "status after the refused restore")
 	})
 
+	// An ES from before the binding refuses it, and without it would trust the
+	// user CA for the operator. So the user CA goes before the settings that
+	// such an ES needs come back.
+	t.Run("going back to an ES from before the binding", func(t *testing.T) {
+		t.Parallel()
+		b := newUserIdentityBox(t)
+		hostRoot(t, b)
+		older := parsedJSON(t, string(mustReadUserIdentityFile(t, b.esConfig)))
+		addWorkloadIdentitySettings(older)
+		writeUserIdentityFile(t, b.esConfig, []byte(jsonText(t, older)), 0o640)
+		if err := os.MkdirAll(filepath.Join(b.root, "var", "backups"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		out, code := upgrade(t, b, "drop-retired-settings")
+		var dropped dropSettingsReport
+		if err := json.Unmarshal([]byte(out), &dropped); code != 0 || err != nil || dropped.BackupDir == "" {
+			t.Fatalf("drop-retired-settings exited %d: %s", code, out)
+		}
+		putBack := func() {
+			t.Helper()
+			if out, code := upgrade(t, b, "put-back-identity-settings", "--backup-dir", dropped.BackupDir); code != 0 {
+				t.Fatalf("put-back-identity-settings exited %d: %s", code, out)
+			}
+		}
+		b.mint("claude")
+		b.mustOK(b.box("allow", "--name", "claude", "--apply"), "allow")
+		current := mustReadUserIdentityFile(t, b.esConfig)
+		putBack()
+		if !bindsUserAlone(t, b.esConfig, b.userCASHA256()) {
+			t.Fatalf("the settings came back and the binding is gone: %s", mustReadUserIdentityFile(t, b.esConfig))
+		}
+		writeUserIdentityFile(t, b.esConfig, current, 0o640)
+
+		b.mustOK(b.box("revoke", "--name", "claude", "--remove-ca", "--apply"), "revoke --remove-ca")
+		putBack()
+		b.requireUserCAGone("after revoke --remove-ca and the settings came back")
+		if got := parsedJSON(t, string(mustReadUserIdentityFile(t, b.esConfig))); !reflect.DeepEqual(got, older) {
+			t.Fatalf("es.json is not as the older ES had it:\n%s\nwant\n%s", jsonText(t, got), jsonText(t, older))
+		}
+	})
+
 	t.Run("a backup that holds a client CA file", func(t *testing.T) {
 		t.Parallel()
 		b := newUserIdentityBox(t)

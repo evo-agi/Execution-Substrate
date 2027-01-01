@@ -7179,7 +7179,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 	)
 
 	assertContainsAll(t, "runtime-identity ownership decision summary", decision,
-		"No run has a workload identity today: the shared one is gone (section 11.5). Sections 2 to 10 say who owns what in the handoff to a run that has one. Of the code they describe, the helper's stays in `es/runtimehelper`, with its tests. ES's own part is gone but for the reserved paths. WI-3e brings it back for named identities (`.docs/system_overview/named_workload_identities.md`).",
+		"No run has a workload identity today: the shared one is gone (section 11.5). Sections 2 to 10 say who owns what in the handoff to a run that has one. The helper's code stays in `es/runtimehelper`, with its tests, and no run starts it. WI-3e brings the handoff back for named identities (`.docs/system_overview/named_workload_identities.md`).",
 		"F0 documents the current ownership model before any behavior-changing Workstream F implementation.",
 		"Runtime identity handoff is ES-selected and platform-delivered.",
 		"ES owns handoff selection, environment injection, reserved path layout, mounts, and Nomad job construction.",

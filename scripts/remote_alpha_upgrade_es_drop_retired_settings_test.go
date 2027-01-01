@@ -3,6 +3,7 @@ package scripts_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -231,15 +232,38 @@ func TestRemoteAlphaUpgradeESDropRetiredSettingsOnlyRemoves(t *testing.T) {
 			if got := mustRead(t, filepath.Join(report.BackupDir, "files", "00-es.json")); got != old {
 				t.Errorf("the backup holds\n%s\nwant\n%s", got, old)
 			}
-			for _, command := range []string{"restore", "rollback"} {
-				for _, dir := range []string{report.BackupDir, report.BackupDir + "/"} {
+			refused := func(dir string) {
+				t.Helper()
+				for _, command := range []string{"restore", "rollback"} {
 					_, stderr, code := h.run(command, "--backup-dir", dir)
 					if code != 1 || !strings.Contains(stderr, droppedBackupRefusal) {
 						t.Errorf("%s of %s: exit %d, %q, want a refusal with %q", command, dir, code, stderr, droppedBackupRefusal)
 					}
 				}
 			}
+			refused(report.BackupDir)
+			refused(report.BackupDir + "/")
 			assertRestored(t, done, h.snapshot())
+
+			// The folder's name has no say: a copy and a renamed folder are
+			// refused too. The restore of an older checkout refuses every manifest
+			// whose schema is not the one of apply's backups.
+			kept := filepath.Join(t.TempDir(), "kept")
+			if err := errors.Join(os.CopyFS(kept, os.DirFS(report.BackupDir)), os.Chmod(kept, 0o700)); err != nil {
+				t.Fatal(err)
+			}
+			refused(kept)
+			renamed := filepath.Join(filepath.Dir(report.BackupDir), "before-the-upgrade")
+			if err := os.Rename(report.BackupDir, renamed); err != nil {
+				t.Fatal(err)
+			}
+			refused(renamed)
+			if manifest := mustRead(t, filepath.Join(renamed, "manifest.json")); strings.Contains(manifest, `"execution-substrate.remote-alpha.es-upgrade-backup.v2"`) {
+				t.Errorf("the backup's manifest has the schema of apply's backups: %s", manifest)
+			}
+			if got := mustRead(t, h.path(dropSettingsESConfig)); got != want {
+				t.Errorf("es.json after the refused restores:\n%s\nwant\n%s", got, want)
+			}
 		})
 	}
 }
