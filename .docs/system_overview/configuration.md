@@ -1225,7 +1225,8 @@ that has `state`. So keep a copy of its `es.json` before you add `state`: with t
 new `es.json` in place that ES runs on, but it starts again only with the copy. It
 does not hold the database, so do not stop it in steps 2 and 4. While it runs, make
 the database with the new `es` (`es state init`, above), which prints the
-installation ID, and install the policy. Stop it after that, for step 5.
+installation ID, and install the policy. Stop it for step 5, once the new
+`es policy show` says that the new ES takes the policy.
 
 **New rules.** Draft the next revision from the newest one, sign it with one
 everyday key, and install it with ES stopped:

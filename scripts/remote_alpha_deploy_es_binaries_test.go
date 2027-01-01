@@ -759,11 +759,13 @@ remote_alpha_deploy_es_binaries_main --apply --summary-path %q
 	if !ok || len(rollbackNotes) == 0 {
 		t.Fatalf("expected rollback notes, got %+v", backup["rollback_notes"])
 	}
-	// The old ES can refuse a database that the new one has used, so the notes
-	// say what to do before the restart.
+	// The old ES can refuse a database that the new one has used, and an es.json
+	// that was made ready for the new one, so the notes say what to do before the
+	// restart.
 	const database = `If the old ES refuses the format of the installation database, put back the copy of the state.dir folder made before the deployment and apply the restore rule with the old ES before you start it (.docs/system_overview/configuration.md, ES, "state").`
-	if last := len(rollbackNotes) - 1; last < 1 || rollbackNotes[last-1] != any(database) || !strings.HasPrefix(fmt.Sprint(rollbackNotes[last]), "Restart ") {
-		t.Fatalf("the rollback notes do not say what to do about the installation database before the restart: %q", rollbackNotes)
+	settings := `If the old ES refuses a setting in ` + fixture.ConfigPath + `, as one from before the installation database refuses state, put back the copy of that file from before the setting was added (.docs/system_overview/configuration.md, ES, "The owner policy").`
+	if last := len(rollbackNotes) - 1; last < 2 || rollbackNotes[last-2] != any(database) || rollbackNotes[last-1] != any(settings) || !strings.HasPrefix(fmt.Sprint(rollbackNotes[last]), "Restart ") {
+		t.Fatalf("the rollback notes do not say what to do about the installation database and es.json before the restart: %q", rollbackNotes)
 	}
 
 	liveESBytes, err := os.ReadFile(fixture.LiveESBinaryPath)

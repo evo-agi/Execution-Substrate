@@ -6698,14 +6698,14 @@ The required operator flow for this binary-deployment surface is:
    have it open yet, so run the check again first. If the blocker stays, that ES
    does not use this database, such as an ES from before it. Do not stop it yet:
    it may not start again with this `es.json`. It does not hold the database, so
-   while it runs the new `es policy show` says whether a policy is there, and
-   the first one can be installed. Stop `es.service` after that, and run the
-   check again. An ES that is still starting opens the database before it looks
-   for a policy, and with a long record of admission decisions it can take about
-   a minute to get there. Until that ES refuses to start, the check can pass.
-   Apply then replaces an ES that did not work either. A database of a format
-   that the new ES does not read is the blocker `owner_policy`, whether ES runs
-   or not.
+   while it runs the first policy can be installed, and the new `es policy show`
+   says whether the new ES takes it. Stop `es.service` only once it says that
+   the new ES does, and run the check again. An ES that is still starting opens
+   the database before it looks for a policy, and with a long record of
+   admission decisions it can take a minute or more after a reboot of the host
+   to get there. Until that ES refuses to start, the check can pass. Apply then
+   replaces an ES that did not work either. A database of a format that the new
+   ES does not read is the blocker `owner_policy`, whether ES runs or not.
    The backup that apply makes holds the two binaries and not the installation
    database. Going back to an ES from before the owner policy needs a copy of
    the folder that `state.dir` names from before the first policy was installed

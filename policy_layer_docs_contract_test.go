@@ -301,7 +301,7 @@ var ownerPolicyProcedures = []string{
 		"So keep a copy of its `es.json` before you add `state`: with the new `es.json` in place that ES runs on, but it starts again only with the copy. " +
 		"It does not hold the database, so do not stop it in steps 2 and 4. " +
 		"While it runs, make the database with the new `es` (`es state init`, above), which prints the installation ID, and install the policy. " +
-		"Stop it after that, for step 5.",
+		"Stop it for step 5, once the new `es policy show` says that the new ES takes the policy.",
 	"**New rules.** Draft the next revision from the newest one, sign it with one everyday key, and install it with ES stopped:",
 	"```bash es policy draft -previous policy-1.json -rules rules.cedar > policy-2.json es policy signing-input -policy policy-2.json -role everyday > policy-2.everyday openssl dgst -sha384 -sign desk.key.pem -out policy-2.desk.sig policy-2.everyday es policy install -config <es.json> -policy policy-2.json -signature everyday:policy-2.desk.sig ```",
 	"A revision that takes a permission away does not stop a run that ES has already admitted. ES cancels a run only for the caller that submitted it. " +

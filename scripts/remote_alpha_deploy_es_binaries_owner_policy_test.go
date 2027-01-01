@@ -228,7 +228,7 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 	nothing := func(esBinaryDeploymentFixture) error { return nil }
 	const holds = "es.service has <database> open, as an ES that started under an owner policy does"
 	const runsWithout = "es.service runs and is not seen to have <database> open, so the check cannot tell whether the new ES would start, " +
-		"and nothing is installed: run the check again, and if it says the same, stop es.service only once the new es policy show names a policy, and check once more"
+		"and nothing is installed: run the check again, and if it says the same, stop es.service only once the new es policy show says that this ES takes the policy, and check once more"
 	const tooNew = "<database> has format 4, and the new ES reads formats up to 3, so it would not start, and nothing is installed: deploy an ES that reads it"
 	const noPolicy = "<database> has no owner policy, so the new ES would not start, and nothing is installed: " + firstOwnerPolicyAdvice
 	const notADatabase = "<database> is not an installation database, so the new ES would not start, and nothing is installed"
@@ -496,7 +496,7 @@ func TestRemoteAlphaESBinaryDeploymentAppliesOnceTheOwnerPolicyIsInstalled(t *te
 		}
 		return nil
 	})
-	if running.err == nil || running.summary["overall_classification"] != "blocker" || !strings.Contains(fmt.Sprint(running.summary["blockers"]), "run the check again, and if it says the same, stop es.service only once the new es policy show names a policy") ||
+	if running.err == nil || running.summary["overall_classification"] != "blocker" || !strings.Contains(fmt.Sprint(running.summary["blockers"]), "run the check again, and if it says the same, stop es.service only once the new es policy show says that this ES takes the policy") ||
 		readIfExists(running.fixture.MutationLogPath) != "<missing>" || readIfExists(running.fixture.LiveESBinaryPath) != "old es live binary\n" {
 		t.Fatalf("apply beside a running ES without the database: %v\n%s", running.err, running.output)
 	}

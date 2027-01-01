@@ -398,8 +398,8 @@ STATE_DATABASE_NEWEST_FORMAT = 3
 # How the last line of the payload's es policy show ends when that ES takes the
 # policy it names (showPolicy in es/app/policy.go).
 OWNER_POLICY_TAKEN = "; the newest one installed, and this ES takes it"
-# es policy show reads the whole record of admission decisions, which can take
-# about a minute.
+# es policy show reads the whole record of admission decisions, which can take a
+# minute or more after a reboot of the host.
 OWNER_POLICY_TIMEOUT_SECONDS = 180
 
 
@@ -919,7 +919,7 @@ def check_owner_policy(payload, service):
         if process_has_open(service["main_pid"], database):
             return make_status("pass", f"es.service has {database} open, as an ES that started under an owner policy does")
         return make_status("blocker", f"es.service runs and is not seen to have {database} open, so the check cannot tell whether the new ES would start, "
-                           "and nothing is installed: run the check again, and if it says the same, stop es.service only once the new es policy show names a policy, "
+                           "and nothing is installed: run the check again, and if it says the same, stop es.service only once the new es policy show says that this ES takes the policy, "
                            "and check once more")
     if service["active_state"] not in ("inactive", "failed"):
         return make_status("not_observed", "es.service neither runs nor is stopped, so the owner policy was not looked for")
@@ -1133,6 +1133,7 @@ def create_backup(summary):
             f"Install {backup_dir / 'es.pre-apply'} back to {BINARY_PATH} as root:root mode 0755.",
             f"Install {backup_dir / 'es-runtime-support.pre-apply'} back to {RUNTIME_SUPPORT_PATH} as root:root mode 0755.",
             "If the old ES refuses the format of the installation database, put back the copy of the state.dir folder made before the deployment and apply the restore rule with the old ES before you start it (.docs/system_overview/configuration.md, ES, \"state\").",
+            f"If the old ES refuses a setting in {CONFIG_PATH}, as one from before the installation database refuses state, put back the copy of that file from before the setting was added (.docs/system_overview/configuration.md, ES, \"The owner policy\").",
             f"Restart {SERVICE_NAME if SERVICE_NAME.endswith('.service') else SERVICE_NAME + '.service'} once after restoring the old binaries.",
         ],
     }
