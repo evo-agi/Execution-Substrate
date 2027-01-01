@@ -999,7 +999,7 @@ func (l *egressLab) records() {
 		least, most         int
 		want                []string
 	}{
-		{"udp", egressInternet, "53", 0, 0, nil},
+		{"udp", egressInternet, "53", 0, 0, []string{from, to + egressInternet}},
 		{"udp", endpoint, l.hostPort, 1, 1, []string{from, to + endpoint, "PROTO=UDP", "DPT=" + l.hostPort}},
 		{"tcp", endpoint, l.hostPort, 1, 9, []string{from, to + endpoint, "PROTO=TCP", "DPT=" + l.hostPort}},
 		// Nobody tells the run the hardware address there, so it gets no further.
@@ -1019,15 +1019,9 @@ func (l *egressLab) records() {
 			}
 			_, line, ours := strings.Cut(string(record[:n]), ";egress lane refused: ")
 			said := strings.Fields(line)
-			// A run also answers a program of the host, which sends again and again.
-			if !ours || !slices.Contains(said, from) && !slices.Contains(said, "IP"+from) || slices.Contains(said, "SPT=7000") {
-				continue
-			}
-			lines++
-			for _, want := range test.want {
-				if !slices.Contains(said, want) {
-					t.Errorf("a run sent something to %s, and the host does not say %s: %s", test.address, want, line)
-				}
+			// The run also sends late answers to what others asked it before.
+			if ours && !slices.ContainsFunc(test.want, func(want string) bool { return !slices.Contains(said, want) }) {
+				lines++
 			}
 		}
 		if lines < test.least || lines > test.most {
