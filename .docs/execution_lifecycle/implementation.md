@@ -600,7 +600,7 @@ Where ES stops and Nomad takes over:
 - `resolveExecutionLocator` trims and validates `run_id` against `^run-[0-9a-f]{16}$`.
 - `resolveExecutionLocator` resolves the current internal locator whose scheduler lookup is `exec-<run_id>`.
 - `accessRunRecord` (`es/admission/run_record_access.go`) reads the run record. It ends the request when ES cannot read the record, and for the submitter of a run whose record says that it was never taken. When the run has a record and the caller is not its submitter, or the request has no caller, it draws a run ID that names no run, and the route goes on with that one, so that every later step is the one of a run that does not exist.
-- `fetchRunJob` asks Nomad for the job (`fetchJob`), and stores the handoff of the submitter's run as confirmed when it was not confirmed and Nomad answers with a job. `result` serves a retained bundle before this step.
+- `fetchRunJob` asks Nomad for the job (`fetchJob`). When that gives no error and the handoff of the submitter's run was not confirmed, it stores the handoff as confirmed. Neither function checks that Nomad's answer names the job. `result` serves a retained bundle before this step.
 - For a run without a run record, `runSubmitterError` (`es/admission/run_submitter.go`) compares the job's
   `execution_substrate.run_submitter` meta with the caller in the request
   context, byte for byte, right after `fetchJob`. With a run record, the record
