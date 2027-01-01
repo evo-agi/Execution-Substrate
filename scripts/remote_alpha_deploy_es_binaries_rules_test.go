@@ -1180,14 +1180,30 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesApplyWritesModesAndPreApplySn
 	wantNotes := []string{
 		filepath.Join(backupPath, "es.pre-apply"),
 		filepath.Join(backupPath, "es-runtime-support.pre-apply"),
-		"If the old ES refuses es.json, such as one with state, put back the copy of the es.json that it last ran with, with its owner and mode.",
-		"If the old ES does not verify what a newer EGS or AGS signs, put that service's old binary and the copy of its egs.json or ags.json back too, with their owner and mode, and restart it.",
+		"If the old ES refuses an es.json that was changed for the new ES, put back the copy that it last ran with, with its owner and mode, and take out of it again what was removed since, such as a caller or a grant.",
 		"put back the copy of the state.dir folder",
 		"Restart es.service once after restoring the old binaries. Run systemctl reset-failed es.service first: systemd can refuse a start after too many failed ones.",
 	}
 	for _, want := range wantNotes {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("rollback notes %q do not contain %q", joined, want)
+		}
+	}
+	// The notes are a way back for ES alone, and say so before anything else.
+	// No other note may send anyone to EGS's or AGS's config.
+	const runbook = ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"
+	const alone = "These notes put back ES alone. They are no way back when EGS, AGS, egs.json or ags.json changed too. Never put an older egs.json or ags.json back (" + runbook + ")."
+	if notes[0] != any(alone) {
+		t.Fatalf("the first rollback note is %q, want %q", notes[0], alone)
+	}
+	for _, note := range notes[1:] {
+		if text := fmt.Sprint(note); strings.Contains(text, "egs.json") || strings.Contains(text, "ags.json") {
+			t.Fatalf("the rollback note %q is about more than ES", text)
+		}
+	}
+	for _, rule := range []string{"Never restore EGS to an older configuration", "Putting back any older `ags.json` by hand"} {
+		if !strings.Contains(mustRead(t, runbook), rule) {
+			t.Fatalf("the runbook that the rollback notes name does not say %q", rule)
 		}
 	}
 }

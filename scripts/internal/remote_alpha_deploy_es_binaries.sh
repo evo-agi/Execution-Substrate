@@ -664,7 +664,8 @@ def state_database_status():
     the unit. Whether ES can use it only ES says, when it starts."""
     fields = {"config_path": CONFIG_PATH, "path": ""}
     older = (
-        "an ES from before that database moves only together with AGS and EGS "
+        "if the ES on this host is from before the installation database, leave es.json as that ES reads it, without state: "
+        "it moves only together with AGS and EGS "
         '(.docs/system_overview/remote_supported_host_alpha.md, "Remote ES Binary Deployment Surface", step 3)'
     )
     try:
@@ -678,7 +679,7 @@ def state_database_status():
         return make_status(
             "blocker",
             f"{CONFIG_PATH} does not set state.dir, without which the new es does not start, so nothing is installed: "
-            f"set it to the folder of ES's installation database; {older}",
+            f"{older}; otherwise set state.dir to the folder of ES's database",
             **fields,
         )
     fields["path"] = os.path.join(state_dir, STATE_DATABASE_NAME)
@@ -688,8 +689,7 @@ def state_database_status():
         return make_status(
             "blocker",
             f"state.dir {state_dir} has no installation database, without which the new es does not start, so nothing is installed: "
-            "after a loss follow the restore rule (.docs/system_overview/configuration.md, ES, \"state\"); "
-            f"{older}",
+            f"{older}; otherwise follow the restore rule (.docs/system_overview/configuration.md, ES, \"state\")",
             **fields,
         )
     except (OSError, ValueError) as exc:
@@ -1072,10 +1072,10 @@ def create_backup(summary):
         "pre_apply_es_binary_copy": os.fspath(backup_dir / "es.pre-apply"),
         "pre_apply_runtime_support_copy": os.fspath(backup_dir / "es-runtime-support.pre-apply"),
         "rollback_notes": [
+            "These notes put back ES alone. They are no way back when EGS, AGS, egs.json or ags.json changed too. Never put an older egs.json or ags.json back (.runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md).",
             f"Install {backup_dir / 'es.pre-apply'} back to {BINARY_PATH} as root:root mode 0755.",
             f"Install {backup_dir / 'es-runtime-support.pre-apply'} back to {RUNTIME_SUPPORT_PATH} as root:root mode 0755.",
-            "If the old ES refuses es.json, such as one with state, put back the copy of the es.json that it last ran with, with its owner and mode.",
-            "If the old ES does not verify what a newer EGS or AGS signs, put that service's old binary and the copy of its egs.json or ags.json back too, with their owner and mode, and restart it.",
+            "If the old ES refuses an es.json that was changed for the new ES, put back the copy that it last ran with, with its owner and mode, and take out of it again what was removed since, such as a caller or a grant.",
             "If the old ES refuses the format of the installation database, put back the copy of the state.dir folder made before the deployment and run es state restore with the old ES before you start it (.docs/system_overview/configuration.md, ES, \"state\").",
             f"Restart {service_unit} once after restoring the old binaries. Run systemctl reset-failed {service_unit} first: systemd can refuse a start after too many failed ones.",
         ],

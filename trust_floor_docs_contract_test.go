@@ -121,15 +121,16 @@ func TestDurableTrustFloorIsDocumented(t *testing.T) {
 // The ES binary deployment looks for the installation database before it
 // installs an ES that does not start without it
 // (scripts/remote_alpha_deploy_es_binaries_state_database_test.go), and the
-// page says how far it looks and what the operator does first.
+// page says how far it looks and what an older ES needs.
 func TestDeploymentLooksForTheInstallationDatabaseIsDocumented(t *testing.T) {
 	assertContainsAll(t, "deployment of the ES binaries", compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")),
-		"so a config that the ES, AGS or EGS of the payload's tree does not load, such as one still on the repository's published signing keys (`.docs/system_overview/contracts.md`, section 3B), is the blocker `es_config_check`, `ags_config_check` or `egs_config_check`, and apply then installs nothing and restarts nothing.",
+		"It can also need the `es.json` that the old ES ran with: before you change it for the new ES, copy it with its owner and mode (`cp -p`).",
+		"(`scripts/internal/esconfigcheck`, `agsconfigcheck`, `egsconfigcheck`), run as root and without the unit's environment. A config that it refuses, such as one still on the repository's published signing keys (`.docs/system_overview/contracts.md`, section 3B), is the blocker `es_config_check`, `ags_config_check` or `egs_config_check`, and apply then installs nothing and restarts nothing.",
 		"`esconfigcheck` accepts an `es.json` without `state.dir`, and does not look for the installation database, but ES does not start when either is missing. "+
 			"So check-only and apply also look for the file `es-state.sqlite3` in the folder that `state.dir` names. "+
 			"When `state.dir` is not set, or no regular file is there, that is the blocker `state_database`, and apply installs nothing and restarts nothing. "+
 			"They look no further, as root and outside the unit. Whether the new ES starts only ES says. "+
-			"It also needs a database that it can use (its owner and modes, the folders above it, the file system, its format and content), an `es.service` whose own mounts and sandbox settings let ES see and write the folder, and an EGS whose trust is above the database's floor and whose signatures the new ES verifies.",
+			"It also needs a database that it can use (its owner and modes, the folders above it, the file system, its format and content), an `es.service` whose own mounts and sandbox settings let ES see and write the folder, and an EGS whose signatures the new ES verifies and whose trust the database's floor accepts (`.docs/system_overview/contracts.md`, section 8, \"Trust floor\").",
 		"An ES from before the installation database is also from before the signed statements (`.docs/system_overview/contracts.md`, section 3). "+
 			"No EGS serves both that ES and the new one, so on such a host AGS, EGS and ES move together, and ES can be down in between. "+
 			"This deployment replaces ES alone, and this page has no order of steps for that move. "+

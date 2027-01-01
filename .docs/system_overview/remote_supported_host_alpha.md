@@ -6680,12 +6680,13 @@ The required operator flow for this binary-deployment surface is:
    refuses (`.docs/system_overview/configuration.md`, ES, "state"). So before
    apply, stop `es.service`, copy the folder that `state.dir` in `es.json`
    names, and start `es.service` again: going back to the old binaries needs
-   that copy.
+   that copy. It can also need the `es.json` that the old ES ran with: before
+   you change it for the new ES, copy it with its owner and mode (`cp -p`).
    Check-only and apply both run the payload's three config checks on
    `/etc/execution-substrate/es.json`, `ags.json` and `egs.json` first. Each
    is a thin wrapper around its service's own `config.Load`
    (`scripts/internal/esconfigcheck`, `agsconfigcheck`, `egsconfigcheck`),
-   so a config that the ES, AGS or EGS of the payload's tree does not load,
+   run as root and without the unit's environment. A config that it refuses,
    such as one still on the repository's published signing keys
    (`.docs/system_overview/contracts.md`, section 3B), is the blocker
    `es_config_check`, `ags_config_check` or `egs_config_check`, and apply
@@ -6710,8 +6711,9 @@ The required operator flow for this binary-deployment surface is:
    only ES says. It also needs a database that it can use (its owner and
    modes, the folders above it, the file system, its format and content), an
    `es.service` whose own mounts and sandbox settings let ES see and write the
-   folder, and an EGS whose trust is above the database's floor and whose
-   signatures the new ES verifies.
+   folder, and an EGS whose signatures the new ES verifies and whose trust the
+   database's floor accepts (`.docs/system_overview/contracts.md`, section 8,
+   "Trust floor").
 
    An ES from before the installation database is also from before the signed
    statements (`.docs/system_overview/contracts.md`, section 3). No EGS serves
