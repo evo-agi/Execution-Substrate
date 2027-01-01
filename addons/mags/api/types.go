@@ -19,8 +19,8 @@ type HealthReadiness struct {
 	// VendorKeys is "ready" while MAGS has the key of every scope, and
 	// "unavailable" otherwise.
 	VendorKeys string `json:"vendor_keys"`
-	// SpendRecords is "ready" while the ledger of one more run would fit, and
-	// "unavailable" otherwise.
+	// SpendRecords is "ready" while the longest ledger of one more run would fit
+	// under the owner's limit and on the disk, and "unavailable" otherwise.
 	SpendRecords string `json:"spend_records"`
 	// ModelPrices is "ready" while every scope has a model with a current
 	// price, and "unavailable" otherwise.

@@ -3,9 +3,13 @@ package durable
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -205,4 +209,51 @@ func TestOneHolderOfAFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	again.Close()
+}
+
+func TestHasSpace(t *testing.T) {
+	t.Parallel()
+
+	folder := t.TempDir()
+	// What another program of the machine says is left, in blocks of 1 KiB.
+	output, err := exec.Command("df", "-Pk", folder).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
+	left, err := strconv.ParseInt(strings.Fields(lines[len(lines)-1])[3], 10, 64)
+	if err != nil {
+		t.Fatalf("%s: %v", output, err)
+	}
+	full := map[string]string{"linux": "/sys", "darwin": "/dev"}[runtime.GOOS]
+	// Other programs write to the disk too, so the bounds are wide.
+	for _, test := range []struct {
+		folder string
+		bytes  int64
+		want   bool
+	}{
+		{folder, 1, true}, {folder, left << 9, true}, {folder, left << 11, false}, {folder, math.MaxInt64, false},
+		{full, 1, false}, // the disk of a system folder has no room for anybody
+	} {
+		if got, err := HasSpace(test.folder, test.bytes); got != test.want || err != nil {
+			t.Errorf("room for %d bytes in %s, where %d KiB are left: %v, %v", test.bytes, test.folder, left, got, err)
+		}
+	}
+	if got, err := HasSpace(filepath.Join(folder, "missing"), 1); got || !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a missing folder: %v, %v", got, err)
+	}
+}
+
+// A disk can have many bytes left and no place for the name of a file.
+func TestADiskWithoutPlaceForAFile(t *testing.T) {
+	t.Parallel()
+
+	for left, want := range map[uint64]bool{0: false, 1: true} {
+		if got := hasSpace(&syscall.Statfs_t{Files: 100, Ffree: left, Bavail: 1 << 40}, 1); got != want {
+			t.Errorf("%d of 100 files left: %v", left, got)
+		}
+	}
+	if !hasSpace(&syscall.Statfs_t{Bavail: 1 << 40}, 1) {
+		t.Error("a disk that does not count files has no room")
+	}
 }

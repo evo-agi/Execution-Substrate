@@ -95,12 +95,14 @@ func (e *NotSentError) Unwrap() error { return e.err }
 var (
 	errConnectTimeout = errors.New("no verified connection in time")
 	errSilence        = errors.New("the vendor stopped sending")
+	errNoAnswer       = errors.New("the vendor gave no answer in time")
 )
 
 // Post sends one request and returns the vendor's answer, whatever its
 // status. The error is a *NotSentError when nothing was sent. The answer ends
 // with an error when the vendor falls silent. Once ctx is done there is no
-// answer, and one that has begun ends with an error.
+// answer, and one that has begun ends with an error. No error that comes after
+// the request was sent quotes what the vendor sent.
 func (c *Client) Post(ctx context.Context, url string, header http.Header, body []byte) (*http.Response, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
@@ -136,10 +138,12 @@ func (c *Client) Post(ctx context.Context, url string, header http.Header, body 
 		err = cause
 	}
 	if err != nil {
-		cancel(nil)
-		if !connected.Load() {
-			return nil, &NotSentError{err: err}
+		if connected.Load() {
+			err = withoutQuote(ctx, err)
+		} else {
+			err = &NotSentError{err: err}
 		}
+		cancel(nil)
 		return nil, err
 	}
 	answer.Body = &answerBody{
@@ -147,6 +151,30 @@ func (c *Client) Post(ctx context.Context, url string, header http.Header, body 
 		silence: time.AfterFunc(c.silence, func() { cancel(errSilence) }),
 	}
 	return answer, nil
+}
+
+// errNotHTTP stands for an error about what the vendor sent.
+var errNotHTTP = errors.New("the vendor's answer breaks the rules of HTTP")
+
+// withoutQuote returns what may go into a log about an error that comes after
+// the request was sent. net/http puts a line of an answer that it cannot read
+// into its error, and the vendor can write anything there, also the key that it
+// got.
+func withoutQuote(ctx context.Context, err error) error {
+	var connection *net.OpError
+	var limit net.Error
+	switch cause := context.Cause(ctx); {
+	case cause != nil:
+		return cause
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return io.ErrUnexpectedEOF
+	case errors.As(err, &connection):
+		return connection
+	case errors.As(err, &limit) && limit.Timeout():
+		return errNoAnswer
+	default:
+		return errNotHTTP
+	}
 }
 
 // answerBody is the body of an answer. It fails when a read waits too long,
@@ -165,8 +193,8 @@ func (b *answerBody) Read(p []byte) (int, error) {
 	b.silence.Stop()
 	// A vendor that sees the connection close can still end its answer in
 	// order, and the transport may read that end first.
-	if cause := context.Cause(b.ctx); err != nil && cause != nil {
-		err = cause
+	if err != nil && (err != io.EOF || context.Cause(b.ctx) != nil) {
+		err = withoutQuote(b.ctx, err)
 	}
 	return n, err
 }

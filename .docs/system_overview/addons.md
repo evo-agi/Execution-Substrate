@@ -88,10 +88,10 @@ gives a meaning to, with the same rule as `name`. ES hands it on unread.
 - Otherwise ES starts no run and answers `503` with the code
   `addon_unavailable`. Its message names the add-on. This is an unavailable
   dependency, not a refused grant, and nothing of the run is left behind.
-- An add-on is ready only while nothing that it can check keeps it from serving
-  a new run. MAGS checks that it has every key that its scopes need, that the
-  ledger of one more run fits, and that every scope has a model with a current
-  price.
+- An add-on is ready only while nothing that it checks keeps it from serving a
+  new run. MAGS checks that it has every key that its scopes need, that the
+  longest ledger of one more run fits under the owner's limit and on the disk,
+  and that every scope has a model with a current price.
 - The answer opens nothing. When an add-on wrongly says that it is ready, the
   run starts and reaches a service that does not serve it.
 
@@ -115,7 +115,8 @@ nothing and makes no token (`.docs/system_overview/architecture.md`, section
   entry, and an old one is taken out the same way, without a change to this
   contract. ES accepts an identity of up to 16 KiB, so that the longer
   signatures of algorithms that resist quantum computers fit.
-- It is a secret: whoever gets it can use it (section 9).
+- It is a secret: whoever gets it can use it, as far as section 7 lets them
+  (section 9).
 - ES and an add-on never write it into a log, a record, an answer or an error
   themselves.
 - The scheduler may accept it for something of its own. So ES stores nothing in
@@ -169,7 +170,7 @@ An active run gets `200` with its facts:
 | `active` | Whether the add-on may still do something for this run |
 | `run.id` | The run, as in every answer of ES: 1 to 63 lower-case letters, digits and hyphens, with no hyphen at either end. So an add-on can use it as the name of a file |
 | `scope` | The scope that the run's lane named when ES started the run, in the same form |
-| `expires_at` | The time at which the runtime begins to end the run at the latest, in UTC and whole seconds |
+| `expires_at` | The time at which the runtime begins to end the run at the latest, in UTC and rounded down to a whole second. So the runtime can begin up to a second later |
 
 Everything else gets `200` with `{"active": false}` and no more. That is the
 one answer for an identity that is made up, changed, badly signed or for
@@ -244,12 +245,12 @@ add-on tests them.
    something that the run says about itself.
 8. It serves a run at one network address only: the one of the first request
    that it may serve for the run under rule 1. It keeps that address with what
-   it records about the run, so that a restart changes nothing, and refuses the
-   identity from every other address until the run ends. It compares the address
-   before it counts anything for the run. A runtime gives a run one address for
-   as long as it lasts (`.docs/system_overview/egress_lanes.md`, section 4, item
-   3). Should it change all the same, the add-on refuses the run from then on
-   and says why.
+   it records about the run, so that from the first record on a restart changes
+   nothing, and refuses the identity from every other address until the run
+   ends. It compares the address before it counts anything for the run. A
+   runtime gives a run one address for as long as it lasts
+   (`.docs/system_overview/egress_lanes.md`, section 4, item 3). Should it
+   change all the same, the add-on refuses the run from then on and says why.
 
 ## 8. What ES does not take on
 

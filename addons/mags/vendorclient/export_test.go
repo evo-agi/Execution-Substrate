@@ -16,6 +16,9 @@ func SetLimits(c *Client, connect, silence time.Duration) {
 	c.connect, c.transport.TLSHandshakeTimeout, c.silence = connect, connect, silence
 }
 
+// SetFirstAnswerLimit does the same for the wait for the vendor's answer.
+func SetFirstAnswerLimit(c *Client, limit time.Duration) { c.transport.ResponseHeaderTimeout = limit }
+
 // SetDial sends the connections of a client elsewhere.
 func SetDial(c *Client, dial Dial) { c.transport.DialContext = dial }
 
