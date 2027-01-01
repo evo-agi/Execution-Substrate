@@ -84,10 +84,13 @@ section 4.
   part of the name, as in `timeout_seconds`. A cap in another currency is a
   change to this contract, which would make the amount an object that names its
   currency.
-- `max_answer_age_seconds` is how long a run that ES has called active may go
-  on while ES does not answer: 0 to 604800, and 300 when it is left out. With 0
-  a run stops at the first question that gets no answer. A very high value lets
-  it go on until its `expires_at`.
+- `max_answer_age_seconds` is how old ES's last answer about a run may become
+  while ES does not answer: 0 to 604800, and 300 when it is left out. MAGS looks
+  at it only once a question has gone without an answer. So with a low value, 0
+  included, a run can still go on until the last answer is as old as 30 seconds
+  and `run_lookup.timeout_seconds` together: it may be 15 seconds old before
+  MAGS asks, and ES may hold the next one back for 15 more. A very high value
+  lets a run go on until its `expires_at`.
 
 MAGS startup refuses a setting that it does not know, one that appears twice,
 one that is missing, a model without a current price, and a key that it cannot
@@ -110,20 +113,20 @@ in progress too, and what they have spent stays spent.
   questions open, so MAGS can work for that many runs at the same time. As soon
   as ES says that the run is not active, or its `expires_at` passes, MAGS cuts
   the vendor's request off, also when the connection from the run stays open.
-  The full reservation is then charged.
-- MAGS serves a run at one address only, the one that its first request came
-  from. The first line of the ledger keeps it. A request with the same identity
-  from another address gets `403` with `run_identity_refused`. MAGS compares the
-  address before it counts a request, so this one takes nothing from the run:
-  none of its requests, nothing of its cap and no line in its ledger. For the
-  first such request of each run since MAGS started, it writes one line with
-  both addresses into its own log. When the address of the run itself changes,
-  the same happens: the run has to be started anew. Until MAGS has read the
-  ledger once after its start, it cannot tell the addresses apart. It then
-  refuses every request and counts none for the run. After 10,000 of them it
-  gives the run up (section 8, `spend_record_unavailable`).
-- When ES gives no answer, a run that ES has called active goes on until its
-  last answer is `max_answer_age_seconds` old. Then MAGS refuses it and cuts
+  Section 6 says what the request then costs.
+- MAGS serves a run at one address only, the one of the request that began its
+  ledger. The first line of the ledger keeps it. A request with the same
+  identity from another address gets `403` with `run_identity_refused`. MAGS
+  compares the address before it counts a request, so this one takes nothing
+  from the run: none of its requests, nothing of its cap and no line in its
+  ledger. For the first such request of each run since MAGS started, it writes
+  one line with both addresses into its own log. When the address of the run
+  itself changes, the same happens: the run has to be started anew. Until MAGS
+  has read the ledger once after its start, it cannot tell the addresses apart.
+  It then refuses every request and counts none for the run. After 10,000 of
+  them it gives the run up (section 8, `spend_record_unavailable`).
+- When ES gives no answer, a run that ES has called active goes on for as long
+  as `max_answer_age_seconds` lets it (section 3). Then MAGS refuses it and cuts
   off what is in progress. A run that MAGS does not know is refused at once.
   After a restart MAGS knows no run.
 - MAGS asks nothing for a value that is longer than 16 KiB or has a character
@@ -131,8 +134,8 @@ in progress too, and what they have spent stays spent.
 - MAGS keeps the identity in memory only, and there only its SHA-256 and what a
   waiting question needs. MAGS writes it into no ledger, log, record, error or
   answer, and never sends on the header that it came in.
-- Every process in a run can use its identity. What it is worth to another run
-  that gets it is in `.docs/system_overview/addons.md`, section 9.
+- Every process in a run can use its identity, and the run can give it away
+  (`.docs/system_overview/addons.md`, section 9).
 
 ## 5. What MAGS does with a request
 
@@ -289,9 +292,11 @@ comes from an address outside the scope's own network.
   MAGS may not have it, MAGS drops it and refuses every request that needs it.
 - MAGS takes API keys only. It refuses the token of a subscription login.
 - A key appears in no log, record, error or answer.
-- `GET /health` says that MAGS is ready only while it has a key for every
-  scope. It asks the store for that at most once in 10 seconds. It is one
-  answer for all of MAGS, so one missing key stops new runs on every scope.
+- `GET /health` says that MAGS is ready only while it has every key that its
+  scopes need, the ledger of one more run fits (section 7), and every scope has
+  a model with a current price (section 6). It asks the store for the keys at
+  most once in 10 seconds. It is one answer for all of MAGS, so one missing key
+  stops new runs on every scope.
 
 ## 6. Spending
 
@@ -453,8 +458,9 @@ body.
 ## 9. What MAGS does not stop
 
 - A run can spend its whole cap, and many runs can each spend theirs.
-- A run can use the identity of another run as far as
-  `.docs/system_overview/addons.md`, section 9, says.
+- A run can use the identity of another run that gave it away, as far as the
+  rules of `.docs/system_overview/addons.md`, section 7, leave it
+  (section 9 there).
 - A run can write anything it can read into a request to the model API.
 - Runs that share a vendor key share its limits at the vendor, so a busy run
   can slow another. They also share the vendor's prompt cache: the cache counts
@@ -462,7 +468,7 @@ body.
   owners who do not trust each other need keys of separate accounts or
   workspaces.
 - While ES gives no answer, a stopped run that has already called can go on for
-  `max_answer_age_seconds`.
+  as long as `max_answer_age_seconds` lets it (section 3).
 - MAGS does not protect against someone who controls its host.
 
 ## 10. Still open
