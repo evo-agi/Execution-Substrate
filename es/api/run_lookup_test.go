@@ -316,8 +316,8 @@ func TestAnAddonThatLeavesEndsItsQuestion(t *testing.T) {
 	lookups := &fakeLookups{release: make(chan struct{}), ended: make(chan error, 1)}
 	question := lookupsOverHTTP(t, lookups, 300*time.Millisecond)
 	ctx, leave := context.WithCancel(t.Context())
-	time.AfterFunc(time.Second, leave)
 	began := time.Now()
+	time.AfterFunc(time.Second, leave)
 	if _, _, err := question(ctx, testAddonPath, "token=x&wait=15"); err == nil {
 		t.Error("the add-on left and has an answer")
 	}

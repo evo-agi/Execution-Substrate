@@ -331,12 +331,12 @@ func TestAnAddonLearnsFromRealNomadWhetherARunMayGoOn(t *testing.T) {
 					j.limit = tc.limit
 				}
 			})
-			answer := make(chan lookupTestAnswer, 1)
+			answer, began := make(chan lookupTestAnswer, 1), time.Now()
 			go func() { answer <- es.ask(es.client, run.identity, "15") }()
 			time.Sleep(time.Second)
 			at := tc.end(t, run)
 			got := <-answer
-			if late := got.at.Sub(at); got.text != lookupTestInactive || late > 5*time.Second || got.after < time.Second {
+			if late := got.at.Sub(at); got.text != lookupTestInactive || late > 5*time.Second || got.at.Sub(began) < time.Second {
 				t.Errorf("%s, %v after the end; want %s within 5 s, long before the wait is over", got.text, late, lookupTestInactive)
 			} else {
 				t.Logf("answered %v after the end", late.Round(time.Millisecond))
