@@ -168,6 +168,7 @@ var retirementSentences = map[string][]string{
 		"Current ES refuses an `es.json` that still has a setting of something ES no longer has. A box that an earlier upgrade moved to HTTPS still has two kinds: - the retired runtime profile: the block `execution.runtime_profiles.control_plane_normal_shell`, and a workload grant for the profile where someone wrote one; - the workload identity that all runs shared: `runtime_config`, `workload_vault_auth`, `execution.spire_workload_api_socket_path` and, where someone set it, `execution.runtime_identity_tmpfs_size`.",
 		"So `drop-retired-settings` has to run before the ES binary deployment brings a current ES; the deployment's config check stops it otherwise.",
 		"An ES that still gives runs that identity does not start on the result, so do not restart ES between this command and the deployment.",
+		"Copying the folder that `state.dir` names takes a restart (step 3 of the ES binary deployment), so make that copy before this command.",
 		"To go back to such an ES, put the old file back first (`restore --backup-dir <dir>`), then the old binaries.",
 		"`restore` refuses that file while SPIRE is not on.",
 		"It also refuses the file once `es.json` is gone or has changed since the command ran, because the old file could undo a change, such as a network grant that the owner took out.",

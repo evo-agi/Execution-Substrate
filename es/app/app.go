@@ -16,6 +16,7 @@ import (
 	"execution-substrate/es/api"
 	"execution-substrate/es/config"
 	"execution-substrate/internal/callerauth"
+	"execution-substrate/internal/observability"
 	"execution-substrate/internal/pathtrust"
 )
 
@@ -64,7 +65,7 @@ func New(cfg config.Config) (*App, error) {
 		ConnContext:  callerauth.ConnContext,
 		ReadTimeout:  cfg.ReadTimeout(),
 		WriteTimeout: cfg.WriteTimeout(),
-		ErrorLog:     log.New(os.Stderr, "es-http: ", log.LstdFlags),
+		ErrorLog:     observability.NewServerErrorLog("es-http: "),
 	}
 
 	return app, nil

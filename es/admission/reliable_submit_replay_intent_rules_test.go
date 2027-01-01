@@ -158,7 +158,7 @@ func TestPrivateReplayIntentRefusesInvalidGrammarAndFields(t *testing.T) {
 		"mount target missing":         privateReplayRuleSingleMount(map[string]any{"target_path": ""}),
 		"mount target relative":        privateReplayRuleSingleMount(map[string]any{"target_path": "relative/path"}),
 		"mount target outside root":    privateReplayRuleSingleMount(map[string]any{"target_path": "/etc/passwd"}),
-		"mount target too long":        privateReplayRuleSingleMount(map[string]any{"target_path": privateReplayRuleTargetPath(1025)}),
+		"mount target too long":        privateReplayRuleSingleMount(map[string]any{"target_path": privateReplayRuleTargetPath(513)}),
 		"mount target name too long":   privateReplayRuleSingleMount(map[string]any{"target_path": "/execution/mounts/" + strings.Repeat("n", 256)}),
 		"mount read_only not boolean":  privateReplayRuleSingleMount(map[string]any{"read_only": "true"}),
 	} {
@@ -253,7 +253,7 @@ func TestPrivateReplayIntentAcceptsBoundaryValuesAndPreservesPresence(t *testing
 		annotations[longAnnotationKey] = strings.Repeat("w", 65536)
 		argv := make([]string, 100)
 		argv[0] = strings.Repeat("a", 65536)
-		target := privateReplayRuleTargetPath(1024)
+		target := privateReplayRuleTargetPath(512)
 		mount := privateReplayRuleMount(map[string]any{
 			"source":      map[string]any{"artifact_digest": strings.Repeat("m", 256)},
 			"target_path": target,
@@ -287,7 +287,7 @@ func TestPrivateReplayIntentAcceptsBoundaryValuesAndPreservesPresence(t *testing
 		if len(request.Invocation.Argv) != 100 || len(request.Invocation.Argv[0]) != 65536 ||
 			len(request.Invocation.Env) != 128 || len(request.Invocation.Env[longKey]) != 65536 ||
 			len(request.Invocation.Annotations) != 128 || len(request.Invocation.Annotations[longAnnotationKey]) != 65536 ||
-			len(request.Invocation.Mounts) != 8 || len(target) != 1024 ||
+			len(request.Invocation.Mounts) != 8 || len(target) != 512 ||
 			len(request.Invocation.Mounts[0].Source.ArtifactDigest) != 256 ||
 			request.Invocation.Mounts[0].TargetPath != target {
 			t.Fatal("parsed count or byte boundaries were lost")
@@ -372,9 +372,9 @@ func TestPrivateReplayIntentAcceptsBoundaryValuesAndPreservesPresence(t *testing
 			{"mount artifact_digest 256 bytes", "256",
 				mountSource(256),
 				mountSource(257)},
-			{"mount target_path length 1024 bytes", "1024",
-				mountTarget(privateReplayRuleTargetPath(1024)),
-				mountTarget(privateReplayRuleTargetPath(1025))},
+			{"mount target_path length 512 bytes", "512",
+				mountTarget(privateReplayRuleTargetPath(512)),
+				mountTarget(privateReplayRuleTargetPath(513))},
 			{"mount target_path name 255 bytes", "255",
 				mountTarget("/execution/mounts/" + strings.Repeat("n", 255)),
 				mountTarget("/execution/mounts/" + strings.Repeat("n", 256))},

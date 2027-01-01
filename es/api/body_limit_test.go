@@ -167,3 +167,60 @@ func TestRunRequestRefusesTheCallerBeforeItReadsTheBody(t *testing.T) {
 		}
 	}
 }
+
+// A :prepare or :submit whose body ES cannot read as a request is a refusal,
+// and goes into the record of admission decisions through RefuseRequest, with
+// its operation and its caller. The server answers with what RefuseRequest
+// returns, which is another refusal when the record could not take the entry.
+// A caller that ES does not serve leaves nothing there.
+func TestARefusalOfAnUnreadableRequestGoesThroughTheRecord(t *testing.T) {
+	tooLong := string(bytes.Repeat([]byte{' '}, int(admission.MaxRunRequestBytes)+1))
+	unrecorded := &admission.Error{Status: http.StatusServiceUnavailable, Code: "decision_record_unavailable", Message: "not recorded"}
+	for _, route := range []string{"prepare", "submit"} {
+		for _, test := range []struct {
+			name, body string
+			status     int
+			code       string
+			refuseWith *admission.Error
+		}{
+			{"malformed", `{"schema_version":`, http.StatusBadRequest, "invalid_request", nil},
+			{"unknown field", `{"surprise":1}`, http.StatusBadRequest, "invalid_request", nil},
+			{"too long", tooLong, http.StatusRequestEntityTooLarge, "request_too_large", nil},
+			{"malformed, not recorded", `{"schema_version":`, http.StatusBadRequest, "invalid_request", unrecorded},
+			{"too long, not recorded", tooLong, http.StatusRequestEntityTooLarge, "request_too_large", unrecorded},
+		} {
+			t.Run(route+"/"+test.name, func(t *testing.T) {
+				var refusals []fakeRefusal
+				calls := 0
+				service := fakeLifecycleService{refusals: &refusals, refuseWith: test.refuseWith, prepareCalls: &calls, submitCalls: &calls}
+				handler := NewServer(service, "bootstrap", []string{"operator/local"}, func() bool { return true }).Handler()
+				response := httptest.NewRecorder()
+				handler.ServeHTTP(response, authorizedLifecycleRequestWithBody(http.MethodPost, "/v1/executions:"+route, test.body))
+				if len(refusals) != 1 || refusals[0].operation != route || refusals[0].refusal.Status != test.status || refusals[0].refusal.Code != test.code {
+					t.Fatalf("the service was handed %+v, want one refusal of %s with %d %s", refusals, route, test.status, test.code)
+				}
+				if got := admission.AuthenticatedCallerPrincipal(refusals[0].ctx); got != "spiffe://execution.internal/operator/local" {
+					t.Fatalf("the refusal names the caller %q", got)
+				}
+				want := refusals[0].refusal
+				if test.refuseWith != nil {
+					want = *test.refuseWith
+				}
+				var answer admission.ErrorResponse
+				if err := json.Unmarshal(response.Body.Bytes(), &answer); err != nil || response.Code != want.Status || answer != (admission.ErrorResponse{Error: want.Message, Code: want.Code}) {
+					t.Fatalf("answer %d %q (%v), want %+v", response.Code, response.Body.String(), err, want)
+				}
+				if calls != 0 {
+					t.Fatal("an unreadable request reached admission")
+				}
+
+				refusals = nil
+				response = httptest.NewRecorder()
+				handler.ServeHTTP(response, lifecycleRequestWithCallerAndBody(http.MethodPost, "/v1/executions:"+route, "service/other", test.body))
+				if response.Code != http.StatusForbidden || len(refusals) != 0 {
+					t.Fatalf("a caller ES does not serve: status %d, refusals %+v", response.Code, refusals)
+				}
+			})
+		}
+	}
+}

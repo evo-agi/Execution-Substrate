@@ -44,8 +44,9 @@ const (
 	// path of at most 4,095 bytes, and Docker creates the target below the
 	// container's root folder on the host, whose own path counts too and
 	// differs between hosts, so the bound leaves room for it and for the
-	// paths below the target.
-	maxRuntimeMountTargetBytes = 1024
+	// paths below the target. The record of admission decisions names target
+	// paths too, and the bound keeps its entries short.
+	maxRuntimeMountTargetBytes = 512
 )
 
 func normalizedGovernedMountFileMode(mode os.FileMode) os.FileMode {
@@ -198,7 +199,8 @@ func (s *Service) resolveRuntimeMounts(ctx context.Context, trustModel egscontra
 	archives := make([]validatedMountArchive, 0, len(mounts))
 	subjects := make([]admittedTrustSubject, 0, len(mounts))
 
-	for _, mount := range mounts {
+	for index, mount := range mounts {
+		decisionFrom(ctx).judgeMount(index)
 		remainingArchiveBytes := maxRuntimeMountTotalBytes - totalArchiveBytes
 		if remainingArchiveBytes <= 0 {
 			return nil, nil, nil, mountArtifactError(http.StatusConflict, codeMountArtifactInvalid, "mount payloads exceed the total size limit")
@@ -310,7 +312,7 @@ func (s *Service) prepareMountArtifact(ctx context.Context, trustModel egscontra
 		return preparedArtifact{}, mountArtifactError(http.StatusConflict, codeMountArtifactInvalid, "artifact digest mismatch between mount source and artifact discovery")
 	}
 
-	artifact, err := s.prepareArtifactFromEvidenceRecord(trustModel, discovery.discovery, discovery.evidence)
+	artifact, err := s.prepareArtifactFromEvidenceRecord(ctx, trustModel, discovery.discovery, discovery.evidence)
 	if err != nil {
 		return preparedArtifact{}, remapMountArtifactPreparationError(err)
 	}

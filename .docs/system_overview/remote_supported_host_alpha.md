@@ -6680,6 +6680,12 @@ The required operator flow for this binary-deployment surface is:
 3. Use `--apply` only after explicit approval and after the helper reports no
    blockers other than `deployment_needed`, with
    `plan.service_identity_matches_current_supported_posture=true`.
+   The backup that apply makes holds the two binaries and not the installation
+   database, and a new ES can bring that database to a format that the old ES
+   refuses (`.docs/system_overview/configuration.md`, ES, "state"). So before
+   apply, stop `es.service`, copy the folder that `state.dir` in `es.json`
+   names, and start `es.service` again: going back to the old binaries needs
+   that copy.
    Check-only and apply both run the payload's three config checks on
    `/etc/execution-substrate/es.json`, `ags.json` and `egs.json` first. Each
    is a thin wrapper around its service's own `config.Load`
@@ -8927,8 +8933,10 @@ longer has. A box that an earlier upgrade moved to HTTPS still has two kinds:
 So `drop-retired-settings` has to run before the ES binary deployment brings
 a current ES; the deployment's config check stops it otherwise. An ES that
 still gives runs that identity does not start on the result, so do not restart
-ES between this command and the deployment. To go back to such an ES, put the
-old file back first (`restore --backup-dir <dir>`), then the old binaries.
+ES between this command and the deployment. Copying the folder that `state.dir`
+names takes a restart (step 3 of the ES binary deployment), so make that copy
+before this command. To go back to such an ES, put the old file back first
+(`restore --backup-dir <dir>`), then the old binaries.
 `restore` refuses that file while SPIRE is not on. It also refuses the file
 once `es.json` is gone or has changed since the command ran, because the old
 file could undo a change, such as a network grant that the owner took out. For

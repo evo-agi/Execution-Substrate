@@ -1256,6 +1256,16 @@ func TestSubmitHTTPAnswerAdvice(t *testing.T) {
 			message60:   "trust model is unavailable",
 		},
 		{
+			name:        "503 decision_record_unavailable keeps its ordinary retry",
+			status:      http.StatusServiceUnavailable,
+			body:        `{"success":false,"error":"ES could not record its decision","code":"decision_record_unavailable"}`,
+			category:    readinessCategory,
+			categoryKey: "readiness",
+			code:        "decision_record_unavailable",
+			message40:   "ES could not record its decision",
+			message60:   "ES could not record its decision",
+		},
+		{
 			name:           "503 unknown service code may have started the run",
 			status:         http.StatusServiceUnavailable,
 			body:           `{"success":false,"error":"something new","code":"new_service_code"}`,
