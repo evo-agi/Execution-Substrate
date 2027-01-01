@@ -1044,8 +1044,8 @@ installation is to join this database rather than a second store.
   on the restored floor. The record of admission decisions goes on after the
   copy's newest entry; what ES recorded after the copy was made is only in the
   database you replaced and in what you printed. A run that ES admitted after
-  the copy was made has no run record then, and its Nomad job says who submitted
-  it. When the database is lost
+  the copy was made has no run record then: its Nomad job and its kept result
+  say who submitted it, as long as they are there. When the database is lost
   with no copy, run `es state init` with `<n>` instead, and raise EGS the same
   way.
 - No tool lowers the floor. When `es state init` or `es state restore` was
@@ -1055,8 +1055,8 @@ installation is to join this database rather than a second store.
   stopped part-way can leave a file that ES and `es state init` both
   refuse; remove the files in `state.dir` and run `es state init` again.
   Removing them removes the record of admission decisions too: print it first,
-  as below. It also removes the run records, and then each run's Nomad job says
-  who submitted it.
+  as below. It also removes the run records, and then a run's Nomad job and its
+  kept result say who submitted it, as long as they are there.
 - Read the record of admission decisions with ES stopped, as the user ES runs
   as: `es state decisions -config <es.json> > <file>`. It writes the entries to
   standard output as they are stored, the oldest first, one JSON object on each

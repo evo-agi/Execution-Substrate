@@ -247,22 +247,19 @@ These labels are intentionally different. A contract may be live today, relied o
   of the `:submit` that created it, as its canonical SPIFFE ID. A keyed run's
   submitter is the caller its claim is bound to.
 - `status`, `logs`, `result` and `cancel` answer only the run's submitter.
-  Any other allowed caller gets exactly the answer for a `run_id` that names
-  no run, but for the one exception at the end of the next point: `404
-  execution_not_found` with the message `execution was not found`. Apart from
-  that exception, what keeps ES from that answer, such as a Nomad that fails or
-  keeps ES waiting, does so for both alike, because ES takes the same steps for
-  both: it reads the run record, for `result` it checks the results root, and it
-  looks the job up. For that caller ES reads no allocation, logs or
-  result bytes, retains nothing and sends no stop request.
+  Any other allowed caller gets exactly the answer for a `run_id` that names no
+  run, but for the one exception at the end of the next point. As a rule that is
+  `404 execution_not_found` with the message `execution was not found`. For that
+  caller ES reads no allocation, logs or result bytes, retains nothing and sends
+  no stop request.
 - When the run of another caller has a run record, ES takes the steps after
-  that one with a `run_id` that it draws for this request and that names no
-  run. So nothing that Nomad or a disk tells about the run can reach the
-  answer. When such a run has no run record, ES looks up the run's own job, and
-  for `result` opens the run's retained folder before and authenticates its
-  record, when one exists. An answer about that job that ES cannot read, as when
-  Nomad breaks it off, then gives `503 execution_runtime_unavailable`, which
-  shows that the run is there.
+  reading that record with a `run_id` that it draws for this request and that
+  names no run. So nothing that Nomad or a disk tells about the run can reach
+  the answer. When such a run has no run record, ES looks up the run's own job,
+  and for `result` opens the run's retained folder before and authenticates its
+  record, when one exists. What keeps ES from reading one of these, such as a
+  Nomad that breaks off its answer or a disk that answers no read, can then show
+  that the run is there.
 - ES records the submitter in three places. The first decides: ES's own
   [run record](run_record.md), which ES stores for each run that it admits,
   before it creates anything for the run or sends Nomad the job. The submitter
@@ -273,8 +270,8 @@ These labels are intentionally different. A contract may be live today, relied o
 - A run whose run record says that it was never taken answers its submitter
   `404 execution_not_found` on these four routes too, and ES asks Nomad nothing
   about it. The record says so once ES has stored that it did not try to send
-  the run to Nomad. As long as the record does not say so, the run answers its
-  submitter in the same way whether its handoff is confirmed or not.
+  the run to Nomad. As long as the record does not say so, the submitter may ask
+  about the run, whether its handoff is confirmed or not.
 - ES holds the run records in memory. It reads them from its installation
   database when it starts, and does not start when it cannot. From then on it
   takes over each change once it knows that the change is stored. So these four
@@ -324,9 +321,9 @@ These labels are intentionally different. A contract may be live today, relied o
   the upgrade: the runs it submitted have no run submitter, and the results
   it retained have only a `result.commit.v1` record, so they answer as the
   bullet on a job without that meta says, to their submitter too.
-- Limits: the answers are the same, their timing is not claimed to be. A
-  name issued again to another holder would get the name's earlier runs, so
-  a revoked name is never issued again.
+- Limits: the timing of these answers is not claimed to be the same. A name
+  issued again to another holder would get the name's earlier runs, so a revoked
+  name is never issued again.
 
 **Response semantics**
 
@@ -1287,7 +1284,7 @@ one record can then have entries of more than one.
   about the run says more.
 - How the handoff of a run went is stored in the same database, beside the
   answer ([run record](run_record.md), section 5). When ES cannot store it, ES
-  logs that, and the answer about the run and the run stay as they are. In the
+  logs that, and the answer to the submit and the run stay as they are. In the
   rules below, a handoff that ES could not store counts like an entry that it
   could not store. A handoff takes no room in the record, and one that ES stores
   ends nothing that an earlier failure began.
@@ -1363,6 +1360,10 @@ one record can then have entries of more than one.
   When the disk goes on, ES goes on with it, but starts no run for a `:submit`
   that has ended by then (section 6). If ES had admitted that run, the second
   entry has the outcome `refuse`.
+- While a disk that hangs holds the write of a run's handoff, `GET /health`,
+  every `:prepare` and every `:submit` can wait with it, also after Nomad has
+  taken the job. The run ID of a run that Nomad has confirmed does not wait for
+  that write, and neither do `status`, `logs`, `result` and `cancel`.
 - A caller that section 4 accepts can use up its own room in the record with
   requests, and ten such callers together can fill the record for everyone. A
   caller is one SPIFFE ID, so whoever can issue client certificates below an
@@ -2160,9 +2161,9 @@ not change this public target contract or create a RunRef/effect permit.
 - ES validates `run_id` before any runtime lookup.
 - ES resolves `run_id` through an explicit internal execution-locator policy before reading Nomad.
 - Before the job lookup, ES reads its run record (section 4, run submitter).
-  Right after the lookup it judges the caller: by the run record, or by the
-  job's run submitter for a run that has no run record. A run the caller did not
-  submit answers `execution_not_found`, before any allocation read.
+  That record decides who may ask. For a run that has none, the job's run
+  submitter decides, right after the lookup. A run the caller did not submit
+  answers `execution_not_found`, before any allocation read.
 - Status is read from Nomad job and allocation state.
 
 ### Response contract
@@ -2574,20 +2575,21 @@ with a test that uses a result with such a setting.
   as submitter, and the run record, where there is one, names no other. It then
   asks Nomad nothing. Otherwise it answers as it would for a
   `run_id` with no retained bundle: it needs the runtime, looks the job up
-  and checks the run submitter, so a caller that is not the submitter
-  gets `execution_not_found`, or `execution_runtime_unavailable` while Nomad
-  cannot answer, exactly as for a `run_id` that names no run. Only a caller
-  that one of these records or the live job shows to be the submitter ever gets
-  `result_unavailable` or `result_not_found`. A retained-result record that is
-  invalid, or a final with only a `result.commit.v1` record, therefore answers
-  `result_unavailable` only while Nomad still holds the job and the caller is
-  the run submitter, and `execution_not_found` once Nomad has removed it. For such
-  a pair ES asks Nomad only for the job: it reads no allocation and neither
-  retains nor repairs the pair. A results root that fails its checks before
-  ES opens the run's own folder answers `result_unavailable`, alike for every
-  caller and every `run_id`, so a topology failure never falls through to Nomad.
-  ES reads the run record before all of this (section 4): a run whose record
-  says that it was never taken answers its submitter `execution_not_found`.
+  and checks the run submitter, so a caller that is not the submitter gets the
+  answer that section 4 gives it. But for a results root that fails its checks
+  (below), only a caller that one of these records or the live job shows to be
+  the submitter ever gets `result_unavailable` or `result_not_found`. A
+  retained-result record that is invalid, or a final with only a
+  `result.commit.v1` record, therefore answers `result_unavailable` only while
+  Nomad still holds the job and the caller is the run submitter, and
+  `execution_not_found` once Nomad has removed it. For such a pair ES asks Nomad
+  only for the job: it reads no allocation and neither retains nor repairs the
+  pair. A results root that fails its checks before ES opens the run's own
+  folder answers `result_unavailable`, alike for every caller and every
+  `run_id`, so a topology failure never falls through to Nomad. ES reads the run
+  record before all of this (section 4): a run whose record says that it was
+  never taken answers its submitter `execution_not_found`, also while the
+  results root fails its checks.
 - Retained result bundles are stored outside `execution.staging_root_dir` under `execution.results_root_dir`.
 - Retained bundles are keyed by `run_id`.
 - The only public retained-result lookup reference documented today is the `run_id` in `GET /v1/executions/{run_id}/result`.

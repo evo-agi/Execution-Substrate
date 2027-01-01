@@ -1162,7 +1162,7 @@ Current successful response shapes:
 - Lifecycle is Nomad-backed only:
   - ES does not persist run state: its run record says who submitted a run and whether Nomad took it (`.docs/execution_lifecycle/run_record.md`)
   - ES resolves status, logs, result readiness when no retained bundle exists, and cancel through Nomad
-  - ES answers status, logs, result and cancel only for the run's submitter, the caller that submitted it; any other caller gets the `execution_not_found` answer of a run that does not exist. The submitter is recorded in ES's run record, which decides, and in the Nomad job's meta and the retained-result record, which decide for a run without a run record (`.docs/execution_lifecycle/contracts.md` section 4, run submitter)
+  - ES answers status, logs, result and cancel only for the run's submitter, the caller that submitted it; as a rule, any other caller gets the `execution_not_found` answer of a run that does not exist. The submitter is recorded in ES's run record, which decides, and in the Nomad job's meta and the retained-result record, which decide for a run without a run record (`.docs/execution_lifecycle/contracts.md` section 4, run submitter)
   - ES derives the minimal public lifecycle `status` value from Nomad-backed state as `submitted`, `running`, or `terminal`
   - ES includes `lifecycle_projection.source = "nomad"` and an opaque `lifecycle_projection.revision` in status responses so consumers can compare status observations without inferring Nomad IDs or run states kept by ES
   - ES includes additive `outcome_evidence` on status and cancel JSON responses and successful logs/result headers to label the bounded observation or retained output source without exposing scheduler IDs, staging paths, or payload contents

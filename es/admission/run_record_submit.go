@@ -36,8 +36,8 @@ func (d *decision) hasRunRecords() bool {
 }
 
 // setRunHandoff has the handoff of the run stored and does not wait for it. A
-// handoff that cannot be stored changes neither the answer nor the run, and
-// counts for the next decisions as controlstate.RunRecords.SetHandoff says.
+// handoff that cannot be stored changes neither the answer to the submit nor the
+// run, and counts for the next decisions as controlstate.RunRecords.SetHandoff says.
 func (d *decision) setRunHandoff(handoff controlstate.RunHandoff) {
 	if d == nil || d.runs == nil || d.known.Run == nil {
 		return

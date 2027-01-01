@@ -16,29 +16,28 @@ the notice and trimming are not implemented. Each change of section 11 moves its
 part of this page, and of the lifecycle contracts, to current behavior. Until
 then:
 
-- What the submitter is told about a run comes from the runtime and from the
-  retained result, as [the lifecycle contracts](contracts.md) say, also once the
-  run has ended.
+- The run record says nothing yet about how a run goes or how it ended. What the
+  submitter is told about that is in [the lifecycle contracts](contracts.md).
 - A run whose record says that it was never taken answers its submitter as a run
   that does not exist, and ES asks the runtime nothing about it.
 - ES takes one thing as proof that a run was never taken: that it did not try to
   send Nomad the job. When it tried and Nomad did not confirm the job, a refusal
-  by Nomad included, the handoff stays not confirmed.
-- ES stores the handoff beside the answer to the submit, and the answer does not
-  wait for it. So however long that write takes, it keeps no submitter from the
-  run ID once Nomad has confirmed the job.
-- As long as ES does not know that it has stored how a handoff went, it takes the
-  handoff as not confirmed. It stores a handoff as confirmed only after Nomad has
-  confirmed the job to the submit, or has shown it for a later request of the
-  submitter.
+  by Nomad included, the handoff is not confirmed.
+- ES stores the handoff beside the answer to the submit. However long that write
+  takes, it keeps no submitter from the run ID once Nomad has confirmed the job.
+  What can wait for it is in [the lifecycle contracts](contracts.md), section
+  5C.
+- As long as ES does not know that it has stored how a handoff went, it takes
+  the handoff as not confirmed. ES confirms it later when the submitter asks
+  about the run and Nomad answers ES's question about the job with `200` and
+  JSON that ES can read. ES does not yet check that this answer names the job.
 - No keyed submit is in use, so nothing on this page that speaks of one is.
-- No record is closed, trimmed or deleted. The database keeps one for each run.
+- ES closes, trims and deletes no record yet.
 
 ## 2. The gaps it closes
 
-ES reads a run's Nomad job each time the submitter asks about the run. Without
-the run record that leaves three gaps, of which step 2 of section 11 closed the
-second:
+ES keeps no state of a run and reads it when the submitter asks. Without the run
+record that leaves three gaps, of which step 2 of section 11 closed the second:
 
 - What Nomad removes is gone. Once Nomad has collected the finished job,
   `status`, `logs` and `cancel` answer `execution_not_found`, as if the run
@@ -249,11 +248,10 @@ after the handoff refuses nothing: ES logs it and tries again on its next pass.
   the run or the record of the kept result says. Any other caller gets exactly
   the answer for a run that does not exist, and ES comes to it by the same
   steps: when the request is for the result, it checks the folder of the kept
-  results, and then it asks the runtime for the run. So the two answers are the
-  same also while the runtime does not answer. ES takes these two steps with
-  a run ID that it draws for the request and that names no run, so nothing that
-  the runtime or a disk tells about the run can reach the answer. For that caller
-  ES reads no output and stops nothing.
+  results, and then it asks the runtime for the run. ES takes these two steps
+  with a run ID that it draws for the request and that names no run, so nothing
+  that the runtime or a disk tells about the run can reach the answer. For that
+  caller ES reads no output and stops nothing.
 - A run without a record is one that an older ES submitted, one whose record the
   owner trimmed, or one whose record was lost with the database. ES then decides
   by the submitter in the runtime's own copy of the run and in the record of the
@@ -331,8 +329,8 @@ For Nomad this means:
 - The record is part of ES's installation database
   ([configuration](../system_overview/configuration.md), ES, "state"), not of a
   second one. It holds facts, and no output.
-- ES reads all records when it starts and keeps them in memory, so who may ask
-  about a run is known without waiting for a disk. The database stays what
+- ES reads all records when it starts and keeps them in memory, so what a
+  record says is known without waiting for a disk. The database stays what
   counts: a change reaches the memory only once it is stored.
 - Kept output is in a store for content, today files under
   `execution.results_root_dir`, which only root and the user ES runs as can

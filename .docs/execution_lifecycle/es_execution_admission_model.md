@@ -1108,16 +1108,17 @@ record of admission decisions. The stored record is what counts: `sqliteStore.ve
 counts it anew each time the database is opened, and ES holds the database's
 lock while it is open. The map says only whether the record has room for one
 more entry of a caller, and is no claim, lease or run state.
-`sqliteStore.runs` holds the run records, so that who may ask about a run is known
-without waiting for the disk. The stored rows are what counts here too:
-`sqliteStore.verifyLocked` reads them each time the database is opened, and a write
-reaches the map only once it is stored. `runHandoffs.waiting` names the runs whose
-handoff is being stored, so that each has one write at a time. It decides nothing
-about a run, and what it held is gone when ES stops. The scan reaches it through
-`Service.handoffs` and `decision.handoffs`, and through the two fields that name a
-Service, `Service.trustModelOwner` and `handoffOwner.service`. SQLite owns committed claim, progress, key and grant/use state.
-The private primitives protect handle and invocation lifetimes and one-use
-consumption. Reference carriers convey those same protections without
+`sqliteStore.runs` holds the run records, so that what a run record says is
+known without waiting for the disk. The stored rows are what counts here too:
+`sqliteStore.verifyLocked` reads them each time the database is opened, and a
+write reaches the map only once it is stored. `runHandoffs.waiting` names the
+runs whose handoff is being stored, so that each has one write at a time. It
+decides nothing about a run, and what it held is gone when ES stops. The scan
+reaches it through `Service.handoffs` and `decision.handoffs`, and through the
+two fields that name a Service, `Service.trustModelOwner` and
+`handoffOwner.service`. SQLite owns committed claim, progress, key and grant/use
+state. The private primitives protect handle and invocation lifetimes and
+one-use consumption. Reference carriers convey those same protections without
 independent authority. These fields confer no durable run truth, process-global
 state, lease, registry, poison subsystem, worker, or staging/results-root
 authority. The rejected A3 topology in §7.5 remains excluded.

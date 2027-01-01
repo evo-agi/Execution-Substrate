@@ -70,8 +70,9 @@ func (s *Service) accessRunRecord(ctx context.Context, locator executionLocator)
 }
 
 // fetchRunJob asks Nomad for the job of the run that a lifecycle route goes on
-// with. When the run's handoff is not confirmed and Nomad shows the job, ES
-// stores it as confirmed, also for a caller that has left meanwhile.
+// with. When the run's handoff is not confirmed and Nomad answers with a job, ES
+// stores it as confirmed, also for a caller that has left meanwhile. It does not
+// check that the answer names the job that it asked for.
 func (s *Service) fetchRunJob(ctx context.Context, access runRecordAccess) (nomadJobSummary, *Error) {
 	if access.unconfirmed {
 		ctx = context.WithoutCancel(ctx)
