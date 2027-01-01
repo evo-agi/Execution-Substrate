@@ -83,11 +83,13 @@ host. Each has a test that tries to break it from inside a run.
 4. **From the first instruction to the last.** The lane is in force before the
    run's first process starts and until its last one has ended. When part of
    the lane fails, the run reaches less, never more.
-5. **Only its lanes reach an exit.** Nobody can connect to an exit but the runs
-   on the lanes that name it: no other run, and no other program of the host.
-   So the service there knows from the address where a connection came in what
-   the owner allows it, without trusting anything the run sends. The test also
-   tries it from outside every lane, as a program of the host.
+5. **Only its lanes reach an exit, and only its service answers there.** Nobody
+   can connect to an exit but the runs on the lanes that name it: no other run,
+   and no other program of the host. So the service there knows from the address
+   where a connection came in what the owner allows it, without trusting
+   anything the run sends. And no other program of the host can answer in the
+   place of the service, also while that is down, and get what a run sends. The
+   test tries both from outside every lane, as a program of the host.
 6. **A second wall.** Rules on the host, separate from the code of the service
    at the exit and from the lane itself, let a lane reach only its exit. They
    also let that service reach only what it needs. For MAGS that is public
