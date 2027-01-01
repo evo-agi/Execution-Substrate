@@ -1305,7 +1305,9 @@ one record can then have entries of more than one.
 - `GET /health` answers `"ready": false`, with `"decision_record":
   "unavailable"` under `readiness`, once ES knows that the record takes no entry
   from any caller: after a write of unknown outcome, while the record is full,
-  while ES cannot read it, and after an entry that ES could not store because of
+  while ES cannot read it, while something else or nothing is at the path of its
+  database or of the folder (`.docs/system_overview/configuration.md`, ES,
+  "state"), and after an entry that ES could not store because of
   an error of the disk or the database, until it has stored one again or the try
   below succeeds.
 - When the disk refused to write that entry, `GET /health` also tries whether it

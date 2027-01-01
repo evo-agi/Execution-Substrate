@@ -291,7 +291,7 @@ func failingUpgradeStore(t *testing.T, dir, failQuery string) *sqliteStore {
 	}
 	store := &sqliteStore{dir: dir, db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
 	t.Cleanup(func() { _ = store.Close() })
-	if err := store.settle(ctx); err != nil {
+	if err := store.settle(ctx, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	return store

@@ -1282,9 +1282,8 @@ func TestTheTryNeedsAFileAndTheRoomOfAnEntry(t *testing.T) {
 	store.dir = missingDir
 	err = store.CheckDecisionRecord(ctx)
 	t.Logf("a check in a folder without the database: %v", err)
-	want := "the installation database's folder or file is not safe to use: another file is at " + filepath.Join(missingDir, FileName) +
-		" now; stop ES, look which of the two is the right one, and start it again"
-	if !errors.Is(err, ErrUnsafe) || err.Error() != want {
+	want := replacementRefusal("something else", missingDir)
+	if !errors.Is(err, ErrReplaced) || err.Error() != want {
 		t.Fatalf("a check in a folder without the database: %v, want %q", err, want)
 	}
 	store.dir = dir
@@ -1367,9 +1366,10 @@ func TestTheRecordGoesOnOnceTheDiskTakesWritesAgain(t *testing.T) {
 			if err := store.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if names, err := os.ReadDir(dir); err != nil || len(names) != 1 || names[0].Name() != FileName {
+			if names, err := os.ReadDir(dir); err != nil || len(names) != 2 || names[0].Name() != FileName || names[1].Name() != FileName+"-journal" {
 				t.Fatalf("the folder holds %v (%v)", names, err)
 			}
+			requireNothingToUndo(t, dir)
 			if held := decisionsOf(t, openAt(t, dir), 0); int64(len(held)) != next.Sequence || held[len(held)-1].Hash != next.Hash {
 				t.Fatalf("the record holds %d entries, want %d", len(held), next.Sequence)
 			}

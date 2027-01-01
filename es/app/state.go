@@ -36,8 +36,7 @@ func InitState(ctx context.Context, cfg config.Config, trustFloor int64) (string
 	}
 	installation, floor, err := controlstate.Init(ctx, cfg.State.Dir, trustFloor)
 	if errors.Is(err, controlstate.ErrExists) {
-		return "", fmt.Errorf("make the installation database in %s: %w: ES uses it as it is, and es state restore applies the restore rule to it; "+
-			"if an es state init was interrupted, remove the files in %s and run es state init again", cfg.State.Dir, err, cfg.State.Dir)
+		return "", fmt.Errorf("make the installation database in %s: %w: ES uses it as it is, and es state restore applies the restore rule to it", cfg.State.Dir, err)
 	}
 	if err != nil {
 		return "", fmt.Errorf("make the installation database in %s: %w", cfg.State.Dir, err)

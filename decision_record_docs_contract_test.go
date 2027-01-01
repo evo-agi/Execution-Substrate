@@ -131,7 +131,7 @@ var decisionRecordContract = []string{
 	"- When ES cannot tell whether the disk holds an entry, as after a disk error at the last sync of a write, the record takes no further entry, ES stores no further handoff of a run, and ES answers every `:prepare` and `:submit` as above, until it is restarted: check the disk, then restart ES.",
 	"- When the record is full, ES refuses every decision in the same way until the owner trims it. " +
 		"When one caller has no room left, ES refuses the requests of that caller in the same way until a trim has removed entries of it, and decides on those of the other callers as before.",
-	"- `GET /health` answers `\"ready\": false`, with `\"decision_record\": \"unavailable\"` under `readiness`, once ES knows that the record takes no entry from any caller: after a write of unknown outcome, while the record is full, while ES cannot read it, and after an entry that ES could not store because of an error of the disk or the database, until it has stored one again or the try below succeeds.",
+	"- `GET /health` answers `\"ready\": false`, with `\"decision_record\": \"unavailable\"` under `readiness`, once ES knows that the record takes no entry from any caller: after a write of unknown outcome, while the record is full, while ES cannot read it, while something else or nothing is at the path of its database or of the folder (`.docs/system_overview/configuration.md`, ES, \"state\"), and after an entry that ES could not store because of an error of the disk or the database, until it has stored one again or the try below succeeds.",
 	"- When the disk refused to write that entry, `GET /health` also tries whether it takes writes again: it makes a file of its own in `state.dir`, removes its name at once, and writes and syncs 128 KiB to it at the offset where the database ends, so that a limit on the size of a file counts too. " +
 		"One try serves everyone who asks at about the same time. When it succeeds, `decision_record` is `available` again.",
 	"- `GET /health` cannot know whether the next entry will be stored. ES notices a full disk at the first entry it cannot store, not before. " +
@@ -215,6 +215,7 @@ var decisionRecordProcedures = []string{
 		"When the record is full, or the caller has no room left in it, trim it. " +
 		"When the log says that the disk refused a write, make room on the disk that holds `state.dir`, or raise the quota there: ES goes on by itself. " +
 		"When it says that the outcome of an earlier write is unknown, or names another error of the disk, check that disk, then restart ES. " +
+		"When it says that the database was replaced or removed, do not stop ES, and go by what \"state\" says about it above. " +
 		"After a refused write, later lines can name another error: go by the first one.",
 	"- `GET /health` says that ES is not ready, with `\"decision_record\": \"unavailable\"`, once ES knows that the record takes no entry from any caller, and ES then logs the cause on a line that starts with `es health: the record of admission decisions takes no entry`. " +
 		"ES learns that the disk is full only from an entry that it cannot store, and it can say that it is ready while it still refuses every request (`.docs/execution_lifecycle/contracts.md`, section 5C). " +

@@ -226,14 +226,12 @@ func TestStateRestoreThatFailsNamesTheNextAction(t *testing.T) {
 
 // RT160-6 of red-team 01 of ES #160. es state init in a folder that already
 // holds the database refuses, and says what to do next: ES uses the
-// database as it is, and an interrupted init is cleared by removing the
-// files and running init again.
+// database as it is. It does not tell the operator to remove it.
 func TestStateInitOnAnExistingDatabaseNamesTheNextAction(t *testing.T) {
 	dir := newESStateFolder(t)
 	cfg := esconfig.Config{State: esconfig.StateConfig{Dir: dir}, AdmissionPolicy: nil}
 	_, err := esapp.InitState(context.Background(), cfg, 5)
-	if !errors.Is(err, controlstate.ErrExists) || !strings.Contains(err.Error(),
-		"ES uses it as it is, and es state restore applies the restore rule to it; if an es state init was interrupted, remove the files in "+dir+" and run es state init again") {
+	if !errors.Is(err, controlstate.ErrExists) || !strings.HasSuffix(err.Error(), ": ES uses it as it is, and es state restore applies the restore rule to it") {
 		t.Fatalf("es state init over an existing database: %v", err)
 	}
 }

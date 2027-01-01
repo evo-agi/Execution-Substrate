@@ -3,6 +3,7 @@ package admission
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -500,8 +501,8 @@ func TestAMissingTrustFloorPointsToTheRestoreRule(t *testing.T) {
 		if !strings.Contains(line, "ES could not write its trust floor, sequence 3, again at start") {
 			t.Fatalf("the confirm logged %q", line)
 		}
-		if !strings.Contains(line, "it accepts EGS trust only above sequence 3 until it stores a higher one") {
-			t.Fatalf("the confirm logged %q without the trust decision", line)
+		if strings.Contains(line, "accepts EGS trust") {
+			t.Fatalf("the confirm logged %q, and ES accepts no trust without its floor", line)
 		}
 		if !s.trustFloorStale || !s.trustFloorUnconfirmed {
 			t.Fatalf("stale %t unconfirmed %t after a missing floor at start", s.trustFloorStale, s.trustFloorUnconfirmed)
@@ -547,6 +548,87 @@ func TestAMissingTrustFloorPointsToTheRestoreRule(t *testing.T) {
 			t.Fatalf("stale %t unconfirmed %t raises %d after a missing floor on raise", s.trustFloorStale, s.trustFloorUnconfirmed, len(port.raises))
 		}
 	})
+}
+
+// ES does not start with an installation database that has no row for its trust
+// floor, and says what to do.
+func TestESDoesNotStartWithoutItsTrustFloorRow(t *testing.T) {
+	dir := newTestStateDir(t)
+	db, err := sql.Open("sqlite", filepath.Join(dir, controlstate.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept string
+	if err := db.QueryRow(`SELECT sql FROM sqlite_schema WHERE name = 'es_floor_kept'`).Scan(&kept); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DROP TRIGGER es_floor_kept; DELETE FROM es_floor; ` + kept); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, _, err := openTrustFloor(esconfig.StateConfig{Dir: dir})
+	if store != nil || !errors.Is(err, controlstate.ErrCorrupt) || !strings.Contains(err.Error(), "follow the restore rule (.docs/system_overview/configuration.md, \"state\")") {
+		t.Fatalf("ES starts without its trust floor: %v", err)
+	}
+}
+
+// When something replaced the database while ES started, no line tells the
+// operator to restart ES at once: the file that ES has open can be lost then.
+// An answer under the floor's own sequence is refused all the same. Once a later
+// write has an unknown outcome, the refusal speaks of the disk again.
+func TestADatabaseReplacedWhileESStartsIsSavedBeforeARestart(t *testing.T) {
+	ctx := context.Background()
+	lists := func(name string) [32]byte { return sha256.Sum256([]byte(name)) }
+	dir := newTestStateDir(t)
+	store, err := controlstate.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.RaiseFloor(ctx, controlstate.FloorTrustSequence, 1, 3, lists("three")); err != nil {
+		t.Fatal(err)
+	}
+	floor, err := store.Floor(ctx, controlstate.FloorTrustSequence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(dir, controlstate.FileName), filepath.Join(t.TempDir(), "moved")); err != nil {
+		t.Fatal(err)
+	}
+	s := &Service{trustFloor: store, trustFloorUnconfirmed: true}
+	s.cfg.State.Dir = dir
+	s.setTrustFloor(floor)
+	logs := captureLog(t)
+	s.confirmTrustFloor(ctx)
+	line := logs.String()
+	for _, want := range []string{"ES could not write its trust floor, sequence 3, again at start", "nothing is at " + filepath.Join(dir, controlstate.FileName) + " now", "before you stop ES, save the file that it has open"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("the start logged %q without %q", line, want)
+		}
+	}
+	for _, unwanted := range []string{"restart ES", "check the disk", "accepts EGS trust"} {
+		if strings.Contains(line, unwanted) {
+			t.Fatalf("the start logged %q with %q", line, unwanted)
+		}
+	}
+	err = s.holdTrustFloor(ctx, 3, lists("three"))
+	if !errors.Is(err, errTrustFloorUnconfirmed) || strings.Contains(err.Error(), "check that disk") ||
+		!strings.Contains(err.Error(), "once the file that ES has open is back there or saved, restart ES") {
+		t.Fatalf("the floor's own sequence is answered with %v", err)
+	}
+	if err := s.holdTrustFloor(ctx, 4, lists("four")); !errors.Is(err, controlstate.ErrReplaced) {
+		t.Fatalf("a higher sequence is answered with %v", err)
+	}
+
+	s.trustFloor = &faultyTrustFloor{stored: floor, raiseErr: controlstate.ErrCommitUnknown}
+	if err := s.holdTrustFloor(ctx, 4, lists("four")); !errors.Is(err, controlstate.ErrCommitUnknown) {
+		t.Fatalf("a raise of unknown outcome is answered with %v", err)
+	}
+	if err := s.holdTrustFloor(ctx, 3, lists("three")); !errors.Is(err, errTrustFloorUnconfirmed) || !strings.Contains(err.Error(), "check that disk, then restart ES") {
+		t.Fatalf("after a raise of unknown outcome the floor's own sequence is answered with %v", err)
+	}
 }
 
 // RT3-1 and RT3-2 of red-team 03 of ES #160, through NewService. After a

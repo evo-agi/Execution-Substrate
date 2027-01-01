@@ -2782,6 +2782,18 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			},
 		},
 		{
+			// It only chooses between two refusals of an unconfirmed floor.
+			label:      "admission protected trust floor replaced",
+			importPath: "execution-substrate/es/admission",
+			typeName:   "Service",
+			fieldName:  "trustFloorReplaced",
+			want: map[string]int{
+				"es/admission/service.go:NewService|zero-initializer":   1,
+				"es/admission/trust_floor.go:Service.confirmTrustFloor": 1,
+				"es/admission/trust_floor.go:Service.holdTrustFloor":    2,
+			},
+		},
+		{
 			label:      "app state lock",
 			importPath: "execution-substrate/es/app",
 			typeName:   "App",

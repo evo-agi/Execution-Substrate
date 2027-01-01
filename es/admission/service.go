@@ -508,6 +508,9 @@ type Service struct {
 	trustFloorRevision    int64
 	trustFloorStale       bool
 	trustFloorUnconfirmed bool
+	// trustFloorReplaced says that the floor is unconfirmed because the
+	// database's path named something else when ES started.
+	trustFloorReplaced bool
 	// Private operational authority is commissioned only by the unwired handoff.
 	// trustModelVerified and trustModelOwner say that this Service loaded and
 	// verified its trust model itself; Service.mu protects them.
