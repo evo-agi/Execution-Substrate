@@ -44,7 +44,8 @@ func TestVaultSetupKeepsTheSecretsOfAnAddOn(t *testing.T) {
 
 	t.Run("its rights, word by word", func(t *testing.T) {
 		root := h.root(t)
-		if policy := root.call(t, http.MethodGet, "sys/policies/acl/mags", nil)["data"].(map[string]any)["policy"]; policy != `path "secrets/data/mags/*" { capabilities = ["read"] }`+"\n" {
+		own := h.policyName(t, "mags")
+		if policy := root.call(t, http.MethodGet, "sys/policies/acl/"+own, nil)["data"].(map[string]any)["policy"]; policy != `path "secrets/data/mags/*" { capabilities = ["read"] }`+"\n" {
 			t.Errorf("the policy is %q", policy)
 		}
 		role := func(name string) map[string]any {
@@ -62,7 +63,7 @@ func TestVaultSetupKeepsTheSecretsOfAnAddOn(t *testing.T) {
 			case "certificate":
 				continue
 			case "token_policies", "policies":
-				want = "[mags]"
+				want = "[" + own + "]"
 			case "display_name":
 				want = strings.ReplaceAll(want, "es", "mags")
 			}
@@ -71,7 +72,7 @@ func TestVaultSetupKeepsTheSecretsOfAnAddOn(t *testing.T) {
 			}
 		}
 		// The other services have what they had.
-		root.call(t, http.MethodDelete, "sys/policies/acl/mags", nil)
+		root.call(t, http.MethodDelete, "sys/policies/acl/"+own, nil)
 		if h.inside(t) != before {
 			t.Error("the add-on changed what the others have")
 		}
@@ -388,60 +389,88 @@ func TestVaultSetupTakesAStolenLoginKeyOfAnAddOnBack(t *testing.T) {
 	h.run(t, "put-secret mags/agent-runs").requireFailure(t, certificate+" is not valid under "+h.path("etc/secret-store/mags-ca.pem")+repair)
 	cutOff("before ensure_role 4")
 	replaces := [][2]string{{asksForModelKey, "sk-ant-api03-REPLACED\n"}, pastesKey}
-	h.run(t, "put-secret mags/agent-runs", replaces...).requireFailure(t, "Vault has another login for mags than this host, and whoever has that one could read the secret, so it was not stored: run this script's action configure")
+	const another = "Vault does not have the login of mags that this host has, or not that one alone, and another one could read the secret, " +
+		"so it was not stored: run this script's action configure, then this again"
+	h.run(t, "put-secret mags/agent-runs", replaces...).requireFailure(t, another)
 	if err := thief(); err != nil {
 		t.Fatalf("the copy does not work while the role is the old one: %v", err)
 	}
 
-	// The next run comes much later. What counts is when it writes the role.
-	longAgo := time.Now().Add(-time.Hour)
-	if err := os.Chtimes(h.path("etc/secret-store/mags.pem"), longAgo, longAgo); err != nil {
-		t.Fatal(err)
-	}
 	// The thief logs in once more, just before the role is written, and asks
-	// with that login from then on.
-	login := h.loginWith(t, "mags", h.path("run"))
-	h.run(t, "configure", pastesKey).requireGood(t)
+	// with that login from then on. It is good for 60 seconds, but not for this.
+	// Here they also have a login of AGS, which gets a new certificate too.
+	reads, signs, since := h.loginWith(t, "mags", h.path("run")), h.login(t, "ags"), time.Now()
+	uses := func(want int, when string) {
+		t.Helper()
+		got, _ := reads.request(t, http.MethodGet, "secrets/data/mags/agent-runs", nil)
+		signed, _ := signs.request(t, http.MethodPost, "transit/sign/ags-signing-1", map[string]any{"input": "YQ=="})
+		if took := time.Since(since); took > 55*time.Second {
+			t.Fatalf("%s: after %v the logins can have ended by themselves, so this shows nothing", when, took)
+		}
+		if got != want || signed != want {
+			t.Errorf("%s, a login from before the new certificate gets HTTP %d for the secret and %d for a signature, want %d", when, got, signed, want)
+		}
+	}
+	uses(http.StatusOK, "before configure")
+	h.remove(t, "etc/secret-store/ags.pem")
+	run := h.run(t, "configure", pastesKey)
+	uses(http.StatusForbidden, "right after configure")
+	if run.requireGood(t); strings.Count(run.output, " deleted: no login from before has its rights any more\n") != 2 {
+		t.Errorf("the operator does not hear of it:\n%s", run.output)
+	}
 	if err := thief(); !errors.Is(err, secretstore.ErrRefused) {
 		t.Errorf("the stolen key still opens Vault: %v", err)
 	}
 	if value, err := h.store(t, "mags").Read(t.Context(), "agent-runs"); err != nil || value != "sk-ant-api03-MODEL" {
 		t.Errorf("the add-on reads %q, %v", value, err)
 	}
-	if _, answer := login.request(t, http.MethodGet, "secrets/data/mags/agent-runs", nil); !strings.Contains(fmt.Sprint(answer), "sk-ant-api03-MODEL") {
-		t.Fatalf("the login from before had ended already, so this shows nothing: %v", answer)
-	}
-	ctx, stop := context.WithCancel(t.Context())
-	ended := make(chan string)
-	go func() {
-		for ctx.Err() == nil {
-			if body := login.read(ctx, "secrets/data/mags/agent-runs"); strings.Contains(body, "REPLACED") {
-				ended <- body
-				return
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		ended <- ""
-	}()
-	delete(h.layout, "old_login_seconds")
-	// What is pasted before the question is not taken, and it does not show.
-	h.oneWindow = true
-	run := h.run(t, "put-secret mags/agent-runs", append([][2]string{{"is good any more", "sk-ant-api03-TOO-EARLY\n"}}, replaces...)...)
-	h.oneWindow = false
-	time.Sleep(time.Second)
-	stop()
-	if body := <-ended; body != "" {
-		t.Errorf("a login from before the new certificate read the new secret: %s", body)
-	}
-	if run.code != 0 || !strings.HasPrefix(run.terminal, "mags got its login a moment ago. This waits ") || strings.Contains(run.terminal, "sk-ant-") {
-		t.Errorf("exit status %d:\n%s", run.code, run.terminal)
+
+	// What gives a login from before its rights again keeps every secret out.
+	h.root(t).call(t, http.MethodPut, "sys/policies/acl/mags-login-0123456789abcdef", map[string]any{"policy": `path "secrets/data/mags/*" { capabilities = ["read"] }`})
+	h.run(t, "put-secret mags/agent-runs", replaces...).requireFailure(t, another)
+	h.run(t, "configure", pastesKey).requireGood(t)
+	h.root(t).call(t, http.MethodDelete, "auth/cert/certs/mags", nil)
+	h.run(t, "put-secret mags/agent-runs", replaces...).requireFailure(t, another)
+	h.run(t, "configure", pastesKey).requireGood(t)
+	if run := h.run(t, "put-secret mags/agent-runs", replaces...); run.code != 0 {
+		t.Errorf("exit status %d:\n%s", run.code, run.output)
 	}
 	if value, err := h.store(t, "mags").Read(t.Context(), "agent-runs"); err != nil || value != "sk-ant-api03-REPLACED" {
 		t.Errorf("the add-on reads %q, %v", value, err)
 	}
-	// And then nobody waits any more.
-	if run := h.run(t, "put-secret mags/agent-runs", replaces...); run.code != 0 || strings.Contains(run.output, "This waits") {
-		t.Errorf("exit status %d:\n%s", run.code, run.output)
+}
+
+// put-secret asks for no secret that somebody else could read, or that the
+// service could soon not read any more.
+func TestVaultSetupAsksForNoSecretWithoutAGoodLogin(t *testing.T) {
+	t.Parallel()
+	h, _ := addOnHost(t)
+	certificate, key := h.path("etc/secret-store/mags.pem"), h.path("etc/secret-store/mags-key.pem")
+	// A certificate lasts 3650 days here.
+	h.runWith(t, map[string]any{"renew_days": 3651}, "put-secret mags/agent-runs").
+		requireFailure(t, certificate+" ends in less than 3651 days: run this script's action configure")
+	if err := os.Chmod(key, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.run(t, "put-secret mags/agent-runs").requireFailure(t, key+" has the mode 644, not 640: run this script's action configure")
+}
+
+// Some paste the secret as soon as the script runs. That does not show, and
+// what is stored is the answer to the question.
+func TestVaultSetupHidesASecretThatIsPastedEarly(t *testing.T) {
+	t.Parallel()
+	h, pastesKey := addOnHost(t)
+	prefix := h.prefix
+	h.prefix = []string{"/usr/bin/env", "PAUSE=vault_as_set_up"}
+	h.oneWindow = true
+	run := h.run(t, "put-secret mags/agent-runs", [2]string{"paused", "sk-ant-api03-TOO-EARLY\n"}, [2]string{asksForModelKey, "sk-ant-api03-MODEL\n"}, pastesKey)
+	h.oneWindow = false
+	h.prefix = prefix
+	if run.code != 0 || strings.Contains(run.terminal, "sk-ant-") {
+		t.Errorf("exit status %d:\n%s", run.code, run.terminal)
+	}
+	if value, err := h.store(t, "mags").Read(t.Context(), "agent-runs"); err != nil || value != "sk-ant-api03-MODEL" {
+		t.Errorf("the add-on reads %q, %v", value, err)
 	}
 }
 
@@ -797,7 +826,7 @@ func TestVaultSetupGoesOnWhileOthersHaveAnswersWrapped(t *testing.T) {
 
 	run := h.run(t, "configure --new-signing-key ags", pastesKey)
 	run.requireGood(t)
-	if !strings.Contains(run.output, "\nanswers of Vault that were wrapped during this run, now revoked: ") || !strings.Contains(run.output, ", the first of ") {
+	if !strings.Contains(run.output, "\nanswers of Vault that were wrapped during this run: ") || !strings.Contains(run.output, ", one of them from secrets/data/mags/agent-runs. Revoked: ") {
 		t.Errorf("the operator does not hear of it:\n%s", run.output)
 	}
 	if keys := len(h.settings(t, "ags").SigningKeys); keys != 2 {
@@ -880,9 +909,13 @@ spec.loader.exec_module(tool)
 func TestVaultSetupAsksAgainAboutATokenThatVaultStillHas(t *testing.T) {
 	t.Parallel()
 	const want = `[{'token': 'good'}, {'token': 'slow'}] 1 [('empty', 1), ('gone', 1), ('good', 1), ('refused', 5), ('slow', 3)]
-(1, [])
-(2, ['secrets/data/mags/agent-runs'])
-(1, ['sys/health'])
+(1, [], 0)
+(2, ['secrets/data/mags/agent-runs'], 0)
+(0, ['sys/internal/ui/mounts'], 1)
+answers of Vault that were wrapped during this run: 1, one of them from sys/internal/ui/mounts. Revoked: 0
+['1 wrapped answer that Vault did not revoke']
+answers of Vault that were wrapped during this run: 4, one of them from transit/sign/ags-signing-1. Revoked: 3
+['1 wrapped answer that Vault did not revoke']
 the own token is gone
 `
 	if got := vaultSetupSays(t, `
@@ -911,51 +944,24 @@ print(*tool.ask_about_tokens(vault, "revoke-accessor", ["gone", "slow", "good", 
 print(tool.new_tokens(Vault("refused", "empty")))
 wrapped = {"data": {"accessor": "wrapped", "policies": ["response-wrapping"], "path": "secrets/data/mags/agent-runs"}}
 print(tool.new_tokens(Vault("refused", "empty", "wrapped", "stranger", wrapped=wrapped, stranger={"data": {"policies": ["root"]}})))
-wrapped = {"data": {"accessor": "stuck", "policies": ["response-wrapping"], "path": "sys/health"}}
+wrapped = {"data": {"accessor": "stuck", "policies": ["response-wrapping"], "path": "sys/internal/ui/mounts"}}
 print(tool.new_tokens(Vault("stuck", stuck=wrapped)))
+class WithNothingElse(Vault):
+    def call(self, method, path):
+        return {"data": {"accessor": "own"}} if path.startswith("auth/token/") else {"data": {}}
+    def names(self, path):
+        return self.list if path.startswith("auth/token/") else []
+L = tool.Layout(services_dir=os.getcwd())
+print(tool.strangers(L, WithNothingElse("stuck", stuck=wrapped), set()))
+paths = {"good": "identity/oidc/.well-known/keys", "slow": "transit/sign/ags-signing-1", "wrapped": "cubbyhole/response"}
+paths = {name: {"data": {"accessor": name, "policies": ["response-wrapping"], "path": path}} for name, path in paths.items()}
+print(tool.strangers(L, WithNothingElse("stuck", *paths, stuck=wrapped, **paths), set()))
 vault = Vault("old")
 vault.own = False
 try:
     print(tool.ask_about_tokens(vault, "revoke-accessor", ["old"]))
 except tool.Failure as exc:
     print(exc)
-`); got != want {
-		t.Errorf("it says:\n%s\nwant:\n%s", got, want)
-	}
-}
-
-// put-secret waits for the last login that the role from before can have given.
-// So the time is there before the role changes, for a run that is cut off right
-// after that, and again after it. A clock that was set back makes nobody wait
-// longer than such a login lasts.
-func TestVaultSetupNotesTheTimeOfANewLogin(t *testing.T) {
-	t.Parallel()
-	const want = "['the time', 'DELETE', 'POST', 'the time']\n65 seconds\n"
-	if got := vaultSetupSays(t, `
-events = []
-class Vault:
-    def call(self, method, path, body=None, missing_ok=False):
-        if method != "GET":
-            events.append(method)
-        return {}
-L = tool.Layout(services_dir=os.getcwd())
-service = next(each for each in L.services if each.name == "es")
-for path in tool.login_files(L, service):
-    open(path, "w").close()
-utime, tool.say = os.utime, lambda text: None
-os.utime = lambda *arguments: events.append("the time")
-tool.ensure_role(L, Vault(), service)
-print(events)
-waited = []
-certificate = tool.login_files(L, service)[1]
-utime(certificate, (tool.time.time() + 86400,) * 2)
-tool.certificate_problem, now = lambda *arguments: "", [0]
-tool.time.monotonic = lambda: now[0]
-def sleep(seconds):
-    now[0] += seconds
-tool.time.sleep = sleep
-tool.wait_for_old_logins(L, service)
-print(round(now[0]), "seconds")
 `); got != want {
 		t.Errorf("it says:\n%s\nwant:\n%s", got, want)
 	}

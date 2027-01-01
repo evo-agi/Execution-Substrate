@@ -57,9 +57,9 @@ import datetime
 import fcntl
 import functools
 import grp
+import hashlib
 import http.client
 import json
-import math
 import os
 import pwd
 import re
@@ -129,9 +129,6 @@ class Layout:
     # The user that runs the tool and owns what it writes.
     uid: int = 0
     wait_seconds: int = 60
-    # So long after a service's role in Vault was written, no login with what
-    # the service had before is good any more.
-    old_login_seconds: int = ROLE_TOKEN_SECONDS + 5
     longest_answer: int = 64 << 20  # room for the names of two million tokens
 
     @property
@@ -1217,11 +1214,26 @@ def policy_text(service: Service, keys: list[str]) -> str:
     return "".join(lines)
 
 
+def policy_name(L: Layout, service: Service) -> str:
+    """A service's login lasts up to a minute, and nobody can take it back. So
+    the policy has another name for each login certificate: a login from before
+    has no rights any more once the policy from then is gone."""
+    ca = read_file(login_files(L, service)[0]) or b""
+    return f"{service.name}-login-{hashlib.sha256(ca).hexdigest()[:16]}"
+
+
+def policies_of(vault: Vault, service: Service) -> list[str]:
+    """The service's policies in Vault, also those for logins from before, and
+    one that has only the service's name."""
+    ours = re.compile(rf"{service.name}(-login-[0-9a-f]{{16}})?", re.ASCII)
+    return [name for name in vault.names("sys/policies/acl") if ours.fullmatch(name)]
+
+
 def role_document(L: Layout, service: Service) -> dict:
     return {
         "certificate": (read_file(login_files(L, service)[0]) or b"").decode("ascii", "replace"),
         "allowed_uri_sans": [login_san(service).removeprefix("URI:")],
-        "token_policies": [service.name],
+        "token_policies": [policy_name(L, service)],
         "token_no_default_policy": True,
         "token_type": "batch",
         "token_ttl": ROLE_TOKEN_SECONDS,
@@ -1278,6 +1290,11 @@ def ensure_engines(vault: Vault) -> None:
             say(f"{kind} {name} added")
         elif found["type"] != body["type"] or (found["options"] or {}) != body.get("options", {}):
             raise Failure(f"Vault has a {kind} {name} of another kind: this script cannot go on while it is there")
+    # Vault keeps the roles that it has read for a login. One that is replaced
+    # in the same instant can stay in that memory and go on counting.
+    if vault.call("GET", "auth/cert/config")["data"].get("role_cache_size") != -1:
+        vault.call("POST", "auth/cert/config", {"role_cache_size": -1})
+        say("login method cert set to read a role anew for each login")
     vault.wait_for("secrets/config", 200, "Vault's engine for secrets is not ready")
     found = vault.call("GET", "secrets/config")["data"]
     if {key: found.get(key) for key in KEEPS_ONE_VALUE} != KEEPS_ONE_VALUE:
@@ -1368,14 +1385,14 @@ def add_signing_key(L: Layout, vault: Vault, service: Service, known: set[str]) 
     write_file(L, settings_file(L, service), settings_text(L, service, keys), 0o644)
     # Last, because it says that the key is finished: from here on the service
     # may sign with it, and no run deletes it any more.
-    ensure_policy(vault, service.name, policy_text(service, names))
+    ensure_policy(vault, policy_name(L, service), policy_text(service, names))
     say(f"{service.name} still signs with the key that its configuration names")
     return names
 
 
 def keys_it_may_use(vault: Vault, service: Service) -> list[str]:
-    """What the service may sign with, as its policy in Vault says it."""
-    return re.findall(r'"transit/sign/([^"]*)"', policy_in_vault(vault, service.name))
+    """What the service may sign with, as its policies in Vault say it."""
+    return [key for name in policies_of(vault, service) for key in re.findall(r'"transit/sign/([^"]*)"', policy_in_vault(vault, name))]
 
 
 def remove_unfinished_key(L: Layout, vault: Vault, service: Service) -> None:
@@ -1390,7 +1407,7 @@ def remove_unfinished_key(L: Layout, vault: Vault, service: Service) -> None:
     # that ended early leaves the policy that it wrote for the other keys of the
     # settings, letter by letter. Any other can let the service use the key.
     others = [key["name"] for key in recorded_keys(L, service) or []]
-    if not ours or not others or name in others or policy_in_vault(vault, service.name) != policy_text(service, others):
+    if not ours or not others or name in others or {policy_in_vault(vault, policy) for policy in policies_of(vault, service)} != {policy_text(service, others)}:
         return
     if vault.call("GET", f"transit/keys/{name}", missing_ok=True):
         vault.call("POST", f"transit/keys/{name}/config", {"deletion_allowed": True})
@@ -1444,15 +1461,10 @@ def role_is_as_wanted(L: Layout, vault: Vault, service: Service) -> bool:
 def ensure_role(L: Layout, vault: Vault, service: Service) -> None:
     if role_is_as_wanted(L, vault, service):
         return
-    # The file's time says for every later run when this was: see
-    # wait_for_old_logins. Before the role too, in case the run is cut off.
-    note_the_time = functools.partial(os.utime, login_files(L, service)[1])
-    note_the_time()
     # Vault keeps what a second write does not mention, so an old role goes.
     path = f"auth/cert/certs/{service.name}"
     vault.call("DELETE", path)
     vault.call("POST", path, role_document(L, service))
-    note_the_time()
     say(f"role {service.name} written")
 
 
@@ -1463,30 +1475,13 @@ def ensure_login(L: Layout, vault: Vault, service: Service, account: pwd.struct_
     if ensure_certificate(L, files, service.name, "clientAuth", login_san(service), account.pw_gid):
         advise_restart(service)
     names = choose_signing_keys(L, vault, service)
-    ensure_policy(vault, service.name, policy_text(service, names))
+    ensure_policy(vault, policy_name(L, service), policy_text(service, names))
     ensure_role(L, vault, service)
+    for name in policies_of(vault, service):
+        if name != policy_name(L, service):
+            vault.call("DELETE", f"sys/policies/acl/{name}")
+            say(f"policy {name} deleted: no login from before has its rights any more")
     return names
-
-
-def wait_for_old_logins(L: Layout, service: Service) -> None:
-    """Whoever had the service's login key before its role was written can have
-    logged in just then. Nobody can revoke that login, and it reads what is
-    stored while it is good."""
-    files = login_files(L, service)
-    # A run of configure that was cut off can have left files that do not belong
-    # together. Vault's role is compared with one of them, which then says
-    # nothing about the others.
-    problem = certificate_problem(L, files, login_san(service))
-    if problem:
-        raise Failure(f"{problem}: run this script's action configure")
-    left = min(math.ceil(os.stat(files[1]).st_mtime + L.old_login_seconds - time.time()), L.old_login_seconds)
-    if left <= 0:
-        return
-    say(f"{service.name} got its login a moment ago. This waits {left} seconds, until no login from before is good any more")
-    end = time.monotonic() + left
-    while time.monotonic() < end:
-        stop_if_asked()
-        time.sleep(0.2)
 
 
 def addons(L: Layout, named: list[str], removed: list[str]) -> tuple[Service, ...]:
@@ -1526,14 +1521,15 @@ def secrets_below(vault: Vault, folder: str) -> list[str]:
 
 def remove_addon(L: Layout, vault: Vault, name: str) -> None:
     """Take away the add-on's rights, its secrets and its files."""
-    for path in (f"auth/cert/certs/{name}", f"sys/policies/acl/{name}"):
-        vault.call("DELETE", path)
+    service = Service(name, signs=False, reads=True)
+    vault.call("DELETE", f"auth/cert/certs/{name}")
+    for policy in policies_of(vault, service):
+        vault.call("DELETE", f"sys/policies/acl/{policy}")
     for secret in secrets_below(vault, name):
         vault.call("DELETE", f"secrets/metadata/{secret}")
     left = secrets_below(vault, name)
     if left:
         raise Failure(f"Vault still holds secrets of the add-on {name}: {', '.join(left)}. Delete them with a root token, then run this again")
-    service = Service(name, signs=False, reads=True)
     # While one of these is there, the next run knows the add-on.
     for path in (settings_file(L, service), *login_files(L, service)):
         remove_file(path)
@@ -1606,15 +1602,16 @@ def other_tokens(vault: Vault) -> list[str]:
     return [accessor for accessor in vault.names("auth/token/accessors") if accessor != own]
 
 
-def new_tokens(vault: Vault) -> tuple[int, list[str]]:
+def new_tokens(vault: Vault) -> tuple[int, list[str], int]:
     """How many tokens there are again after all were revoked, and apart from
     them the paths whose answer somebody has had Vault wrap meanwhile. Every
     user of the host can ask for that. The token for it opens that one answer.
-    It is revoked here, because the answer can be a secret that has gone."""
-    answers, left = ask_about_tokens(vault, "lookup-accessor", other_tokens(vault))
+    It is revoked here, because the answer can be a secret that has gone. Last,
+    how many of these Vault did not revoke."""
+    answers, unknown = ask_about_tokens(vault, "lookup-accessor", other_tokens(vault))
     wrapped = [token for token in (answer["data"] for answer in answers) if token["policies"] == ["response-wrapping"]]
-    left += ask_about_tokens(vault, "revoke-accessor", [token["accessor"] for token in wrapped])[1]
-    return len(answers) - len(wrapped) + left, [token["path"] for token in wrapped]
+    left = ask_about_tokens(vault, "revoke-accessor", [token["accessor"] for token in wrapped])[1]
+    return len(answers) - len(wrapped) + unknown, [token["path"] for token in wrapped], left
 
 
 def strangers(L: Layout, vault: Vault, keys: set[str]) -> list[str]:
@@ -1626,13 +1623,16 @@ def strangers(L: Layout, vault: Vault, keys: set[str]) -> list[str]:
         ("login method", vault.call("GET", "sys/auth")["data"], {"token/", "cert/"}),
         ("secrets engine", vault.call("GET", "sys/mounts")["data"], {"cubbyhole/", "identity/", "sys/", "agent-registry/", "transit/", "secrets/"}),
         ("role", vault.names("auth/cert/certs"), roles),
-        ("policy", vault.names("sys/policies/acl"), {*VAULTS_POLICIES, *FIXED_POLICIES} | roles),
+        ("policy", vault.names("sys/policies/acl"), {*VAULTS_POLICIES, *FIXED_POLICIES, *(policy_name(L, service) for service in L.services)}),
         ("signing key", vault.names("transit/keys"), keys),
     ]
-    tokens, wrapped = new_tokens(vault)
+    tokens, wrapped, left = new_tokens(vault)
     if wrapped:
-        say(f"answers of Vault that were wrapped during this run, now revoked: {len(wrapped)}, the first of {wrapped[0]}")
+        # One that took a service's login says more than one that anybody can have.
+        example = min(wrapped, key=lambda path: path.startswith(("sys/", "identity/oidc/", "cubbyhole/")))
+        say(f"answers of Vault that were wrapped during this run: {len(wrapped)}, one of them from {example}. Revoked: {len(wrapped) - left}")
     return [*([f"{tokens} new token{'s' if tokens > 1 else ''}"] if tokens else []),
+            *([f"{left} wrapped answer{'s' if left > 1 else ''} that Vault did not revoke"] if left else []),
             *(f"{kind} {name.rstrip('/')}" for kind, names, known in found for name in sorted(names) if name not in known)]
 
 
@@ -1655,8 +1655,8 @@ def try_service(L: Layout, service: Service, keys: dict[str, list[dict]]) -> dic
     if auth["token_type"] != "batch" or auth["lease_duration"] != ROLE_TOKEN_SECONDS:
         wrong.append(f"its login gives a {auth['token_type']} token for {auth['lease_duration']} seconds, not a batch token for {ROLE_TOKEN_SECONDS}")
     # Vault names every policy of the token here, whoever gave it.
-    if auth["policies"] != [service.name]:
-        wrong.append(f"its login gives the policies {', '.join(auth['policies'] or ['(none)'])}, not only {service.name}")
+    if auth["policies"] != [policy_name(L, service)]:
+        wrong.append(f"its login gives the policies {', '.join(auth['policies'] or ['(none)'])}, not only {policy_name(L, service)}")
 
     def expect(wanted: int, what: str, method: str, path: str, body: dict | None = None) -> dict:
         found, answer = vault.request(method, path, body, token=token)
@@ -1680,7 +1680,7 @@ def try_service(L: Layout, service: Service, keys: dict[str, list[dict]]) -> dic
         # No secret has this name, so 404 says that the service may read here.
         expect(404 if other == service and service.reads else 403, f"read a secret of {other.name}", "GET", f"secrets/data/{other.name}/{NO_SECRET}")
         expect(403, f"write a secret of {other.name}", "POST", f"secrets/data/{other.name}/{NO_SECRET}", {})
-        expect(403, f"write the policy {other.name}", "PUT", f"sys/policies/acl/{other.name}", {})
+        expect(403, f"write the policy of {other.name}", "PUT", f"sys/policies/acl/{policy_name(L, other)}", {})
         expect(403, f"write the role {other.name}", "POST", f"auth/cert/certs/{other.name}", {"certificate": "none"})
     expect(403, "read a secret of nobody", "GET", f"secrets/data/{NO_SERVICE}/{NO_SECRET}")
     expect(403, "list the secrets", "GET", "secrets/metadata?list=true")
@@ -1972,17 +1972,24 @@ def unseal(L: Layout, terminal: Terminal) -> None:
 
 def change_secret(L: Layout, terminal: Terminal, name: str, store: bool) -> None:
     """Store or delete the secret name, which is SERVICE/SECRET."""
-    vault, service = vault_as_set_up(L), next(each for each in L.services if each.name == name.partition("/")[0])
-    if not (vault.is_the_units_own() and vault.answers()) or vault.call("GET", "sys/seal-status")["sealed"]:
-        raise Failure("Vault is not open: run this script's action unseal")
-    value = ""
-    if store:
-        # What is pasted before the question shows on no screen either.
-        with terminal.hidden():
-            wait_for_old_logins(L, service)
+    service, value = next(each for each in L.services if each.name == name.partition("/")[0]), ""
+    # Some paste the secret before this asks for it. From here on that does not
+    # show, and nobody takes it.
+    with terminal.hidden():
+        vault = vault_as_set_up(L)
+        if not (vault.is_the_units_own() and vault.answers()) or vault.call("GET", "sys/seal-status")["sealed"]:
+            raise Failure("Vault is not open: run this script's action unseal")
+        if store:
+            # A run of configure that was cut off can have left files that do
+            # not belong together. Vault's role is compared with one of them
+            # below, which then says nothing about the others.
+            files = login_files(L, service)
+            problem = certificate_problem(L, files, login_san(service)) or rights_problem(L, files[2], PRIVATE_KEY_MODE, os.stat(files[2]).st_gid)
+            if problem:
+                raise Failure(f"{problem}: run this script's action configure")
             # Before the root token, which then does not wait for somebody to type.
             value = terminal.ask_secret(name)
-    key, token = open_with_key(vault, terminal)
+        key, token = open_with_key(vault, terminal)
     with root_access(vault, token):
         if value == key:
             raise Failure("this secret is the unseal key of this Vault, so it was not stored: run this again with the secret")
@@ -1990,10 +1997,11 @@ def change_secret(L: Layout, terminal: Terminal, name: str, store: bool) -> None
         # into the log, or keep the value before it.
         ensure_engines(vault)
         logs = sorted(vault.call("GET", "sys/audit")["data"].keys() - {f"{AUDIT_DEVICE}/"})
-        # A run of configure that was cut off can have left the role from before.
-        if store and not role_is_as_wanted(L, vault, service):
-            raise Failure(f"Vault has another login for {service.name} than this host, and whoever has that one could read the secret, "
-                          "so it was not stored: run this script's action configure, then this again")
+        # A run of configure that was cut off can have left the role from
+        # before, or the policy of the logins from before.
+        if store and (not role_is_as_wanted(L, vault, service) or policies_of(vault, service) != [policy_name(L, service)]):
+            raise Failure(f"Vault does not have the login of {service.name} that this host has, or not that one alone, and another one could read "
+                          "the secret, so it was not stored: run this script's action configure, then this again")
         if store and logs:
             raise Failure(f"Vault also writes to the audit log {logs[0].rstrip('/')}, which this script did not make and which could show the secret, "
                           "so it was not stored: see the runbook")

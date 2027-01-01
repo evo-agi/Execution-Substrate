@@ -169,7 +169,7 @@ How the Vault client uses Vault, and so what the setup of Vault has to provide:
 | the tokens of each role | batch tokens that live 60 seconds at most, without Vault's policy `default`, and taken only from the host of the service |
 | secrets engine `transit/` | the signing keys, type `ed25519`, with export and plaintext backup off |
 | secrets engine `secrets/` | KV version 2. The secret `nomad-token` of the role `es` is at `es/nomad-token`, in the field `value` |
-| one policy for each role | `update` on `transit/sign/<key>` for each key the service signs with, and `read` on `secrets/data/<role>/*` if it reads secrets. Nothing else |
+| one policy for each role | its name is another one for each login certificate (section 7). It gives `update` on `transit/sign/<key>` for each key the service signs with, and `read` on `secrets/data/<role>/*` if it reads secrets. Nothing else |
 | listener | TLS 1.3 |
 | in Vault's configuration file | `enable_unauthenticated_access = ["generate-root"]`. Without it Vault 2 makes no root token from the unseal key, and `configure` needs one |
 
@@ -276,12 +276,25 @@ operator are in the runbook
   whoever has such a file and the unseal key can get it back. The service gets
   the new one the next time it reads: most read only when they start
   (section 5).
-- **No login from before reads a new secret.** A login lasts up to 60 seconds,
-  and nobody can take it back. So for 65 seconds after Vault got a new login
-  certificate for a service, `put-secret` waits before it asks for a secret of
-  that service. It refuses while Vault still takes another certificate than the
-  one on the host, and while that one is not good: when one of its files is
-  missing or does not belong to the others, or when it ends in less than 90 days.
+- **A new login certificate ends the logins from before.** A login lasts up to
+  60 seconds, or longer when the host's clock is set back, and nobody can take
+  it back. So a service's policy has another name for each login certificate:
+  `<service>-login-`, and then the start of the SHA-256 of the certificate's CA.
+  When `configure` has given a service a new certificate, it deletes the policy
+  from before. From then on a login from before reads no secret and signs
+  nothing. Only a request that Vault is already answering still gets its
+  answer.
+- **Vault reads a role anew for each login.** It can also keep the roles that it
+  has read, and one that is replaced in the same instant could then go on
+  counting. `configure` turns that off, and so do `put-secret` and
+  `delete-secret`.
+- **A secret is stored only for the login on this host.** `put-secret` refuses
+  while the service's role in Vault is missing or is not the one for the
+  certificate on the host, and while a policy from before is still there. It
+  also refuses while the certificate is not good: when one of its files is
+  missing or does not belong to the others, when its private key does not belong
+  to root, or has another mode or an access control list, or when it ends in
+  less than 90 days.
 - **What the script does not know is a fault.** When Vault holds a login
   method, an engine, a role, a policy, a signing key or an audit log that the
   script does not make, `configure` names it, leaves it alone and fails. It

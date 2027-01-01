@@ -156,8 +156,6 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 		"journalctl":     h.path("systemd/journalctl.py"),
 		"cgroups":        h.path("systemd/cgroups"),
 		"uid":            os.Geteuid(),
-		// Only the test of a stolen login key waits for the end of its logins.
-		"old_login_seconds": 0,
 	}
 	command := binary + " server -config=/etc/vault.d/vault.hcl"
 	h.writeUnit(t, map[string]any{
@@ -485,7 +483,16 @@ func (h *vaultHost) rights(t *testing.T) string {
 			t.Errorf("the role %s takes another CA than that of its login certificate", service)
 		}
 		delete(role, "certificate")
-		found = append(found, role, r.call(t, http.MethodGet, "sys/policies/acl/"+service, nil)["data"])
+		policy := r.policy(t, service)
+		if want := h.policyName(t, service); policy != want || fmt.Sprint(role["token_policies"]) != "["+want+"]" {
+			t.Errorf("the policy of %s is %s, and its role gives %v, want %s", service, policy, role["token_policies"], want)
+		}
+		rights := r.call(t, http.MethodGet, "sys/policies/acl/"+policy, nil)["data"].(map[string]any)
+		// These name the certificate, which can be a new one.
+		delete(role, "token_policies")
+		delete(role, "policies")
+		delete(rights, "name")
+		found = append(found, role, rights)
 	}
 	text, err := json.MarshalIndent(found, "", " ")
 	if err != nil {
@@ -494,13 +501,32 @@ func (h *vaultHost) rights(t *testing.T) string {
 	return string(text)
 }
 
+// policyName is the name that the service's policy has with the login
+// certificate that is on the host.
+func (h *vaultHost) policyName(t *testing.T, service string) string {
+	t.Helper()
+	return fmt.Sprintf("%s-login-%.8x", service, sha256.Sum256(h.read(t, "etc/secret-store/"+service+"-ca.pem")))
+}
+
+// policy is the name of the policy that gives the service its rights. It fails
+// when there is another for the same service.
+func (r *vaultRoot) policy(t *testing.T, service string) string {
+	t.Helper()
+	ours := regexp.MustCompile(`^` + service + `(-login-[0-9a-f]{16})?$`)
+	found := slices.DeleteFunc(r.names(t, "sys/policies/acl"), func(name string) bool { return !ours.MatchString(name) })
+	if len(found) != 1 {
+		t.Fatalf("the policies of %s are %q, want one", service, found)
+	}
+	return found[0]
+}
+
 // inside is what Vault holds: roles, policies, signing keys, engines, audit
 // logs and the names of secrets.
 func (h *vaultHost) inside(t *testing.T) string {
 	t.Helper()
 	r := h.root(t)
 	found := map[string]any{"secrets": r.names(t, "secrets/metadata")}
-	for _, path := range []string{"sys/audit", "sys/auth", "sys/mounts", "auth/cert/certs/ags", "auth/cert/certs/egs", "auth/cert/certs/es"} {
+	for _, path := range []string{"sys/audit", "sys/auth", "sys/mounts", "auth/cert/config", "auth/cert/certs/ags", "auth/cert/certs/egs", "auth/cert/certs/es"} {
 		found[path] = r.call(t, http.MethodGet, path, nil)["data"]
 	}
 	for _, folder := range []string{"sys/policies/acl", "transit/keys"} {
@@ -678,7 +704,7 @@ func TestVaultSetupFromEmpty(t *testing.T) {
 			"egs": `path "transit/sign/egs-signing-1" { capabilities = ["update"] }` + "\n",
 			"es":  `path "secrets/data/es/*" { capabilities = ["read"] }` + "\n",
 		} {
-			if got := root.call(t, http.MethodGet, "sys/policies/acl/"+service, nil)["data"].(map[string]any)["policy"]; got != policy {
+			if got := root.call(t, http.MethodGet, "sys/policies/acl/"+root.policy(t, service), nil)["data"].(map[string]any)["policy"]; got != policy {
 				t.Errorf("the policy %s is %q", service, got)
 			}
 			role := root.call(t, http.MethodGet, "auth/cert/certs/"+service, nil)["data"].(map[string]any)
@@ -692,7 +718,7 @@ func TestVaultSetupFromEmpty(t *testing.T) {
 			}
 			for field, want := range map[string]string{
 				"allowed_uri_sans":        "[" + san[0].String() + "]",
-				"token_policies":          "[" + service + "]",
+				"token_policies":          "[" + h.policyName(t, service) + "]",
 				"token_bound_cidrs":       "[127.0.0.1]",
 				"token_type":              "batch",
 				"token_ttl":               "60",
@@ -1087,9 +1113,16 @@ type vaultDamage struct {
 
 func setPolicy(service, text string) func(*testing.T, *vaultRoot) {
 	return func(t *testing.T, r *vaultRoot) {
+		if !strings.HasPrefix(service, "default") {
+			service = r.policy(t, service)
+		}
 		r.call(t, http.MethodPut, "sys/policies/acl/"+service, map[string]any{"policy": text})
 	}
 }
+
+// loginPolicy is the end of a policy's name that is another one for each login
+// certificate.
+var loginPolicy = regexp.MustCompile(`-login-[0-9a-f]{16}\b`)
 
 func (h *vaultHost) findAndRepair(t *testing.T, damage vaultDamage) {
 	t.Run(damage.name, func(t *testing.T) {
@@ -1097,6 +1130,7 @@ func (h *vaultHost) findAndRepair(t *testing.T, damage vaultDamage) {
 		damage.breaks(t, h.root(t))
 		inside := h.inside(t)
 		broken := h.run(t, "check")
+		broken.output = loginPolicy.ReplaceAllString(broken.output, "-login-*")
 		if damage.wanted == "" {
 			broken.requireGood(t)
 		} else {
@@ -1107,6 +1141,7 @@ func (h *vaultHost) findAndRepair(t *testing.T, damage vaultDamage) {
 		}
 		repaired := h.configure(t)
 		repaired.requireGood(t)
+		repaired.output = loginPolicy.ReplaceAllString(repaired.output, "-login-*")
 		if !strings.Contains(repaired.output, damage.repair) {
 			t.Errorf("configure did not say %q:\n%s", damage.repair, repaired.output)
 		}
@@ -1171,26 +1206,26 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 	}
 	damages := []vaultDamage{
 		{"ags signs with every key", setPolicy("ags", `path "transit/sign/*" { capabilities = ["update"] }`),
-			"ags can do its work in Vault, and nothing else that was tried: sign with egs-signing-1: HTTP 200, not 403", "policy ags written"},
+			"ags can do its work in Vault, and nothing else that was tried: sign with egs-signing-1: HTTP 200, not 403", "policy ags-login-* written"},
 		{"es reads every service's secrets", setPolicy("es", `path "secrets/data/*" { capabilities = ["read"] }`),
-			"es can do its work in Vault, and nothing else that was tried: read a secret of ags: HTTP 404, not 403; read a secret of egs: HTTP 404, not 403; read a secret of nobody: HTTP 404, not 403", "policy es written"},
+			"es can do its work in Vault, and nothing else that was tried: read a secret of ags: HTTP 404, not 403; read a secret of egs: HTTP 404, not 403; read a secret of nobody: HTTP 404, not 403", "policy es-login-* written"},
 		{"es lists the audit logs", setPolicy("es", `path "secrets/data/es/*" { capabilities = ["read"] }`+"\n"+`path "sys/audit" { capabilities = ["read", "sudo"] }`),
-			"es can do its work in Vault, and nothing else that was tried: list the audit logs: HTTP 200, not 403", "policy es written"},
+			"es can do its work in Vault, and nothing else that was tried: list the audit logs: HTTP 200, not 403", "policy es-login-* written"},
 		{"egs may do nothing", setPolicy("egs", `path "nothing" { capabilities = ["read"] }`),
-			"sign with egs-signing-1: HTTP 403, not 200; the signature of egs-signing-1 does not fit the public key in", "policy egs written"},
+			"sign with egs-signing-1: HTTP 403, not 200; the signature of egs-signing-1 does not fit the public key in", "policy egs-login-* written"},
 		{"the role of ags takes the certificate of es", role("ags", func(role map[string]any) {
 			role["certificate"] = string(h.read(t, "etc/secret-store/es-ca.pem"))
 			role["allowed_uri_sans"] = []string{"spiffe://execution.internal/secret-store-login/*"}
 		}), "es can do its work in Vault, and nothing else that was tried: log in as ags: HTTP 200, not 400 or 403", "role ags written"},
 		{"the role of es gives the default policy too", role("es", func(role map[string]any) { role["token_no_default_policy"] = false }),
-			"es can do its work in Vault, and nothing else that was tried: its login gives the policies default, es, not only es", "role es written"},
+			"es can do its work in Vault, and nothing else that was tried: its login gives the policies default, es-login-*, not only es-login-*", "role es written"},
 		// check cannot see what a policy says that no service has.
 		{"Vault's own policy default gives every right", setPolicy("default", `path "*" { capabilities = ["read", "update", "sudo"] }`), "", "policy default written"},
 		{"Vault's own policy default-ceiling gives every right", setPolicy("default-ceiling", `path "*" { capabilities = ["read", "update", "sudo"] }`), "", "policy default-ceiling written"},
-		{"the role of es gives a policy that nobody made", role("es", func(role map[string]any) { role["token_policies"] = []string{"es", "operator"} }),
-			"es can do its work in Vault, and nothing else that was tried: its login gives the policies es, operator, not only es", "role es written"},
+		{"the role of es gives a policy that nobody made", role("es", func(role map[string]any) { role["token_policies"] = append(role["token_policies"].([]any), "operator") }),
+			"es can do its work in Vault, and nothing else that was tried: its login gives the policies es-login-*, operator, not only es-login-*", "role es written"},
 		{"the role of es gives no policy", role("es", func(role map[string]any) { role["token_policies"] = []string{} }),
-			"es can do its work in Vault, and nothing else that was tried: its login gives the policies (none), not only es; read a secret of es: HTTP 403, not 404", "role es written"},
+			"es can do its work in Vault, and nothing else that was tried: its login gives the policies (none), not only es-login-*; read a secret of es: HTTP 403, not 404", "role es written"},
 		{"the role of es has lost its certificate", role("es", func(role map[string]any) {
 			role["certificate"] = string(h.read(t, "etc/secret-store/ags-ca.pem"))
 		}), "es can use Vault, as the user " + h.accounts["es"] + ": Vault refused the login with HTTP 400: run this script's action configure", "role es written"},
@@ -1297,6 +1332,14 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 		{"an audit log that shows what is signed", func(t *testing.T, r *vaultRoot) {
 			r.call(t, http.MethodPost, "sys/auth/cert/tune", map[string]any{"audit_non_hmac_request_keys": []string{"name"}})
 		}, "", "sys/auth/cert/ no longer shows fields in the audit log. "},
+		{"a login method that keeps the roles it has read", func(t *testing.T, r *vaultRoot) {
+			r.call(t, http.MethodPost, "auth/cert/config", map[string]any{"role_cache_size": 200})
+		}, "", "login method cert set to read a role anew for each login"},
+		{"policies of ES's logins from before", func(t *testing.T, r *vaultRoot) {
+			for _, name := range []string{"es", "es-login-0123456789abcdef"} {
+				r.call(t, http.MethodPut, "sys/policies/acl/"+name, map[string]any{"policy": `path "secrets/data/es/*" { capabilities = ["read"] }`})
+			}
+		}, "", "policy es deleted: no login from before has its rights any more\npolicy es-login-* deleted: no login from before has its rights any more\n"},
 		{"a signing key that Vault changes by itself", func(t *testing.T, r *vaultRoot) {
 			r.call(t, http.MethodPost, "transit/keys/ags-signing-1/config", map[string]any{"auto_rotate_period": "24h"})
 		}, "", "key ags-signing-1: Vault no longer changes it by itself, and nobody can delete it"},
@@ -1371,7 +1414,7 @@ func TestVaultSetupFindsOtherRightsAndSettings(t *testing.T) {
 		`path "transit/keys/+/config" { capabilities = ["update"] }`:                                  "change the settings of ags-signing-1: HTTP 200, not 403; change the settings of egs-signing-1: HTTP 200, not 403",
 		`path "transit/export/*" { capabilities = ["read"] }`:                                         "export ags-signing-1: HTTP 400, not 403; export egs-signing-1: HTTP 400, not 403",
 		`path "transit/backup/*" { capabilities = ["read"] }`:                                         "back ags-signing-1 up: HTTP 500, not 403; back egs-signing-1 up: HTTP 500, not 403",
-		`path "sys/policies/acl/*" { capabilities = ["create", "update"] }`:                           "write the policy ags: HTTP 400, not 403; write the policy egs: HTTP 400, not 403; write the policy es: HTTP 400, not 403",
+		`path "sys/policies/acl/*" { capabilities = ["create", "update"] }`:                           "write the policy of ags: HTTP 400, not 403; write the policy of egs: HTTP 400, not 403; write the policy of es: HTTP 400, not 403",
 		`path "auth/cert/certs/*" { capabilities = ["create", "update"] }`:                            "write the role ags: HTTP 400, not 403; write the role egs: HTTP 400, not 403; write the role es: HTTP 400, not 403",
 		`path "secrets/data/es/*" { capabilities = ["create", "update"] }`:                            "write a secret of es: HTTP 400, not 403",
 		`path "secrets/data/no-such-service/*" { capabilities = ["read"] }`:                           "read a secret of nobody: HTTP 404, not 403",
@@ -1381,7 +1424,7 @@ func TestVaultSetupFindsOtherRightsAndSettings(t *testing.T) {
 	} {
 		name, _, _ := strings.Cut(strings.TrimPrefix(more, "path "), " {")
 		damages = append(damages, vaultDamage{"es may use " + name, setPolicy("es", `path "secrets/data/es/*" { capabilities = ["read"] }`+"\n"+more),
-			"es can do its work in Vault, and nothing else that was tried: " + found, "policy es written"})
+			"es can do its work in Vault, and nothing else that was tried: " + found, "policy es-login-* written"})
 	}
 	// check reads the settings, and configure writes them again.
 	settings := string(h.read(t, "etc/secret-store/ags.json"))
@@ -1807,7 +1850,7 @@ func TestVaultSetupKeepsToItsSigningKeys(t *testing.T) {
 			before := h.read(t, settingsFile)
 			h.run(t, "check").requireFailure(t, test.check)
 			// This run fails, and it still takes from es what es should not have.
-			h.root(t).call(t, http.MethodPut, "sys/policies/acl/es", map[string]any{"policy": `path "*" { capabilities = ["read"] }`})
+			setPolicy("es", `path "*" { capabilities = ["read"] }`)(t, h.root(t))
 			h.configure(t).requireFailure(t, "vault setup: "+test.wanted)
 			if !bytes.Equal(before, h.read(t, settingsFile)) {
 				t.Errorf("configure wrote other settings: %s", h.read(t, settingsFile))
@@ -1816,7 +1859,7 @@ func TestVaultSetupKeepsToItsSigningKeys(t *testing.T) {
 			if tokens := root.names(t, "auth/token/accessors"); len(tokens) != 1 {
 				t.Errorf("%d tokens are valid after a failed run, and only the test's own should be", len(tokens))
 			}
-			policy := root.call(t, http.MethodGet, "sys/policies/acl/es", nil)["data"].(map[string]any)["policy"]
+			policy := root.call(t, http.MethodGet, "sys/policies/acl/"+root.policy(t, "es"), nil)["data"].(map[string]any)["policy"]
 			if !strings.Contains(test.wanted, "engine") && policy != `path "secrets/data/es/*" { capabilities = ["read"] }`+"\n" {
 				t.Errorf("es still has the policy %s", policy)
 			}
@@ -1913,7 +1956,7 @@ func TestVaultSetupMakesTheNextSigningKey(t *testing.T) {
 
 	first, ags, egs := requireKeys(t, "ags", 1), h.read(t, settingsFile), h.read(t, "etc/secret-store/egs.json")
 	output := next(t, "ags")
-	for _, line := range []string{"new signing key ags-signing-2\n", "policy ags written\n", "ags still signs with the key that its configuration names\n"} {
+	for _, line := range []string{"new signing key ags-signing-2\n", "policy " + h.policyName(t, "ags") + " written\n", "ags still signs with the key that its configuration names\n"} {
 		if strings.Count(output, line) != 1 {
 			t.Errorf("the output does not have the line %q once:\n%s", line, output)
 		}
@@ -2022,7 +2065,7 @@ func TestVaultSetupMakesTheNextSigningKey(t *testing.T) {
 		}
 		setPolicy("ags", signWith("ags-signing-1", "ags-signing-2", "egs-signing-1"))(t, h.root(t))
 		requireAsBefore(t, false)
-		h.root(t).call(t, http.MethodDelete, "sys/policies/acl/ags", nil)
+		h.root(t).call(t, http.MethodDelete, "sys/policies/acl/"+h.policyName(t, "ags"), nil)
 		requireAsBefore(t, false)
 	})
 
@@ -2081,12 +2124,19 @@ func TestVaultSetupMakesTheNextSigningKey(t *testing.T) {
 				}
 			})
 		}
+		// With a new login certificate, ags gets another policy. The key that only
+		// the one from before names is not lost, in the next run neither.
+		h.write(t, settingsFile, withNote)
+		h.remove(t, "etc/secret-store/ags.pem")
+		for range 2 {
+			h.configure(t).requireFailure(t, "vault setup: "+h.path(settingsFile)+" does not name ags-signing-3, with which ags may sign in Vault, ")
+		}
 		// Somebody has also changed what ags may do. Nothing shows that the key
 		// is in use, and nothing that it is not, so it stays.
 		all := "path \"transit/*\" {\n  capabilities = [\"update\"]\n}\n"
 		change := func(policy string) {
 			if policy == "" {
-				h.root(t).call(t, http.MethodDelete, "sys/policies/acl/ags", nil)
+				h.root(t).call(t, http.MethodDelete, "sys/policies/acl/"+h.policyName(t, "ags"), nil)
 			} else {
 				setPolicy("ags", policy)(t, h.root(t))
 			}
@@ -2451,7 +2501,7 @@ func (h *vaultHost) giveNewCopy(t *testing.T) {
 func TestVaultSetupKnowsAVaultThatNoLongerListens(t *testing.T) {
 	t.Parallel()
 	needsLinuxHost(t)
-	command := exec.Command("/usr/bin/python3", "-I", "-c", `
+	command := exec.Command("/usr/bin/python3", "-I", "-B", "-c", `
 import importlib.util, os, socket, subprocess, sys, types
 spec = importlib.util.spec_from_file_location("vault_setup", sys.argv[1])
 sys.modules["vault_setup"] = tool = importlib.util.module_from_spec(spec)
@@ -2478,7 +2528,7 @@ print(tool.start_difference(place, types.SimpleNamespace(pid=ended.pid, binary="
 func TestVaultSetupReadsNoHalfAnswer(t *testing.T) {
 	t.Parallel()
 	needsLinuxHost(t)
-	command := exec.Command("/usr/bin/python3", "-I", "-c", `
+	command := exec.Command("/usr/bin/python3", "-I", "-B", "-c", `
 import importlib.util, io, sys, types
 spec = importlib.util.spec_from_file_location("vault_setup", sys.argv[1])
 sys.modules["vault_setup"] = tool = importlib.util.module_from_spec(spec)

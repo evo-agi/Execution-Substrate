@@ -92,6 +92,21 @@ def cut_off(module):
         setattr(module, name, counted)
 
 
+def pause(module):
+    """PAUSE=FUNCTION prints "paused" and waits a second when this function of
+    the tool is called, so that a step can come in there."""
+    name = os.environ.get("PAUSE")
+    if name:
+        work = getattr(module, name)
+
+        def after_a_pause(*arguments):
+            print("paused", flush=True)
+            time.sleep(1)
+            return work(*arguments)
+
+        setattr(module, name, after_a_pause)
+
+
 def stranger(module):
     """STRANGER=[FUNCTION, METHOD, PATH, BODY] sends this request to Vault when
     this function of the tool is called with it, as somebody else with all
@@ -131,6 +146,7 @@ def tool():
     watch_memory(module)
     add_group_member(module)
     cut_off(module)
+    pause(module)
     stranger(module)
     vanishing(module)
     return module.main(ARGUMENTS, module.Layout(**json.loads(LAYOUT)))
