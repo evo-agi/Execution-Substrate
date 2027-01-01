@@ -334,39 +334,7 @@ func (s *Store) transportError(ctx context.Context, operation string, err error)
 	case ctx.Err() != nil || errors.As(err, &limit) && limit.Timeout():
 		return fmt.Errorf("%w: Vault at %s did not answer in time to %s; check the vault service: %w", secretstore.ErrUnavailable, s.baseURL, operation, context.DeadlineExceeded)
 	}
-	return fmt.Errorf("%w: cannot reach Vault at %s to %s; check the vault service: %s", secretstore.ErrUnavailable, s.baseURL, operation, connectionProblem(err))
-}
-
-// connectionProblem says in words of its own what err is. The text of an error
-// of net/http, crypto/tls or crypto/x509 can repeat what the other side sent:
-// parts of its answer with the token in them, or, before anything shows that
-// it is Vault, names in its certificate with line ends in them. Only the text
-// of a *net.OpError is passed on. It holds the address, and the words that
-// the operating system or crypto/tls has for a fault.
-func connectionProblem(err error) string {
-	var (
-		network     *net.OpError
-		certificate *tls.CertificateVerificationError
-		otherCA     x509.UnknownAuthorityError
-		otherName   x509.HostnameError
-		invalid     x509.CertificateInvalidError
-	)
-	switch {
-	case errors.As(err, &network):
-		return network.Error()
-	case errors.As(err, &otherCA):
-		return "its certificate is not from a configured CA"
-	case errors.As(err, &otherName):
-		return "its certificate is not for the configured server name"
-	case errors.As(err, &invalid) && invalid.Reason == x509.Expired:
-		return "its certificate has ended or is not valid yet"
-	case errors.As(err, &certificate):
-		return "its certificate cannot be trusted"
-	case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF):
-		return "the connection ended before the whole answer was there"
-	default:
-		return "what answers there does not speak HTTPS as Vault does"
-	}
+	return fmt.Errorf("%w: cannot reach Vault at %s to %s; check the vault service: %s", secretstore.ErrUnavailable, s.baseURL, operation, observability.ConnectionProblem(err, "Vault"))
 }
 
 // statusError is the error for an answer that the operation has no own

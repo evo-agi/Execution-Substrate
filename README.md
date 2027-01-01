@@ -226,7 +226,7 @@ Supporting references:
 
 - `.docs/standing_rules/` for the standing rules that moved out of `PLANS.md`: [the Workstream C admission and custody rules](.docs/standing_rules/execution_admission_and_custody.md), [the Remote Alpha operator route rules P0i to P0v and access contract v1](.docs/standing_rules/remote_alpha_operator_routes.md), [the decision records of Workstreams A to F](.docs/standing_rules/workstream_decisions.md) and [the host and runtime boundary slice rules](.docs/standing_rules/host_and_runtime_boundary.md)
 - [.docs/history/plans-record.md](.docs/history/plans-record.md) for the closed dated record that moved out of `PLANS.md` on 2026-11-24 (status entries and selection history); it is historical evidence, so read it only when a change touches a surface it names
-- [.docs/execution_lifecycle/run_record.md](.docs/execution_lifecycle/run_record.md) for the planned run record: what ES itself is to keep about each run it admits
+- [.docs/execution_lifecycle/run_record.md](.docs/execution_lifecycle/run_record.md) for the run record: what ES itself keeps about each run it admits, and what it is to keep later
 - [.docs/system_overview/configuration.md](.docs/system_overview/configuration.md) for current config requirements
 - [.docs/system_overview/egress_lanes.md](.docs/system_overview/egress_lanes.md) for the planned egress lanes: what a run may reach over the network
 - [.docs/system_overview/addons.md](.docs/system_overview/addons.md) for the planned add-ons: optional services that give runs something, and what ES and an add-on ask each other

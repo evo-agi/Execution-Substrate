@@ -150,12 +150,17 @@ func (s *Service) Status(ctx context.Context, runID string) (ExecutionStatusResu
 	if err := s.lifecycleRuntimeUnavailableError(); err != nil {
 		return ExecutionStatusResult{}, err
 	}
-
-	job, err := s.nomadClient.fetchJob(ctx, locator.JobID())
+	access, err := s.accessRunRecord(ctx, locator)
 	if err != nil {
 		return ExecutionStatusResult{}, err
 	}
-	if err := runSubmitterError(ctx, job); err != nil {
+	locator = access.run
+
+	job, err := s.fetchRunJob(ctx, access)
+	if err != nil {
+		return ExecutionStatusResult{}, err
+	}
+	if err := access.submitterError(ctx, job); err != nil {
 		return ExecutionStatusResult{}, err
 	}
 	submitter := runSubmitterFrom(ctx)
@@ -246,12 +251,17 @@ func (s *Service) logs(ctx context.Context, runID string, allowIncomplete bool) 
 	if err := s.lifecycleRuntimeUnavailableError(); err != nil {
 		return ExecutionLogsResult{}, err
 	}
-
-	job, err := s.nomadClient.fetchJob(ctx, locator.JobID())
+	access, err := s.accessRunRecord(ctx, locator)
 	if err != nil {
 		return ExecutionLogsResult{}, err
 	}
-	if err := runSubmitterError(ctx, job); err != nil {
+	locator = access.run
+
+	job, err := s.fetchRunJob(ctx, access)
+	if err != nil {
+		return ExecutionLogsResult{}, err
+	}
+	if err := access.submitterError(ctx, job); err != nil {
 		return ExecutionLogsResult{}, err
 	}
 	submitter := runSubmitterFrom(ctx)
@@ -322,12 +332,17 @@ func (s *Service) Cancel(ctx context.Context, runID string) (ExecutionCancelResu
 	if err := s.lifecycleRuntimeUnavailableError(); err != nil {
 		return ExecutionCancelResult{}, err
 	}
-
-	job, err := s.nomadClient.fetchJob(ctx, locator.JobID())
+	access, err := s.accessRunRecord(ctx, locator)
 	if err != nil {
 		return ExecutionCancelResult{}, err
 	}
-	if err := runSubmitterError(ctx, job); err != nil {
+	locator = access.run
+
+	job, err := s.fetchRunJob(ctx, access)
+	if err != nil {
+		return ExecutionCancelResult{}, err
+	}
+	if err := access.submitterError(ctx, job); err != nil {
 		return ExecutionCancelResult{}, err
 	}
 
