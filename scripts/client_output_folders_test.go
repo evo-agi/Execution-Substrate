@@ -425,7 +425,7 @@ func TestSupportedLocalSetupMakesAWorkdirBaseThatPassesTheCheck(t *testing.T) {
 	const setup = `source "$1"
 uname() { echo Linux; }
 nothing() { :; }
-for step in require_command stop_background_process stop_vault_dev_listener detect_docker_bridge_gateway \
+for step in require_command stop_background_process detect_docker_bridge_gateway \
   $(compgen -A function preflight_supported_local_setup_); do
   eval "${step}() { nothing; }"
 done

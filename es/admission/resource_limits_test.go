@@ -13,7 +13,6 @@ import (
 
 	arscontract "execution-substrate/ars/contract"
 	"execution-substrate/es/internal/runlog"
-	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/pathtrust"
 	"golang.org/x/sys/unix"
 )
@@ -173,12 +172,7 @@ func TestResourceLimitLedgerConstantsAndAggregateCeiling(t *testing.T) {
 		{name: "mount stream per component", got: maxRuntimeMountStreamBytes, want: 16 << 20},
 		{name: "mount stream aggregate", got: maxRuntimeMountTotalStreamBytes, want: 64 << 20},
 		{name: "runtime support", got: maxRuntimeSupportBytes, want: 32 << 20},
-		{name: "Vault CA", got: maxWorkloadVaultCABytes, want: 256 << 10},
-		{name: "system CA", got: maxSystemCABundleBytes, want: 256 << 10},
-		{name: "combined workload CA", got: maxWorkloadTLSBundleBytes, want: 524289},
-		{name: "retained material ceiling", got: maxResolvedExecutionMaterialBytes, want: 168558593},
-		{name: "temporary material ceiling", got: maxResolvedExecutionTemporaryMaterialBytes, want: 262144},
-		{name: "accounted peak", got: maxResolvedExecutionAccountedPeakBytes, want: 168820737},
+		{name: "retained material ceiling", got: maxResolvedExecutionMaterialBytes, want: 160 << 20},
 		{name: "logs", got: runlog.MaximumBytes, want: 67_108_864},
 		{name: "result archive before compression", got: maximumResultArchiveBytes, want: 67_108_864},
 		{name: "result files and folders", got: maximumResultEntries, want: 10_000},
@@ -225,13 +219,6 @@ func TestBoundedDependencyPublicErrorMappings(t *testing.T) {
 		_, got := service.fetchArtifactEvidenceBlob(t.Context(), labeledDigest("a2"), labeledDigest("a3"))
 		if got == nil || got.Status != http.StatusServiceUnavailable || got.Code != codeArtifactEvidenceUnavailable || got.Message != "artifact evidence payload was invalid" {
 			t.Fatalf("unexpected evidence limit mapping: %+v", got)
-		}
-	})
-	t.Run("workload runtime config", func(t *testing.T) {
-		service := Service{arsClient: oversizedClient(t, maxDependencyJSONResponseBytes)}
-		_, got := service.fetchWorkloadZoneVaultConfig(t.Context(), runtimeconfig.WorkloadZoneVaultConfigRef{Digest: labeledDigest("a4")})
-		if got == nil || got.Status != http.StatusServiceUnavailable || got.Code != codeWorkloadZoneVaultUnavailable || got.Message != "artifact registry workload-zone vault blob was invalid" {
-			t.Fatalf("unexpected runtime-config limit mapping: %+v", got)
 		}
 	})
 	t.Run("admission policy", func(t *testing.T) {
@@ -323,34 +310,6 @@ func TestLocalMaterialBoundariesUseSelectedLimits(t *testing.T) {
 	if _, err := captureStableRegularFile(runtimeSupport, maxRuntimeSupportBytes); err == nil {
 		t.Fatal("expected runtime-support plus-one refusal")
 	}
-
-	systemCA := filepath.Join(root, "system-ca.pem")
-	exactCA := append(bytes.Repeat([]byte{'s'}, int(maxSystemCABundleBytes)-1), '\n')
-	if err := os.WriteFile(systemCA, exactCA, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	capturedCA, err := readSystemCABundle(systemCA)
-	if err != nil || int64(len(capturedCA)) != maxSystemCABundleBytes {
-		t.Fatalf("exact system-CA limit failed: bytes=%d err=%v", len(capturedCA), err)
-	}
-	if err := os.WriteFile(systemCA, bytes.Repeat([]byte{'s'}, int(maxSystemCABundleBytes)+1), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := readSystemCABundle(systemCA); err == nil {
-		t.Fatal("expected configured system-CA plus-one refusal")
-	}
-
-	exactVaultCA := normalizePEMBytesForRuntimeFile(bytes.Repeat([]byte{'v'}, int(maxWorkloadVaultCABytes)-1))
-	if int64(len(exactVaultCA)) != maxWorkloadVaultCABytes {
-		t.Fatalf("unexpected exact normalized Vault CA length %d", len(exactVaultCA))
-	}
-	combined := appendNormalizedPEMBundle(exactCA, exactVaultCA)
-	if int64(len(combined)) != maxWorkloadTLSBundleBytes {
-		t.Fatalf("unexpected exact combined trust length %d", len(combined))
-	}
-	if &combined[0] == &exactCA[0] || &combined[len(exactCA)+1] == &exactVaultCA[0] {
-		t.Fatal("combined trust bundle unexpectedly aliases an input")
-	}
 }
 
 func TestStableLocalCaptureEnforcesExactLimitNoFollowSingleLinkAndLeafIdentity(t *testing.T) {
@@ -416,7 +375,6 @@ func TestEveryReadOfATrustedFileHoldsItsPathToTheRule(t *testing.T) {
 		name string
 		file func(path string) ([]byte, error)
 	}{
-		{"environment variable SSL_CERT_FILE", readSystemCABundle},
 		{"execution.runtime_support_binary", func(path string) ([]byte, error) {
 			content, _, err := captureRuntimeSupport(path)
 			return content, err
@@ -524,7 +482,6 @@ func TestResolvedMaterialAggregateAccountingUsesTransferredVariableContent(t *te
 			compressedBytes: []byte("compressed"),
 			entries:         []validatedMountEntry{{name: "name", contents: []byte("body")}},
 		}},
-		trust: resolvedTrustMaterial{vaultCACertBytes: []byte("vault"), workloadTLSBundleBytes: []byte("combined")},
 	}
 	material, err := newResolvedExecutionMaterial(&facts)
 	if err != nil {

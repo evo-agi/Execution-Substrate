@@ -668,7 +668,6 @@ exec %[3]q "$@"
 				"-c", "set -euo pipefail\numask 022\nsource \"$1\"\nshift\nremote_alpha_runtime_security_boundary_main \"$@\" || exit $?\n",
 				"bash", repoPath("scripts/internal/remote_alpha_runtime_security_boundary_check.sh"),
 				"--config-path", filepath.Join(root, "es"+tc.config+".json"),
-				"--workload-zone-config-path", filepath.Join(root, "zone.json"),
 			}
 			summary := filepath.Join(root, tc.summary)
 			if tc.summary != "" {

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -30,7 +31,8 @@ func runRemoteRuntimeSecurityBoundaryCheckScript(t *testing.T, env []string, arg
 	cmdArgs := append([]string{scriptPath}, args...)
 	cmd := exec.Command("/bin/bash", cmdArgs...)
 	cmd.Dir = executionSubstrateRepoRoot
-	cmd.Env = env
+	// Other tests run a real SPIRE beside this one. env may name another folder.
+	cmd.Env = append([]string{"REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_PROC_DIR=" + t.TempDir()}, env...)
 	return cmd.CombinedOutput()
 }
 
@@ -45,31 +47,16 @@ func runSourcedRuntimeSecurityBoundaryHelper(t *testing.T, env []string, shellBo
 	return cmd.CombinedOutput()
 }
 
+// writeRuntimeSecurityBoundaryConfig writes the part of es.json that the
+// checker reads. Only an ES older than the checker names a SPIRE socket.
 func writeRuntimeSecurityBoundaryConfig(t *testing.T, path, runtimeSupportBinary, spireSocketPath string) {
 	t.Helper()
 
-	payload := map[string]any{
-		"execution": map[string]any{
-			"runtime_support_binary":         runtimeSupportBinary,
-			"spire_workload_api_socket_path": spireSocketPath,
-		},
+	execution := map[string]any{"runtime_support_binary": runtimeSupportBinary}
+	if spireSocketPath != "" {
+		execution["spire_workload_api_socket_path"] = spireSocketPath
 	}
-	writeJSONFile(t, path, payload)
-}
-
-func writeRuntimeSecurityBoundaryWorkloadZoneConfig(t *testing.T, path string) {
-	t.Helper()
-
-	payload := map[string]any{
-		"vault_config": map[string]any{
-			"address":       "https://172.17.0.1:8200",
-			"auth_mount":    "jwt",
-			"auth_role":     "service_execution",
-			"jwt_audience":  "vault",
-			"ca_bundle_pem": "",
-		},
-	}
-	writeJSONFile(t, path, payload)
+	writeJSONFile(t, path, map[string]any{"execution": execution})
 }
 
 type runtimeSecuritySpireFixtureTest interface {
@@ -451,13 +438,8 @@ func runRuntimeSecurityBoundaryCVEFixture(
 		t.Fatalf("write runtime support binary: %v", err)
 	}
 
-	spireFixture := newRuntimeSecuritySpireFixture(t)
-	spireSocketPath := spireFixture.socketPath
-
 	configPath := filepath.Join(tmpDir, "es.json")
-	workloadZoneConfigPath := filepath.Join(tmpDir, "workload-zone-vault-config.json")
-	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, spireSocketPath)
-	writeRuntimeSecurityBoundaryWorkloadZoneConfig(t, workloadZoneConfigPath)
+	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, "")
 
 	mutationLogPath := filepath.Join(tmpDir, "mutations.log")
 	setupFakeRuntimeSecurityBoundaryCommands(t, fakeBin, mutationLogPath, defaultFakeNomadExecStart, true, true)
@@ -484,7 +466,6 @@ exit 1
 
 	baseArgs := []string{
 		"--config-path", configPath,
-		"--workload-zone-config-path", workloadZoneConfigPath,
 	}
 	baseArgs = append(baseArgs, args...)
 	output, err := runRemoteRuntimeSecurityBoundaryCheckScript(
@@ -598,13 +579,8 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckDefaultsToNonMutating(t *testing
 		t.Fatalf("write runtime support binary: %v", err)
 	}
 
-	spireFixture := newRuntimeSecuritySpireFixture(t)
-	spireSocketPath := spireFixture.socketPath
-
 	configPath := filepath.Join(tmpDir, "es.json")
-	workloadZoneConfigPath := filepath.Join(tmpDir, "workload-zone-vault-config.json")
-	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, spireSocketPath)
-	writeRuntimeSecurityBoundaryWorkloadZoneConfig(t, workloadZoneConfigPath)
+	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, "")
 
 	mutationLogPath := filepath.Join(tmpDir, "mutations.log")
 	setupFakeRuntimeSecurityBoundaryCommands(t, fakeBin, mutationLogPath, defaultFakeNomadExecStart, true, true)
@@ -612,7 +588,6 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckDefaultsToNonMutating(t *testing
 
 	output, _ := runRemoteRuntimeSecurityBoundaryCheckScript(t, envWithPath(fakeBin),
 		"--config-path", configPath,
-		"--workload-zone-config-path", workloadZoneConfigPath,
 	)
 
 	payload := parseRuntimeSecurityBoundaryOutput(t, output)
@@ -641,19 +616,13 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckSchemaAndClassificationsAreStabl
 		t.Fatalf("write runtime support binary: %v", err)
 	}
 
-	spireFixture := newRuntimeSecuritySpireFixture(t)
-	spireSocketPath := spireFixture.socketPath
-
 	configPath := filepath.Join(tmpDir, "es.json")
-	workloadZoneConfigPath := filepath.Join(tmpDir, "workload-zone-vault-config.json")
-	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, spireSocketPath)
-	writeRuntimeSecurityBoundaryWorkloadZoneConfig(t, workloadZoneConfigPath)
+	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, "")
 
 	setupFakeRuntimeSecurityBoundaryCommands(t, fakeBin, filepath.Join(tmpDir, "mutations.log"), defaultFakeNomadExecStart, true, true)
 
 	output, _ := runRemoteRuntimeSecurityBoundaryCheckScript(t, envWithPath(fakeBin),
 		"--config-path", configPath,
-		"--workload-zone-config-path", workloadZoneConfigPath,
 	)
 	payload := parseRuntimeSecurityBoundaryOutput(t, output)
 
@@ -764,11 +733,8 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckSchemaAndClassificationsAreStabl
 	if got := spireTraversal["raw_socket_visible_to_workloads"]; got != false {
 		t.Fatalf("unexpected raw_socket_visible_to_workloads %v", got)
 	}
-	if spireTraversal["configured_host_socket_path"] != spireSocketPath || spireTraversal["host_socket_exists"] != true || spireTraversal["host_socket_is_unix_socket"] != true || len(arrayMapBySurface(t, mustJSONArray(t, payload, "accepted_compatibility_edges"))) != 5 || mustJSONMapField(t, payload, "redaction")["root_token_persisted"] != false || mustJSONMapField(t, payload, "host")["config_path"] != configPath || mustJSONMapField(t, payload, "host")["workload_zone_config_path"] != workloadZoneConfigPath {
-		t.Fatalf("unexpected observed surface contract: spire=%v edges=%v redaction=%v host=%v", spireTraversal, payload["accepted_compatibility_edges"], payload["redaction"], payload["host"])
-	}
-	if zone := mustJSONMapField(t, surfaces, "workload_zone_handoff_posture"); zone["observation_status"] != "observed" || zone["vault_address"] != "https://172.17.0.1:8200" || zone["auth_mount"] != "jwt" || zone["auth_role"] != "service_execution" || zone["jwt_audience"] != "vault" {
-		t.Fatalf("unexpected workload zone handoff posture %v", zone)
+	if len(arrayMapBySurface(t, mustJSONArray(t, payload, "accepted_compatibility_edges"))) != 3 || mustJSONMapField(t, payload, "redaction")["root_token_persisted"] != false || mustJSONMapField(t, payload, "host")["config_path"] != configPath {
+		t.Fatalf("unexpected observed surface contract: edges=%v redaction=%v host=%v", payload["accepted_compatibility_edges"], payload["redaction"], payload["host"])
 	}
 
 	workloadIdentity := mustJSONMapField(t, surfaces, "workload_visible_identity_endpoint_contract")
@@ -953,13 +919,8 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckCombinedSingleNodeNomadIsHonest(
 		t.Fatalf("write runtime support binary: %v", err)
 	}
 
-	spireFixture := newRuntimeSecuritySpireFixture(t)
-	spireSocketPath := spireFixture.socketPath
-
 	configPath := filepath.Join(tmpDir, "es.json")
-	workloadZoneConfigPath := filepath.Join(tmpDir, "workload-zone-vault-config.json")
-	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, spireSocketPath)
-	writeRuntimeSecurityBoundaryWorkloadZoneConfig(t, workloadZoneConfigPath)
+	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, "")
 
 	nomadConfigDir := filepath.Join(tmpDir, "nomad.d")
 	nomadConfigPath := filepath.Join(nomadConfigDir, "roles.hcl")
@@ -973,7 +934,6 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckCombinedSingleNodeNomadIsHonest(
 
 	output, _ := runRemoteRuntimeSecurityBoundaryCheckScript(t, envWithPath(fakeBin),
 		"--config-path", configPath,
-		"--workload-zone-config-path", workloadZoneConfigPath,
 	)
 	payload := parseRuntimeSecurityBoundaryOutput(t, output)
 	surfaces := mustJSONMapField(t, payload, "surfaces")
@@ -1033,17 +993,12 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckMissingToolsStayHonest(t *testin
 	if err := os.WriteFile(runtimeSupportPath, []byte("runtime-support\n"), 0o755); err != nil {
 		t.Fatalf("write runtime support binary: %v", err)
 	}
-	spireFixture := newRuntimeSecuritySpireFixture(t)
-	spireSocketPath := spireFixture.socketPath
-
 	configPath := filepath.Join(tmpDir, "es.json")
-	workloadZoneConfigPath := filepath.Join(tmpDir, "workload-zone-vault-config.json")
-	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, spireSocketPath)
-	writeRuntimeSecurityBoundaryWorkloadZoneConfig(t, workloadZoneConfigPath)
+	writeRuntimeSecurityBoundaryConfig(t, configPath, runtimeSupportPath, "")
 
 	output, _ := runRemoteRuntimeSecurityBoundaryCheckScript(t, envWithExactPath(t, fakeBin+string(os.PathListSeparator)+"/usr/bin"+string(os.PathListSeparator)+"/bin",
 		"HOME="+os.Getenv("HOME"),
-	), "--config-path", configPath, "--workload-zone-config-path", workloadZoneConfigPath)
+	), "--config-path", configPath)
 
 	payload := parseRuntimeSecurityBoundaryOutput(t, output)
 	notEvaluated := arrayMapBySurface(t, mustJSONArray(t, payload, "not_evaluated"))
@@ -1067,6 +1022,248 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckMissingToolsStayHonest(t *testin
 	}
 }
 
+// TestRemoteAlphaRuntimeSecurityBoundaryCheckRunIdentities: what the checker
+// says of SPIRE, Vault and the runs, by what es.json names, by whether ES
+// started since and by whether SPIRE runs, is switched off or neither. A Vault
+// that is off is never a normal state: the checker has no words for it.
+func TestRemoteAlphaRuntimeSecurityBoundaryCheckRunIdentities(t *testing.T) {
+	t.Parallel()
+
+	// box is what systemd says: LoadState, ActiveState, UnitFileState and
+	// MainPID of SPIRE's units, and when ES started. Every process is a SPIRE
+	// program.
+	type box struct {
+		timer, agent, server, esStart string
+		processes                     map[int]string
+		noProc                        bool
+	}
+	const (
+		on      = "loaded active enabled 1234"
+		off     = "loaded inactive disabled 0"
+		stopped = "loaded inactive enabled 0"
+		failed  = "loaded failed disabled 0"
+		absent  = "not-found inactive  0"
+		later   = "@9999999999"
+	)
+	allOff := box{timer: off, agent: off, server: off, esStart: later}
+	allOn := box{timer: on, agent: on, server: on, esStart: later}
+	surfacesOfRuns := []string{"spire_helper_private_socket_traversal", "workload_visible_identity_endpoint_contract", "workload_zone_handoff_posture"}
+	run := func(t *testing.T, host box, writeConfig func(path string)) map[string]any {
+		t.Helper()
+		fakeBin, proc := t.TempDir(), t.TempDir()
+		if host.noProc {
+			proc = filepath.Join(proc, "missing")
+		}
+		for pid, program := range host.processes {
+			spireProcess(t, proc, pid, "/usr/local/bin/"+program, "run")
+		}
+		if !host.noProc {
+			// A program of another account only calls itself SPIRE.
+			processOf(t, proc, 4300, "65534\t65534\t65534\t65534", "host", "spire-agent", "run")
+		}
+		writeExecutable(t, fakeBin, "systemctl", fmt.Sprintf(`#!/bin/sh
+[ "$1" = show ] || exit 1
+unit() {
+  IFS=' '
+  set -f
+  printf 'LoadState=%%s\nActiveState=%%s\nUnitFileState=%%s\nMainPID=%%s\n' "${1%%%% *}" "$(echo "$1" | cut -d' ' -f2)" "$(echo "$1" | cut -d' ' -f3)" "${1##* }"
+}
+case "$2" in
+  es.service)
+    [ "$*" = "show es.service --property=MainPID,ExecMainStartTimestamp --timestamp=unix" ] || exit 1
+    echo MainPID=77
+    echo ExecMainStartTimestamp=%s ;;
+  vault) echo User=vault ;;
+  spire-server|spire-agent) echo User=spire ;;
+  execution-substrate-spire-bundle-refresh.timer) unit '%s' ;;
+  spire-agent.service) unit '%s' ;;
+  spire-server.service) unit '%s' ;;
+  *) echo User=root ;;
+esac
+`, host.esStart, host.timer, host.agent, host.server))
+		// The server's socket is there only while the server runs.
+		writeExecutable(t, fakeBin, "spire-server", fmt.Sprintf(`#!/bin/sh
+[ %q = active ] || exit 1
+printf 'Selector : unix:uid:0\nSelector : unix:gid:0\n'
+`, strings.Fields(host.server)[1]))
+		configPath := filepath.Join(t.TempDir(), "es.json")
+		writeConfig(configPath)
+		output, _ := runRemoteRuntimeSecurityBoundaryCheckScript(t, envWithPath(fakeBin, "REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_PROC_DIR="+proc), "--config-path", configPath)
+		return parseRuntimeSecurityBoundaryOutput(t, output)
+	}
+	current := func(path string) {
+		writeRuntimeSecurityBoundaryConfig(t, path, "/usr/local/bin/es-runtime-support", "")
+	}
+	// says checks one surface: its class, severity and words, and whether the
+	// checker counts it as not evaluated.
+	says := func(t *testing.T, payload map[string]any, surface, classification, severity, words string, evaluated bool) map[string]any {
+		t.Helper()
+		got := mustJSONMapField(t, mustJSONMapField(t, payload, "surfaces"), surface)
+		if got["classification"] != classification || !strings.Contains(got["summary"].(string), words) {
+			t.Errorf("%s: %v, want %s saying %q", surface, got, classification, words)
+		}
+		finding := arrayMapBySurface(t, mustJSONArray(t, payload, "least_privilege_findings"))[surface]
+		if finding["severity"] != severity {
+			t.Errorf("%s has severity %v, want %s", surface, finding["severity"], severity)
+		}
+		_, isEdge := arrayMapBySurface(t, mustJSONArray(t, payload, "accepted_compatibility_edges"))[surface]
+		if isEdge != (classification == "accepted_compatibility_edge") {
+			t.Errorf("%s: listed as a compatibility edge: %v", surface, isEdge)
+		}
+		_, notEvaluated := arrayMapBySurface(t, mustJSONArray(t, payload, "not_evaluated"))[surface]
+		if notEvaluated == evaluated {
+			t.Errorf("%s: not evaluated: %v", surface, notEvaluated)
+		}
+		return got
+	}
+	runsHaveNone := func(t *testing.T, payload map[string]any) {
+		t.Helper()
+		for surface, words := range map[string]string{
+			surfacesOfRuns[0]: "No run has a workload identity, so no run gets the raw SPIRE socket and none starts the identity helper.",
+			surfacesOfRuns[1]: "No run has a workload identity, so none gets an identity endpoint or a raw SPIRE socket.",
+			surfacesOfRuns[2]: "No run logs in to Vault: ES hands no run a Vault address, role or login.",
+		} {
+			if got := says(t, payload, surface, "current_invariant", "info", words, true); got["runs_have_an_identity"] != false {
+				t.Errorf("%s: %v", surface, got)
+			}
+		}
+		if handoff := mustJSONMapField(t, mustJSONMapField(t, payload, "surfaces"), surfacesOfRuns[2]); handoff["workload_side_auth"] != false || handoff["es_brokers_vault_tokens"] != false {
+			t.Errorf("Vault logins: %v", handoff)
+		}
+	}
+	// inventory checks SPIRE's part of the inventory: its state, that of the
+	// timer, the agent and the server, and the programs outside them.
+	inventory := func(t *testing.T, payload map[string]any, state string, units [3]string, programs ...any) {
+		t.Helper()
+		want := map[string]any{
+			"state":                  state,
+			"units":                  map[string]any{identityServicesUnits[0]: units[0], identityServicesUnits[1]: units[1], identityServicesUnits[2]: units[2]},
+			"programs_outside_units": append([]any{}, programs...),
+		}
+		if got := mustJSONMapField(t, mustJSONMapField(t, payload, "runtime_inventory"), "spire"); !reflect.DeepEqual(got, want) {
+			t.Errorf("SPIRE is %v, want %v", got, want)
+		}
+	}
+	const (
+		rootSelectors = "The current broad root selector posture remains an Alpha-only compatibility edge."
+		vaultOwned    = "Vault service posture is operator-owned"
+	)
+
+	t.Run("switched off", func(t *testing.T) {
+		payload := run(t, allOff, current)
+		runsHaveNone(t, payload)
+		inventory(t, payload, "off", [3]string{"off", "off", "off"})
+		got := says(t, payload, "broad_root_selector_posture", "evidence_only", "info", "SPIRE is switched off, so its broad root selectors give no process an identity.", true)
+		if _, claims := got["selectors"]; claims || got["switched_off"] != true {
+			t.Errorf("selectors of a server that does not run: %v", got)
+		}
+		if vault := says(t, payload, "vault_service_account_posture", "operator_owned_posture", "info", vaultOwned, true); strings.Contains(fmt.Sprint(vault), "switched") {
+			t.Errorf("the checker calls Vault switched off: %v", vault)
+		}
+	})
+	t.Run("switched on", func(t *testing.T) {
+		host := allOn
+		host.processes = map[int]string{1234: "spire-server"}
+		payload := run(t, host, current)
+		runsHaveNone(t, payload)
+		inventory(t, payload, "on", [3]string{"on", "on", "on"})
+		if got := says(t, payload, "broad_root_selector_posture", "accepted_compatibility_edge", "warning", rootSelectors, true); fmt.Sprint(got["selectors"]) != "[unix:gid:0 unix:uid:0]" || got["switched_off"] != false {
+			t.Errorf("selectors: %v", got)
+		}
+		says(t, payload, "vault_service_account_posture", "operator_owned_posture", "info", vaultOwned, true)
+	})
+	for name, tc := range map[string]struct {
+		change   func(host *box)
+		state    string
+		units    [3]string
+		programs []any
+		server   bool // it answers
+	}{
+		"all stopped by themselves":           {func(host *box) { host.timer, host.agent, host.server = stopped, stopped, stopped }, "mixed", [3]string{"inactive and enabled", "inactive and enabled", "inactive and enabled"}, nil, false},
+		"all failed":                          {func(host *box) { host.timer, host.agent, host.server = failed, failed, failed }, "mixed", [3]string{"failed and disabled", "failed and disabled", "failed and disabled"}, nil, false},
+		"only the server is off":              {func(host *box) { host.timer, host.agent = on, on }, "mixed", [3]string{"on", "on", "off"}, nil, false},
+		"the agent starts at boot":            {func(host *box) { host.agent = stopped }, "mixed", [3]string{"off", "inactive and enabled", "off"}, nil, false},
+		"the timer is on":                     {func(host *box) { host.timer = on }, "mixed", [3]string{"on", "off", "off"}, nil, false},
+		"only the server is on":               {func(host *box) { host.server = on }, "mixed", [3]string{"off", "off", "on"}, nil, true},
+		"an agent that systemd does not know": {func(host *box) { host.processes = map[int]string{42: "spire-agent"} }, "mixed", [3]string{"off", "off", "off"}, []any{map[string]any{"pid": "42", "program": "spire-agent"}}, false},
+		"a server that runs without its unit": {func(host *box) { host.server = "not-found active  99" }, "mixed", [3]string{"off", "off", "active without a unit file"}, nil, true},
+		"only the timer is there":             {func(host *box) { host.timer, host.agent, host.server = on, absent, absent }, "mixed", [3]string{"on", "absent", "absent"}, nil, false},
+		"no SPIRE":                            {func(host *box) { host.timer, host.agent, host.server = absent, absent, absent }, "absent", [3]string{"absent", "absent", "absent"}, nil, false},
+	} {
+		t.Run("not switched off: "+name, func(t *testing.T) {
+			host := allOff
+			tc.change(&host)
+			payload := run(t, host, current)
+			inventory(t, payload, tc.state, tc.units, tc.programs...)
+			if got := says(t, payload, "broad_root_selector_posture", "accepted_compatibility_edge", "warning", rootSelectors, tc.server); got["switched_off"] != false {
+				t.Errorf("selectors: %v", got)
+			}
+			says(t, payload, "vault_service_account_posture", "operator_owned_posture", "info", vaultOwned, true)
+		})
+	}
+	// The file says what the next ES does, not what the running one does.
+	// A file moved into place keeps the time of its last edit, here 1970.
+	for name, start := range map[string]string{"an ES from before the last change of es.json": "@100", "no start time": "", "a start time in words": "Wed 2026-12-23 20:00:00 UTC"} {
+		t.Run(name, func(t *testing.T) {
+			host := allOff
+			host.esStart = "'" + start + "'"
+			payload := run(t, host, func(path string) {
+				current(path)
+				if err := os.Chtimes(path, time.Unix(1, 0), time.Unix(1, 0)); err != nil {
+					t.Fatal(err)
+				}
+			})
+			for _, surface := range surfacesOfRuns {
+				got := says(t, payload, surface, "current_invariant", "info", "Not evaluated: the running ES may still do what its configuration said before the last change.", false)
+				if got["runs_have_an_identity"] != "unknown" || got["observation_reason"] != "es.service may have started before the ES configuration last changed" {
+					t.Errorf("%s: %v", surface, got)
+				}
+			}
+		})
+	}
+	t.Run("an older ES", func(t *testing.T) {
+		fixture := newRuntimeSecuritySpireFixture(t)
+		payload := run(t, allOn, func(path string) {
+			writeRuntimeSecurityBoundaryConfig(t, path, "/usr/local/bin/es-runtime-support", fixture.socketPath)
+		})
+		for _, surface := range surfacesOfRuns {
+			got := says(t, payload, surface, "accepted_compatibility_edge", "warning", "This ES is older than this checker; current ES gives no run an identity.", true)
+			if got["runs_have_an_identity"] != true {
+				t.Errorf("%s: %v", surface, got)
+			}
+		}
+		socket := mustJSONMapField(t, mustJSONMapField(t, payload, "surfaces"), surfacesOfRuns[0])
+		if socket["configured_host_socket_path"] != fixture.socketPath || socket["host_socket_exists"] != true || socket["host_socket_is_unix_socket"] != true {
+			t.Errorf("the socket of an older ES: %v", socket)
+		}
+		if handoff := mustJSONMapField(t, mustJSONMapField(t, payload, "surfaces"), surfacesOfRuns[2]); handoff["workload_side_auth"] != true {
+			t.Errorf("Vault logins of an older ES: %v", handoff)
+		}
+	})
+	t.Run("a host without /proc", func(t *testing.T) {
+		host := allOff
+		host.noProc = true
+		payload := run(t, host, current)
+		if got := mustJSONMapField(t, mustJSONMapField(t, payload, "runtime_inventory"), "spire"); got["state"] != "unknown" {
+			t.Errorf("SPIRE is %v", got)
+		}
+		says(t, payload, "broad_root_selector_posture", "accepted_compatibility_edge", "warning", rootSelectors, false)
+	})
+	for name, writeConfig := range map[string]func(path string){
+		"no es.json":                   func(string) {},
+		"an es.json without execution": func(path string) { writeJSONFile(t, path, map[string]any{}) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			payload := run(t, allOff, writeConfig)
+			for _, surface := range surfacesOfRuns {
+				if got := says(t, payload, surface, "current_invariant", "info", "Not evaluated: only the ES configuration says whether runs have a workload identity.", false); got["runs_have_an_identity"] != "unknown" {
+					t.Errorf("%s: %v", surface, got)
+				}
+			}
+		})
+	}
+}
+
 func TestRemoteAlphaRuntimeSecurityBoundaryValidateSummaryRejectsSecretLikeMaterial(t *testing.T) {
 	t.Parallel()
 
@@ -1086,6 +1283,50 @@ func TestRemoteAlphaRuntimeSecurityBoundaryValidateSummaryRejectsSecretLikeMater
 	}
 	if !strings.Contains(string(output), "summary contains secret-like material") {
 		t.Fatalf("unexpected validator output %q", output)
+	}
+}
+
+// runtimeSecurityBoundaryKeyForms returns one made-up key for each form that
+// Vault and the model providers give out.
+func runtimeSecurityBoundaryKeyForms() []string {
+	return []string{
+		"hvs.made-up_key-0000",
+		"hvb.made-up_key-0000",
+		"hvr.made-up_key-0000",
+		"s.made-up_key-0000",
+		"b.made-up_key-0000",
+		"r.made-up_key-0000",
+		"sk-madeupkey00000000000",
+		"sk-ant-api03-made-up_key",
+		"sk-ant-admin01-made-up_key",
+		"sk-proj-made-up_key-0000",
+		"sk-svcacct-made-up_key-0000",
+		"sk-admin-made-up_key-0000",
+	}
+}
+
+func TestRemoteAlphaRuntimeSecurityBoundaryValidateSummaryAllowsWordsThatOnlyLookLikeKeys(t *testing.T) {
+	t.Parallel()
+
+	summaryPath := filepath.Join(t.TempDir(), "summary.json")
+	summary := `{"notes":[
+  "/usr/libexec/disk-health-check-for-the-build-host",
+  "accept-mitigation-risk-for-the-internal-alpha-host",
+  "first line\ntask-runner-for-the-nightly-build",
+  "first line\r.containers-registries.conf",
+  "containers.example-registry.internal",
+  "hvs.short",
+  "sk-learn-tools"
+]}`
+	if err := os.WriteFile(summaryPath, []byte(summary), 0o600); err != nil {
+		t.Fatalf("write summary: %v", err)
+	}
+	output, err := runSourcedRuntimeSecurityBoundaryHelper(t, os.Environ(), fmt.Sprintf(
+		"remote_alpha_runtime_security_boundary_validate_summary_file %q",
+		summaryPath,
+	))
+	if err != nil {
+		t.Fatalf("expected validator to allow ordinary words, got err=%v output=%s", err, output)
 	}
 }
 
@@ -1133,6 +1374,13 @@ func TestRemoteAlphaRuntimeSecurityBoundaryValidateSummaryRejectsLabeledSecretLi
 		{name: "JWT-SVID", payload: `{"schema":"execution-substrate.remote-alpha.runtime-security-boundary-check.v1","jwt":"eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.signature"}`},
 		{name: "hvs token", payload: `{"schema":"execution-substrate.remote-alpha.runtime-security-boundary-check.v1","token":"hvs.secretmaterial123456"}`},
 	}
+	for _, key := range runtimeSecurityBoundaryKeyForms() {
+		tests = append(tests, struct{ name, payload string }{"key form " + key, fmt.Sprintf(`{"note":"%s"}`, key)})
+		for _, before := range []string{`first line\n`, `first line\r`, `column\t`, `\u001b`, `\u00e9`, `KEY=`, `--key `} {
+			tests = append(tests, struct{ name, payload string }{"key form " + key + " after " + before, fmt.Sprintf(`{"note":"%s%s"}`, before, key)})
+		}
+	}
+	tests = append(tests, struct{ name, payload string }{"label in JSON inside a string", `{"note":"{\"root_token\":\"supersecretvalue1234\"}"}`})
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1235,12 +1483,11 @@ esac
 `
 
 type runtimeSecurityBoundaryFakeHost struct {
-	binDir      string
-	spireSocket string
-	target      string
-	pythonPath  string
-	sedPath     string
-	mktempPath  string
+	binDir     string
+	target     string
+	pythonPath string
+	sedPath    string
+	mktempPath string
 }
 
 func newRuntimeSecurityBoundaryFakeHost(t *testing.T) runtimeSecurityBoundaryFakeHost {
@@ -1262,12 +1509,11 @@ func newRuntimeSecurityBoundaryFakeHost(t *testing.T) runtimeSecurityBoundaryFak
 	fakeCommand := strings.Replace(runtimeSecurityBoundaryFakeCommand, "__REAL_PYTHON__", fmt.Sprintf("%q", pythonPath), 1)
 	writeExecutable(t, root, "fake-command", fakeCommand)
 	host := runtimeSecurityBoundaryFakeHost{
-		binDir:      filepath.Join(root, "bin"),
-		spireSocket: newRuntimeSecuritySpireFixture(t).socketPath,
-		target:      target,
-		pythonPath:  target,
-		sedPath:     sedPath,
-		mktempPath:  mktempPath,
+		binDir:     filepath.Join(root, "bin"),
+		target:     target,
+		pythonPath: target,
+		sedPath:    sedPath,
+		mktempPath: mktempPath,
 	}
 	if err := os.MkdirAll(host.binDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -1345,13 +1591,11 @@ func runRuntimeSecurityBoundaryFakePayload(t *testing.T, binDir, dataDir string,
 	}
 	return parseRuntimeSecurityBoundaryOutput(t, output)
 }
-func writeRuntimeSecurityBoundaryStandardConfig(t *testing.T, host runtimeSecurityBoundaryFakeHost) (string, string, []string) {
+func writeRuntimeSecurityBoundaryStandardConfig(t *testing.T) (string, []string) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "es.json")
-	workloadPath := filepath.Join(dir, "workload-zone-vault-config.json")
-	writeRuntimeSecurityBoundaryConfig(t, configPath, filepath.Join(dir, "es-runtime-support"), host.spireSocket)
-	writeRuntimeSecurityBoundaryWorkloadZoneConfig(t, workloadPath)
-	return configPath, workloadPath, []string{"--config-path", configPath, "--workload-zone-config-path", workloadPath}
+	writeRuntimeSecurityBoundaryConfig(t, configPath, filepath.Join(dir, "es-runtime-support"), "")
+	return configPath, []string{"--config-path", configPath}
 }
 func TestRemoteAlphaRuntimeSecurityBoundaryRules(t *testing.T) {
 	t.Parallel()
@@ -1391,7 +1635,7 @@ func TestRemoteAlphaRuntimeSecurityBoundaryRules(t *testing.T) {
 	t.Run("summary path writes nested artifact with stdout JSON and mode 0644", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		summaryPath := filepath.Join(remoteAlphaOutputDirTempDir(t), "nested", "runtime-security-boundary-check.json")
 		output, err := runRuntimeSecurityBoundaryFakeHost(t, host.binDir, dataDir, nil, append(args, "--summary-path", summaryPath)...)
 		if err == nil || err.(*exec.ExitError).ExitCode() != 1 {
@@ -1405,32 +1649,33 @@ func TestRemoteAlphaRuntimeSecurityBoundaryRules(t *testing.T) {
 			t.Fatalf("summary artifact mode err=%v info=%v, want 0644", statErr, info)
 		}
 	})
-	t.Run("summary validation failure does not print or install secret material", func(t *testing.T) {
-		t.Parallel()
-		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		configPath, workloadPath, _ := writeRuntimeSecurityBoundaryStandardConfig(t, host)
-		secret := "sk-abcdefghijklmnopqrstuvwx"
-		writeJSONFile(t, configPath, map[string]any{"execution": map[string]any{"runtime_support_binary": secret, "spire_workload_api_socket_path": host.spireSocket}})
-		summaryPath := filepath.Join(remoteAlphaOutputDirTempDir(t), "summary.json")
-		output, err := runRuntimeSecurityBoundaryFakeHost(t, host.binDir, dataDir, nil, "--config-path", configPath, "--workload-zone-config-path", workloadPath, "--summary-path", summaryPath)
-		if err == nil || !strings.Contains(string(output), "summary contains secret-like material") || strings.Contains(string(output), secret) {
-			t.Fatalf("validation failure output=%q err=%v", output, err)
-		}
-		if _, statErr := os.Lstat(summaryPath); !os.IsNotExist(statErr) {
-			t.Fatalf("summary artifact should not exist after failed validation: %v", statErr)
-		}
-	})
+	for _, secret := range runtimeSecurityBoundaryKeyForms() {
+		t.Run("summary validation failure does not print or install "+secret, func(t *testing.T) {
+			t.Parallel()
+			dataDir := newRuntimeSecurityBoundaryFakeData(t)
+			configPath, _ := writeRuntimeSecurityBoundaryStandardConfig(t)
+			writeRuntimeSecurityBoundaryConfig(t, configPath, secret, "")
+			summaryPath := filepath.Join(remoteAlphaOutputDirTempDir(t), "summary.json")
+			output, err := runRuntimeSecurityBoundaryFakeHost(t, host.binDir, dataDir, nil, "--config-path", configPath, "--summary-path", summaryPath)
+			if err == nil || !strings.Contains(string(output), "summary contains secret-like material") || strings.Contains(string(output), secret) {
+				t.Fatalf("validation failure output=%q err=%v", output, err)
+			}
+			if _, statErr := os.Lstat(summaryPath); !os.IsNotExist(statErr) {
+				t.Fatalf("summary artifact should not exist after failed validation: %v", statErr)
+			}
+		})
+	}
 	t.Run("default config paths and environment overrides", func(t *testing.T) {
 		t.Parallel()
 		body := `remote_alpha_runtime_security_boundary_defaults
-printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_WORKLOAD_ZONE_CONFIG_PATH"`
+printf '%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH"`
 		output, err := runSourcedRuntimeSecurityBoundaryHelper(t, []string{"PATH=/usr/bin:/bin"}, body)
-		want := "/etc/execution-substrate/es.json|/etc/execution-substrate/vault/workload-zone-vault-config.json"
+		want := "/etc/execution-substrate/es.json"
 		if err != nil || string(output) != want {
 			t.Fatalf("defaults = %q err=%v, want %q", output, err, want)
 		}
-		override, err := runSourcedRuntimeSecurityBoundaryHelper(t, []string{"PATH=/usr/bin:/bin", "REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH=/tmp/custom-es.json", "REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_WORKLOAD_ZONE_CONFIG_PATH=/tmp/custom-zone.json"}, body)
-		wantOverride := "/tmp/custom-es.json|/tmp/custom-zone.json"
+		override, err := runSourcedRuntimeSecurityBoundaryHelper(t, []string{"PATH=/usr/bin:/bin", "REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH=/tmp/custom-es.json"}, body)
+		wantOverride := "/tmp/custom-es.json"
 		if err != nil || string(override) != wantOverride {
 			t.Fatalf("overridden defaults = %q err=%v, want %q", override, err, wantOverride)
 		}
@@ -1438,7 +1683,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 	t.Run("vendor evidence phrases classify CVE status", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		for _, tc := range []struct{ phrase, want string }{
 			{"CVE-2026-31431 still affected", "vulnerable"},
 			{"CVE-2026-31431 is not resolved", "vulnerable"},
@@ -1460,7 +1705,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 	t.Run("vendor evidence summary lines keep each phrase without the CVE number", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		for _, tc := range []struct {
 			name, line, want string
 		}{
@@ -1483,7 +1728,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 	t.Run("proc modules is authoritative and accepts hyphenated module names", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "proc_modules", "algif-aead 16384 0 - Live 0x00000000\n")
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "lsmod", "Module Size Used by\n")
@@ -1496,7 +1741,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 	t.Run("modprobe policy recognition rules", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
 		for _, tc := range []struct {
 			name, showconfig, dryrun string
@@ -1526,7 +1771,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 	t.Run("modprobe policy directory file is checked", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
 		policyPath := filepath.Join(dataDir, "etc", "modprobe.d", "algif.conf")
 		for _, tc := range []struct {
@@ -1560,7 +1805,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 	t.Run("modprobe policy third folder counts when first two are missing", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "usr/lib/modprobe.d/algif.conf", "blacklist algif_aead\n")
 		thirdPath := filepath.Join(dataDir, "usr", "lib", "modprobe.d", "algif.conf")
@@ -1587,7 +1832,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 	t.Run("modprobe policy read failure continues to next file", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
 		policyDir := filepath.Join(dataDir, "etc", "modprobe.d")
 		unreadablePath := filepath.Join(policyDir, "00-unreadable.conf")
@@ -1617,7 +1862,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 	t.Run("modprobe policy ignores files not ending in conf", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
 		ignoredPath := filepath.Join(dataDir, "etc", "modprobe.d", "algif.conf.disabled")
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "etc/modprobe.d/algif.conf.disabled", "blacklist algif_aead\n")
@@ -1636,7 +1881,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 	t.Run("mitigation requires the module to be not loaded", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "modprobe-showconfig", "blacklist algif_aead\n")
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "proc_modules", "algif_aead 16384 0 - Live 0x00000000\n")
@@ -1651,7 +1896,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 	t.Run("CVE-2026-31465 FUSE path and runtime chain severity", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31465", fakeUbuntuProCVEOutput("CVE-2026-31465", "vulnerable")+"\n")
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "docker-info", "StorageDriver=fuse-overlayfs\nCgroupDriver=cgroupfs\nDefaultRuntime=runc\nRuntimes={\"runc\":{},\"crun\":{}}\nSecurityOptions=[]\n")
 		payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
@@ -1690,13 +1935,13 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 	t.Run("ambiguous Nomad role configs are reported honestly", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		configPath, workloadPath, _ := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		configPath, _ := writeRuntimeSecurityBoundaryStandardConfig(t)
 		configDir := filepath.Join(t.TempDir(), "nomad.d")
 		writeRuntimeSecurityBoundaryTestFile(t, configDir, "a.hcl", "server { enabled = true }\nserver { enabled = false }\nclient { enabled = true }\n")
 		writeRuntimeSecurityBoundaryTestFile(t, configDir, "b.hcl", "client { enabled = false }\n")
 		execStart := fmt.Sprintf("{ path=/usr/bin/nomad ; argv[]=/usr/bin/nomad agent -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }", configDir)
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "systemctl/nomad", "User=\nGroup=\nFragmentPath=/etc/systemd/system/nomad.service\nExecStart="+execStart+"\n")
-		payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, "--config-path", configPath, "--workload-zone-config-path", workloadPath)
+		payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, "--config-path", configPath)
 		surfaces := mustJSONMapField(t, payload, "surfaces")
 		for _, name := range []string{"nomad_server_privilege_posture", "nomad_client_privilege_posture"} {
 			surface := mustJSONMapField(t, surfaces, name)
@@ -1709,7 +1954,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 	t.Run("root-managed Vault service and default Nomad service user", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "systemctl/vault", "User=0\nGroup=0\nFragmentPath=/etc/systemd/system/vault.service\nExecStart={ path=/usr/bin/vault ; argv[]=/usr/bin/vault server -config=/etc/vault.d/vault.hcl ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n")
 		payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
 		surfaces := mustJSONMapField(t, payload, "surfaces")
@@ -1723,19 +1968,17 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 			t.Fatalf("nomad surface=%v, want blank systemd user defaulting to root", nomad)
 		}
 	})
-	t.Run("unavailable config files stay not_evaluated with reasons", func(t *testing.T) {
+	t.Run("unavailable config file stays not_evaluated with reasons", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		dir := t.TempDir()
-		configPath := filepath.Join(dir, "missing-es.json")
-		workloadPath := filepath.Join(dir, "missing-zone.json")
-		payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, "--config-path", configPath, "--workload-zone-config-path", workloadPath)
+		configPath := filepath.Join(t.TempDir(), "missing-es.json")
+		payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, "--config-path", configPath)
 		surfaces := mustJSONMapField(t, payload, "surfaces")
 		notEvaluated := arrayMapBySurface(t, mustJSONArray(t, payload, "not_evaluated"))
-		for name, path := range map[string]string{"runtime_helper_root_start_posture": configPath, "spire_helper_private_socket_traversal": configPath, "workload_zone_handoff_posture": workloadPath} {
+		for _, name := range []string{"runtime_helper_root_start_posture", "spire_helper_private_socket_traversal", "workload_visible_identity_endpoint_contract", "workload_zone_handoff_posture"} {
 			surface := mustJSONMapField(t, surfaces, name)
-			if surface["observation_status"] != "not_evaluated" || !strings.Contains(fmt.Sprint(surface["observation_reason"]), path+" does not exist") {
-				t.Fatalf("%s=%v, want not_evaluated naming %q", name, surface, path)
+			if surface["observation_status"] != "not_evaluated" || !strings.Contains(fmt.Sprint(surface["observation_reason"]), configPath+" does not exist") {
+				t.Fatalf("%s=%v, want not_evaluated naming %q", name, surface, configPath)
 			}
 			if _, ok := notEvaluated[name]; !ok {
 				t.Fatalf("%s missing from not_evaluated list: %v", name, notEvaluated)
@@ -1745,7 +1988,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 	t.Run("observer token file must be regular UUID without following symlinks", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		dir := t.TempDir()
 		valid := filepath.Join(dir, "token")
 		writeRuntimeSecurityBoundaryTestFile(t, dir, "token", "01234567-89ab-cdef-0123-456789abcdef\n")
@@ -1779,7 +2022,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 	t.Run("SPIRE alpha-only selector requires both root uid and gid", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		for _, selectors := range []string{"Selector : unix:uid:0\n", "Selector : unix:gid:0\n"} {
 			writeRuntimeSecurityBoundaryTestFile(t, dataDir, "spire-selectors", selectors)
 			payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
@@ -1791,7 +2034,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 	t.Run("host inventory observed and uname unavailable", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		observed := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
 		if surface := mustJSONMapField(t, mustJSONMapField(t, observed, "surfaces"), "host_runtime_inventory"); surface["observation_status"] != "observed" || !strings.Contains(fmt.Sprint(mustJSONMapField(t, observed, "runtime_inventory")["uname"]), "Linux") {
 			t.Fatalf("host inventory=%v, want observed Linux uname", surface)
@@ -1804,7 +2047,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 	t.Run("Docker service inventory observed and unavailable", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "systemctl/docker", "User=root\nGroup=docker\nFragmentPath=/etc/systemd/system/docker.service\nExecStart={ path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n")
 		observed := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
 		services := mustJSONMapField(t, mustJSONMapField(t, observed, "runtime_inventory"), "services")
@@ -1821,7 +2064,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 	t.Run("non-Linux host reports no CVE-2026-31431 blocker", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "uname-a", "Darwin m75q-test 24.0.0 arm64\n")
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "uname-r", "24.0.0\n")
 		for _, class := range []string{"vulnerable", "unknown"} {
@@ -1847,7 +2090,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 	t.Run("non-Linux mitigated host reports no blocker or warning", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "uname-a", "Darwin m75q-test 24.0.0 arm64\n")
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "uname-r", "24.0.0\n")
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
@@ -1885,7 +2128,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			dataDir := newRuntimeSecurityBoundaryFakeData(t)
-			_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+			_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 			writeRuntimeSecurityBoundaryTestFile(t, dataDir, tool+"/CVE-2026-31431", output)
 			writeRuntimeSecurityBoundaryTestFile(t, dataDir, tool+"-rc", rc)
 			omit := []string{"pro"}
@@ -1955,8 +2198,7 @@ func TestRemoteAlphaRuntimeSecurityBoundaryNomadAPI(t *testing.T) {
 	t.Parallel()
 	host := newRuntimeSecurityBoundaryFakeHost(t)
 	dataDir := newRuntimeSecurityBoundaryFakeData(t)
-	configPath, workloadPath, _ := writeRuntimeSecurityBoundaryStandardConfig(t, host)
-	args := []string{"--config-path", configPath, "--workload-zone-config-path", workloadPath}
+	_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 	token := "7a6b5c4d-3e2f-4a1b-9c8d-7e6f5a4b3c2d"
 	tokenPath := filepath.Join(t.TempDir(), "observer-token")
 	writeRuntimeSecurityBoundaryTestFile(t, filepath.Dir(tokenPath), filepath.Base(tokenPath), token+"\n")
@@ -2095,7 +2337,7 @@ func TestRemoteAlphaRuntimeSecurityBoundaryNomadObserverTokenNamedPipe(t *testin
 	t.Parallel()
 	host := newRuntimeSecurityBoundaryFakeHost(t)
 	dataDir := newRuntimeSecurityBoundaryFakeData(t)
-	_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+	_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 	fifoPath := filepath.Join(t.TempDir(), "observer-token")
 	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
 		t.Fatalf("mkfifo observer token: %v", err)
@@ -2371,7 +2613,7 @@ func TestRemoteAlphaRuntimeSecurityBoundaryWorkingFolderLifecycle(t *testing.T) 
 		t.Parallel()
 		host := newRuntimeSecurityBoundaryFakeHost(t)
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		tmpDir := filepath.Join(remoteAlphaOutputDirTempDir(t), "tmp")
 		if err := os.Mkdir(tmpDir, 0o700); err != nil {
 			t.Fatalf("mkdir tmp: %v", err)
@@ -2409,7 +2651,7 @@ func TestRemoteAlphaRuntimeSecurityBoundaryWorkingFolderLifecycle(t *testing.T) 
 python3() {
   if [[ "$1" = "-I" && "$2" = "-" && "$3" = "execution-substrate.remote-alpha.runtime-security-boundary-check.v1" ]]; then
     /bin/cat >/dev/null
-    printf '%%s\n' '{"schema":"execution-substrate.remote-alpha.runtime-security-boundary-check.v1","blockers":[],"not_evaluated":[]}' > "$6"
+    printf '%%s\n' '{"schema":"execution-substrate.remote-alpha.runtime-security-boundary-check.v1","blockers":[],"not_evaluated":[]}' > "$5"
     return 0
   fi
   "$real_python" "$@"
@@ -2433,14 +2675,9 @@ python3() {
 		t.Parallel()
 		host := newRuntimeSecurityBoundaryFakeHost(t)
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		configPath, workloadPath, _ := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		configPath, _ := writeRuntimeSecurityBoundaryStandardConfig(t)
 		secret := "sk-abcdefghijklmnopqrstuvwx"
-		writeJSONFile(t, configPath, map[string]any{
-			"execution": map[string]any{
-				"runtime_support_binary":         secret,
-				"spire_workload_api_socket_path": host.spireSocket,
-			},
-		})
+		writeRuntimeSecurityBoundaryConfig(t, configPath, secret, "")
 		base := remoteAlphaOutputDirTempDir(t)
 		tmpDir := filepath.Join(base, "tmp")
 		if err := os.Mkdir(tmpDir, 0o700); err != nil {
@@ -2457,7 +2694,6 @@ python3() {
 			dataDir,
 			[]string{"TMPDIR=" + tmpDir},
 			"--config-path", configPath,
-			"--workload-zone-config-path", workloadPath,
 			"--summary-path", summaryPath,
 		)
 		if code != 1 {
@@ -2501,7 +2737,7 @@ python3() {
 		t.Parallel()
 		host := newRuntimeSecurityBoundaryFakeHost(t)
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		base := remoteAlphaOutputDirTempDir(t)
 		tmpDir := filepath.Join(base, "tmp dir's")
 		if err := os.Mkdir(tmpDir, 0o700); err != nil {
@@ -2532,7 +2768,7 @@ python3() {
 		t.Parallel()
 		host := newRuntimeSecurityBoundaryFakeHost(t)
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		base := remoteAlphaOutputDirTempDir(t)
 		tmpDir := filepath.Join(base, "tmp")
 		if err := os.Mkdir(tmpDir, 0o700); err != nil {
@@ -2560,7 +2796,7 @@ func TestRemoteAlphaRuntimeSecurityBoundaryWorkingFolderIsPrivateAndRemoved(t *t
 	t.Parallel()
 	host := newRuntimeSecurityBoundaryFakeHost(t)
 	dataDir := newRuntimeSecurityBoundaryFakeData(t)
-	_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+	_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 	base := remoteAlphaOutputDirTempDir(t)
 	tmpDir := filepath.Join(base, "tmp")
 	if err := os.Mkdir(tmpDir, 0o700); err != nil {
@@ -2628,7 +2864,7 @@ func TestRemoteAlphaRuntimeSecurityBoundaryWorkingFolderRemovedOnSignal(t *testi
 			t.Parallel()
 			host := newRuntimeSecurityBoundaryFakeHost(t)
 			dataDir := newRuntimeSecurityBoundaryFakeData(t)
-			_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+			_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 			base := remoteAlphaOutputDirTempDir(t)
 			tmpDir := filepath.Join(base, "tmp")
 			if err := os.Mkdir(tmpDir, 0o700); err != nil {
@@ -2668,7 +2904,7 @@ func TestRemoteAlphaRuntimeSecurityBoundarySummaryPathRefusedBeforeWork(t *testi
 	t.Parallel()
 	host := newRuntimeSecurityBoundaryFakeHost(t)
 	dataDir := newRuntimeSecurityBoundaryFakeData(t)
-	_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+	_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 	run := func(t *testing.T, summaryPath string) (string, string, int) {
 		t.Helper()
 		base := remoteAlphaOutputDirTempDir(t)
@@ -2862,7 +3098,7 @@ func TestRemoteAlphaRuntimeSecurityBoundarySummaryPathRefusedBeforeWrite(t *test
 		t.Parallel()
 		host := newRuntimeSecurityBoundaryFakeHost(t)
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		base := remoteAlphaOutputDirTempDir(t)
 		tmpDir := filepath.Join(base, "tmp")
 		if err := os.Mkdir(tmpDir, 0o700); err != nil {
@@ -2919,7 +3155,7 @@ func TestRemoteAlphaRuntimeSecurityBoundarySummaryPathRefusedBeforeWrite(t *test
 		t.Parallel()
 		host := newRuntimeSecurityBoundaryFakeHost(t)
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		base := remoteAlphaOutputDirTempDir(t)
 		tmpDir := filepath.Join(base, "tmp")
 		if err := os.Mkdir(tmpDir, 0o700); err != nil {
@@ -2983,7 +3219,7 @@ func TestRemoteAlphaRuntimeSecurityBoundarySummaryReplacement(t *testing.T) {
 		t.Parallel()
 		host := newRuntimeSecurityBoundaryFakeHost(t)
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		base := remoteAlphaOutputDirTempDir(t)
 		tmpDir := filepath.Join(base, "tmp")
 		if err := os.Mkdir(tmpDir, 0o700); err != nil {
@@ -3017,14 +3253,9 @@ func TestRemoteAlphaRuntimeSecurityBoundarySummaryReplacement(t *testing.T) {
 		t.Parallel()
 		host := newRuntimeSecurityBoundaryFakeHost(t)
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		configPath, workloadPath, _ := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		configPath, _ := writeRuntimeSecurityBoundaryStandardConfig(t)
 		secret := "sk-abcdefghijklmnopqrstuvwx"
-		writeJSONFile(t, configPath, map[string]any{
-			"execution": map[string]any{
-				"runtime_support_binary":         secret,
-				"spire_workload_api_socket_path": host.spireSocket,
-			},
-		})
+		writeRuntimeSecurityBoundaryConfig(t, configPath, secret, "")
 		base := remoteAlphaOutputDirTempDir(t)
 		tmpDir := filepath.Join(base, "tmp")
 		if err := os.Mkdir(tmpDir, 0o700); err != nil {
@@ -3044,7 +3275,6 @@ func TestRemoteAlphaRuntimeSecurityBoundarySummaryReplacement(t *testing.T) {
 			dataDir,
 			[]string{"TMPDIR=" + tmpDir},
 			"--config-path", configPath,
-			"--workload-zone-config-path", workloadPath,
 			"--summary-path", summaryPath,
 		)
 		if code != 1 {
@@ -3067,7 +3297,7 @@ func TestRemoteAlphaRuntimeSecurityBoundarySummaryReplacement(t *testing.T) {
 		t.Parallel()
 		host := newRuntimeSecurityBoundaryFakeHost(t)
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
-		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		_, args := writeRuntimeSecurityBoundaryStandardConfig(t)
 		base := remoteAlphaOutputDirTempDir(t)
 		tmpDir := filepath.Join(base, "tmp")
 		if err := os.Mkdir(tmpDir, 0o700); err != nil {

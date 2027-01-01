@@ -1556,7 +1556,9 @@ func TestPrivateReplayProgressViewAccessors(t *testing.T) {
 	steps := binary.BigEndian.AppendUint16(nil, 1)
 	steps = binary.BigEndian.AppendUint32(steps, uint32(len(step)))
 	plan[8] = append(steps, step...)
-	plan[12] = []byte{0, 0, 0, 0, 0, 0, 0, 9}
+	job := progressVectorFields(t, plan[12])
+	job[10] = []byte{0, 0, 0, 0, 0, 0, 0, 9}
+	plan[12] = progressVectorObject(job...)
 	fields[2] = progressVectorObject(plan...)
 	assessment := progressVectorFields(t, fields[4])
 	material := progressVectorFields(t, assessment[3])
@@ -1602,10 +1604,10 @@ func TestPrivateReplayProgressViewAccessors(t *testing.T) {
 	if planView[7].Strings()["a"] != "1" {
 		t.Fatal("map projection borrowed returned map")
 	}
-	if len(stepView.Children()) != 5 || stepView.Children()[0].Text() != "cmd" || stepView.Children()[4].Number() != 1 || planView[12].Number() != 9 || planView[10].Number() != 0 {
+	if len(stepView.Children()) != 5 || stepView.Children()[0].Text() != "cmd" || stepView.Children()[4].Number() != 1 || planView[12].Children()[10].Number() != 9 || planView[10].Number() != 0 {
 		t.Fatal("nested or numeric projection differs")
 	}
-	if top[3].Strings() != nil || top[3].Number() != 0 || materialErr != nil || materialKind != 'o' || state != 1 || number != 42 || digest[0] != 0xab || len(descriptors) != 5 || !bytes.Equal(top[5].Children()[1].Bytes(), bytes.Repeat([]byte{3}, 32)) || top[8].Children()[3].Number() != 2 || top[9].Number() != 2 || scopeErr != nil || scopeKind != '1' {
+	if top[3].Strings() != nil || top[3].Number() != 0 || materialErr != nil || materialKind != 'o' || state != 1 || number != 42 || digest[0] != 0xab || len(descriptors) != 3 || !bytes.Equal(top[5].Children()[1].Bytes(), bytes.Repeat([]byte{3}, 32)) || top[8].Children()[3].Number() != 2 || top[9].Number() != 2 || scopeErr != nil || scopeKind != '1' {
 		t.Fatal("descriptor, blob or scope projection differs")
 	}
 
@@ -1626,8 +1628,8 @@ func TestReplayCustodyStructureScalarRules(t *testing.T) {
 		{replayField{state: 0}, 's', 8, false, true}, {replayField{state: 2, value: []byte{1}}, 's', 8, true, true}, {present([]byte{0xff}), 's', 8, true, true}, {present([]byte{0xff}), 's', 8, false, true},
 		{present([]byte("123456789")), 's', 8, false, true}, {present([]byte("12345678")), 's', 8, false, false}, {present(nil), 'b', 1, false, true}, {present([]byte{2}), 'b', 1, false, true}, {present([]byte{1}), 'b', 1, false, false},
 		{present([]byte{0, 1}), '1', 2, false, true}, {present([]byte{1}), '2', 2, false, true}, {present([]byte{1, 2, 3}), '4', 4, false, true}, {present(make([]byte, 7)), '8', 8, false, true},
-		{present(make([]byte, 40)), 'd', 41, false, true}, {present(append([]byte{3}, make([]byte, 40)...)), 'd', 41, false, true}, {present(append([]byte{0, 0, 0, 0, 0, 0, 0, 0, 1}, make([]byte, 32)...)), 'd', 41, false, true},
-		{present(append(make([]byte, 9), append(make([]byte, 31), 1)...)), 'd', 41, false, true}, {present(append([]byte{1, 0, 0, 0, 0, 0, 0, 0, 9}, make([]byte, 32)...)), 'd', 41, false, false},
+		{present(make([]byte, 40)), 'd', 41, false, true}, {present(append([]byte{3}, make([]byte, 40)...)), 'd', 41, false, true}, {present(append([]byte{2, 0, 0, 0, 0, 0, 0, 0, 1}, make([]byte, 32)...)), 'd', 41, false, true},
+		{present(append([]byte{2}, append(make([]byte, 39), 1)...)), 'd', 41, false, true}, {present(append([]byte{1, 0, 0, 0, 0, 0, 0, 0, 9}, make([]byte, 32)...)), 'd', 41, false, false},
 		{present([]byte{1, 2}), 'x', 2, false, false}, {present(make([]byte, 3)), 'x', 2, false, true}, {present([]byte{1}), 'z', 1, false, true}, {present(append([]byte{2}, make([]byte, 40)...)), 'd', 41, false, false},
 	} {
 		if err := scalar(tc.field, tc.kind, tc.max, tc.optional); (err != nil) != tc.wantErr {
@@ -1744,34 +1746,32 @@ func richProgressCustodyPayload(t *testing.T, record durableClaimRecord, keys Pr
 	original[13].value = progressTestStringMap("left", "a", "right", "b")
 	original[14].value = []byte("original-last")
 	fields[1] = replayFormatEncode(t, original)
-	plan := replayFormatDecode(t, fields[2], 14)
+	plan := replayFormatDecode(t, fields[2], 13)
 	plan[6].value = progressVectorObject([]byte("/bin/true"), progressTestSequence([]byte("arg-one"), []byte("arg-two")))
 	plan[7].value = progressTestStringMap("A", "1", "B", "2")
 	plan[8].value = progressTestSequence(progressVectorObject(
 		[]byte("cmd"), []byte("arg"), []byte("dir"), []byte("env"), []byte{0}))
-	job := replayFormatDecode(t, plan[13].value, 17)
+	job := replayFormatDecode(t, plan[12].value, 17)
 	job[7].value = progressTestSequence([]byte("job-arg-one"), []byte("job-arg-two"))
-	plan[13].value = replayFormatEncode(t, job)
+	plan[12].value = replayFormatEncode(t, job)
 	fields[2] = replayFormatEncode(t, plan)
-	material := replayFormatDecode(t, fields[3], 5)
+	material := replayFormatDecode(t, fields[3], 3)
 	entry := progressVectorObject([]byte("ref"), []byte{0}, replayU32(1), []byte("blob"))
 	material[2].value = progressTestSequence(progressVectorObject([]byte{1}, progressTestSequence(entry)))
-	material[3].state, material[3].value = 1, []byte{3}
-	material[4].state, material[4].value = 1, []byte{4}
 	fields[3] = replayFormatEncode(t, material)
 	assessment := replayFormatDecode(t, fields[4], 4)
-	materialIDs := replayFormatDecode(t, assessment[3].value, 5)
+	materialIDs := replayFormatDecode(t, assessment[3].value, 3)
 	descriptor := make([]byte, 41)
 	descriptor[0] = 1
 	binary.BigEndian.PutUint64(descriptor[1:9], 42)
 	descriptor[9] = 0xab
-	mountEntry := progressVectorObject([]byte("ref"), []byte{0}, replayU32(1), make([]byte, 41))
+	mountEntry := progressVectorObject([]byte("ref"), []byte{0}, replayU32(1), append([]byte{2}, make([]byte, 40)...))
 	mount := progressVectorObject([]byte("name"), []byte("target"), []byte("type"), descriptor,
 		progressTestSequence(mountEntry))
 	materialIDs[2].value = progressTestSequence(mount)
 	assessment[3].value = replayFormatEncode(t, materialIDs)
 	fields[4] = replayFormatEncode(t, assessment)
-	provenance := replayFormatDecode(t, fields[7], 6)
+	provenance := replayFormatDecode(t, fields[7], 5)
 	provenance[4].value = progressTestSequence(progressVectorObject(
 		[]byte("source"), []byte("version"), []byte("digest")))
 	fields[7] = replayFormatEncode(t, provenance)
@@ -2173,23 +2173,23 @@ func TestPrivateReplayProgressNestedStructureTable(t *testing.T) {
 	}
 	oddDescriptor := make([]byte, 41)
 	oddDescriptor[0], oddDescriptor[40] = 1, 0xff
-	zeroDescriptor := make([]byte, 41)
+	noDescriptor := append([]byte{2}, make([]byte, 40)...)
 	rich := make([][]byte, len(raw))
 	copy(rich, raw)
 	rich[1] = edit(raw[1], 15, func(f []replayField) {
 		f[9].state, f[9].value = 1, obj(replayU32(1), replayU32(2))
 		f[12].state, f[12].value = 1, seq(obj(obj([]byte("source")), []byte("display"), []byte{0}))
 	})
-	rich[2] = set(raw[2], 14, 8, 1, seq(obj([]byte("cmd"), []byte("arg"), []byte("dir"), []byte("env"), []byte{0})))
+	rich[2] = set(raw[2], 13, 8, 1, seq(obj([]byte("cmd"), []byte("arg"), []byte("dir"), []byte("env"), []byte{0})))
 	entry := obj([]byte("ref"), []byte{0}, replayU32(1), []byte("blob"))
-	rich[3] = set(raw[3], 5, 2, 1, seq(obj([]byte{1}, seq(entry))))
-	mountEntry := obj([]byte("ref"), []byte{0}, replayU32(1), zeroDescriptor)
+	rich[3] = set(raw[3], 3, 2, 1, seq(obj([]byte{1}, seq(entry))))
+	mountEntry := obj([]byte("ref"), []byte{0}, replayU32(1), noDescriptor)
 	mount := obj([]byte("name"), []byte("target"), []byte("type"), oddDescriptor, seq(mountEntry))
 	rich[4] = edit(raw[4], 4, func(a []replayField) {
-		a[3].value = set(a[3].value, 5, 2, 1, seq(mount))
+		a[3].value = set(a[3].value, 3, 2, 1, seq(mount))
 	})
-	rich[6] = set(raw[6], 6, 4, 1, []byte{0xff, 0, 0, 1})
-	rich[7] = edit(raw[7], 6, func(p []replayField) {
+	rich[6] = set(raw[6], 5, 3, 1, []byte{0xff, 0, 0, 1})
+	rich[7] = edit(raw[7], 5, func(p []replayField) {
 		p[4].state, p[4].value = 1, seq(obj([]byte("a"), []byte("b"), []byte("c")))
 	})
 	with := func(index int, value []byte) []byte {
@@ -2202,17 +2202,17 @@ func TestPrivateReplayProgressNestedStructureTable(t *testing.T) {
 		return err
 	}())
 	planPair := func(group int, bad []byte) []byte {
-		return with(2, edit(rich[2], 14, func(p []replayField) {
+		return with(2, edit(rich[2], 13, func(p []replayField) {
 			p[group].value = edit(p[group].value, 2, func(pair []replayField) { pair[1].value = bad })
 		}))
 	}
-	materialSeq := func(seqRaw []byte) []byte { return with(3, set(rich[3], 5, 2, 1, seqRaw)) }
+	materialSeq := func(seqRaw []byte) []byte { return with(3, set(rich[3], 3, 2, 1, seqRaw)) }
 	assessmentMount := func(mountRaw []byte) []byte {
 		return with(4, edit(rich[4], 4, func(a []replayField) {
-			a[3].value = set(a[3].value, 5, 2, 1, seq(mountRaw))
+			a[3].value = set(a[3].value, 3, 2, 1, seq(mountRaw))
 		}))
 	}
-	validMountEntry := obj([]byte("ref"), []byte{0}, replayU32(1), zeroDescriptor)
+	validMountEntry := obj([]byte("ref"), []byte{0}, replayU32(1), noDescriptor)
 	mountWithEntry := func(entryRaw []byte, name, target, kind []byte) []byte {
 		return obj(name, target, kind, oddDescriptor, seq(entryRaw))
 	}
@@ -2230,33 +2230,27 @@ func TestPrivateReplayProgressNestedStructureTable(t *testing.T) {
 		reject("plan_group2", planPair(2, []byte{1})),
 		reject("plan_group3", planPair(3, bytes.Repeat([]byte("x"), 1025))),
 		reject("plan_group4", planPair(4, bytes.Repeat([]byte("x"), 257))),
-		reject("plan_step", with(2, set(rich[2], 14, 8, 1, seq(obj([]byte("cmd"), []byte("arg"), []byte("dir"), []byte("env"), []byte("x")))))),
-		reject("plan_auth7", with(2, edit(rich[2], 14, func(p []replayField) {
-			p[10].value = edit(p[10].value, 9, func(a []replayField) { a[7].value = []byte("x") })
+		reject("plan_step", with(2, set(rich[2], 13, 8, 1, seq(obj([]byte("cmd"), []byte("arg"), []byte("dir"), []byte("env"), []byte("x")))))),
+		reject("plan_profile", with(2, edit(rich[2], 13, func(p []replayField) {
+			p[10].value = obj(bytes.Repeat([]byte("x"), 4097))
 		}))),
-		reject("plan_auth8", with(2, edit(rich[2], 14, func(p []replayField) {
-			p[10].value = edit(p[10].value, 9, func(a []replayField) { a[8].value = []byte("x") })
-		}))),
-		reject("plan_job8", with(2, edit(rich[2], 14, func(p []replayField) {
-			p[13].value = edit(p[13].value, 17, func(job []replayField) { job[8].value = []byte{1} })
+		reject("plan_job8", with(2, edit(rich[2], 13, func(p []replayField) {
+			p[12].value = edit(p[12].value, 17, func(job []replayField) { job[8].value = []byte{1} })
 		}))),
 		reject("material_entry_bool", materialSeq(seq(obj([]byte{1}, seq(obj([]byte("ref"), []byte("x"), replayU32(1), []byte("blob"))))))),
 		reject("material_entry_num", materialSeq(seq(obj([]byte{1}, seq(obj([]byte("ref"), []byte{0}, []byte{1}, []byte("blob"))))))),
-		reject("material_tail_oversize", with(3, set(rich[3], 5, 3, 1, make([]byte, 262145)))),
+		reject("material_support_oversize", with(3, set(rich[3], 3, 1, 1, make([]byte, 262145)))),
 		reject("assessment_descriptor", with(4, edit(rich[4], 4, func(a []replayField) {
-			a[3].value = edit(a[3].value, 5, func(m []replayField) { m[1].value = make([]byte, 40) })
+			a[3].value = edit(a[3].value, 3, func(m []replayField) { m[1].value = make([]byte, 40) })
 		}))),
 		reject("assessment_mount_string", assessmentMount(mountWithEntry(validMountEntry, []byte("name"), bytes.Repeat([]byte("x"), 257), []byte("type")))),
-		reject("assessment_mount_entry_num", assessmentMount(mountWithEntry(obj([]byte("ref"), []byte{0}, []byte{1}, zeroDescriptor), []byte("name"), []byte("target"), []byte("type")))),
-		reject("provenance_item", with(7, edit(rich[7], 6, func(p []replayField) { p[4].value = seq(obj([]byte("a"), bytes.Repeat([]byte("x"), 257), []byte("c"))) }))),
-		reject("provenance_flags", with(7, edit(rich[7], 6, func(p []replayField) {
-			p[5].value = edit(p[5].value, 2, func(flags []replayField) { flags[1].value = []byte("x") })
-		}))),
+		reject("assessment_mount_entry_num", assessmentMount(mountWithEntry(obj([]byte("ref"), []byte{0}, []byte{1}, noDescriptor), []byte("name"), []byte("target"), []byte("type")))),
+		reject("provenance_item", with(7, edit(rich[7], 5, func(p []replayField) { p[4].value = seq(obj([]byte("a"), bytes.Repeat([]byte("x"), 257), []byte("c"))) }))),
 		reject("identity_short", with(0, edit(rich[0], 2, func(f []replayField) { f[1].value = bytes.Repeat([]byte{1}, 31) }))),
 		reject("image_digest_short", with(5, edit(rich[5], 5, func(f []replayField) { f[1].value = bytes.Repeat([]byte{1}, 31) }))),
 		reject("image_kind", with(5, set(rich[5], 5, 3, 1, []byte{2}))),
-		reject("placement_string", with(6, edit(rich[6], 6, func(f []replayField) { f[1].value = bytes.Repeat([]byte("x"), 4097) }))),
-		reject("placement_number", with(6, edit(rich[6], 6, func(f []replayField) { f[5].value = []byte{1} }))),
+		reject("placement_string", with(6, edit(rich[6], 5, func(f []replayField) { f[1].value = bytes.Repeat([]byte("x"), 4097) }))),
+		reject("placement_number", with(6, edit(rich[6], 5, func(f []replayField) { f[4].value = []byte{1} }))),
 		reject("keys_string", with(8, edit(rich[8], 6, func(f []replayField) { f[2].value = bytes.Repeat([]byte("x"), 65) }))),
 	}
 	for _, tc := range cases {

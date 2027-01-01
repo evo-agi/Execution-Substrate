@@ -1720,7 +1720,6 @@ func captureMountedNomadAgentConfig(t *testing.T, opts nomadHarnessOptions) stri
 }
 
 func TestMountedSourceIdentityNomadTaskLabelProfileLaunchConfig(t *testing.T) {
-	const canary = "SYNTHETIC_SECRET_CANARY_PRIVATE_CONFIG"
 	defaultOptions := submitStackOptions{}.nomadHarnessOptions()
 	if defaultOptions.dockerTaskNameLabel {
 		t.Fatal("ordinary stack implicitly enabled the task-label profile")
@@ -1735,7 +1734,7 @@ func TestMountedSourceIdentityNomadTaskLabelProfileLaunchConfig(t *testing.T) {
 		strings.Contains(defaultConfig, `"docker.cleanup.image"`) || strings.Contains(defaultConfig, `"docker.volumes.enabled"`) {
 		t.Fatal("default/capability-probe Nomad config changed")
 	}
-	witnessOptions := submitStackOptions{mountedSourceDockerTaskNameLabel: true, workloadVaultAddress: canary}.nomadHarnessOptions()
+	witnessOptions := submitStackOptions{mountedSourceDockerTaskNameLabel: true}.nomadHarnessOptions()
 	if !witnessOptions.dockerTaskNameLabel {
 		t.Fatal("installed-identity stack did not forward the task-label option")
 	}
@@ -1747,8 +1746,7 @@ func TestMountedSourceIdentityNomadTaskLabelProfileLaunchConfig(t *testing.T) {
 		!strings.Contains(witnessConfig, supportedNomadClientOptions) ||
 		strings.Contains(witnessConfig, `"docker.cleanup.image"`) ||
 		strings.Contains(witnessConfig, `"docker.volumes.enabled"`) ||
-		strings.Contains(witnessConfig, `job_id`) || strings.Contains(witnessConfig, `extra_labels = ["*"]`) ||
-		strings.Contains(witnessConfig, canary) {
+		strings.Contains(witnessConfig, `job_id`) || strings.Contains(witnessConfig, `extra_labels = ["*"]`) {
 		t.Fatal("installed-identity Nomad profile is missing or ambiguous")
 	}
 }

@@ -55,6 +55,8 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 # block of the setup script in the same clone.
 SETUP_SCRIPT = os.path.join(os.path.dirname(HERE), "70_linux_setup.sh")
 NOMAD_ACL_TOOL = os.path.join(HERE, "nomad_acl.py")
+SPIRE_SWITCH_TOOL = os.path.join(HERE, "remote_alpha_identity_services.py")
+SPIRE_SWITCH = "scripts/remote_alpha_identity_services.sh"
 
 NOMAD_ADDR = "https://127.0.0.1:4646"
 NOMAD_CONFIG_DIR = "/etc/nomad.d"
@@ -94,7 +96,9 @@ LOOKED_AGAIN_SECONDS = 120
 # an update replaced.
 RESTARTED = ("containerd", "docker", "nomad")
 # needrestart leaves these alone: the window's, ES and the services it needs.
-KEPT_RUNNING = RESTARTED + ("es", "ags", "ars", "egs", "vault", "spire-server", "spire-agent")
+MUST_RUN = RESTARTED + ("es", "ags", "ars", "egs", "vault")
+SPIRE = ("spire-server", "spire-agent")
+KEPT_RUNNING = MUST_RUN + SPIRE
 # Ubuntu's packages that restart containerd or Docker when they are upgraded.
 HELD_PACKAGES = ("containerd", "docker.io")
 # Packages from other repositories than Ubuntu's: no automatic update takes them.
@@ -570,8 +574,9 @@ def take_user_identity_lock():
                       "ES upgrade (scripts/remote_alpha_upgrade_es.sh), of the service upgrade (scripts/remote_alpha_upgrade_service.sh), "
                       "of the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh), of the ES config/TLS preparation "
                       "(scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS hardening "
-                      "(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) or of the recovery reissue, or a "
-                      f"shell opened at step 6 of the user identity runbook (Network access), holds {LOCK}. Run this again once it "
+                      "(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh), of the recovery "
+                      f"reissue or of the SPIRE switch ({SPIRE_SWITCH}), or a shell opened at step 6 of the user identity runbook "
+                      f"(Network access), holds {LOCK}. Run this again once it "
                       f"has finished (fuser -v {LOCK} lists each process that has it open)") from None
 
 
@@ -1311,7 +1316,7 @@ def cmd_check(_args):
         if not good:
             attention.append(text)
 
-    for part in (check_layout, check_unfinished, check_services, check_nomad, check_window, check_replaced, check_packages, check_reboot):
+    for part in (check_layout, check_unfinished, check_services, check_spire, check_nomad, check_window, check_replaced, check_packages, check_reboot):
         try:
             for good, text in part():
                 line(good, text)
@@ -1337,17 +1342,39 @@ def check_unfinished():
 
 
 def check_services():
-    problems = what_is_down(KEPT_RUNNING)
+    problems = what_is_down(MUST_RUN)
     for problem in problems:
         yield False, problem
     if not problems:
-        here = [name for name in KEPT_RUNNING if unit(name, "LoadState") != "not-found"]
+        here = [name for name in MUST_RUN if unit(name, "LoadState") != "not-found"]
         yield True, f"running: {', '.join(here)}" + ("; ES is ready" if "es" in here else "")
     if active("nomad"):
         try:
             yield True, prove_placement(seconds=10)
         except (Refusal, Failed) as exc:
             yield False, f"ES's jobs cannot be placed: {exc}"
+
+
+def check_spire():
+    """What SPIRE's own switch says of it. No run needs SPIRE, so one that is
+    switched off is as good as one that runs, and only the switch knows a
+    SPIRE that is neither. The window's own copy has no switch beside it."""
+    if not os.path.exists(SPIRE_SWITCH_TOOL):
+        for name in SPIRE:
+            if unit(name, "LoadState") != "not-found":
+                state = unit(name, "ActiveState")
+                yield state == "active", f"{name} is {state}" + ("" if state == "active" else "; check from the clone says whether SPIRE is switched off")
+        return
+    said = run("/usr/bin/python3", "-I", "-B", SPIRE_SWITCH_TOOL, "status", "--json", check=False).stdout
+    try:
+        report = json.loads(said)
+        result, message = report["result"], report["message"]
+    except (ValueError, TypeError, KeyError):
+        raise Failed(f"{SPIRE_SWITCH} status failed: {said.strip()[-600:]}") from None
+    if result in ("on", "off"):
+        yield True, f"SPIRE is {result}: {message}"
+    elif result != "absent":
+        yield False, f"SPIRE: {message}"
 
 
 def check_nomad():

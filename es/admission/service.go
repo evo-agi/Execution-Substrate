@@ -20,7 +20,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"path/filepath"
 	"regexp"
 	"runtime/debug"
 	"sort"
@@ -36,7 +35,6 @@ import (
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
 	"execution-substrate/internal/contracts/evidence"
-	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/observability"
 
 	"golang.org/x/text/unicode/norm"
@@ -59,7 +57,6 @@ const (
 	codeSignerNotAllowed                = "signer_not_allowed"
 	codeSignerRevoked                   = "signer_revoked"
 	codeArtifactRevoked                 = "artifact_revoked"
-	codeWorkloadZoneVaultUnavailable    = "workload_zone_vault_unavailable"
 	codeExecutionRuntimeUnavailable     = "execution_runtime_unavailable"
 	codeUnsupportedExecutionMode        = "unsupported_execution_mode"
 	codeUnsupportedArtifactType         = "unsupported_artifact_type"
@@ -198,8 +195,8 @@ var (
 
 		// Keys of the same kinds that the lists above do not name and that
 		// no prefix below covers (red-team report 19 and re-check 23 on PR
-		// #74): a switch the repository's own Vault login code reads to skip
-		// the TLS check (any key ending in INSECURE_SKIP_VERIFY is also
+		// #74): a switch that workloads built from an earlier Vault login
+		// example of this repository read to skip the TLS check (any key ending in INSECURE_SKIP_VERIFY is also
 		// reserved, below); client configuration files; other proxies and
 		// trust stores; Node.js keys that load or write files; other Java
 		// virtual machines' option keys; Python environments and settings
@@ -356,7 +353,7 @@ var (
 		// talks to or its credentials (red-team report 19 on PR #74). A
 		// family is reserved as a whole so that the list does not have to
 		// keep up with each program's next key:
-		// the Vault client, beyond the three keys ES sets;
+		// the Vault client;
 		"VAULT_",
 		// per-user configuration directories, which stand in for HOME;
 		"XDG_",
@@ -409,12 +406,11 @@ var (
 	}
 	reservedRuntimeEnvSuffixes = []string{
 		// Switches that turn off a client's TLS certificate check, named
-		// after the InsecureSkipVerify field of Go's crypto/tls. The
-		// repository's own Vault login code reads
-		// WORKLOAD_VAULT_INSECURE_SKIP_VERIFY and the legacy reference
-		// workload reads REFERENCE_VAULT_INSECURE_SKIP_VERIFY. A suffix, not
-		// a list, so that the next workload's switch of the same name is
-		// reserved too.
+		// after the InsecureSkipVerify field of Go's crypto/tls. Workloads
+		// built from earlier examples of this repository read
+		// WORKLOAD_VAULT_INSECURE_SKIP_VERIFY and
+		// REFERENCE_VAULT_INSECURE_SKIP_VERIFY. A suffix, not a list, so
+		// that the next workload's switch of the same name is reserved too.
 		"INSECURE_SKIP_VERIFY",
 	}
 )
@@ -450,9 +446,8 @@ type Service struct {
 	cfg        esconfig.Config
 	resultAuth *retainedResultAuthenticator
 
-	workloadZoneVaultConfigRef runtimeconfig.WorkloadZoneVaultConfigRef
-	arsClient                  *dependencyClient
-	egsClient                  *dependencyClient
+	arsClient *dependencyClient
+	egsClient *dependencyClient
 
 	trustModelVerifier       *ed25519Verifier
 	provenanceVerifier       *ed25519Verifier
@@ -578,8 +573,6 @@ type preparedAdmission struct {
 	admittedRequest             PrepareRequest
 	result                      PrepareResult
 	artifact                    preparedArtifact
-	workloadVaultPlan           esconfig.ResolvedWorkloadVaultAuthPlan
-	workloadZoneVaultConfigRef  runtimeconfig.WorkloadZoneVaultConfigRef
 	trustModel                  egscontract.RuntimeTrustPolicy
 	policyPayloadBytes          []byte
 	policyPayloadBytesAvailable bool
@@ -597,7 +590,6 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		return nil, err
 	}
 
-	workloadZoneVaultConfigRef := cfg.RuntimeConfig.WorkloadZoneVaultConfigRef.Normalized()
 	arsClient, err := newDependencyClient(cfg.Dependencies.ArtifactRegistry, "artifact-registry")
 	if err != nil {
 		return nil, fmt.Errorf("build artifact registry client: %w", err)
@@ -669,19 +661,18 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 	}
 
 	service := &Service{
-		cfg:                        cfg,
-		resultAuth:                 resultAuth,
-		workloadZoneVaultConfigRef: workloadZoneVaultConfigRef,
-		arsClient:                  arsClient,
-		egsClient:                  egsClient,
-		trustModelVerifier:         trustModelVerifier,
-		provenanceVerifier:         provenanceVerifier,
-		nomadClient:                nomadClient,
-		admissionPolicyEvaluator:   admissionPolicyEvaluatorFromConfig(cfg.AdmissionPolicy),
-		operationalRelease:         operationalReleaseOf(debug.ReadBuildInfo, runningExecutableSHA256),
-		trustFloor:                 trustFloor,
-		decisions:                  trustFloor,
-		decisionConfig:             decisionConfigOf(cfg),
+		cfg:                      cfg,
+		resultAuth:               resultAuth,
+		arsClient:                arsClient,
+		egsClient:                egsClient,
+		trustModelVerifier:       trustModelVerifier,
+		provenanceVerifier:       provenanceVerifier,
+		nomadClient:              nomadClient,
+		admissionPolicyEvaluator: admissionPolicyEvaluatorFromConfig(cfg.AdmissionPolicy),
+		operationalRelease:       operationalReleaseOf(debug.ReadBuildInfo, runningExecutableSHA256),
+		trustFloor:               trustFloor,
+		decisions:                trustFloor,
+		decisionConfig:           decisionConfigOf(cfg),
 		// The floor read at start is not trusted at its own sequence until
 		// confirmTrustFloor has written it again.
 		trustFloorUnconfirmed: true,
@@ -707,22 +698,8 @@ func (s *Service) Close() error {
 }
 
 func validateExecutionRuntimeInputs(cfg esconfig.ExecutionConfig) error {
-	if err := validateSPIREWorkloadAPISocketPathConfigShape(cfg.SPIREWorkloadAPISocketPath); err != nil {
-		return err
-	}
 	if err := validateBoundedRegularFile(cfg.RuntimeSupportBinary, maxRuntimeSupportBytes); err != nil {
 		return fmt.Errorf("validate execution.runtime_support_binary: %w", err)
-	}
-	return nil
-}
-
-func validateSPIREWorkloadAPISocketPathConfigShape(path string) error {
-	trimmed := strings.TrimSpace(path)
-	if trimmed == "" {
-		return fmt.Errorf("validate execution.spire_workload_api_socket_path: path is required")
-	}
-	if !filepath.IsAbs(trimmed) {
-		return fmt.Errorf("validate execution.spire_workload_api_socket_path: path must be absolute")
 	}
 	return nil
 }
@@ -1011,22 +988,6 @@ func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, inte
 		return preparedAdmission{}, err
 	}
 
-	decision.at(stageWorkloadVault)
-	workloadVaultRef := s.workloadZoneVaultConfigRef
-	workloadVaultConfig, err := s.fetchWorkloadZoneVaultConfig(ctx, workloadVaultRef)
-	if err != nil {
-		return preparedAdmission{}, err
-	}
-
-	plan, resolveErr := s.cfg.WorkloadVaultAuth.Resolve(workloadVaultConfig)
-	if resolveErr != nil {
-		return preparedAdmission{}, &Error{
-			Status:  http.StatusServiceUnavailable,
-			Code:    codeWorkloadZoneVaultUnavailable,
-			Message: "workload-zone vault configuration is invalid",
-		}
-	}
-
 	// Until named identities land, nothing acts on the decision itself: the
 	// only egress lane is realized as the network mode the signed
 	// network_access already selects.
@@ -1047,8 +1008,6 @@ func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, inte
 			Success: true,
 		},
 		artifact:                    artifact,
-		workloadVaultPlan:           plan,
-		workloadZoneVaultConfigRef:  workloadVaultRef,
 		trustModel:                  trustModel,
 		policyPayloadBytes:          policyPayloadBytes,
 		policyPayloadBytesAvailable: policyPayloadBytesAvailable,
@@ -1288,42 +1247,6 @@ func manifestFromEvidence(artifactEvidence evidence.ArtifactEvidence) Manifest {
 			MountTargets:         append([]string(nil), runtime.MountTargets...),
 		},
 	}
-}
-
-func (s *Service) fetchWorkloadZoneVaultConfig(ctx context.Context, ref runtimeconfig.WorkloadZoneVaultConfigRef) (runtimeconfig.WorkloadZoneVaultConfig, *Error) {
-	unavailable := func(message string) *Error {
-		return &Error{
-			Status:  http.StatusServiceUnavailable,
-			Code:    codeWorkloadZoneVaultUnavailable,
-			Message: message,
-		}
-	}
-	blobBytes, fetchErr := s.fetchVerifiedARSBlob(ctx, ref.Digest, arsBlobViewJSON, maxDependencyJSONResponseBytes)
-	if fetchErr != nil {
-		switch fetchErr.failure {
-		case arsBlobRequestFailed:
-			return runtimeconfig.WorkloadZoneVaultConfig{}, unavailable("artifact registry workload-zone vault blob read failed")
-		case arsBlobReadFailed:
-			return runtimeconfig.WorkloadZoneVaultConfig{}, unavailable("artifact registry workload-zone vault blob was invalid")
-		case arsBlobDigestMismatch:
-			return runtimeconfig.WorkloadZoneVaultConfig{}, unavailable(workloadZoneVaultBlobDigestMismatchMessage)
-		default:
-			return runtimeconfig.WorkloadZoneVaultConfig{}, unavailable("artifact registry workload-zone vault blob is unavailable")
-		}
-	}
-
-	var payload runtimeconfig.WorkloadZoneVaultConfigBlob
-	if err := decodeJSON(bytes.NewReader(blobBytes), &payload); err != nil {
-		return runtimeconfig.WorkloadZoneVaultConfig{}, unavailable("artifact registry workload-zone vault blob was invalid")
-	}
-	if err := payload.Validate(); err != nil {
-		return runtimeconfig.WorkloadZoneVaultConfig{}, &Error{
-			Status:  http.StatusServiceUnavailable,
-			Code:    codeWorkloadZoneVaultUnavailable,
-			Message: "artifact registry workload-zone vault blob was invalid",
-		}
-	}
-	return payload.Normalized().VaultConfig, nil
 }
 
 func enforceTrustModel(trustModel egscontract.RuntimeTrustPolicy, signerKeyID string, artifactDigest string) *Error {

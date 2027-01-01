@@ -140,6 +140,8 @@ def host_answer(args):
         return text("/fake/apt-simulation")
     if "--dry-run" in args:
         return text("/fake/dry-run")
+    if "remote_alpha_identity_services.py" in line:
+        return text("/fake/spire-switch-says")
     if args[0].endswith("apt-config"):
         return text("/fake/apt-config")
     if args[1:3] == ("config", "validate"):

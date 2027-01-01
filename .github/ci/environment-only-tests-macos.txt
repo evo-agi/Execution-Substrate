@@ -119,6 +119,9 @@ execution-substrate/scripts TestRemoteAlphaUpgradeESHealthAfterRestoreNeedsReada
 execution-substrate/scripts TestRemoteAlphaUpgradeESHealthAfterRestoreNeedsReadableState/rollback_exits_1_when_the_health_answers_cannot_be_read_before_they_are_ready
 execution-substrate/scripts TestRemoteAlphaUpgradeESGoodRollbackOutputIsUnchanged/rollback_by_hand_prints_and_acts_as_before
 execution-substrate/scripts TestRemoteAlphaUpgradeESGoodRollbackOutputIsUnchanged/apply_records_the_same_good_rollback
+# The same apply, on a host whose SPIRE is switched off. The other subtests of
+# this test pass.
+execution-substrate/scripts TestRemoteAlphaUpgradeESWithSPIRESwitchedOff/apply_and_rollback_with_SPIRE_switched_off
 # Tests of what a restore reports. Each row needs the same apply, so each of
 # these tests is listed whole.
 execution-substrate/scripts TestRemoteAlphaUpgradeESPartialServiceStateIsNotHealthy
@@ -184,8 +187,10 @@ skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallProbeAimsAtT
 # Tests against a real SPIRE and a real Vault. go.yml installs the pinned
 # Linux releases on its runner; this workflow does not, and the SPIRE
 # release is a Linux build.
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffAndOnAgainstRealSPIRE
 skips-itself execution-substrate/scripts TestRemoteAlphaSPIREAgentPinAgainstRealSPIRE
 skips-itself execution-substrate/scripts TestRemoteAlphaSPIREAgentRecoverAgainstRealSPIRE
+skips-itself execution-substrate/scripts TestRemoteAlphaSPIREAgentRecoverLeavesNoAgentWhenKilled
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapSignalsWithRealVault
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapUnsealKeyWithRealVault
 
@@ -212,6 +217,39 @@ skips-itself execution-substrate/scripts TestVaultSetupRefusesSharedAccountsAsRo
 skips-itself execution-substrate/scripts TestVaultSetupRenewsCertificates
 skips-itself execution-substrate/scripts TestVaultSetupSeesThatVaultCannotReadItsFilesAsRoot
 skips-itself execution-substrate/scripts TestVaultSetupStopsWhileItWaits
+
+# The switch for SPIRE, which runs only on the box. The fake systemd
+# of these tests finds out in /proc which services run, and macOS has none.
+# go.yml runs them.
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOff
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffFinishesWhatIsLeft
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffRemovesEveryKindOfDependency
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffFindsEveryKindOfUser
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffFailures
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesMissingCommands
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffEditsDropIns
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffRefusals
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffNeedsAnESUnitThatLoads
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffPutsTheUnitFileBack
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesStatus
+skips-itself execution-substrate/scripts TestRemoteAlphaSPIREAgentHelperWithSPIRESwitchedOff
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesAbsentUnits
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesUsage
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesTakesTheSPIREAgentHelpersLock
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesFindsSPIREProgramsOutsideTheUnits
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffFindsATieThatSystemdHasNotRead
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffHasSystemdReadAnEditedFile
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffNeedsAnESFromAfterTheChange
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffPutsTheUnitFileBackThroughASignal
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOffWithAContainerThatEnds
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOnReadsTheUnitFilesFirst
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOnSparesES
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOnStopsNoOtherUnit
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesOnlyOffNeedsTheLockOfTheESConfiguration
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesSayWhenReadingStopsAUnit
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesStatusOfAnOlderESWithoutSPIRE
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesStatusSeesAnOpenAgentSocket
+skips-itself execution-substrate/scripts TestRemoteAlphaIdentityServicesWaitForAJobOfVaultOrES
 
 # The ES upgrade against a real Nomad, which the test starts on the box's own
 # nomad.hcl. That config's client settings are Linux's, so the test skips
@@ -250,11 +288,11 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationTakesWhatVaultSet
 # it as root.
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
 
-# The test that the ES upgrade's drop-retired-profile keeps es.json's owner
+# The test that the ES upgrade's drop-retired-settings keeps es.json's owner
 # and group gives the file to another account, which needs root. The macOS
 # runner runs the tests without root, so it skips itself. go.yml runs it as
 # root.
-skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESDropRetiredProfileKeepsTheOwnerAsRoot
+skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESDropRetiredSettingsKeepsTheOwnerAsRoot
 
 # The test that the host updates refuse a host where one of Nomad's or the
 # update window's files or folders is not root's alone gives them to another
@@ -307,13 +345,9 @@ skips-itself execution-substrate/scripts TestServiceUpgradeDoesNotGoByAnotherAcc
 skips-itself execution-substrate/scripts TestSupportedLocalRendererWritesEachValueWhereItBelongs
 skips-itself execution-substrate/scripts TestSupportedLocalSetupKeepsWhatTheLaunchersMountBelowTheProofFolder
 
-# The tests of the files that the supported-local setup writes secrets into
-# source scripts/72_supported_local_setup.sh, which runs on Linux; a Mac runs
-# it in its Lima guest. They skip themselves on any other system. go.yml runs
-# all four.
-skips-itself execution-substrate/scripts TestSupportedLocalSecretFilesAreMadePrivate
-skips-itself execution-substrate/scripts TestSupportedLocalSecretFilesRefuseAnExistingName
-skips-itself execution-substrate/scripts TestSupportedLocalSetupStopsWithoutAJoinToken
+# The test of the mode of the supported-local setup's TLS keys sources
+# scripts/72_supported_local_setup.sh, which runs on Linux; a Mac runs it in
+# its Lima guest. It skips itself on any other system. go.yml runs it.
 skips-itself execution-substrate/scripts TestSupportedLocalLeafKeysAreMadePrivate
 
 # The tests of the Vault that the same setup and the bring-up runbook start for

@@ -477,7 +477,7 @@ func EncodePrivateReplayAssessment(plan BoundPlan, materialIdentityObject []byte
 		len(materialIdentityObject) < 2 || len(materialIdentityObject) > replayPayloadLimit {
 		return nil, errReplayFormat
 	}
-	if _, err := parseReplayObject(materialIdentityObject, 5, &replayDecodeBudget{}, 1, 1); err != nil {
+	if _, err := parseReplayObject(materialIdentityObject, 3, &replayDecodeBudget{}, 1, 1); err != nil {
 		return nil, err
 	}
 	resolved, inapplicable, err := sqliteWitnessMasks(plan.Witness())

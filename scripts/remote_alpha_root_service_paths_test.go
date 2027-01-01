@@ -944,7 +944,7 @@ func byPathOwnershipChangeLines(source string) []string {
 // is ES's token folder, which private_folder has just made itself.
 var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/70_linux_setup.sh":                                       11,
-	"scripts/72_supported_local_setup.sh":                             3,
+	"scripts/72_supported_local_setup.sh":                             1,
 	"scripts/internal/bringup.sh":                                     2,
 	"scripts/internal/client_failures.sh":                             1,
 	"scripts/internal/control_plane.sh":                               5,

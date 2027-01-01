@@ -18,11 +18,6 @@ var blankSubmitSettingCases = []struct {
 	{"execution.results_root_dir", "execution.results_root_dir", func(c *Config, value string) { c.Execution.ResultsRootDir = value }},
 	{"execution.base_image", "execution.base_image", func(c *Config, value string) { c.Execution.BaseImage = value }},
 	{"execution.runtime_support_binary", "execution.runtime_support_binary", func(c *Config, value string) { c.Execution.RuntimeSupportBinary = value }},
-	{
-		"execution.spire_workload_api_socket_path",
-		"execution.spire_workload_api_socket_path",
-		func(c *Config, value string) { c.Execution.SPIREWorkloadAPISocketPath = value },
-	},
 }
 
 func TestBlankSubmitSettingAloneConfiguresSubmitAndIsRefused(t *testing.T) {

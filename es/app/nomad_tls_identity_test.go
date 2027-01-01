@@ -472,7 +472,7 @@ func TestSubmitRefusesANomadOtherThanThePinnedOne(t *testing.T) {
 		{"another server name", func(c *esconfig.NomadConfig) { c.ServerName = "client.global.nomad" }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{nomadESConfig: test.change})
+			stack := startSubmitStackWithOptions(t, submitStackOptions{nomadESConfig: test.change})
 			status, payload := submitExecutionExpectingRefusal(t, stack)
 			if status != http.StatusServiceUnavailable || payload["code"] != "execution_runtime_unavailable" ||
 				payload["error"] != "execution runtime is unavailable" {

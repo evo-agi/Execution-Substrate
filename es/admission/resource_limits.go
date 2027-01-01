@@ -18,27 +18,14 @@ const (
 	maxDependencyJSONResponseBytes int64 = 256 << 10
 	maxPrimaryPayloadBytes         int64 = arscontract.MaxBlobBytes // one registry blob, the largest the registry stores
 	maxRuntimeSupportBytes         int64 = 32 << 20
-	maxWorkloadVaultCABytes        int64 = 256 << 10
-	maxSystemCABundleBytes         int64 = 256 << 10
-	maxWorkloadTLSBundleBytes      int64 = maxWorkloadVaultCABytes + maxSystemCABundleBytes + 1
 
 	// The material owner retains the primary payload, runtime support, mount
-	// compressed bytes, mount names and bodies governed by the whole-stream
-	// budget, and the two workload trust files. The one-byte allowance is the
-	// separator inserted into a non-empty combined PEM bundle.
+	// compressed bytes, and mount names and bodies governed by the
+	// whole-stream budget.
 	maxResolvedExecutionMaterialBytes int64 = maxPrimaryPayloadBytes +
 		maxRuntimeSupportBytes +
 		maxRuntimeMountTotalBytes +
-		maxRuntimeMountTotalStreamBytes +
-		maxWorkloadVaultCABytes +
-		maxWorkloadTLSBundleBytes
-
-	// Vault and system CA inputs are each normalized once. Combined-bundle
-	// assembly consumes those normalized buffers directly, so the selected
-	// system CA is the only temporary trust buffer that coexists with the final
-	// resolved material owner.
-	maxResolvedExecutionTemporaryMaterialBytes int64 = maxSystemCABundleBytes
-	maxResolvedExecutionAccountedPeakBytes     int64 = maxResolvedExecutionMaterialBytes + maxResolvedExecutionTemporaryMaterialBytes
+		maxRuntimeMountTotalStreamBytes
 )
 
 type boundedResponseError string

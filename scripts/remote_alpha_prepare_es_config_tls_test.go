@@ -371,7 +371,6 @@ func runESConfigTLSPrepWith(t *testing.T, silentURL string, summaryIsFolder bool
     "base_image": "alpine:3.20",
     "results_root_dir": "/var/lib/execution-substrate/es-results",
     "runtime_support_binary": "/usr/local/bin/es-runtime-support",
-    "spire_workload_api_socket_path": "/run/spire/sockets/agent.sock",
     "staging_root_dir": "/var/lib/execution-substrate/es-staging"
   },
   "http": {
@@ -382,11 +381,6 @@ func runESConfigTLSPrepWith(t *testing.T, silentURL string, summaryIsFolder bool
     "base_url": "http://127.0.0.1:4646",
     "datacenter": "dc1",
     "timeout_seconds": 5
-  },
-  "runtime_config": {
-    "workload_zone_vault_config_ref": {
-      "digest": "sha256:test-workload-zone-config"
-    }
   },
   "security": {
     "bootstrap_issuer_common_name": "Bootstrap Root CA Example"
@@ -417,9 +411,6 @@ func runESConfigTLSPrepWith(t *testing.T, silentURL string, summaryIsFolder bool
       "key_id": "ags-key-1",
       "public_key_hex": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
     }
-  },
-  "workload_vault_auth": {
-    "default_mode": "vault_identity_jwt"
   }
 }
 `,
@@ -617,7 +608,6 @@ remote_alpha_es_config_tls_prep_config_rewrite_scope_meta() {
 		filepath.Join(dedicatedTLSDir, "execution-governance-root-ca.pem"),
 		"/var/lib/execution-substrate/es-staging",
 		"/var/lib/execution-substrate/es-results",
-		"/run/spire/sockets/agent.sock",
 	} {
 		if !strings.Contains(rewrittenConfig, expected) {
 			t.Fatalf("rewritten config missing %q: %q", expected, rewrittenConfig)
@@ -671,8 +661,8 @@ remote_alpha_es_config_tls_prep_config_rewrite_scope_meta() {
 	if got := localStatePaths["results_root_dir"]; got != "/var/lib/execution-substrate/es-results" {
 		t.Fatalf("unexpected results root %v", got)
 	}
-	if got := localStatePaths["spire_workload_api_socket_path"]; got != "/run/spire/sockets/agent.sock" {
-		t.Fatalf("unexpected spire socket path %v", got)
+	if len(localStatePaths) != 2 {
+		t.Fatalf("local_state_paths = %v, want only the staging and results roots", localStatePaths)
 	}
 
 	ownership := jsonMap(t, summary["ownership_model"])
@@ -921,7 +911,6 @@ func TestRemoteAlphaESConfigTLSPrepCreatesBackupBeforeAccountMutations(t *testin
   },
   "execution": {
     "results_root_dir": "/var/lib/execution-substrate/es-results",
-    "spire_workload_api_socket_path": "/run/spire/sockets/agent.sock",
     "staging_root_dir": "/var/lib/execution-substrate/es-staging"
   },
   "http": {
@@ -1116,7 +1105,6 @@ func TestRemoteAlphaESConfigTLSPrepCheckOnlyDoesNotMutateOrRestart(t *testing.T)
   },
   "execution": {
     "results_root_dir": "/var/lib/execution-substrate/es-results",
-    "spire_workload_api_socket_path": "/run/spire/sockets/agent.sock",
     "staging_root_dir": "/var/lib/execution-substrate/es-staging"
   },
   "http": {
@@ -1386,7 +1374,6 @@ func TestRemoteAlphaESConfigTLSPrepRejectsPreexistingBroadPrepAccount(t *testing
   },
   "execution": {
     "results_root_dir": "/var/lib/execution-substrate/es-results",
-    "spire_workload_api_socket_path": "/run/spire/sockets/agent.sock",
     "staging_root_dir": "/var/lib/execution-substrate/es-staging"
   },
   "http": {
@@ -1543,7 +1530,6 @@ func TestRemoteAlphaESConfigTLSPrepRecordsDSSecurityWarningsWithoutFailing(t *te
     "base_image": "alpine:3.20",
     "results_root_dir": "/var/lib/execution-substrate/es-results",
     "runtime_support_binary": "/usr/local/bin/es-runtime-support",
-    "spire_workload_api_socket_path": "/run/spire/sockets/agent.sock",
     "staging_root_dir": "/var/lib/execution-substrate/es-staging"
   },
   "http": {
@@ -1554,11 +1540,6 @@ func TestRemoteAlphaESConfigTLSPrepRecordsDSSecurityWarningsWithoutFailing(t *te
     "base_url": "http://127.0.0.1:4646",
     "datacenter": "dc1",
     "timeout_seconds": 5
-  },
-  "runtime_config": {
-    "workload_zone_vault_config_ref": {
-      "digest": "sha256:test-workload-zone-config"
-    }
   },
   "security": {
     "bootstrap_issuer_common_name": "Bootstrap Root CA Example"
@@ -1589,9 +1570,6 @@ func TestRemoteAlphaESConfigTLSPrepRecordsDSSecurityWarningsWithoutFailing(t *te
       "key_id": "ags-key-1",
       "public_key_hex": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
     }
-  },
-  "workload_vault_auth": {
-    "default_mode": "vault_identity_jwt"
   }
 }
 `,

@@ -32,14 +32,14 @@ func TestSupportedLocalSetupCreatesTheInstallationDatabase(t *testing.T) {
 	for _, pin := range []string{
 		`ES_STATE_PARENT="${SUPPORTED_LOCAL_ES_STATE_PARENT:-` + parentDefault + `}"` + "\n",
 		"    \"${SUPPORTED_LOCAL_NOMAD_SERVER_SPKI_SHA256}\" \\\n    \"${ES_STATE_PARENT}/${PROOF_ID}/es-state\"\nimport hashlib\n",
-		"es_state_dir = sys.argv[30]\n",
+		"es_state_dir = sys.argv[24]\n",
 		`    "state": {"dir": es_state_dir},` + "\n",
 	} {
 		if strings.Count(setup, pin) != 1 {
 			t.Fatalf("setup does not hold %q once", pin)
 		}
 	}
-	rendered := strings.Index(setup, "  write_runtime_blob_and_configs \\\n    \"${PROOF_DIR}\"")
+	rendered := strings.Index(setup, "  write_runtime_configs \"${PROOF_DIR}\"\n")
 	checked := strings.Index(setup, `  if ! python3 -I "${ES_ROOTS_HELPER}" check "${PROOF_DIR}" "${PROOF_ID}" "${PROOF_DIR}/es.json"`)
 	created := strings.Index(setup, "  create_supported_local_es_state \"${PROOF_DIR}\" \"${ES_STATE_PARENT}/${PROOF_ID}/es-state\"\n")
 	env := strings.Index(setup, "  write_env_file \"${PROOF_DIR}/env.sh\"\n")

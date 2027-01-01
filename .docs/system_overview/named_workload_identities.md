@@ -10,14 +10,18 @@ which parts, and what the owner has to do.
 
 ## 1. Status
 
-Nothing on this page is implemented. Each step of section 2 moves its part of
-this page, and of the two pages above, to current behavior in the same change.
+The first step of section 2, WI-3b, has landed in ES and in the scripts that
+set it up: no run has an identity, and a host that still has SPIRE can switch
+it off. What is left of it are the scripts that set up the identity all runs
+shared (section 3). Nothing else on this page is implemented. Each step moves
+its part of this page, and of the two pages above, to current behavior in the
+same change.
 
 ## 2. Take away first, then add
 
-Today every run but those on `agent/v1`, which get none, gets the same identity
-and may log in to Vault with the same role. So a run that reaches Vault can
-read whatever any other run can read there.
+Before WI-3b every run got the same identity and could log in to Vault with the
+same role. So a run that reached Vault could read whatever any other run could
+read there.
 
 Giving each workload its own identity closes that gap. So does giving no
 identity to a run that has no use for one, and this is far less work: it needs
@@ -25,23 +29,22 @@ no new service, no change to Vault and no key from the owner. It comes first.
 
 | Step | What it lands | Gate |
 | --- | --- | --- |
-| WI-3b | A run without a granted identity gets none. The shared identity is gone, and nothing can log in with its Vault role (section 3) | Audit, red-team and the merge gate |
+| WI-3b | A run without a granted identity gets none. No run has the shared identity, and a host switches SPIRE off (section 3) | Audit, red-team and the merge gate |
 | WI-3c | A SPIRE version that does not trust a process's own list of mounts (section 4) | Audit, red-team and the merge gate |
 | WI-3d | The setup side: one SPIRE entry, Vault role and Vault policy per name, the container lookup service, the key publisher and the cut-off login (sections 4 and 5) | Together with WI-3f |
 | WI-3e | The ES side: configuration, grants, the values a run gets, and the helper's check (section 6) | Together with WI-3f |
 | WI-3f | The cut-off of one named workload, with its tests and runbook (section 7) | Audit, red-team and the merge gate, over WI-3d to WI-3f as a whole |
 | WI-3g | Named identities on the Remote Supported Host Alpha box | A box run with scripted rollback, and the rehearsal of the cut-off |
 
-After WI-3b no run uses SPIRE or Vault, so a host that runs ES needs no SPIRE.
+Since WI-3b no run uses SPIRE or Vault, so a host that runs ES needs no SPIRE.
 Vault stays, for the secrets of the services themselves (section 5).
 
 WI-3b does not open the network to code the owner does not trust. A run that
 can reach Vault can send it the requests that need no login, and named
 identities are not there yet. So the rule stays that no such code gets a lane
 that reaches Vault before WI-3f has landed, unless the owner decides
-otherwise. An ES that has a runtime profile for agents keeps refusing to start
-when a grant gives that profile such a lane, and WI-3b does not remove that
-refusal.
+otherwise. ES refuses to start when a grant gives the runtime profile for agents,
+`agent/v1`, such a lane, and that refusal stays until WI-3f.
 
 This page recommends that WI-3c to WI-3g wait until a run needs a secret
 inside the run. The owner has not decided it. A key for a service on the
@@ -63,10 +66,9 @@ part of WI-3d, and its design goes into the grants contract before any code.
 
 ## 3. Runs without an identity
 
-After WI-3b this holds for every run, because no grant can name an identity
-yet.
+This holds for every run today, because no grant can name an identity yet.
 
-What the run no longer gets:
+What such a run does not get:
 
 - the runtime helper and its endpoint: the supervisor starts only the
   workload;
@@ -92,49 +94,56 @@ such a run:
 }
 ```
 
-What changes around it:
+What goes with it:
 
-- ES no longer reads the workload-zone Vault configuration during admission.
-  It refuses the four settings that only an identity needs:
+- ES reads no configuration of the workload-zone Vault. It refuses the four
+  settings that only an identity needs:
   `runtime_config.workload_zone_vault_config_ref`, `workload_vault_auth`,
   `execution.spire_workload_api_socket_path` and
-  `execution.runtime_identity_tmpfs_size`. The ES upgrade takes them out of a
-  configuration that has them, and its rollback puts the old file back. WI-3e
+  `execution.runtime_identity_tmpfs_size`. `sudo
+  scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes them out of a
+  Remote Alpha box's configuration, and `restore` puts the old file back. WI-3e
   brings them back, required exactly when the configuration lists an identity.
-- The stored formats of reliable submit lose their fields for the shared
-  identity. They hold no live state yet, so no old record has to be read.
-  WI-3e adds the fields it needs.
-- The setup scripts no longer create the shared SPIRE entry, the shared Vault
-  role or its policy. The scripts that set up and check that role leave with
+- The stored formats of reliable submit have no field for an identity. They
+  hold no live state yet, so no old record has to be read. WI-3e adds the
+  fields it needs.
+- The supported-local scripts start no SPIRE, and no Vault for runs. The Vault
+  that they start holds the signing keys of AGS and EGS, and no run can reach
   it. The helper's code stays, with its tests, for WI-3e.
-- On a host that has the shared SPIRE entry, a step of its own deletes the
-  entry after the ES upgrade, once no run of the older ES is left. The upgrade
-  does not do it, because its rollback can bring the older ES back much later.
-  That ES starts the helper in every run, and without the entry every run
-  fails while ES's health still answers ready. So once the entry is gone, the
-  rollback refuses a backup of such an ES before it stops anything. The box
-  run proves this.
-- Without the entry SPIRE issues no identity that the shared Vault role
-  accepts. So the role can stay in Vault until Vault is set up again, and this
-  step needs no access to Vault. Whoever may use the SPIRE server's own socket
-  could create the entry again. The same step therefore leaves that socket to
-  root and the SPIRE server's own account.
-- Where ES's service is set up to stop with the SPIRE agent, as on the Remote
-  Supported Host Alpha box, the same step ends that.
-- Infrastructure Manager counts two summaries about the shared role toward
-  readiness, `runtime-identity-helper-summary.json` and
-  `vault-workload-auth-summary.json`. It stops asking for them before the
-  scripts that write them leave.
-- The compatibility plan that the decision asks for (section 11.9) is short.
-  Infrastructure Manager does not read `authority_handoff` in its code. So the
-  new shape needs no transition. WI-3b checks that again before it lands.
-- The grants contract says in two places that every run receives the shared
-  workload identity. Both change with WI-3b, and a test holds them, and the
-  status of this page, to what ES gives a run.
+- `authority_handoff` changed its shape without a transition. Infrastructure
+  Manager does not read it in its code, and ES no longer supports the Control
+  Plane caller.
 
-Tests prove, for a run with a network and for one without, that neither the
-job nor the container holds any of the items above, and that the setup scripts
-leave no SPIRE entry that selects a workload by user or group alone.
+Tests hold ES to this. `TestNoRunIsHandedAnIdentityOrAVault` in `es/admission`
+searches the job and the files of a run with a network, of one without and of
+an agent's run, and finds none of the items above and no mount from outside the
+run's own folder. `TestSubmitFlowStartsTheWorkloadConfinedAndWithoutAnIdentity`
+in `es/app` looks inside a real container.
+
+What is left is on a host that still has SPIRE, as the Remote Supported Host
+Alpha box does. No run uses it there, so the owner of the host switches it off
+with `scripts/remote_alpha_identity_services.sh`
+(`.docs/system_overview/remote_supported_host_alpha.md`, section "Remote SPIRE
+Off And On"). Vault stays on:
+
+- While SPIRE is off it issues no identity to anyone. So once the last one it
+  issued has expired, nothing can log in with the Vault role that all runs
+  shared.
+- The shared SPIRE entry stays in SPIRE's data and the role in Vault's. The ES
+  upgrade's rollback can bring an older ES back much later. Every run of that
+  ES needs the entry, and a run that reads a secret from Vault needs the role.
+- The setup of the services' Vault starts Vault from empty (section 5), which
+  ends the role: from then on a run of an older ES can no longer read a secret
+  from Vault. WI-3g starts SPIRE from empty, which ends the entry. So neither
+  reaches a host with named identities.
+- Switched on again, SPIRE gives an identity to each process on the host that an
+  entry in its data selects and that can open the SPIRE agent's socket. The
+  shared entry selects the processes of root. No run has that socket.
+- The scripts that set up and check the shared Vault role leave in a change of
+  their own.
+
+After that change, a test proves that the setup scripts leave no SPIRE entry
+that selects a workload by user or group alone.
 
 ## 4. How SPIRE tells runs apart
 
@@ -228,10 +237,11 @@ identity.
 The owner has decided that Vault stays, that the secrets of ES's services move
 from files into it, and that the services reach it through one interface, so
 that another store can take its place. That is work of its own, and it comes
-before WI-3c to WI-3g. It sets Vault up from empty.
+before WI-3c to WI-3g. Its setup starts Vault from empty
+([secret store](secret_store.md), section 7).
 
-It gives a run nothing. After WI-3b no run can log in to Vault, and the
-services' Vault is to listen on the host's loopback address only, which no run
+It gives a run nothing. Since WI-3b no run can log in to Vault, and the
+services' Vault listens on the host's loopback address only, which no run
 reaches.
 
 So WI-3d starts with one more decision: whether the runs with an identity share
@@ -275,9 +285,9 @@ secret, the owner runs the setup script and types the unseal key and the
 secret. The script makes a root token from the key, uses it for this one run
 and revokes it at the end. The script that sets up the shared role today can
 already do this (`.docs/system_overview/remote_supported_host_alpha.md`,
-"Bootstrap authority"). It leaves with WI-3b, and the setup script of the
-services' Vault does it anew. So nothing stored on the host can add a name or
-write a secret.
+"Bootstrap authority"). It leaves with the last part of WI-3b, and the setup
+script of the services' Vault does it anew. So nothing stored on the host can
+add a name or write a secret.
 
 **Cutting off does not.** An emergency must not wait for the key. The setup of
 WI-3d therefore creates one more Vault role, `cut-off-workload-identities`.
@@ -295,14 +305,15 @@ Root on the SPIRE host asks the SPIRE server for a token of one minute for
   one and gives away nothing. The owner then adds names again with the unseal
   key.
 - There is no password or token to keep for it: the right to log in is the
-  right to use the SPIRE server's own socket, which WI-3b leaves to root and
-  the SPIRE server's own account. That socket matters more than this role:
-  whoever may use it can ask for the identity of any registered name and read
-  that name's secrets. So can whoever reads the file in which the SPIRE server
-  keeps its signing keys, because they can sign such an identity themselves.
-  The same goes for the SPIRE agent's own key and for the key of the
-  publisher's certificate. The socket and these three key files stay closed to
-  every account but root and the one that uses them, and tests check all four.
+  right to use the SPIRE server's own socket, which the SPIRE setup of WI-3g
+  leaves to root and the SPIRE server's own account. That socket matters more
+  than this role: whoever may use it can ask for the identity of any registered
+  name and read that name's secrets. So can whoever reads the file in which the
+  SPIRE server keeps its signing keys, because they can sign such an identity
+  themselves. The same goes for the SPIRE agent's own key and for the key of
+  the publisher's certificate. The socket and these three key files stay closed
+  to every account but root and the one that uses them, and tests check all
+  four.
 
 The two new SPIFFE IDs, this one and the key publisher's
 `spiffe://execution.internal/jwks`, are not callers. The key publisher's entry
@@ -383,7 +394,7 @@ page adds how the steps get their access and their limits:
 | The unseal key is lost | Set Vault up from empty and enter every secret again | Vault goes on until its next restart and then stays sealed. Until then names can be cut off, but none can be added |
 
 Changing an existing Vault instead would take its unseal key once. Starting
-from empty is better: after WI-3b no run needs anything that an older Vault
+from empty is better: no run needs anything that an older Vault
 holds, and SPIRE does not have to go through every version between the old one
 and the new one.
 

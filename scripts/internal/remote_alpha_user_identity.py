@@ -1941,7 +1941,7 @@ def take_lock(L: Layout):
         os.close(fd)
         raise Refusal(f"lock file {L.lock_path} can be opened by other accounts (mode {stat.S_IMODE(st.st_mode):04o}), "
                       "and any of them could hold it and keep this helper, the ES upgrade, the service upgrade, the signing "
-                      "key rotation, the ES config/TLS preparation, the ARS and EGS hardening and the recovery reissue "
+                      "key rotation, the ES config/TLS preparation, the ARS and EGS hardening, the recovery reissue and the SPIRE switch "
                       f"out. Once none of them runs (fuser -v {L.lock_path} lists each process that has it open), remove "
                       "it and run this again: the next run makes it 0600")
     try:
@@ -1953,8 +1953,9 @@ def take_lock(L: Layout):
                       "(scripts/remote_alpha_rotate_signing_keys.sh), the host updates "
                       "(scripts/remote_alpha_host_updates.sh), the ES config/TLS preparation "
                       "(scripts/remote_alpha_prepare_es_config_tls.sh), the ARS or EGS hardening "
-                      "(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) or the "
-                      "recovery reissue, or a shell opened at step 6 of the user identity runbook (Network access), "
+                      "(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh), the "
+                      "recovery reissue or the SPIRE switch (scripts/remote_alpha_identity_services.sh), or a shell "
+                      "opened at step 6 of the user identity runbook (Network access), "
                       f"holds the lock; run this again once it has finished (fuser -v {L.lock_path} lists each process "
                       "that has it open)") from None
     return fd

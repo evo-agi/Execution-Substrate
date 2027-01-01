@@ -53,10 +53,6 @@ client_category_trust() {
   printf '%s\n' "trust / evidence / admission failure"
 }
 
-client_category_runtime_config() {
-  printf '%s\n' "runtime-config reference or blob failure"
-}
-
 client_category_readiness() {
   printf '%s\n' "service health / readiness failure"
 }
@@ -90,9 +86,6 @@ client_normalize_category() {
     trust|evidence|admission|"trust / evidence / admission failure")
       client_category_trust
       ;;
-    runtime-config|runtime_config|config|runtime|"runtime-config reference or blob failure")
-      client_category_runtime_config
-      ;;
     readiness|health|"service health / readiness failure")
       client_category_readiness
       ;;
@@ -125,9 +118,6 @@ client_category_key() {
       ;;
     "$(client_category_trust)")
       printf '%s\n' "trust"
-      ;;
-    "$(client_category_runtime_config)")
-      printf '%s\n' "runtime-config"
       ;;
     "$(client_category_readiness)")
       printf '%s\n' "readiness"
@@ -198,9 +188,6 @@ client_next_step_for_category() {
       ;;
     "$(client_category_trust)")
       printf '%s\n' "Check the published artifact, aggregate evidence, and EGS trust inputs before retrying ${phase}. ${diagnostics} ${reference}"
-      ;;
-    "$(client_category_runtime_config)")
-      printf '%s\n' "Re-run scripts/01_bringup.sh check, then confirm ES_CONFIG.runtime_config.workload_zone_vault_config_ref.digest points at a readable ARS JSON blob. ${diagnostics} ${reference}"
       ;;
     "$(client_category_readiness)")
       if [[ "${cause}" == "logs_unavailable" ]]; then
@@ -734,9 +721,6 @@ client_category_for_http_failure() {
     logs_incomplete|logs_too_large|result_too_large)
       client_category_execution
       ;;
-    workload_zone_vault_unavailable)
-      client_category_runtime_config
-      ;;
     execution_runtime_unavailable|submission_failed)
       client_category_substrate
       ;;
@@ -761,7 +745,7 @@ client_category_for_http_failure() {
 
 client_submit_5xx_code_is_before_nomad() {
   case "$1" in
-    execution_runtime_unavailable|trust_model_unavailable|artifact_evidence_unavailable|workload_zone_vault_unavailable|payload_unavailable|decision_record_unavailable|submission_failed)
+    execution_runtime_unavailable|trust_model_unavailable|artifact_evidence_unavailable|payload_unavailable|decision_record_unavailable|submission_failed)
       return 0
       ;;
   esac

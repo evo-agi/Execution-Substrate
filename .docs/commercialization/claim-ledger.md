@@ -45,7 +45,7 @@ now keeps a record of what it admits and refuses (B12).
 | A2 | ES is not an AI agent. It decides whether an agent's package may run. | `can say now` | No real coding agent has been run through ES yet (G-06). | [README § Components](../../README.md#components) and [§ Current status](../../README.md#current-status) |
 | A3 | ES is for teams that let agents or other automation work on machines they run themselves. | `unproven` | "Our first buyer hypothesis". | [First buyer hypothesis](first-buyer-and-failure-mode.md#3-first-buyer-hypothesis) |
 | A4 | Agents can act faster than the controls, logs and approvals around them. | `unproven` | "The problem we want to test". | [Failure mode hypothesis](first-buyer-and-failure-mode.md#4-failure-mode-hypothesis) |
-| A6 | ES works with the tools that run a workload and does not replace them: Nomad schedules, Docker runs the container, SPIRE issues the identity, Vault keeps the secrets. | `can say now` | These four are what ES works with today. | [README § Components](../../README.md#components); [boundaries § 8](../system_overview/boundaries.md#8-es-boundary) |
+| A6 | ES works with other tools and does not replace them: Nomad schedules, Docker runs the container, and Vault keeps the keys that AGS and EGS sign with. | `can say now` | These three are what ES works with today. No run uses Vault (D6). | [README § Components](../../README.md#components); [boundaries § 8](../system_overview/boundaries.md#8-es-boundary); [Secret store § 1](../system_overview/secret_store.md#1-purpose-and-status) |
 
 ### Admission
 
@@ -78,9 +78,10 @@ now keeps a record of what it admits and refuses (B12).
 
 | ID | Claim | Status | Say with it | Source |
 | --- | --- | --- | --- | --- |
-| D1 | ES hands a workload an identity that SPIRE issues. | `say with qualifier` | Every run that gets an identity gets the same one today (G-15). A run on the profile `agent/v1` gets none. | [Runtime identity handoff § 2](../system_overview/runtime_identity_handoff.md#2-decision-summary) and [§ 11.1](../system_overview/runtime_identity_handoff.md#111-what-f1-changes-and-why) |
-| D3 | A workload logs in to Vault itself. ES does not handle its tokens or secrets. | `can say now` | For workloads that use Vault, which a run on the profile `agent/v1` cannot. Such a run needs a network grant, and that opens the whole network of its host configuration (G-14). | [Runtime identity handoff § 2](../system_overview/runtime_identity_handoff.md#2-decision-summary) and [§ 5](../system_overview/runtime_identity_handoff.md#5-ownership-and-non-ownership) |
-| C7 | The authority handoff in a submit or status answer says which profile, identity endpoint and Vault settings ES chose for the run. | `can say now` | It is evidence without secrets. It proves no login, lease or approval. For a run on the profile `agent/v1` it says that the run has no identity. | [Lifecycle contracts § 6](../execution_lifecycle/contracts.md#6-submit-contract) and [§ 7](../execution_lifecycle/contracts.md#7-status-contract) |
+| D6 | ES gives a run no identity and no secret. | `can say now` | A run that needs a secret cannot get it from ES today. | [README § How it works](../../README.md#how-it-works); [Runtime identity handoff § 11.5](../system_overview/runtime_identity_handoff.md#115-runs-without-an-identity) |
+| D1 | ES hands a named workload an identity of its own, which SPIRE issues. | `later` | No run has an identity today. It is designed and not built (G-15). | [Named workload identities § 1](../system_overview/named_workload_identities.md#1-status) |
+| D3 | A workload logs in to Vault itself. ES does not handle its tokens or secrets. | `later` | A workload needs an identity for it, and no run has one today (D1). It also needs a network grant, and that opens the whole network of its host configuration (G-14). | [Runtime identity handoff § 2](../system_overview/runtime_identity_handoff.md#2-decision-summary) and [§ 5](../system_overview/runtime_identity_handoff.md#5-ownership-and-non-ownership) |
+| C7 | The authority handoff in a submit or status answer says which profile ES chose for the run, and that the run has no identity. | `can say now` | It is evidence without secrets. It proves no login, lease or approval. | [Lifecycle contracts § 6](../execution_lifecycle/contracts.md#6-submit-contract) and [§ 7](../execution_lifecycle/contracts.md#7-status-contract) |
 | D4 | ES replaces an identity provider or an enterprise access system. | `must not say` | No qualifier makes it true. | [Runtime identity handoff § 5](../system_overview/runtime_identity_handoff.md#5-ownership-and-non-ownership) |
 
 ### Remote Alpha and Infrastructure Manager
@@ -105,10 +106,9 @@ now keeps a record of what it admits and refuses (B12).
 - If a check fails or cannot be made, the run does not start.
 - A revoked package is refused from the next request on. Runs that already
   started have to be canceled.
-- ES works with Nomad, Docker, SPIRE and Vault, and replaces none of them.
-- A workload that uses Vault fetches its secrets itself. ES does not handle
-  them. All workloads that get an identity share one today, so their secrets
-  are not separated from each other.
+- ES works with Nomad, Docker and Vault, and replaces none of them.
+- A run gets no identity and no secret from ES today. An identity for each
+  named workload is designed and not built.
 - A cancel is a request. A later status shows what happened.
 - Logs, results and reports are evidence. They decide nothing.
 - ES works today on one Linux machine with Nomad and Docker. No real coding
@@ -170,7 +170,7 @@ that is shown, and its qualifier said aloud.
 | Status with its source | B3 | [ ] | [ ] |
 | A cancel, and a later status that shows the end | B4 | [ ] | [ ] |
 | The retained result, without its raw contents | B5 | [ ] | [ ] |
-| Any identity or secret handling | D1, D3 | [ ] | [ ] |
+| That a run gets no identity and no secret from ES | D6, C7 | [ ] | [ ] |
 | Remote Alpha, if it is the host | F4 | [ ] | [ ] |
 
 Before anyone outside sees it:

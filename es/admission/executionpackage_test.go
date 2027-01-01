@@ -1,54 +1,14 @@
 package admission
 
 import (
-	"bytes"
 	"context"
-	"log"
 	"net/http"
-	"os"
-	"path"
 	"path/filepath"
 	"reflect"
 	"testing"
 
 	esconfig "execution-substrate/es/config"
 )
-
-func TestTrustMaterializationCauseUsesFixedPublicError(t *testing.T) {
-	const marker = "private-trust-location-uid-9123-env-secret"
-	stagingRoot := physicalTestTempDir(t)
-	custody, layout := claimTestStagingCustody(t, stagingRoot, "run-0123456789abcdef")
-
-	var captured bytes.Buffer
-	previousWriter := log.Writer()
-	previousFlags := log.Flags()
-	previousPrefix := log.Prefix()
-	log.SetOutput(&captured)
-	log.SetFlags(0)
-	log.SetPrefix("")
-	t.Cleanup(func() {
-		log.SetOutput(previousWriter)
-		log.SetFlags(previousFlags)
-		log.SetPrefix(previousPrefix)
-	})
-
-	_, publicErr := materializeExecutionInputs(
-		context.Background(),
-		custody,
-		resolvedRunProjection{layout: layout},
-		resolvedExecutionMaterial{
-			payloadBytes:        []byte("payload"),
-			runtimeSupportBytes: []byte("runtime-support"),
-			trust: resolvedTrustMaterial{
-				vaultCACertBytes: []byte(marker),
-			},
-		},
-	)
-	assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "stage workload vault trust material failed", marker)
-	if bytes.Contains(captured.Bytes(), []byte(marker)) {
-		t.Fatalf("trust-material cause escaped into ordinary logs: %q", captured.String())
-	}
-}
 
 // newExecutionPackageLayout is retained only as a test compatibility adapter
 // for historical fixtures. Production layout construction accepts the frozen
@@ -65,7 +25,6 @@ func (s *Service) stageExecutionInputs(locator executionLocator, payloadBytes []
 		s.cfg.Execution.StagingRootDir,
 		s.cfg.Execution.ResultsRootDir,
 		owner,
-		path.Dir(s.cfg.Execution.SPIREWorkloadAPISocketPath),
 		s.cfg.Nomad.Datacenter,
 	)
 	run := newResolvedRunProjection(newResolvedExecutionPlan(resolvedPlanFacts{}), host, grantCaller(testGrantCaller), locator)
@@ -92,7 +51,7 @@ func (s *Service) stageExecutionInputs(locator executionLocator, payloadBytes []
 }
 
 func TestExecutionPackageLayoutLocalizesStageAndRuntimePaths(t *testing.T) {
-	host := newHostMaterializationContext("/tmp/es-stage", "/tmp/es-results", executionPlatformStateOwner{}, "/run/spire/sockets", "dc1")
+	host := newHostMaterializationContext("/tmp/es-stage", "/tmp/es-results", executionPlatformStateOwner{}, "dc1")
 	locator := newExecutionLocatorFromRunID("run-0123456789abcdef")
 
 	layout := newExecutionPackageLayoutFromHost(host, locator)
@@ -139,28 +98,20 @@ func TestExecutionPackageLayoutLocalizesStageAndRuntimePaths(t *testing.T) {
 	if layout.runtimeEntrypoint != executionRuntimeEntrypointPath {
 		t.Fatalf("expected runtime entrypoint %q, got %q", executionRuntimeEntrypointPath, layout.runtimeEntrypoint)
 	}
-	mounts := layout.runtimeMountSpecs(resolvedRuntimeMountInputs{
-		identityTmpfsSize: 2 << 20,
-		spireSourceDir:    "/run/spire/sockets",
-	}, []stagedRuntimeMount{
+	mounts := layout.runtimeMountSpecs([]stagedRuntimeMount{
 		{
 			sourceDir:  "/tmp/es-stage/run-0123456789abcdef/mounts/00/contents",
 			targetPath: "/execution/mounts/config",
 			readOnly:   true,
 		},
 	})
-	if len(mounts) != 5 {
-		t.Fatalf("expected payload, run, identity tmpfs, SPIRE socket, and staged runtime mounts, got %d", len(mounts))
+	want := []any{
+		map[string]any{"type": "bind", "source": layout.payloadStageDir, "target": "/execution/staged", "readonly": true},
+		map[string]any{"type": "bind", "source": layout.runStageDir, "target": "/execution/run", "readonly": false},
+		map[string]any{"type": "bind", "source": "/tmp/es-stage/run-0123456789abcdef/mounts/00/contents", "target": "/execution/mounts/config", "readonly": true},
 	}
-	spireMount, ok := mounts[3].(map[string]any)
-	if !ok {
-		t.Fatal("expected SPIRE socket mount config")
-	}
-	if spireMount["source"] != "/run/spire/sockets" {
-		t.Fatal("expected captured SPIRE socket source directory")
-	}
-	if spireMount["target"] != path.Join(layout.runtimeIdentity.internalDir(), runtimeIdentitySPIRESourceDir) {
-		t.Fatal("expected helper-private SPIRE source-directory target")
+	if !reflect.DeepEqual(mounts, want) {
+		t.Fatalf("unexpected mounts: got %#v want %#v", mounts, want)
 	}
 }
 
@@ -181,6 +132,7 @@ func TestResolvedRuntimeCommandExactVectors(t *testing.T) {
 				"--result-dir", "/execution/run/result",
 				"--entrypoint", "/execution/run/work/entrypoint",
 				"--timeout-seconds", "0",
+				"--no-identity",
 				"--",
 			},
 		},
@@ -195,6 +147,7 @@ func TestResolvedRuntimeCommandExactVectors(t *testing.T) {
 				"--result-dir", "/execution/run/result",
 				"--entrypoint", "/execution/run/work/entrypoint",
 				"--timeout-seconds", "17",
+				"--no-identity",
 				"--",
 				"first", "--second", "third",
 			},
@@ -225,150 +178,11 @@ func TestResolvedRuntimeCommandExactVectors(t *testing.T) {
 	}
 }
 
-func TestWorkloadTrustMaterialCaptureWritesVaultAndCombinedBundles(t *testing.T) {
-	rootDir := physicalTestTempDir(t)
-	systemBundlePath := filepath.Join(rootDir, "system-ca.pem")
-	systemBundle := []byte("-----BEGIN CERTIFICATE-----\nsystem\n-----END CERTIFICATE-----\n")
-	if err := os.WriteFile(systemBundlePath, systemBundle, 0o600); err != nil {
-		t.Fatal("write system bundle failed")
-	}
-
-	stagingRoot := filepath.Join(rootDir, "stage")
-	if err := os.Mkdir(stagingRoot, 0o700); err != nil {
-		t.Fatal("create staging root failed")
-	}
-	custody, layout := claimTestStagingCustody(t, stagingRoot, "run-0123456789abcdef")
-	captured, err := captureWorkloadTrustMaterial(esconfig.ResolvedWorkloadVaultAuthPlan{
-		CABundlePEM: "-----BEGIN CERTIFICATE-----\nvault\n-----END CERTIFICATE-----",
-	}, systemBundlePath)
-	if err != nil {
-		t.Fatal("capture workload vault trust material failed")
-	}
-	if !bytes.HasPrefix(captured.workloadTLSBundleBytes, systemBundle) {
-		t.Fatal("the combined bundle does not start with the CAs of the named system bundle")
-	}
-	expectedVaultDigest := digestBytes(captured.vaultCACertBytes)
-	expectedCombinedDigest := digestBytes(captured.workloadTLSBundleBytes)
-	if err := os.WriteFile(systemBundlePath, []byte("mutated-system-source"), 0o600); err != nil {
-		t.Fatal("mutate system bundle source failed")
-	}
-	if err := custody.ensureDirectory(executionRunStageDirName+"/platform", stableStageDirMode); err != nil {
-		t.Fatal("create platform directory failed")
-	}
-	staged, err := layout.stageWorkloadVaultTrustMaterial(custody, captured)
-	if err != nil {
-		t.Fatal("stage workload vault trust material failed")
-	}
-	if !staged.vaultCACert || !staged.workloadTLSBundle {
-		t.Fatal("expected both captured trust material files to be staged")
-	}
-
-	vaultBundle, err := os.ReadFile(layout.workloadVaultCACertStagePath())
-	if err != nil {
-		t.Fatal("read vault CA bundle failed")
-	}
-	if digestBytes(vaultBundle) != expectedVaultDigest {
-		t.Fatal("staged Vault CA bytes changed after trust-source mutation")
-	}
-
-	combinedBundle, err := os.ReadFile(layout.workloadTLSBundleStagePath())
-	if err != nil {
-		t.Fatal("read combined CA bundle failed")
-	}
-	if digestBytes(combinedBundle) != expectedCombinedDigest {
-		t.Fatal("staged combined trust bytes changed after trust-source mutation")
-	}
-	if info, err := os.Stat(layout.workloadTLSBundleStagePath()); err != nil {
-		t.Fatal("stat combined CA bundle failed")
-	} else if info.Mode().Perm() != stableStageFileMode {
-		t.Fatalf("expected combined CA bundle mode %o, got %o", stableStageFileMode, info.Mode().Perm())
-	}
-	if info, err := os.Stat(layout.platformStageDir); err != nil {
-		t.Fatal("stat platform stage dir failed")
-	} else if info.Mode().Perm() != stableStageDirMode {
-		t.Fatalf("expected platform stage dir mode %o, got %o", stableStageDirMode, info.Mode().Perm())
-	}
-	if info, err := os.Stat(layout.workloadVaultCACertStagePath()); err != nil {
-		t.Fatal("stat vault CA bundle failed")
-	} else if info.Mode().Perm() != stableStageFileMode {
-		t.Fatalf("expected vault CA bundle mode %o, got %o", stableStageFileMode, info.Mode().Perm())
-	}
-	if layout.workloadVaultCACertRuntimePath() != "/execution/run/platform/workload-vault-ca.pem" {
-		t.Fatalf("unexpected runtime Vault CA path %q", layout.workloadVaultCACertRuntimePath())
-	}
-}
-
-func TestRuntimePEMNormalizationAndBundleAssembly(t *testing.T) {
-	for _, test := range []struct{ name, input, want string }{
-		{"whitespace", " \n\t ", ""}, {"trimmed with newline", "  CERT\n", "CERT\n"},
-	} {
-		gotText, gotBytes := normalizePEMForRuntimeFile(test.input), normalizePEMBytesForRuntimeFile([]byte(test.input))
-		if test.want == "" {
-			if gotText != nil || gotBytes != nil {
-				t.Fatalf("%s: empty PEM normalized to %q / %q, want nil", test.name, gotText, gotBytes)
-			}
-			continue
-		}
-		if string(gotText) != test.want || string(gotBytes) != test.want {
-			t.Fatalf("%s: PEM normalized to %q / %q, want %q", test.name, gotText, gotBytes, test.want)
-		}
-	}
-	for _, test := range []struct{ name, base, extra, want string }{
-		{"both", "A", "B", "A\nB"}, {"base only", "A", "", "A"}, {"extra only", "", "B", "B"}, {"both empty", "", "", ""},
-	} {
-		if got := appendNormalizedPEMBundle([]byte(test.base), []byte(test.extra)); string(got) != test.want {
-			t.Fatalf("bundle %s = %q, want %q", test.name, got, test.want)
-		}
-	}
-}
-
-func TestReadSystemCABundleEnforcesConfiguredAndFallbackRules(t *testing.T) {
-	root := physicalTestTempDir(t)
-	write := func(name string, content []byte) string {
-		path := filepath.Join(root, name)
-		if err := os.WriteFile(path, content, 0o600); err != nil {
-			t.Fatalf("write %s: %v", name, err)
-		}
-		return path
-	}
-	mustFail := func(name, configured string) {
-		if _, err := readSystemCABundle(configured); err == nil {
-			t.Fatalf("%s: system CA bundle accepted", name)
-		}
-	}
-	whitespace := write("whitespace.pem", []byte(" \n\t "))
-	mustFail("whitespace-only configured bundle", whitespace)
-	mustFail("configured bundle over normalized limit",
-		write("at-limit.pem", bytes.Repeat([]byte{'s'}, int(maxSystemCABundleBytes))))
-	good, missing := write("good.pem", []byte("  system-ca\n")), filepath.Join(root, "missing.pem")
-	previous := systemCABundleCandidatePaths
-	t.Cleanup(func() { systemCABundleCandidatePaths = previous })
-	systemCABundleCandidatePaths = []string{missing, whitespace, good}
-	if got, err := readSystemCABundle(""); err != nil || string(got) != "system-ca\n" {
-		t.Fatalf("candidate fallback = %q, %v; want normalized good candidate", got, err)
-	}
-	overLimitCandidate := write("over-limit.pem", bytes.Repeat([]byte{'c'}, int(maxSystemCABundleBytes)))
-	systemCABundleCandidatePaths = []string{overLimitCandidate, good}
-	if got, err := readSystemCABundle(""); err != nil || string(got) != "system-ca\n" {
-		t.Fatalf("candidate over-limit fallback = %q, %v; want next candidate", got, err)
-	}
-	systemCABundleCandidatePaths = []string{missing, whitespace}
-	mustFail("no usable candidate", "")
-}
-
 func TestMaterializeExecutionInputsReportsFixedStageFailures(t *testing.T) {
 	newCustody := func(t *testing.T) (*stagingCustody, executionPackageLayout) {
 		return claimTestStagingCustody(t, physicalTestTempDir(t), "run-0123456789abcdef")
 	}
 	material := resolvedExecutionMaterial{payloadBytes: []byte("payload"), runtimeSupportBytes: []byte("support")}
-	trustMaterial := resolvedExecutionMaterial{
-		payloadBytes:        []byte("payload"),
-		runtimeSupportBytes: []byte("support"),
-		trust: resolvedTrustMaterial{
-			vaultCACertBytes:       []byte("vault-ca"),
-			workloadTLSBundleBytes: []byte("workload-ca-bundle"),
-		},
-	}
 	t.Run("closed custody", func(t *testing.T) {
 		custody, layout := newCustody(t)
 		if err := custody.close(); err != nil {
@@ -378,10 +192,8 @@ func TestMaterializeExecutionInputsReportsFixedStageFailures(t *testing.T) {
 		assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "stage artifact payload failed")
 	})
 	for _, test := range []struct {
-		name        string
-		prepare     func(t *testing.T, custody *stagingCustody)
-		material    resolvedExecutionMaterial
-		wantMessage string
+		name    string
+		prepare func(t *testing.T, custody *stagingCustody)
 	}{
 		{
 			name: "payload archive occupied",
@@ -390,8 +202,6 @@ func TestMaterializeExecutionInputsReportsFixedStageFailures(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			material:    material,
-			wantMessage: "stage artifact payload failed",
 		},
 		{
 			name: "result folder occupied by a file",
@@ -400,8 +210,6 @@ func TestMaterializeExecutionInputsReportsFixedStageFailures(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			material:    material,
-			wantMessage: "stage artifact payload failed",
 		},
 		{
 			name: "support binary occupied",
@@ -410,35 +218,13 @@ func TestMaterializeExecutionInputsReportsFixedStageFailures(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			material:    material,
-			wantMessage: "stage artifact payload failed",
-		},
-		{
-			name: "vault CA file occupied",
-			prepare: func(t *testing.T, custody *stagingCustody) {
-				if err := custody.writeFile(executionRunStageDirName+"/platform/"+executionWorkloadVaultCAName, []byte("existing"), stableStageFileMode); err != nil {
-					t.Fatal(err)
-				}
-			},
-			material:    trustMaterial,
-			wantMessage: "stage workload vault trust material failed",
-		},
-		{
-			name: "TLS bundle occupied",
-			prepare: func(t *testing.T, custody *stagingCustody) {
-				if err := custody.writeFile(executionRunStageDirName+"/platform/"+executionWorkloadTLSBundleName, []byte("existing"), stableStageFileMode); err != nil {
-					t.Fatal(err)
-				}
-			},
-			material:    trustMaterial,
-			wantMessage: "stage workload vault trust material failed",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			custody, layout := newCustody(t)
 			test.prepare(t, custody)
-			_, publicErr := materializeExecutionInputs(t.Context(), custody, resolvedRunProjection{layout: layout}, test.material)
-			assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, test.wantMessage)
+			_, publicErr := materializeExecutionInputs(t.Context(), custody, resolvedRunProjection{layout: layout}, material)
+			assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "stage artifact payload failed")
 		})
 	}
 	custody, layout := newCustody(t)

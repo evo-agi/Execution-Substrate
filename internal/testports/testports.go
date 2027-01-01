@@ -67,8 +67,7 @@ func (r Range) String() string {
 
 // The parts of the test port range. No part reaches the default ports of the
 // supported-local setup, which start at SUPPORTED_LOCAL_PORT_BASE (18440 in
-// scripts/72_supported_local_setup.sh): the es/app test of that setup leaves
-// its SPIRE server on the default port 18470.
+// scripts/72_supported_local_setup.sh).
 var (
 	ESApp  = Range{low: 10000, high: 15000, owner: "es/app"}
 	AGSApp = Range{low: 15000, high: 16000, owner: "ags/app"}

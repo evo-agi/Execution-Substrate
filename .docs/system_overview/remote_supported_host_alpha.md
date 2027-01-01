@@ -106,10 +106,10 @@ Milestone 1 preserves these current boundaries:
 
 - Nomad remains lifecycle authority after ES submission.
 - ES remains a lifecycle projector, not a parallel scheduler.
-- The raw SPIRE Workload API socket remains helper-private.
-- Workloads see `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, not the raw SPIRE Workload
-  API socket.
-- Workload-side Vault credential acquisition remains preserved.
+- No run gets the raw SPIRE Workload API socket or the folder that holds it.
+- A run with an identity, which WI-3e brings, sees
+  `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, not the raw SPIRE Workload API socket, and
+  logs in to Vault itself.
 - ES does not fetch, mint, broker, store, rotate, parse, or validate Vault
   tokens.
 - Infrastructure Manager support bundles and readiness/support artifacts remain
@@ -149,10 +149,10 @@ Milestone 1 boundary posture matrix:
 | Surface | Posture | Rationale | Current evidence | Removal condition | Explicit non-claim |
 | --- | --- | --- | --- | --- | --- |
 | Nomad host client/server substrate | `blocker` | Remote Alpha still depends on a pre-managed non-dev Linux Nomad client/server. Upstream least-privilege guidance is to keep Nomad servers as narrow as feasible, but the Linux Nomad client remains a root-managed isolation boundary today and a rootless client is not the current supported/well-tested repo posture. | Remote Alpha doctor vocabulary still treats `nomad_ready` as an environment gate, the supported-path docs still require a pre-managed Nomad baseline, and the landed ES happy paths still hand lifecycle authority to Nomad. | Revisit only if a later separately documented substrate decision proves a supported client posture that does not depend on an unsupported rootless-client assumption while preserving Nomad as lifecycle authority. | Milestone 1 does not claim a rootless Nomad client or full Nomad least-privilege closeout. |
-| SPIRE raw-socket traversal and selector posture | `accepted MVP compatibility edge` | The workload-visible contract is already narrowed to `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, but the helper-private raw SPIRE path and the broad root selector scope remain explicit compatibility edges rather than a finished least-privilege identity model. | The runtime-identity helper proof slice and runtime-helper tests keep the raw SPIRE path out of workload env; the retired ES service-user route provides no current evidence. | Revisit only through the later runtime-boundary redesign seam after a narrower helper principal or equivalent traversal model is documented and re-proved. Workstream F slice F1 removes the broad root selector scope with WI-3 and keeps the helper-private raw SPIRE path. | Workloads do not receive the raw SPIRE Workload API socket, and this milestone does not claim final SPIRE selector least privilege. |
-| Vault workload-side auth / workload-zone handoff | `accepted MVP compatibility edge` | The least-privilege direction is workload-side credential acquisition without ES token brokerage. Remote Alpha preserves that handoff boundary; where Vault host posture is operator-owned, the intended direction is a dedicated unprivileged Vault service account rather than root, but Milestone 1 does not widen ES contracts into full remote Vault lifecycle authority. | Useful credential flow completion is already landed, `sudo scripts/remote_alpha_vault_workload_auth_check.sh` records bounded host-local evidence, and the current `authority_handoff` plus `readiness_not_claimed.*` vocabulary preserve non-brokering, workload-side auth. | Revisit only if a later documented boundary change keeps workload-side auth intact and preserves the no-token-brokerage rule. | ES does not broker Vault tokens, and Vault/readiness summaries do not by themselves prove runtime-profile readiness or governed execution proof. |
-| ES runtime helper | `accepted MVP compatibility edge` | The current helper isolates privileged runtime bootstrap from the long-lived ES service path, but it still starts from root and therefore remains a bounded compatibility edge rather than a full runtime de-root result. | The runtime-identity helper proof slice, helper-death/task-fatal behavior, and the remote helper summary all prove the current fail-closed helper boundary. | Revisit only if a later redesign re-proves equivalent runtime identity delivery, workload launch, and result-path guarantees with a narrower startup privilege model. | Milestone 1 does not claim rootless helper startup or full ES/runtime de-root. |
-| Nomad task user | `accepted MVP compatibility edge` | The current runtime companion still needs task-start `0:0` so it can create the helper-private SPIRE boundary and exec the workload as fixed non-root `10000:10000`. | The current remote/runtime helper proof and the landed ES happy path still rely on the present task-start contract, and the docs keep `User: "0:0"` explicit rather than implied. | Revisit only as part of a broader runtime-boundary redesign that re-derives helper launch, workload launch, and SPIRE/Vault handoff together. | The current posture is not non-root task launch and not rootless workload orchestration. |
+| SPIRE raw-socket traversal and selector posture | `accepted MVP compatibility edge` | No run has a workload identity, so no run gets the SPIRE Workload API socket. The broad root selector scope matters only on a host that still has the SPIRE entry all runs shared. | `TestNoRunIsHandedAnIdentityOrAVault` in `es/admission` finds no mount from outside a run's own folder in any kind of run. Retired existing-host migration artifacts are historical evidence only and are not current boundary proof. | Such a host switches SPIRE off with `scripts/remote_alpha_identity_services.sh`. WI-3g sets SPIRE up from empty, without the shared entry. WI-3d registers one entry per name instead, for one container label, and keeps the raw SPIRE path private to the helper. | Workloads do not receive the raw SPIRE Workload API socket, and this milestone does not claim final SPIRE selector least privilege. |
+| Vault workload-side auth / workload-zone handoff | `accepted MVP compatibility edge` | No run logs in to Vault today. For a run with an identity, the least-privilege direction is workload-side credential acquisition without ES token brokerage. Where Vault host posture is operator-owned, the intended direction is a dedicated unprivileged Vault service account rather than root, but Milestone 1 does not widen ES contracts into full remote Vault lifecycle authority. | `authority_handoff` reports that the run has no identity, and `sudo scripts/remote_alpha_vault_workload_auth_check.sh` still records bounded host-local evidence about the role all runs shared, with the `readiness_not_claimed.*` vocabulary. | Revisit only if a later documented boundary change keeps workload-side auth intact and preserves the no-token-brokerage rule. | ES does not broker Vault tokens, and Vault/readiness summaries do not by themselves prove runtime-profile readiness or governed execution proof. |
+| ES runtime supervisor and helper | `accepted MVP compatibility edge` | The supervisor isolates privileged runtime bootstrap from the long-lived ES service path, but it still starts from root and therefore remains a bounded compatibility edge rather than a full runtime de-root result. No run starts the identity helper today. | Tests of `es/runtimehelper` and of the default profile in `es/app` prove the current fail-closed boundary. | Revisit only if a later redesign re-proves equivalent workload launch, result-path guarantees and, once WI-3e brings it back, runtime identity delivery with a narrower startup privilege model. | Milestone 1 does not claim rootless supervisor startup or full ES/runtime de-root. |
+| Nomad task user | `accepted MVP compatibility edge` | The supervisor still needs task-start `0:0` so it can prepare the run's folders and exec the workload as fixed non-root `10000:10000`. | The landed happy path still uses the current job-spec model, job-spec tests preserve `User: "0:0"`, and the supervisor/workload-boundary tests still depend on that task-start contract. | Revisit only as part of a broader runtime-boundary redesign that re-derives supervisor launch, workload launch, and SPIRE/Vault handoff together. | The current posture is not non-root task launch and not rootless workload orchestration. |
 | Evidence/support artifacts | `accepted MVP compatibility edge` | Privilege-sensitive host evidence collection may still be necessary, but it must stay outside ES/CP authority boundaries and must not backdoor a broader runtime claim. | Remote doctor output, support-bundle summaries, staged-helper records, apply summaries, and the combined readiness report are all already documented as evidence/projection/provenance only. | Revisit only if later operator tooling reduces privileged collection without weakening the non-authority and non-proof boundary. | Support bundles, readiness reports, and apply summaries are not ES/CP/IM authority and are not governed execution proof by themselves. |
 
 ## Remote Runtime/Security Boundary Checker
@@ -234,14 +234,14 @@ The checker must classify these current surfaces explicitly:
 - whether the current Nomad client root posture remains an accepted MVP
   substrate dependency
 - Nomad task user posture, including the current `User: "0:0"` edge
-- ES runtime helper/supervisor root-start posture
-- SPIRE helper-private socket traversal
-- broad root selector posture
-- workload-visible identity endpoint contract through
-  `EXEC_WORKLOAD_IDENTITY_ENDPOINT`
+- ES runtime supervisor root-start posture
+- whether runs have a workload identity: the surfaces
+  `spire_helper_private_socket_traversal`,
+  `workload_visible_identity_endpoint_contract` and
+  `workload_zone_handoff_posture`, read from the ES configuration
+- broad root selector posture, or that SPIRE is switched off
 - Vault service account posture
 - Vault root/unseal/client-token leakage checks
-- workload-zone handoff posture
 - whether ES is brokering Vault tokens, which must remain false
 - whether support/evidence artifacts remain non-authoritative
 
@@ -251,13 +251,18 @@ The current expected classifications for the active Alpha posture are:
 - Nomad client root is an accepted MVP substrate dependency, not a de-rooted
   client claim
 - Nomad task `User: "0:0"` remains an accepted MVP compatibility edge
-- the root-start ES runtime helper/supervisor remains an accepted MVP
-  compatibility edge
-- the raw SPIRE Workload API socket remains helper-private
-- workloads see `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, not the raw SPIRE Workload
-  API socket
-- workload-side Vault credential acquisition and workload-zone handoff remain
-  explicit compatibility-heavy handoff posture
+- the root-start ES runtime supervisor remains an accepted MVP compatibility
+  edge
+- no run has a workload identity, so no run gets the raw SPIRE Workload API
+  socket, an identity endpoint or a Vault login; an ES configuration that
+  still names the SPIRE agent's socket belongs to an older ES, and the checker
+  says so as a warning
+- without an ES configuration to read, or while an ES runs that may have started
+  before its configuration last changed, these three surfaces are
+  `not_evaluated`, not passed
+- SPIRE that is switched off (section "Remote SPIRE Off And On") is reported as
+  switched off, not as a fault; `runtime_inventory.spire` gives the state of
+  SPIRE, of each of its units, and each SPIRE program that runs outside them
 - ES Vault token brokerage must remain false
 - support bundles and related evidence artifacts remain non-authoritative
 - CVE/runtime inventory evidence must not claim service health, submit
@@ -4929,7 +4934,8 @@ last three take it with
 `scripts/internal/remote_alpha_user_identity_lock.sh`; each carries a copy,
 because a helper staged to the host has only its own files there.
 The host updates (section "Host Updates") hold it too, because they stop and
-start ES.
+start ES, and so does `off` of the SPIRE switch (section "Remote SPIRE Off And
+On"), because it goes by what the ES config says.
 `scripts/remote_alpha_service_config_lock_test.go` keeps the copies equal,
 and fails for a script in `scripts/` that names a service config, or the
 folder `/etc/execution-substrate`, until it lists the script as one that takes
@@ -5051,7 +5057,7 @@ deeply for the check to read, or whose `tls.client_ca_file` is not a clean
 absolute path (ES reads a relative one from its own working directory). A
 current config the check cannot read, one that is not JSON at all included,
 blocks `rollback` and `restore` until it is fixed by hand; a missing one
-reads as empty. `apply`, `rollback`, `restore` and `drop-retired-profile`
+reads as empty. `apply`, `rollback`, `restore` and `drop-retired-settings`
 hold the helper's lock
 (`/run/execution-substrate-remote-alpha-user-identity.lock`) from their first
 read of these files to their last write, so no `allow` or `revoke` lands in
@@ -6746,7 +6752,12 @@ The required operator flow for this binary-deployment surface is:
    `es.json` no longer lets apply probe ES, both are blockers too, never a
    pass that was not observed. Either way the installed binaries stay in
    place, and the summary of an apply that installed them holds the backup
-   path and rollback notes.
+   path and rollback notes. When the deployment came right after
+   `drop-retired-settings`, the way back starts with that command's
+   `restore --backup-dir <dir>` ("The retired settings" below), because the
+   ES before it does not start on the new `es.json`. The rollback notes say
+   so first, and for which case. After any later deployment, leave that step
+   out: the ES before it refuses the old file.
    Apply also reads the program that the main process of `es.service` runs,
    from `/proc/<MainPID>/exe`, since a file can change on disk while the old
    program keeps running. When that program is not the payload's `es`, or
@@ -7959,6 +7970,10 @@ status: 0 for success, a plan, or a status with nothing to act on; 1 for a
 refusal, a failure or a status that needs attention; 2 for a usage error or
 a caller that is not root.
 
+While SPIRE is switched off (section "Remote SPIRE Off And On"),
+`status` says so, looks at nothing else and exits 0, and `pin`, `recover` and
+`refresh` refuse.
+
 `status` is read-only. It reports the states of `spire-server.service`,
 `spire-agent.service` and `es.service`; the admin socket
 `/run/spire/server/private/api.sock` (`spire:spire 0600`); the agent's own
@@ -8189,9 +8204,10 @@ as `spire` until the new agent's SVID appears (with `-trustBundle`, SPIRE
 itself refuses to start if it still reads `insecure_bootstrap` in
 `agent.conf`, whatever the helper's own scan concluded), deletes the token file at
 once, checks the server lists the new agent, stops that process and removes
-the token directory. It then starts `spire-agent.service` and
-`es.service` and requires the same health, identity, server record,
-workload SVID and unit checks as `pin`. If the attestation fails, it moves
+the token directory. It then removes a socket file that a killed agent left,
+starts `spire-agent.service` and `es.service` and requires the same health,
+identity, server record, workload SVID and unit checks as `pin`. If the
+attestation fails, it moves
 the new data directory aside to `/var/lib/spire/agent.failed-<UTC timestamp>`,
 puts the old one back and leaves both units stopped. An OS error or a stop
 signal (`SIGINT`, `SIGHUP` from an SSH drop, `SIGTERM`) during the swap or
@@ -8241,6 +8257,125 @@ Not covered (long-term work owned elsewhere): a node attestor that can
 re-attest so that expiry heals itself, expiry alerting from the Maintenance
 Agent, issuing the services' certificates from SPIRE, and reproducing the
 host's SPIRE configuration from a repository.
+
+## Remote SPIRE Off And On
+
+Classification: **Bounded slice rule** for one operator-owned host helper. No
+ES run has a workload identity, so nothing on the host uses SPIRE, and a
+service that nothing uses is only something to attack. The helper switches the
+bundle refresh timer, `spire-agent.service` and `spire-server.service` off, and
+on again, as one. Their data and configuration stay on the host as they are. It
+never stops, starts or changes Vault: Vault stays on, and the ES upgrade
+refuses a host on which it does not run.
+
+Switched off means that systemd reports each of the three as `inactive` and
+`disabled`, or does not know it, and that no SPIRE server or agent runs outside
+them. So each is stopped, and does not start at boot. One that failed, or that
+is stopped but still starts at boot, is not switched off. Something else
+stopped it, and every check below treats that as a fault, just as it does a
+SPIRE program that systemd does not know. The switch, the SPIRE agent helper,
+the ES upgrade and the runtime/security boundary checker judge this with the
+same code.
+
+Only a program that root or the account `spire` runs on the host itself counts
+as a SPIRE program. Any account, and a run in its container, can start a
+program under SPIRE's name. It cannot read SPIRE's data, so it must not hold up
+these tools. A SPIRE that someone runs in a container is not seen.
+
+Operator interface (run as root on the host):
+
+- `sudo scripts/remote_alpha_identity_services.sh status`
+- `sudo scripts/remote_alpha_identity_services.sh off` and `sudo scripts/remote_alpha_identity_services.sh off --apply`
+- `sudo scripts/remote_alpha_identity_services.sh on` and `sudo scripts/remote_alpha_identity_services.sh on --apply`
+- `--json` prints the report as JSON with schema `execution-substrate.remote-alpha.identity-services.v1`
+
+Without `--apply`, `off` and `on` check, print their plan and change nothing.
+Exit status: 0 for success, a plan, or a status that is all on, all off or
+without any of the services; 1 for a refusal, a failure or a status that is
+neither; 2 for a usage error or a caller that is not root. When all are on,
+`status` also says whether ES gives its runs an identity from them. A status
+that is off is 1 too while the ES configuration names the SPIRE agent's socket,
+because every run of that ES fails. `off` and `on` take the lock of the SPIRE
+agent helper, and either may run again after a failure: it does what is still
+missing. `off` also takes the lock of the user identity helper, so no other
+tool changes the ES configuration meanwhile.
+
+Run `off` after the ES binary deployment that ends the shared identity, not
+between `drop-retired-settings` and that deployment: until ES restarts, its
+runs still use SPIRE.
+
+`off` refuses before it changes anything when:
+
+- the ES configuration names the SPIRE agent's socket, or cannot be read: that
+  ES still gives its runs an identity, so upgrade it first
+- `es.service` runs and may have started before the ES configuration last
+  changed: that ES may still do what the old configuration said
+- a running container has a folder that lies in a SPIRE folder or holds one
+- a SPIRE server or agent runs that systemd does not know, or whose unit file
+  is gone
+- a unit other than `es.service`, such as Vault's, needs or starts one of the
+  services
+- `es.service` names one of them in a file outside `/etc/systemd/system` or with
+  Windows line ends, or in a setting that goes on over several lines or ends in
+  a backslash, or needs one although none of its files says so
+- `es.service` names SPIRE in any other setting, in whatever spelling, such as a
+  wait for the agent's socket: ES may not start again without SPIRE
+- systemd cannot load `es.service`: ES could not start again either way
+
+What needs or starts a service it learns from systemd. With `--apply`, `off`
+and `on` first have systemd read every unit file again, because the commands
+that stop and start the services do that too. A plan does not, so it can miss
+what a changed file says. Reading alone can stop ES or Vault, when a changed
+file ties it to a service that is off: `off` and `on` then say so and go no
+further. systemd knows the units it has loaded. So `off` misses a stopped unit
+that nothing has loaded yet. It also takes a target that wants a service for
+the usual start at boot: a target whose own file says so starts SPIRE again at
+the next boot, and `status` then reports a fault. A script that `es.service`
+starts, and that waits for SPIRE itself, is not seen.
+
+`off --apply` then:
+
+1. Copies each file of `es.service` that names one of the services into a new
+   folder under `/var/backups/execution-substrate-identity-services`, takes the
+   services out of its `[Unit]` dependencies, and has systemd read it. When a
+   unit still needs one of them after that, or systemd reads anything else in
+   the dependencies of `es.service` differently, it puts the files back and
+   stops.
+2. Stops and disables the timer, the agent and the server, in that order.
+3. Waits until systemd has no job left for ES and Vault, then checks that both
+   kept running, each with the same main process, and that SPIRE is switched
+   off as defined above. Anything else is a failure.
+
+`on` refuses when a running unit and one of the services exclude each other
+(`Conflicts=`), because starting the one would stop the other. `on --apply`
+enables and starts the server, the agent and the timer. Before each of the
+first two it removes the socket file that a killed SPIRE program left: the unit
+closes the first socket file it sees to other accounts, so the new one would
+stay open. An agent's socket that other accounts can open is a failure of `on`,
+and a fault in `status`. An agent whose identity expired in the meantime gets a
+new one, as `remote_alpha_spire_agent.sh recover --apply` gives it. Like `off`,
+it waits and checks at the end that ES and Vault kept running, because a third
+unit can stop them too. `es.service` does not get its dependency back, because
+current ES does not need these services. After a rollback to an ES that does,
+put its old unit file back by hand from the folder that `off` named, and have
+systemd read it (`systemctl daemon-reload`). Without that dependency ES can
+start before the agent, and its runs fail until the agent is up.
+
+What the other host tools do while SPIRE is switched off:
+
+- the ES upgrade's `check` and `apply` go on, and refuse when SPIRE is neither
+  on nor switched off
+- the ES upgrade's `rollback` and `restore` to an ES that still gives its runs
+  an identity refuse until SPIRE is on
+- the runtime/security boundary checker reports SPIRE as switched off, and so
+  does `check` of the host updates, as a line that starts `ok`
+- `scripts/remote_alpha_spire_agent.sh status` says `switched off` and exits 0;
+  its other modes refuse
+
+Each refusal names the command that brings the services into the state it needs.
+
+Non-claims: not a removal of SPIRE, not a change to a SPIRE entry, a Vault role
+or a secret, and not a decision on whether a later version uses SPIRE.
 
 ## Remote Alpha Host Firewall
 
@@ -8553,9 +8688,10 @@ Operator interface:
   runs the same checks, then the steps below.
 - `sudo scripts/remote_alpha_upgrade_es.sh rollback --backup-dir <dir>`
   puts a backup back.
-- `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-profile` takes the
-  retired runtime profile `control-plane-normal-shell/v1` out of the
-  installed `es.json` ("The retired runtime profile" below). With
+- `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes the
+  settings that current ES refuses out of the installed `es.json`: those of
+  the retired runtime profile `control-plane-normal-shell/v1` and of the
+  workload identity that all runs shared ("The retired settings" below). With
   `--dry-run` it only prints what it would take out.
 
 Hand the clone and the payload to root before `check` (`chown -R root:root`)
@@ -8571,7 +8707,7 @@ own:
 | --- | --- | --- |
 | `/etc/nomad.d/nomad.hcl` | the box's file after the lock and the host-network repair of 2026-11-24 (SHA-256 `ea333055…5163`, 1126 bytes) | that file with the `tls` block of `scripts/70_linux_setup.sh` appended |
 | `/etc/nomad.d/tls` | absent | `root:root 0755`, holding exactly `ca.pem`, `server.pem` and `server-key.pem`, which pass the setup's `nomad_tls_material_ok` |
-| `/etc/execution-substrate/es.json` | the box build's 49 key paths, of which the five of the retired runtime profile may be gone, and the four that ES PR #54's upgrade added (`nomad.token_file` `/etc/execution-substrate/nomad-acl/es-token`, `execution.retained_result_auth` `{store_id: remote-alpha, key_id: k1, key_file: /etc/execution-substrate/retained-result-auth/es.key}`), with `nomad.base_url` `http://127.0.0.1:4646` | the same without the five of the retired runtime profile and with today's workload grants, with `nomad.base_url` `https://127.0.0.1:4646` and `nomad.server_name` `server.global.nomad`, `nomad.root_ca_file` `/etc/nomad.d/tls/ca.pem` and `nomad.server_spki_sha256` the SHA-256 of the public key of the certificate on disk |
+| `/etc/execution-substrate/es.json` | the box build's 49 key paths, of which the eight of the retired settings may be gone, and the four that ES PR #54's upgrade added (`nomad.token_file` `/etc/execution-substrate/nomad-acl/es-token`, `execution.retained_result_auth` `{store_id: remote-alpha, key_id: k1, key_file: /etc/execution-substrate/retained-result-auth/es.key}`), with `nomad.base_url` `http://127.0.0.1:4646` | the same without the eight of the retired settings and with today's workload grants, with `nomad.base_url` `https://127.0.0.1:4646` and `nomad.server_name` `server.global.nomad`, `nomad.root_ca_file` `/etc/nomad.d/tls/ca.pem` and `nomad.server_spki_sha256` the SHA-256 of the public key of the certificate on disk |
 | `es` and `es-runtime-support` | clean builds of `16cbf739` by their own Go build info | the verified payload's builds of `<commit>` |
 
 On `locked-http`, `check` reports what `apply` will change. On `https` for
@@ -8611,8 +8747,9 @@ binary deployment ("Remote ES Binary Deployment Surface").
   same SHA-256. `esconfigcheck` is bound by its owner and SHA-256 only, since the
   upgrade runs it and does not install it
 - the named commit is `16cbf739`, or the host has no shape it knows
-- one of `ars`, `ags`, `egs`, `es`, `vault`, `spire-server`, `spire-agent`,
-  `nomad` and `docker` is not active, or `es.service` does not run
+- one of `ars`, `ags`, `egs`, `es`, `vault`, `nomad` and `docker` is not active,
+  SPIRE is neither on nor switched off (section "Remote SPIRE Off And On"),
+  or `es.service` does not run
   `/usr/local/lib/execution-substrate/bin/es -config /etc/execution-substrate/es.json`
   as `es`
 - ES's `/health` and AGS's `/health` do not both answer as ready (HTTP 200
@@ -8672,8 +8809,8 @@ binary deployment ("Remote ES Binary Deployment Surface").
    `nomad.server_name`, `nomad.root_ca_file` and `nomad.server_spki_sha256`
    added after it, today's workload grants
    (`.docs/system_overview/configuration.md`, `admission_policy`) added and
-   the retired runtime profile taken out, and nothing else changed, after the
-   new ES's `config.Load` accepts it; requires the retained-result key and ES's token
+   the retired settings taken out, and nothing else changed, after the new
+   ES's `config.Load` accepts it; requires the retained-result key and ES's token
    file to be ES's own; then installs `es` and `es-runtime-support`
    (`root:root 0755`). Every file is replaced by one rename.
 7. starts ES and verifies: within 60 seconds ES is active, ES's and AGS's
@@ -8739,33 +8876,39 @@ five of them and then the number of the others. Before it stops anything,
 `rollback` (and `restore`) refuses a backup whose `es.json` would not bind a
 namespace to a CA that ES's client CA file holds, or the user CA to `user`,
 or that would put back a `user/` allowlist entry `es.json` no longer lists;
-no backup may hold the client CA file, so the user identity helper's binding and its CA
-must not come apart. `apply`, `rollback`, `restore` and
-`drop-retired-profile` hold the helper's lock throughout ("ES upgrade rollback interaction" in the user identity
-section). It refuses a backup of ES PR #54's upgrade
-(schema v1), which the script at `16cbf739` restores. Output that can no
-longer be written never stops either one: a terminal that hangs up sends
-`SIGHUP`, so `apply` rolls back, while a closed output pipe alone does not,
-so `apply` goes on with its output sent to `/dev/null`; the summary records
-`output_lost` either way. Under `systemd-run`, give the unit
-`KillMode=mixed` and a long `TimeoutStopSec`, so that stopping the unit
-signals `apply` alone and leaves it time to roll back. Neither changes the
-key, the token files or Nomad's ACL policies back: the policies stay as
-`provision` last wrote them, and the observer's `list-jobs` is a read.
-So after a rollback, `nomad_acl_setup.sh check` from the checkout of
-`16cbf739` refuses the observer policy until `provision` from that checkout
+no backup may hold the client CA file, so the user identity helper's binding
+and its CA must not come apart. It also refuses a backup of an ES that still
+gives its runs an identity while SPIRE is not on (section "Remote SPIRE Off
+And On"): every run of that ES would fail while its health answers ready. Any
+other `es.json` comes back as it was when `apply` made the backup, whatever
+the owner changed since. So a network grant that was taken out since is
+allowed again as soon as ES starts: keep that caller from submitting until you
+have taken the grant out again and restarted ES. `apply`, `rollback`,
+`restore` and `drop-retired-settings` hold the helper's lock throughout ("ES
+upgrade rollback interaction" in the user identity section). It refuses a
+backup of ES PR #54's upgrade (schema v1), which the script at `16cbf739`
+restores. Output that can no longer be written never stops either one: a
+terminal that hangs up sends `SIGHUP`, so `apply` rolls back, while a closed
+output pipe alone does not, so `apply` goes on with its output sent to
+`/dev/null`; the summary records `output_lost` either way. Under
+`systemd-run`, give the unit `KillMode=mixed` and a long `TimeoutStopSec`, so
+that stopping the unit signals `apply` alone and leaves it time to roll back.
+Neither changes the key, the token files or Nomad's ACL policies back: the
+policies stay as `provision` last wrote them, and the observer's `list-jobs`
+is a read. So after a rollback, `nomad_acl_setup.sh check` from the checkout
+of `16cbf739` refuses the observer policy until `provision` from that checkout
 writes it back; this script's `check` and `apply` accept the rolled-back host
 as `locked-http`. Nothing prints a key or a token. A rollback, or any
 redeploy, to an ES build from before the run submitter rule
 (`.docs/execution_lifecycle/contracts.md` section 4, run submitter) undoes
-that rule until ES is upgraded again: the older ES answers every run to
-every allowed caller, and a result retained under `result.commit.v2`
-answers `result_unavailable` on it. After the upgrade, a run the older ES
-submitted answers `execution_not_found` to every caller, its submitter
-included, and a result the older ES retained is never served through ES
-(`result_unavailable` while Nomad holds a job that names the caller as its
-submitter, `execution_not_found` otherwise); the operator can still read
-both on the host.
+that rule until ES is upgraded again: the older ES answers every run to every
+allowed caller, and a result retained under `result.commit.v2` answers
+`result_unavailable` on it. After the upgrade, a run the older ES submitted
+answers `execution_not_found` to every caller, its submitter included, and a
+result the older ES retained is never served through ES (`result_unavailable`
+while Nomad holds a job that names the caller as its submitter,
+`execution_not_found` otherwise); the operator can still read both on the
+host.
 
 A rollback to an ES that gives its runs a login for Vault (`es.json` has
 `workload_vault_auth`) brings back that login's settings and not the Vault it
@@ -8776,46 +8919,66 @@ a secret from Vault fails, while the ES answers as ready. The runbook
 "Rolling ES back", says how to find out before a rollback and what the ways out
 are.
 
-### The retired runtime profile
+### The retired settings
 
-A box that an earlier upgrade moved to HTTPS still has the retired profile
-in its `es.json`: the block
-`execution.runtime_profiles.control_plane_normal_shell`, and a workload grant
-for the profile where someone wrote one. Current ES refuses such a file, so
-`drop-retired-profile` has to run before the ES binary deployment brings a
-current ES; the deployment's config check stops it otherwise.
+Current ES refuses an `es.json` that still has a setting of something ES no
+longer has. A box that an earlier upgrade moved to HTTPS still has two kinds:
 
-`drop-retired-profile` takes out that block, also when it is disabled, and
-every grant whose `runtime_profile` is `control-plane-normal-shell/v1`. It
-leaves the config of any other profile alone, and takes out the key
-`execution.runtime_profiles` when no other profile is in it. It adds nothing: the
-box's ES already enforces grants, so a grant that is not in the file is a
-network that the caller does not have. It keeps every other key, value and
-grant, the key order, and the file's owner, group and mode. It does not take
-the caller `service/control-plane` out of an allowlist, nor a grant that
-names that caller for another profile: the owner does both by hand.
+- the retired runtime profile: the block
+  `execution.runtime_profiles.control_plane_normal_shell`, and a workload
+  grant for the profile where someone wrote one;
+- the workload identity that all runs shared: `runtime_config`,
+  `workload_vault_auth`, `execution.spire_workload_api_socket_path` and, where
+  someone set it, `execution.runtime_identity_tmpfs_size`.
+
+So `drop-retired-settings` has to run before the ES binary deployment brings
+a current ES; the deployment's config check stops it otherwise. An ES that
+still gives runs that identity does not start on the result, so do not restart
+ES between this command and the deployment. Copying the folder that `state.dir`
+names takes a restart (step 3 of the ES binary deployment), so make that copy
+before this command. To go back to such an ES, put the old file back first
+(`restore --backup-dir <dir>`), then the old binaries.
+`restore` refuses that file while SPIRE is not on. It also refuses the file
+once `es.json` is gone or has changed since the command ran, because the old
+file could undo a change, such as a network grant that the owner took out. For
+the same reason, once the command has run again on another `es.json`, `restore`
+takes only the last of its backups. Only the backups of `drop-retired-settings`,
+and others of nothing but such an `es.json`, have these checks: `rollback` and
+`restore` put the `es.json` of any other backup back together with a network
+grant that was taken out since.
+
+`drop-retired-settings` takes out that block, also when it is disabled, every
+grant whose `runtime_profile` is `control-plane-normal-shell/v1`, and those
+settings of the shared identity. It leaves the config of any other profile
+alone, and takes out the key `execution.runtime_profiles` when no other profile
+is in it. It adds nothing: the box's ES already enforces grants, so a grant
+that is not in the file is a network that the caller does not have. It keeps
+every other key, value and grant, the key order, and the file's owner, group
+and mode. It does not take the caller `service/control-plane` out of an
+allowlist, nor a grant that names that caller for another profile: the owner
+does both by hand.
 
 It holds the user identity helper's lock from its first read to its last
 write, copies `es.json` into a new folder
-`/var/backups/execution-substrate-es-upgrade/<UTC time>-drop-retired-profile`
+`/var/backups/execution-substrate-es-upgrade/<UTC time>-drop-retired-settings`
 (root, 0700), replaces `es.json` in one rename, and prints what it took out
 and the folder. When there is nothing to take out it writes nothing and prints
 no folder. It refuses an `es.json` that is a link, that is not JSON, or that
-Go could read otherwise than it does. It restarts nothing. An ES from before
-the profile was retired accepts the file too, so restart ES on it before the
-deployment to see that. `restore --backup-dir <dir>` puts the old file back,
-which only such an older ES accepts; `rollback` refuses that folder, because
-it does not hold what `apply` backs up.
+Go could read otherwise than it does. It also refuses while the host's clock is
+not past the time in the name of its last backup, because that name tells
+`restore` which backup is the last. It restarts nothing. `restore` puts the
+old file back, which current ES refuses; `rollback` refuses that folder,
+because it does not hold what `apply` backs up.
 
 `migrate-config`, the step of `apply` that writes the grants, changes nothing
 in an `es.json` that already reaches Nomad over HTTPS: it refuses one that
-still has the retired profile or has no workload grants.
+still has a retired setting or has no workload grants.
 
 ### Tests
 
 The tests (`scripts/remote_alpha_upgrade_es_test.go`,
 `scripts/remote_alpha_upgrade_es_host_test.go`,
-`scripts/remote_alpha_upgrade_es_drop_retired_profile_test.go`,
+`scripts/remote_alpha_upgrade_es_drop_retired_settings_test.go`,
 `scripts/remote_alpha_upgrade_es_rollback_report_test.go`,
 `scripts/remote_alpha_upgrade_es_restore_outcome_test.go`,
 `scripts/remote_alpha_upgrade_es_signal_start_test.go` and
@@ -8833,8 +8996,8 @@ paths in the result and error line, the whole `after_rollback` state on each
 `rollback_failed` case, and the rollback output kept as before; and `build`
 with a fake Go against a dirty checkout and build info that names another
 commit or a modified build. They run
-`drop-retired-profile` on an `es.json` with and without grants of its own and
-hold the whole file to the old one without the profile, ES's own
+`drop-retired-settings` on an `es.json` with and without grants of its own and
+hold the whole file to the old one without the retired settings, ES's own
 `config.Load` to the result, the file's owner and mode, the backup, the lock
 and each refusal.
 `TestRemoteAlphaUpgradeESMovesARealNomadToHTTPS` runs `check`, `apply`, the
@@ -10191,9 +10354,11 @@ from a clone that root owns:
   exits 1 if any needs attention. It looks, in this order, at: each difference
   between the host and the one layout that this tool works on (below); an
   upgrade, a rollback or a window that did not end, with the command that
-  finishes it; whether containerd, Docker and Nomad run, and ES, AGS, ARS, EGS,
-  Vault and SPIRE where the host has them, whether ES is ready, and whether
-  Nomad can place ES's jobs now; on a host with that layout, whether the running
+  finishes it; whether containerd, Docker and Nomad run, and ES, AGS, ARS, EGS
+  and Vault where the host has them, whether ES is ready, and whether Nomad can
+  place ES's jobs now; what `status` of the SPIRE switch says (section "Remote
+  SPIRE Off And On"): a SPIRE that is on or switched off is `ok`, and one that is
+  neither needs attention; on a host with that layout, whether the running
   Nomad keeps its state where a backup takes it from, and Nomad's version and
   unit against the pinned release; the window's files and timer against this
   version, and whether systemd has read them; when the daily updates and the

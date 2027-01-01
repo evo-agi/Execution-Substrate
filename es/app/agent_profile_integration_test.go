@@ -94,7 +94,7 @@ esac
 // part: ES, a Nomad under the supported settings, Docker, and ES's supervisor
 // in a container of an image pinned by digest.
 func TestAgentRunOnRealNomadAndDocker(t *testing.T) {
-	requireRuntimeIdentityCapabilities(t)
+	requireHealthyDockerBackedNomadClient(t)
 	// The run that prints 64 MiB needs this MaxCPU. With 200 it ran for more than
 	// 45 s on a slow machine, which is as long as this test waits for a run.
 	limits := esconfig.AgentRuntimeProfileConfig{
@@ -105,8 +105,7 @@ func TestAgentRunOnRealNomadAndDocker(t *testing.T) {
 		MaxMemoryMB:       128,
 		MaxProcesses:      40,
 	}
-	const vaultAddress = "https://vault.agent-test.internal:8200"
-	stack := startSubmitStackWithOptions(t, submitStackOptions{agentProfile: limits, workloadVaultAddress: vaultAddress})
+	stack := startSubmitStackWithOptions(t, submitStackOptions{agentProfile: limits})
 	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, agentTestScript))
 
 	run := func(t *testing.T, mode string, timeoutSeconds int) (admission.SubmitResult, admission.ExecutionStatusResult) {
@@ -186,7 +185,7 @@ func TestAgentRunOnRealNomadAndDocker(t *testing.T) {
 				t.Errorf("the environment has no %q", value)
 			}
 		}
-		for _, value := range []string{"vault", "codex", "spiffe", "spire", "identity", "ssl_cert", "nomad_token", vaultAddress, stack.workloadZoneVaultDigest} {
+		for _, value := range []string{"vault", "codex", "spiffe", "spire", "identity", "ssl_cert", "nomad_token"} {
 			if strings.Contains(strings.ToLower(environment), strings.ToLower(value)) {
 				t.Errorf("the environment holds %q", value)
 			}

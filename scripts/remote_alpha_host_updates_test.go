@@ -18,20 +18,21 @@ import (
 )
 
 const (
-	hostUpdatesTool    = "scripts/internal/remote_alpha_host_updates.py"
-	hostUpdatesWrapper = "scripts/remote_alpha_host_updates.sh"
-	linuxSetupScript   = "scripts/70_linux_setup.sh"
-	nomadBackups       = "/var/backups/execution-substrate-nomad-upgrade"
-	windowRecord       = "/var/lib/execution-substrate-update-window/last-success"
-	unfinishedNote     = "/var/lib/execution-substrate-update-window/unfinished"
-	windowStamp        = "/var/lib/systemd/timers/stamp-execution-substrate-update-window.timer"
-	hostUpdatesLock    = "/run/execution-substrate-remote-alpha-user-identity.lock"
-	needrestartFile    = "/etc/needrestart/conf.d/execution-substrate.conf"
-	aptFile            = "/etc/apt/apt.conf.d/52execution-substrate-updates"
-	dailyHoldFile      = "/etc/apt/execution-substrate-daily-hold.conf"
-	dailyDropIn        = "/etc/systemd/system/apt-daily-upgrade.service.d/execution-substrate.conf"
-	windowLibexec      = "/usr/local/libexec/execution-substrate"
-	windowUnit         = "/etc/systemd/system/execution-substrate-update-window"
+	hostUpdatesTool      = "scripts/internal/remote_alpha_host_updates.py"
+	identityServicesTool = "scripts/internal/remote_alpha_identity_services.py"
+	hostUpdatesWrapper   = "scripts/remote_alpha_host_updates.sh"
+	linuxSetupScript     = "scripts/70_linux_setup.sh"
+	nomadBackups         = "/var/backups/execution-substrate-nomad-upgrade"
+	windowRecord         = "/var/lib/execution-substrate-update-window/last-success"
+	unfinishedNote       = "/var/lib/execution-substrate-update-window/unfinished"
+	windowStamp          = "/var/lib/systemd/timers/stamp-execution-substrate-update-window.timer"
+	hostUpdatesLock      = "/run/execution-substrate-remote-alpha-user-identity.lock"
+	needrestartFile      = "/etc/needrestart/conf.d/execution-substrate.conf"
+	aptFile              = "/etc/apt/apt.conf.d/52execution-substrate-updates"
+	dailyHoldFile        = "/etc/apt/execution-substrate-daily-hold.conf"
+	dailyDropIn          = "/etc/systemd/system/apt-daily-upgrade.service.d/execution-substrate.conf"
+	windowLibexec        = "/usr/local/libexec/execution-substrate"
+	windowUnit           = "/etc/systemd/system/execution-substrate-update-window"
 )
 
 // someoneReplacedNomad is what the tool says while Nomad, the process 1234,
@@ -190,6 +191,11 @@ case $name in
   bash) PATH=$root/usr/bin:$PATH exec /bin/bash "$@" ;;
   python3)
     [[ "$1 $2 $3" == "-I -B "* ]] || expects "-I -B TOOL..."
+    if [[ $3 == */remote_alpha_identity_services.py ]]; then
+      expects "-I -B $3 status --json"
+      cat "$fake/spire-switch-says"
+      ends spire-switch
+    fi
     log "nomad_acl $4"
     printf '%s\n' "$*" >>"$fake/nomad_acl-$4"
     [[ ! -e "$fake/nomad_acl-says" ]] || cat "$fake/nomad_acl-says"
@@ -284,6 +290,7 @@ func newUpdatesHost(t *testing.T) *updatesHost {
 	h.write("/fake/allocations", `[{"ID": "aaaaaaaa-1", "ClientStatus": "complete"}, {"ID": "bbbbbbbb-2", "ClientStatus": "failed"}, {"ID": "cccccccc-3", "ClientStatus": "lost"}]`, 0o644)
 	h.write("/fake/health", `{"status": "healthy", "ready": true}`, 0o644)
 	h.write("/fake/health-code", "200", 0o644)
+	h.write("/fake/spire-switch-says", `{"result": "on", "message": "no ES run uses them"}`+"\n", 0o644)
 	h.write("/fake/apt-simulation", "", 0o644)
 	h.write("/fake/dry-run", "Initial blacklist:\nNo packages found that can be upgraded unattended and no pending auto-removals\n", 0o644)
 	h.write("/fake/apt-config", "APT::Periodic \"\";\nAPT::Periodic::Enable \"1\";\nAPT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n", 0o644)
@@ -356,7 +363,7 @@ func (h *updatesHost) mounts(name string) {
 func (h *updatesHost) ownClone() string {
 	h.t.Helper()
 	clone := h.t.TempDir()
-	for source, target := range map[string]string{linuxSetupScript: "70_linux_setup.sh", "scripts/internal/nomad_acl.py": "internal/nomad_acl.py", hostUpdatesTool: "internal/remote_alpha_host_updates.py"} {
+	for source, target := range map[string]string{linuxSetupScript: "70_linux_setup.sh", "scripts/internal/nomad_acl.py": "internal/nomad_acl.py", identityServicesTool: "internal/remote_alpha_identity_services.py", hostUpdatesTool: "internal/remote_alpha_host_updates.py"} {
 		path := filepath.Join(clone, target)
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			h.t.Fatal(err)
@@ -957,15 +964,22 @@ func TestHostUpdatesUpgradeNeedsTheClone(t *testing.T) {
 func TestHostUpdatesCheckWithoutTheClone(t *testing.T) {
 	t.Parallel()
 	h := newUpdatesHost(t)
-	if err := os.Remove(filepath.Join(h.ownClone(), "70_linux_setup.sh")); err != nil {
-		t.Fatal(err)
+	clone := h.ownClone()
+	for _, name := range []string{"70_linux_setup.sh", "internal/remote_alpha_identity_services.py"} {
+		if err := os.Remove(filepath.Join(clone, name)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if output, code, _ := h.run("install-window"); code != 0 {
 		t.Fatal(output)
 	}
 	output, code, log := h.run("check")
-	wantHostUpdates(t, output, code, 0, "ok         running: containerd, docker, nomad, es, vault, spire-agent; ES is ready\n", "ok         Nomad 2.0.0\n", "ok         update window: ")
+	wantHostUpdates(t, output, code, 0, "ok         running: containerd, docker, nomad, es, vault; ES is ready\n", "ok         spire-agent is active\n", "ok         Nomad 2.0.0\n", "ok         update window: ")
 	h.wantLog(log, "nomad_acl placement")
+	h.write("/fake/units/spire-agent.service/ActiveState", "inactive\n", 0o644)
+	output, code, _ = h.run("check")
+	wantHostUpdates(t, output, code, 1, "attention  spire-agent is inactive; check from the clone says whether SPIRE is switched off\n", "ok         Nomad 2.0.0\n")
+	h.write("/fake/units/spire-agent.service/ActiveState", "active\n", 0o644)
 	h.nomadRuns("1234", nomadProgram, "/srv/nomad/data")
 	h.write("/fake/units/nomad.service/MainPID", "1234\n", 0o644)
 	output, code, _ = h.run("check")
@@ -2388,6 +2402,19 @@ func TestHostUpdatesCheck(t *testing.T) {
 			"attention  ES has no Nomad token on this host, so it cannot submit a job: scripts/nomad_acl_setup.sh makes it", false},
 		{"Vault is down", func(h *updatesHost) { h.write("/fake/units/vault.service/ActiveState", "failed\n", 0o644) },
 			"attention  vault is failed; start it with: sudo systemctl start vault", false},
+		{"SPIRE is switched off", func(h *updatesHost) {
+			h.write("/fake/units/spire-agent.service/ActiveState", "inactive\n", 0o644)
+			h.write("/fake/spire-switch-says", `{"result": "off", "message": "switched off on purpose; on switches them on"}`+"\n", 0o644)
+		}, "\nok         SPIRE is off: switched off on purpose; on switches them on", true},
+		{"SPIRE is neither on nor off", func(h *updatesHost) {
+			h.write("/fake/spire-switch-says", `{"result": "attention", "message": "neither all on nor all off; run off or on"}`+"\n", 0o644)
+			h.write("/fake/fails/spire-switch", "", 0o644)
+		}, "attention  SPIRE: neither all on nor all off; run off or on", false},
+		{"the host has no SPIRE", func(h *updatesHost) {
+			h.write("/fake/spire-switch-says", `{"result": "absent", "message": "this host has no SPIRE"}`+"\n", 0o644)
+		}, "", true},
+		{"SPIRE's switch fails", func(h *updatesHost) { h.write("/fake/spire-switch-says", "no module\n", 0o644) },
+			"attention  scripts/remote_alpha_identity_services.sh status failed: no module", false},
 		{"Nomad cannot place ES's jobs", func(h *updatesHost) { h.write("/fake/fails/nomad_acl-placement", "no node", 0o644) },
 			"attention  ES's jobs cannot be placed: /usr/bin/python3 -I -B failed: no node", false},
 		{"Nomad's program is gone", func(h *updatesHost) { _ = os.Remove(h.path(nomadProgram)) },

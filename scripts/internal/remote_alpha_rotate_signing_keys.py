@@ -1590,7 +1590,7 @@ def take_user_identity_lock():
         raise Refusal(f"the lock file {USER_IDENTITY_LOCK} can be opened by other accounts "
                       f"(mode {stat.S_IMODE(st.st_mode):04o}), and any of them could hold it and keep this rotation, "
                       "the user identity helper, the ES upgrade, the service upgrade, the ES config/TLS preparation, the "
-                      "ARS and EGS hardening and the recovery reissue out; "
+                      "ARS and EGS hardening, the recovery reissue and the SPIRE switch out; "
                       f"nothing was changed. Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each process "
                       "that has it open), remove it and run this again: the next run makes it 0600")
     try:
@@ -1602,8 +1602,8 @@ def take_user_identity_lock():
                       f"of the service upgrade (scripts/remote_alpha_upgrade_service.sh), of the host updates "
                       f"(scripts/remote_alpha_host_updates.sh), of the ES config/TLS preparation "
                       f"(scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS hardening "
-                      f"(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) "
-                      f"or of the recovery reissue, or a shell "
+                      f"(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh), "
+                      f"of the recovery reissue or of the SPIRE switch (scripts/remote_alpha_identity_services.sh), or a shell "
                       f"opened at step 6 of the user identity runbook (Network access), holds {USER_IDENTITY_LOCK}; "
                       f"nothing was changed. Run this again once it has finished (fuser -v {USER_IDENTITY_LOCK} lists "
                       "each process that has it open)") from None

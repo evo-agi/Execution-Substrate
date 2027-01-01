@@ -54,8 +54,8 @@ type clientDiagnosticsRulesComponent struct {
 }
 
 // clientDiagnosticsRulesStub holds the stand-in commands the diagnostics tests use: the
-// package's stand-in curl, behind a wrapper that can record argv, answer a vault
-// blob read, or fail a status/logs request, plus stand-in docker and date.
+// package's stand-in curl, behind a wrapper that can record argv, answer as a
+// ready Nomad, or fail a status/logs request, plus stand-in docker and date.
 type clientDiagnosticsRulesStub struct {
 	ws   clientStubWorkspace
 	path string
@@ -103,15 +103,6 @@ then
     done
     printf '\n'
   } >> "${STUB_DIAGNOSTICS_ARGV_LOG}"
-fi
-if [ -n "${url}" ] && [ -n "${STUB_DIAGNOSTICS_BLOB_READY:-}" ]
-then
-  case "${url}" in
-    https://*/v1/blobs/*)
-      printf '{"vault_config":{"address":"https://vault.example:8200","auth_mount":"jwt","auth_role":"role","jwt_audience":"audience"}}\n200'
-      exit 0
-      ;;
-  esac
 fi
 if [ -n "${url}" ] && [ -n "${STUB_DIAGNOSTICS_NOMAD_READY:-}" ]
 then
@@ -371,23 +362,6 @@ func TestDiagnosticsRulesCategoryBundlesHoldTheirOwnComponents(t *testing.T) {
 			logs: []string{"ags", "egs", "es"},
 		},
 		{
-			name:     "runtime-config",
-			key:      "runtime-config",
-			category: "runtime-config reference or blob failure",
-			status:   "partial",
-			components: []clientDiagnosticsRulesExpectedComponent{
-				{"check:runtime-config-health", "failed", "critical", "checks/runtime-config-health-check.txt"},
-				{"check:runtime-config-ref", "failed", "critical", "checks/runtime-config-ref.txt"},
-				{"log:ars", "collected", "optional", "logs/ars.log"},
-				{"log:es", "collected", "optional", "logs/es.log"},
-			},
-			checks: map[string][]string{
-				"checks/runtime-config-health-check.txt": {"ARS_URL is required", "command_exit=1"},
-				"checks/runtime-config-ref.txt":          {"ES_CONFIG is required", "command_exit=1"},
-			},
-			logs: []string{"ars", "es"},
-		},
-		{
 			name:     "readiness",
 			key:      "readiness",
 			category: readinessCategory,
@@ -569,19 +543,14 @@ func TestDiagnosticsRulesReadinessBundleCanBeComplete(t *testing.T) {
 	t.Parallel()
 	stub := newDiagnosticsRulesStub(t)
 	bringupDir := clientDiagnosticsRulesCopyLogs(t, stub.ws)
-	configPath := clientDiagnosticsRulesWriteJSON(t, filepath.Join(stub.ws.dir, "es-health.json"), map[string]any{
-		"runtime_config": map[string]any{
-			"workload_zone_vault_config_ref": map[string]any{"digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444"},
-		},
-	})
+	configPath := clientDiagnosticsRulesWriteJSON(t, filepath.Join(stub.ws.dir, "es-health.json"), map[string]any{})
 	outputBase := filepath.Join(stub.ws.dir, "bundles")
 	extra := map[string]string{
-		"BRINGUP_DIR":                 bringupDir,
-		"BRINGUP_PROFILE":             "prepare-only",
-		"ARS_URL":                     "https://ars.stub.test:8443",
-		"EGS_URL":                     "https://egs.stub.test:8446",
-		"ES_CONFIG":                   configPath,
-		"STUB_DIAGNOSTICS_BLOB_READY": "1",
+		"BRINGUP_DIR":     bringupDir,
+		"BRINGUP_PROFILE": "prepare-only",
+		"ARS_URL":         "https://ars.stub.test:8443",
+		"EGS_URL":         "https://egs.stub.test:8446",
+		"ES_CONFIG":       configPath,
 	}
 	_, bundleDir, bundle := stub.clientDiagnosticsRulesCollect(t, []string{"--category", "readiness", "--output-dir", outputBase}, extra)
 	want := []clientDiagnosticsRulesExpectedComponent{
@@ -596,89 +565,9 @@ func TestDiagnosticsRulesReadinessBundleCanBeComplete(t *testing.T) {
 		t.Errorf("readiness bundle status %q, want complete", bundle.BundleStatus)
 	}
 	check := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, "checks/bringup-check.txt"))
-	if !strings.Contains(check, "workload-zone vault blob:") || !strings.Contains(check, "ready=true") {
+	if !strings.Contains(check, "ready=true") || !strings.Contains(check, "prepare-ready: true") {
 		t.Errorf("bringup check output lacks passing health lines:\n%s", check)
 	}
-}
-
-func TestDiagnosticsRulesRuntimeConfigChecksReportTheirOutcomes(t *testing.T) {
-	t.Parallel()
-	t.Run("health_and_ref_collected", func(t *testing.T) {
-		stub := newDiagnosticsRulesStub(t)
-		bringupDir := clientDiagnosticsRulesCopyLogs(t, stub.ws)
-		digest := "sha256:5555555555555555555555555555555555555555555555555555555555555555"
-		configPath := clientDiagnosticsRulesWriteJSON(t, filepath.Join(stub.ws.dir, "es-runtime.json"), map[string]any{
-			"runtime_config": map[string]any{
-				"workload_zone_vault_config_ref": map[string]any{"digest": digest},
-			},
-		})
-		extra := map[string]string{
-			"BRINGUP_DIR":                 bringupDir,
-			"ARS_URL":                     "https://ars.stub.test:8443",
-			"EGS_URL":                     "https://egs.stub.test:8446",
-			"ES_CONFIG":                   configPath,
-			"NOMAD_ADDR":                  "https://nomad.stub.test:4646",
-			"VERIFY_RUNTIME_CONFIG":       "0",
-			"STUB_DIAGNOSTICS_BLOB_READY": "1",
-		}
-		args := []string{"--category", "runtime-config", "--output-dir", filepath.Join(stub.ws.dir, "bundles")}
-		_, bundleDir, bundle := stub.clientDiagnosticsRulesCollect(t, args, extra)
-		want := []clientDiagnosticsRulesExpectedComponent{
-			{"check:runtime-config-health", "collected", "critical", "checks/runtime-config-health-check.txt"},
-			{"check:runtime-config-ref", "collected", "critical", "checks/runtime-config-ref.txt"},
-			{"log:ars", "collected", "optional", "logs/ars.log"},
-			{"log:es", "collected", "optional", "logs/es.log"},
-		}
-		clientDiagnosticsRulesWantComponents(t, bundleDir, bundle, want)
-		if bundle.BundleStatus != "complete" {
-			t.Errorf("bundle status %q, want complete", bundle.BundleStatus)
-		}
-		health := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, "checks/runtime-config-health-check.txt"))
-		if !strings.Contains(health, "workload-zone vault blob:") {
-			t.Errorf("health check output lacks blob readiness line:\n%s", health)
-		}
-		ref := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, "checks/runtime-config-ref.txt"))
-		if ref != "digest="+digest+"\n" {
-			t.Errorf("runtime-config ref output %q, want digest line only", ref)
-		}
-	})
-	t.Run("health_and_missing_digest_fail", func(t *testing.T) {
-		stub := newDiagnosticsRulesStub(t)
-		bringupDir := clientDiagnosticsRulesCopyLogs(t, stub.ws)
-		configPath := clientDiagnosticsRulesWriteJSON(t, filepath.Join(stub.ws.dir, "es-nodigest.json"), map[string]any{
-			"runtime_config": map[string]any{
-				"workload_zone_vault_config_ref": map[string]any{},
-			},
-		})
-		extra := map[string]string{
-			"BRINGUP_DIR": bringupDir,
-			"ES_CONFIG":   configPath,
-		}
-		args := []string{"--category", "runtime-config", "--output-dir", filepath.Join(stub.ws.dir, "bundles")}
-		_, bundleDir, bundle := stub.clientDiagnosticsRulesCollect(t, args, extra)
-		want := []clientDiagnosticsRulesExpectedComponent{
-			{"check:runtime-config-health", "failed", "critical", "checks/runtime-config-health-check.txt"},
-			{"check:runtime-config-ref", "failed", "critical", "checks/runtime-config-ref.txt"},
-			{"log:ars", "collected", "optional", "logs/ars.log"},
-			{"log:es", "collected", "optional", "logs/es.log"},
-		}
-		clientDiagnosticsRulesWantComponents(t, bundleDir, bundle, want)
-		if bundle.BundleStatus != "partial" {
-			t.Errorf("bundle status %q, want partial", bundle.BundleStatus)
-		}
-		health := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, "checks/runtime-config-health-check.txt"))
-		for _, text := range []string{"ARS_URL is required", "command_exit=1"} {
-			if !strings.Contains(health, text) {
-				t.Errorf("health failure output lacks %q:\n%s", text, health)
-			}
-		}
-		ref := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, "checks/runtime-config-ref.txt"))
-		for _, text := range []string{"command_exit=1", "digest"} {
-			if !strings.Contains(ref, text) {
-				t.Errorf("failed ref output lacks %q:\n%s", text, ref)
-			}
-		}
-	})
 }
 
 func TestDiagnosticsRulesRunBundleCollectsSignalsAndStaging(t *testing.T) {
@@ -1029,11 +918,6 @@ func TestDiagnosticsRulesBundleDoesNotCollectSecrets(t *testing.T) {
 	clientDiagnosticsRulesWriteFile(t, filepath.Join(runPath, "secret.txt"), stagingSecret+"\n", 0o600)
 	clientDiagnosticsRulesWriteFile(t, filepath.Join(resultsRoot, runID, "result.tar.gz"), resultSecret+"\n", 0o600)
 	esConfig := clientDiagnosticsRulesWriteJSON(t, filepath.Join(stub.ws.dir, "es-secret.json"), map[string]any{
-		"runtime_config": map[string]any{
-			"workload_zone_vault_config_ref": map[string]any{
-				"digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
-			},
-		},
 		"execution": map[string]any{
 			"staging_root_dir": stagingRoot,
 			"results_root_dir": resultsRoot,
@@ -1044,8 +928,9 @@ func TestDiagnosticsRulesBundleDoesNotCollectSecrets(t *testing.T) {
 	extra := map[string]string{
 		"BRINGUP_DIR": bringupDir,
 		"ES_CONFIG":   esConfig,
+		"NOMAD_ADDR":  "https://nomad.stub.test:4646",
 	}
-	args := []string{"--category", "runtime-config", "--run-id", runID, "--output-dir", filepath.Join(stub.ws.dir, "bundles")}
+	args := []string{"--category", "substrate", "--run-id", runID, "--output-dir", filepath.Join(stub.ws.dir, "bundles")}
 	run, bundleDir, bundle := stub.clientDiagnosticsRulesCollect(t, args, extra)
 	secrets := []string{configSecret, keySecret, certSecret, stagingSecret, resultSecret}
 	if strings.Contains(run.output, configSecret) || strings.Contains(run.output, keySecret) || strings.Contains(run.output, certSecret) {
@@ -1081,9 +966,11 @@ func TestDiagnosticsRulesBundleDoesNotCollectSecrets(t *testing.T) {
 	if bundle.BundleStatus != "partial" {
 		t.Errorf("bundle status %q, want partial", bundle.BundleStatus)
 	}
-	ref := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, "checks/runtime-config-ref.txt"))
-	if ref != "digest=sha256:7777777777777777777777777777777777777777777777777777777777777777\n" {
-		t.Errorf("runtime-config ref output %q", ref)
+	// The bundle was made with ES's config file read: the check of that file
+	// names the first setting it lacks.
+	submit := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, "checks/es-submit-config.txt"))
+	if !strings.Contains(submit, "missing nomad.base_url") {
+		t.Errorf("the check of ES's submit config did not read the file:\n%s", submit)
 	}
 }
 
@@ -1237,7 +1124,7 @@ func TestDiagnosticsRulesOutputDirectoryDefaultsAndOverrides(t *testing.T) {
 			t.Errorf("output base %s was written after a failed step, err %v", base, err)
 		}
 	})
-	for _, category := range []string{"readiness", "runtime-config", "substrate"} {
+	for _, category := range []string{"readiness", "substrate"} {
 		t.Run("aborts_when_a_log_cannot_be_copied_after_the_checks_of_"+category, func(t *testing.T) {
 			stub := newDiagnosticsRulesStub(t)
 			writeExecutable(t, filepath.Join(stub.ws.dir, "rules-bin"), "cp", "#!/bin/sh\necho 'cp stand-in: no space left' >&2\nexit 1\n")
@@ -1593,21 +1480,6 @@ func TestDiagnosticsRulesSubmitConfigCheckOutcomes(t *testing.T) {
 			t.Fatal(err)
 		}
 		tokenFile := clientDiagnosticsRulesWriteFile(t, filepath.Join(stub.ws.dir, "nomad-token"), "token\n", 0o600)
-		socketDir, err := os.MkdirTemp("", "esdiag-")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			_ = os.RemoveAll(socketDir)
-		})
-		socketPath := filepath.Join(socketDir, "agent.sock")
-		listener, err := net.Listen("unix", socketPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			_ = listener.Close()
-		})
 		const secret = "DIAGNOSTICS-RULES-SUBMIT-SECRET"
 		configPath := clientDiagnosticsRulesWriteJSON(t, filepath.Join(stub.ws.dir, "es-submit.json"), map[string]any{
 			"nomad": map[string]any{
@@ -1619,11 +1491,10 @@ func TestDiagnosticsRulesSubmitConfigCheckOutcomes(t *testing.T) {
 				"token_file":         tokenFile,
 			},
 			"execution": map[string]any{
-				"staging_root_dir":               stagingRoot,
-				"results_root_dir":               resultsRoot,
-				"base_image":                     "example.invalid/es:test",
-				"runtime_support_binary":         "/bin/true",
-				"spire_workload_api_socket_path": socketPath,
+				"staging_root_dir":       stagingRoot,
+				"results_root_dir":       resultsRoot,
+				"base_image":             "example.invalid/es:test",
+				"runtime_support_binary": "/bin/true",
 			},
 			"secret_field": secret,
 		})
@@ -1649,7 +1520,7 @@ func TestDiagnosticsRulesSubmitConfigCheckOutcomes(t *testing.T) {
 
 func TestDiagnosticsRulesFullHealthCheckUsesFullProfile(t *testing.T) {
 	t.Parallel()
-	t.Run("missing_nomad_ca_full_profile_stops_before_blob", func(t *testing.T) {
+	t.Run("missing_nomad_ca_stops_before_the_services_are_asked", func(t *testing.T) {
 		stub := newDiagnosticsRulesStub(t)
 		bringupDir := clientDiagnosticsRulesCopyLogs(t, stub.ws)
 		stagingRoot := filepath.Join(stub.ws.dir, "stage")
@@ -1661,26 +1532,22 @@ func TestDiagnosticsRulesFullHealthCheckUsesFullProfile(t *testing.T) {
 			t.Fatal(err)
 		}
 		configPath := clientDiagnosticsRulesWriteJSON(t, filepath.Join(stub.ws.dir, "es.json"), map[string]any{
-			"runtime_config": map[string]any{
-				"workload_zone_vault_config_ref": map[string]any{"digest": "sha256:9999999999999999999999999999999999999999999999999999999999999999"},
-			},
 			"execution": map[string]any{"staging_root_dir": stagingRoot, "results_root_dir": resultsRoot},
 		})
 		extra := map[string]string{
-			"BRINGUP_DIR":                 bringupDir,
-			"ARS_URL":                     "https://ars.stub.test:8443",
-			"EGS_URL":                     "https://egs.stub.test:8446",
-			"ES_CONFIG":                   configPath,
-			"NOMAD_ADDR":                  "https://nomad.stub.test:4646",
-			"STUB_DIAGNOSTICS_BLOB_READY": "1",
+			"BRINGUP_DIR": bringupDir,
+			"ARS_URL":     "https://ars.stub.test:8443",
+			"EGS_URL":     "https://egs.stub.test:8446",
+			"ES_CONFIG":   configPath,
+			"NOMAD_ADDR":  "https://nomad.stub.test:4646",
 		}
 		_, bundleDir, _ := stub.clientDiagnosticsRulesCollect(t, []string{"--category", "substrate", "--output-dir", filepath.Join(stub.ws.dir, "bundles")}, extra)
 		body := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, "checks/full-health-check.txt"))
-		if strings.Contains(body, "workload-zone vault blob") {
-			t.Errorf("full health check reached vault blob without complete Nomad env:\n%s", body)
+		if !strings.Contains(body, "NOMAD_CACERT is required") || strings.Contains(body, "service health") {
+			t.Errorf("full health check went on without complete Nomad env:\n%s", body)
 		}
 	})
-	t.Run("with_nomad_env_full_profile_checks_blob", func(t *testing.T) {
+	t.Run("with_nomad_env_checks_the_submit_config", func(t *testing.T) {
 		stub := newDiagnosticsRulesStub(t)
 		bringupDir := clientDiagnosticsRulesCopyLogs(t, stub.ws)
 		stagingRoot := filepath.Join(stub.ws.dir, "stage")
@@ -1694,9 +1561,6 @@ func TestDiagnosticsRulesFullHealthCheckUsesFullProfile(t *testing.T) {
 		nomadCACert := clientDiagnosticsRulesWriteFile(t, filepath.Join(stub.ws.dir, "nomad-ca.pem"), "stand-in-ca\n", 0o600)
 		tokenFile := clientDiagnosticsRulesWriteFile(t, filepath.Join(stub.ws.dir, "nomad-token"), "token\n", 0o600)
 		configPath := clientDiagnosticsRulesWriteJSON(t, filepath.Join(stub.ws.dir, "es.json"), map[string]any{
-			"runtime_config": map[string]any{
-				"workload_zone_vault_config_ref": map[string]any{"digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-			},
 			"execution": map[string]any{"staging_root_dir": stagingRoot, "results_root_dir": resultsRoot},
 		})
 		extra := map[string]string{
@@ -1710,11 +1574,11 @@ func TestDiagnosticsRulesFullHealthCheckUsesFullProfile(t *testing.T) {
 		}
 		_, bundleDir, _ := stub.clientDiagnosticsRulesCollect(t, []string{"--category", "substrate", "--output-dir", filepath.Join(stub.ws.dir, "bundles")}, extra)
 		body := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, "checks/full-health-check.txt"))
-		if !strings.Contains(body, "workload-zone vault blob read failed") {
-			t.Errorf("full health check did not verify the runtime-config blob:\n%s", body)
+		if !strings.Contains(body, "prepare-ready: true") || !strings.Contains(body, "es submit config: missing nomad.base_url") {
+			t.Errorf("full health check did not check ES's submit config:\n%s", body)
 		}
-		if strings.Contains(body, "prepare-ready: skipped (VERIFY_RUNTIME_CONFIG=0") {
-			t.Errorf("full health check skipped runtime-config verification:\n%s", body)
+		if strings.Contains(body, "submit-ready: skipped") {
+			t.Errorf("full health check skipped the submit readiness:\n%s", body)
 		}
 	})
 }
@@ -1899,21 +1763,6 @@ func TestDiagnosticsRulesSubstrateBundleCanBeComplete(t *testing.T) {
 		t.Fatal(err)
 	}
 	tokenFile := clientDiagnosticsRulesWriteFile(t, filepath.Join(stub.ws.dir, "nomad-token"), "11111111-1111-1111-1111-111111111111\n", 0o600)
-	socketDir, err := os.MkdirTemp("", "esdiag-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = os.RemoveAll(socketDir)
-	})
-	socketPath := filepath.Join(socketDir, "agent.sock")
-	listener, err := net.Listen("unix", socketPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = listener.Close()
-	})
 	configPath := clientDiagnosticsRulesWriteJSON(t, filepath.Join(stub.ws.dir, "es-substrate.json"), map[string]any{
 		"nomad": map[string]any{
 			"base_url":           fixture.url,
@@ -1924,16 +1773,10 @@ func TestDiagnosticsRulesSubstrateBundleCanBeComplete(t *testing.T) {
 			"token_file":         tokenFile,
 		},
 		"execution": map[string]any{
-			"staging_root_dir":               stagingRoot,
-			"results_root_dir":               resultsRoot,
-			"base_image":                     "example.invalid/es:test",
-			"runtime_support_binary":         "/bin/true",
-			"spire_workload_api_socket_path": socketPath,
-		},
-		"runtime_config": map[string]any{
-			"workload_zone_vault_config_ref": map[string]any{
-				"digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-			},
+			"staging_root_dir":       stagingRoot,
+			"results_root_dir":       resultsRoot,
+			"base_image":             "example.invalid/es:test",
+			"runtime_support_binary": "/bin/true",
 		},
 	})
 	extra := map[string]string{
@@ -1946,9 +1789,7 @@ func TestDiagnosticsRulesSubstrateBundleCanBeComplete(t *testing.T) {
 		"NOMAD_ADDR":                   fixture.url,
 		"NOMAD_CACERT":                 fixture.caPath,
 		"BRINGUP_PROFILE":              "prepare-only",
-		"VERIFY_RUNTIME_CONFIG":        "0",
 		"NOMAD_TOKEN_FILE":             tokenFile,
-		"STUB_DIAGNOSTICS_BLOB_READY":  "1",
 		"STUB_DIAGNOSTICS_NOMAD_READY": "1",
 	}
 	args := []string{"--category", "substrate", "--output-dir", filepath.Join(stub.ws.dir, "bundles")}
@@ -1966,7 +1807,7 @@ func TestDiagnosticsRulesSubstrateBundleCanBeComplete(t *testing.T) {
 		t.Errorf("bundle status %q, want complete", bundle.BundleStatus)
 	}
 	fullHealth := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, "checks/full-health-check.txt"))
-	for _, text := range []string{"workload-zone vault blob:", "submit-ready: true"} {
+	for _, text := range []string{"prepare-ready: true", "submit-ready: true"} {
 		if !strings.Contains(fullHealth, text) {
 			t.Errorf("full health output lacks %q:\n%s", text, fullHealth)
 		}

@@ -41,6 +41,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -100,6 +101,17 @@ if sys.argv[2] == "--take-new-dir":
         print(json.dumps({"ok": True}))
     except (mod.Failure, OSError) as exc:
         print(json.dumps({"ok": False, "reason": str(exc)}))
+    sys.exit(0)
+if sys.argv[2] == "--remove-left-socket":
+    class Unit:
+        def unit(self, name):
+            return {"ActiveState": sys.argv[4]}
+    report = mod.Report("recover", True)
+    try:
+        mod.remove_left_socket(Unit(), report, "spire-agent.service", sys.argv[3])
+        print(json.dumps({"ok": True, "actions": report.actions}))
+    except OSError as exc:
+        print(json.dumps({"ok": False, "actions": report.actions}))
     sys.exit(0)
 if sys.argv[2] == "--unit-texts":
     print(json.dumps({k: v.decode("ascii") for k, v in mod.refresh_unit_texts(mod.Layout()).items()}, sort_keys=True))
@@ -334,12 +346,22 @@ sys.exit(mod.main(sys.argv[3:], mod.Layout(**overrides)))
 // the unit again, so a test can signal the helper inside a restart.
 // The bundle refresh units are plain records: a unit with "unit_file" is
 // loaded only while that file exists; "enable --now" and "disable --now"
-// mark a timer enabled and active (<unit>.fail-next-enable makes the next
-// enable fail once); a "oneshot" unit's start runs its argv to the end and
+// mark a unit enabled or not and start or stop it, where a timer is active
+// while it is enabled (<unit>.fail-next-enable makes the next enable fail
+// once); a "oneshot" unit's start runs its argv to the end and
 // records its result and start time; "daemon-reload" is logged and records
-// what it loaded. Such a unit reports its file as FragmentPath, the .conf
-// files in <unit file>.d as DropInPaths, and NeedDaemonReload=yes while its
-// file or drop-ins differ from what the last daemon-reload loaded.
+// what it loaded, and "enable --now" and "disable --now" load the files too.
+// Such a unit reports its file as FragmentPath, the .conf files in
+// <unit file>.d as DropInPaths, and NeedDaemonReload=yes while its file or
+// drop-ins differ from what was loaded last. A unit with "reads_requires"
+// follows the Requires= lines of what was loaded, and has the properties
+// "props_without_spire" once none of these lines names SPIRE. A unit whose
+// ExecStart=, as loaded last, is a relative path has the load state
+// bad-setting, as systemd gives it. A unit whose
+// loaded files bind it (BindsTo=) to a unit that does not run is stopped when
+// they are loaded; with "stops_slowly" the stop is a job that ends later. While
+// <unit>.failed exists, a unit that does not run is failed; reset-failed
+// removes it.
 const spireAgentHelperFakeSystemctl = `import json, os, signal, stat, subprocess, sys, time
 STATE = %q
 cfg = json.load(open(os.path.join(STATE, "units.json")))
@@ -363,8 +385,31 @@ def pid_of(u):
         return 0
     return pid if alive(pid) else 0
 
+def requires(u):
+    # A unit with "reads_requires" takes them from its files as last loaded.
+    return named(u, "Requires=") if cfg[u].get("reads_requires") else cfg[u]["requires"]
+
+def loaded_words(u, key):
+    words = []
+    for part in state_file(u, "loaded-definition").split("\n"):
+        text = part.partition("\0")[2]
+        text = "" if text == "absent" else bytes.fromhex(text).decode()
+        for line in text.split("\n"):
+            if line.startswith(key):
+                words += line.split("=", 1)[1].split()
+    return words
+
+def named(u, key):
+    return [w for w in loaded_words(u, key) if w in cfg]
+
+def load_state(u):
+    if not loaded(u):
+        return "not-found"
+    program = loaded_words(u, "ExecStart=")[:1]
+    return "bad-setting" if program and "/" in program[0] and not program[0].startswith("/") else "loaded"
+
 def dependents(u):
-    return [x for x in cfg if u in cfg[x]["requires"]]
+    return [x for x in cfg if u in requires(x)]
 
 def loaded(u):
     f = cfg[u].get("unit_file")
@@ -389,12 +434,10 @@ def start(u):
     if os.path.exists(marker):
         os.unlink(marker)
         return 1
-    for dep in cfg[u]["requires"]:
+    for dep in requires(u):
         if start(dep) != 0:
             return 1
     sock = cfg[u].get("socket")
-    if sock and os.path.lexists(sock):
-        os.unlink(sock)
     with open(os.path.join(STATE, u + ".log"), "ab") as log:
         p = subprocess.Popen(cfg[u]["argv"], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, cwd="/")
     open(pidfile(u), "w").write(str(p.pid))
@@ -402,8 +445,9 @@ def start(u):
         deadline = time.time() + 5
         while time.time() < deadline:
             try:
+                # The first socket file it sees, as the box's units do it.
                 if stat.S_ISSOCK(os.lstat(sock).st_mode):
-                    os.chmod(sock, 0o600)
+                    os.chmod(sock, cfg[u].get("socket_mode", 0o600))
                     return 0
             except OSError:
                 pass
@@ -415,6 +459,9 @@ def start(u):
 def stop(u):
     for d in dependents(u):
         stop(d)
+    job = os.path.join(STATE, u + ".job")
+    if os.path.exists(job):
+        time.sleep(0.5)
     pid = pid_of(u)
     if pid:
         os.kill(pid, signal.SIGTERM)
@@ -427,6 +474,8 @@ def stop(u):
         os.unlink(pidfile(u))
     except OSError:
         pass
+    if os.path.exists(job):
+        os.unlink(job)
     return 0
 
 def active_dependents(u):
@@ -458,12 +507,33 @@ def definition(u):
             parts.append(path + "\0absent")
     return "\n".join(parts)
 
+def load():
+    for u in cfg:
+        open(os.path.join(STATE, u + ".loaded-definition"), "w").write(definition(u))
+    for u in cfg:
+        if pid_of(u) and [w for w in named(u, "BindsTo=") if not pid_of(w)]:
+            if cfg[u].get("stops_slowly"):
+                open(os.path.join(STATE, u + ".job"), "w").write("7")
+                subprocess.Popen([sys.executable, sys.argv[0], "stop", u], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            else:
+                stop(u)
+
 args = sys.argv[1:]
 if args == ["daemon-reload"]:
     with open(os.path.join(STATE, "daemon-reloads"), "a") as fh:
         fh.write("reload\n")
-    for u in cfg:
-        open(os.path.join(STATE, u + ".loaded-definition"), "w").write(definition(u))
+    # hold-reload holds how many reloads still go through before one is held.
+    hold = os.path.join(STATE, "hold-reload")
+    through = int(open(hold).read()) if os.path.exists(hold) else 1
+    if through:
+        if os.path.exists(hold):
+            open(hold, "w").write(str(through - 1))
+    else:
+        with open(os.path.join(STATE, "held-reloads"), "a") as fh:
+            fh.write("reload\n")
+        while os.path.exists(hold):
+            time.sleep(0.05)
+    load()
     sys.exit(0)
 if len(args) == 3 and args[0] in ("enable", "disable") and args[1] == "--now":
     unit = args[2]
@@ -478,7 +548,17 @@ if len(args) == 3 and args[0] in ("enable", "disable") and args[1] == "--now":
         open(marker, "w").close()
     elif os.path.exists(marker):
         os.unlink(marker)
-    sys.exit(0)
+    load()
+    rc = 0 if cfg[unit].get("timer") else start(unit) if args[0] == "enable" else stop(unit)
+    if cfg[unit].get("leaves"):
+        # Something the unit started lives on: a folder that turns up in /proc.
+        os.rename(*cfg[unit]["leaves"])
+    if cfg[unit].get("stops"):
+        stop(cfg[unit]["stops"])
+    if cfg[unit].get("restarts"):
+        stop(cfg[unit]["restarts"])
+        start(cfg[unit]["restarts"])
+    sys.exit(rc)
 cmd, unit = args[0], args[1]
 if unit not in cfg:
     sys.exit(5)
@@ -487,17 +567,25 @@ if cmd == "show":
     pid = pid_of(unit)
     enabled = os.path.exists(os.path.join(STATE, unit + ".enabled"))
     active = enabled if cfg[unit].get("timer") else bool(pid)
-    values = {"ActiveState": "active" if active else "inactive", "SubState": "running" if pid else "dead",
+    failed = os.path.exists(os.path.join(STATE, unit + ".failed"))
+    values = {"Requires": " ".join(requires(unit)), "RequiredBy": " ".join(dependents(unit)), "WantedBy": "multi-user.target" if enabled else "",
+              "ActiveState": "active" if active else "failed" if failed else "inactive", "SubState": "running" if pid else "dead",
               "MainPID": str(pid), "NRestarts": "0", "RuntimeDirectory": cfg[unit].get("runtime_directory", ""),
-              "LoadState": "loaded" if loaded(unit) else "not-found",
+              "LoadState": load_state(unit),
               "UnitFileState": "enabled" if enabled else ("disabled" if loaded(unit) else ""),
               "Result": state_file(unit, "result", "success"), "ExecMainStartTimestamp": state_file(unit, "started"),
               "ExecMainStatus": state_file(unit, "status", "0"),
               "FragmentPath": cfg[unit]["unit_file"] if cfg[unit].get("unit_file") and loaded(unit) else "",
-              "DropInPaths": " ".join(dropins(unit)),
+              "DropInPaths": " ".join(dropins(unit)), "Job": state_file(unit, "job"),
               "NeedDaemonReload": "yes" if cfg[unit].get("unit_file") and loaded(unit) and definition(unit) != state_file(unit, "loaded-definition", None) else "no"}
+    values.update(cfg[unit].get("props", {}))
+    if not [u for u in requires(unit) if u.startswith("spire-")]:
+        values.update(cfg[unit].get("props_without_spire", {}))
     for p in props:
         print(p + "=" + values.get(p, ""))
+    sys.exit(0)
+if cmd == "reset-failed":
+    os.unlink(os.path.join(STATE, unit + ".failed"))
     sys.exit(0)
 if cmd == "start":
     sys.exit(start(unit))
@@ -520,17 +608,22 @@ sys.exit(1)
 `
 
 // The fake setpriv accepts exactly the argument form the helper uses, for
-// the expected account, logs it and runs the command as the test user.
-const spireAgentHelperFakeSetpriv = `import json, os, sys
+// the expected account, logs it and runs the command as the test user. The one
+// agent that the helper starts itself must end with the helper.
+const spireAgentHelperFakeSetpriv = `import ctypes, json, os, sys
 LOG, USER, GROUP = %q, %q, %q
 args = sys.argv[1:]
-expected = ["--reuid=" + USER, "--regid=" + GROUP, "--init-groups", "--reset-env", "--"]
-if args[:5] != expected or len(args) < 6:
+expected = ["--reuid=" + USER, "--regid=" + GROUP, "--init-groups", "--reset-env"] + ["--pdeathsig=KILL"] * ("-joinTokenFile" in args) + ["--"]
+command = args[len(expected):]
+if args[:len(expected)] != expected or not command:
     sys.stderr.write("fake setpriv: unexpected arguments %%r\n" %% (args,))
     sys.exit(97)
 with open(LOG, "a") as fh:
     fh.write(json.dumps({"tool": "setpriv", "argv": args}) + "\n")
-os.execve(args[5], args[5:], {"PATH": "/usr/local/bin:/bin:/usr/bin", "HOME": "/", "USER": USER, "LOGNAME": USER})
+if "--pdeathsig=KILL" in expected:
+    PR_SET_PDEATHSIG, SIGKILL = 1, 9
+    ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, SIGKILL)
+os.execve(command[0], command, {"PATH": "/usr/local/bin:/bin:/usr/bin", "HOME": "/", "USER": USER, "LOGNAME": USER})
 `
 
 // A shim in front of a real SPIRE binary logs its argv, and for
@@ -917,6 +1010,7 @@ func newSPIREAgentHelperBox(t *testing.T, svidTTL string) *spireAgentHelperBox {
 		"spire_server_bin":      shimServer,
 		"spire_agent_bin":       shimAgent,
 		"systemctl_bin":         b.systemctl,
+		"proc_dir":              emptyProcDir(t, root),
 		"setpriv_bin":           setpriv,
 		"openssl_bin":           openssl,
 		"tmpfiles_bin":          tmpfiles,
@@ -933,6 +1027,18 @@ func newSPIREAgentHelperBox(t *testing.T, svidTTL string) *spireAgentHelperBox {
 	}
 	b.writeJSON(b.layoutPath, layout)
 	return b
+}
+
+// emptyProcDir is a /proc without a process other than the reader. The tests
+// start SPIRE themselves, which the helpers would take for programs that
+// systemd does not know.
+func emptyProcDir(t *testing.T, root string) string {
+	t.Helper()
+	dir := filepath.Join(root, "proc")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 func (b *spireAgentHelperBox) write(path, content string, mode os.FileMode) {
@@ -2141,6 +2247,183 @@ func (w *spireAgentHelperProcWatch) finish() map[string]bool {
 	return w.lines
 }
 
+// A SIGKILL leaves the helper no time to stop the agent that it started to get
+// a new identity, and systemd does not know that agent. It ends with the helper.
+func TestRemoteAlphaSPIREAgentRecoverLeavesNoAgentWhenKilled(t *testing.T) {
+	t.Parallel()
+	b := newSPIREAgentHelperBox(t, "60s")
+	b.bootstrapLikeTheBox()
+	b.helper("pin", "--apply").expect(t, 0, "ok")
+	b.ctl("stop", "spire-agent.service")
+	// recover gives a new identity to an agent that has none.
+	forget := func() {
+		t.Helper()
+		for _, path := range spireAgentHelperGlob(t, filepath.Join(b.dataDir, "*")) {
+			if err := os.RemoveAll(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(1100 * time.Millisecond) // the name of recover's backup is a second
+	}
+	forget()
+	// The shim holds the agent at its start, still under the helper's account.
+	b.write(b.holdAttest, "", 0o644)
+	helper, _ := b.startHelper("recover", "--apply")
+	b.waitFor("the held attesting run", 60*time.Second, func() bool { return b.attestingRuns() == 1 })
+	attesting := func() []int {
+		found := []int{}
+		procs, _ := filepath.Glob("/proc/[0-9]*/cmdline")
+		for _, p := range procs {
+			if data, err := os.ReadFile(p); err == nil && strings.Contains(string(data), "-joinTokenFile\x00"+b.scratch) {
+				pid, _ := strconv.Atoi(filepath.Base(filepath.Dir(p)))
+				found = append(found, pid)
+			}
+		}
+		return found
+	}
+	if len(attesting()) != 1 {
+		t.Fatalf("while the helper waits for its agent, these run: %v", attesting())
+	}
+	kill := func() {
+		t.Helper()
+		if err := helper.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		_ = helper.Wait()
+		b.waitFor("the agent to end with its helper", 20*time.Second, func() bool { return len(attesting()) == 0 })
+	}
+	kill()
+
+	// An agent that already serves its socket ends too, also while another
+	// account holds a connection.
+	if err := os.Remove(b.holdAttest); err != nil {
+		t.Fatal(err)
+	}
+	// Time for the test between the new identity and the helper's next look.
+	b.setLayout("poll_interval_seconds", 4)
+	attested := func() bool {
+		id, _ := b.localAgentID(b.dataDir)
+		_, err := os.Lstat(b.agentSock)
+		return id != "" && err == nil && len(attesting()) == 1
+	}
+	forget()
+	helper, _ = b.startHelper("recover", "--apply")
+	b.waitFor("the agent's new identity", 60*time.Second, attested)
+	held, err := net.Dial("unix", b.agentSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	kill()
+	if info, err := os.Lstat(b.agentSock); err != nil || info.Mode().Perm() == 0o600 {
+		t.Errorf("the ended agent's socket: %v, %v; want it left open, for the next recover to remove", info, err)
+	}
+
+	// The helper ends an agent that does not react to TERM with KILL. The
+	// socket that this one leaves is gone before the unit starts, so the
+	// unit closes the new one.
+	forget()
+	helper, out := b.startHelper("recover", "--apply")
+	b.waitFor("the agent's next identity", 60*time.Second, attested)
+	if err := syscall.Kill(attesting()[0], syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	if err := helper.Wait(); err != nil {
+		t.Fatalf("recover with an agent that does not end: %v\n%s", err, out)
+	}
+	if want := "removed " + b.agentSock + ", left by a program that was killed"; !strings.Contains(out.String(), want) {
+		t.Errorf("recover does not say %q:\n%s", want, out)
+	}
+	info, err := os.Lstat(b.agentSock)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("the agent's socket after recover: %v, %v; want mode 0600", info, err)
+	}
+}
+
+// Only the socket file of a unit that does not run goes. The folder belongs to
+// SPIRE's account, so a link in it, or in its place, must lead nowhere.
+func TestRemoteAlphaSPIREAgentRemovesOnlyALeftSocket(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		state, kind string
+		ok, removed bool
+	}{
+		"stopped unit":          {"inactive", "socket", true, true},
+		"failed unit":           {"failed", "socket", true, true},
+		"running unit":          {"active", "socket", true, false},
+		"unit that starts":      {"activating", "socket", true, false},
+		"unit that stops":       {"deactivating", "socket", true, false},
+		"file":                  {"inactive", "file", true, false},
+		"link to a socket":      {"inactive", "link", true, false},
+		"nothing there":         {"inactive", "nothing", true, false},
+		"no folder":             {"inactive", "no folder", true, false},
+		"folder that is a link": {"inactive", "folder link", false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root, err := os.MkdirTemp("", "left") // short, for the socket's name
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(root) })
+			folder := filepath.Join(root, "sockets")
+			path, real := filepath.Join(folder, "agent.sock"), filepath.Join(root, "real.sock")
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			listen := func(path string) {
+				t.Helper()
+				listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+				must(err)
+				listener.SetUnlinkOnClose(false)
+				must(listener.Close())
+			}
+			if tc.kind != "no folder" {
+				must(os.Mkdir(folder, 0o755))
+			}
+			switch tc.kind {
+			case "socket":
+				listen(path)
+			case "file":
+				must(os.WriteFile(path, nil, 0o600))
+			case "link":
+				listen(real)
+				must(os.Symlink(real, path))
+			case "folder link":
+				real = path
+				listen(path)
+				must(os.Symlink(folder, filepath.Join(root, "link")))
+				path = filepath.Join(root, "link", "agent.sock")
+			}
+			code, out, stderr := spireAgentHelperDriverRun(t, "--remove-left-socket", path, tc.state)
+			var res struct {
+				OK      bool
+				Actions []string
+			}
+			if code != 0 || json.Unmarshal([]byte(out), &res) != nil {
+				t.Fatalf("exit %d: %s %s", code, out, stderr)
+			}
+			want := []string{}
+			if tc.removed {
+				want = []string{"removed " + path + ", left by a program that was killed"}
+			}
+			if res.OK != tc.ok || !slices.Equal(res.Actions, want) {
+				t.Errorf("got %+v, want ok %v and %q", res, tc.ok, want)
+			}
+			there := tc.kind != "nothing" && tc.kind != "no folder" && !tc.removed
+			if _, err := os.Lstat(path); (err == nil) != there {
+				t.Errorf("%s: %v, want it there: %v", path, err, there)
+			}
+			if _, err := os.Lstat(real); strings.Contains(tc.kind, "link") && err != nil {
+				t.Errorf("the socket behind the link: %v", err)
+			}
+		})
+	}
+}
+
 // expireAgent stops the agent unit and waits until its SVID has expired.
 // The agent's own SVID can be newer than the server's record: SPIRE
 // promotes a renewed SVID in the record only when the agent first presents
@@ -2622,6 +2905,7 @@ func TestRemoteAlphaSPIREAgentLayoutPinsBoxValues(t *testing.T) {
 		"spire_server_bin":       "/usr/local/bin/spire-server",
 		"spire_agent_bin":        "/usr/local/bin/spire-agent",
 		"systemctl_bin":          "/usr/bin/systemctl",
+		"proc_dir":               "/proc",
 		"setpriv_bin":            "/usr/bin/setpriv",
 		"openssl_bin":            "/usr/bin/openssl",
 		"tmpfiles_bin":           "/usr/bin/systemd-tmpfiles",

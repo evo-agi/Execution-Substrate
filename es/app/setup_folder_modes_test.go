@@ -27,7 +27,7 @@ func TestSetupScriptsMakeNoFolderThatItsGroupCanWrite(t *testing.T) {
 			name: "72_supported_local_setup.sh",
 			body: `source "$1/72_supported_local_setup.sh"
 uname() { echo Linux; }
-for step in require_command stop_background_process stop_vault_dev_listener $(compgen -A function | grep -E '^preflight_supported_local_setup_'); do
+for step in require_command stop_background_process $(compgen -A function | grep -E '^preflight_supported_local_setup_'); do
   eval "$step() { :; }"
 done
 detect_docker_bridge_gateway() { echo 10.0.0.1; }

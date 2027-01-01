@@ -13,11 +13,9 @@ unset remote_alpha_runtime_security_boundary_helper_path remote_alpha_runtime_se
 
 remote_alpha_runtime_security_boundary_schema="execution-substrate.remote-alpha.runtime-security-boundary-check.v1"
 remote_alpha_runtime_security_boundary_default_config_path="/etc/execution-substrate/es.json"
-remote_alpha_runtime_security_boundary_default_workload_zone_config_path="/etc/execution-substrate/vault/workload-zone-vault-config.json"
 
 remote_alpha_runtime_security_boundary_defaults() {
   REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH="${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH:-${remote_alpha_runtime_security_boundary_default_config_path}}"
-  REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_WORKLOAD_ZONE_CONFIG_PATH="${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_WORKLOAD_ZONE_CONFIG_PATH:-${remote_alpha_runtime_security_boundary_default_workload_zone_config_path}}"
   REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH="${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH:-}"
   REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_ACCEPT_CVE_31431_MITIGATION_RISK="${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_ACCEPT_CVE_31431_MITIGATION_RISK:-0}"
 }
@@ -29,7 +27,6 @@ Usage:
 
 Optional flags:
   --config-path </path/to/es.json>
-  --workload-zone-config-path </path/to/workload-zone-vault-config.json>
   --summary-path <runtime-security-boundary-check.json>
   --accept-cve-31431-mitigation-risk-for-internal-alpha
   --help
@@ -47,10 +44,6 @@ remote_alpha_runtime_security_boundary_parse_args() {
     case "$1" in
       --config-path)
         REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH="$2"
-        shift 2
-        ;;
-      --workload-zone-config-path)
-        REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_WORKLOAD_ZONE_CONFIG_PATH="$2"
         shift 2
         ;;
       --summary-path)
@@ -96,8 +89,11 @@ text = summary_path.read_text(encoding="utf-8")
 
 secret_patterns = [
     re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
-    re.compile(r"(?:^|[^A-Za-z0-9])(?:hvs|s|b)\.[A-Za-z0-9._-]{12,}"),
+    # Vault's service, batch and recovery tokens; before Vault 1.10 without "hv".
+    re.compile(r"(?:^|[^A-Za-z0-9])(?:hv)?[sbr]\.[A-Za-z0-9._-]{12,}"),
     re.compile(r"sk-[A-Za-z0-9]{20,}"),
+    # API keys that name their kind, such as sk-ant-... and sk-proj-...
+    re.compile(r"(?:^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}"),
     re.compile(r"-----BEGIN(?: [A-Z0-9]+)? PRIVATE KEY-----"),
     re.compile(r'(?i)(?:unseal[_ -]?key|root[_ -]?token|client[_ -]?token)["' + "'" + r']?\s*[:=]\s*["' + "'" + r']?[A-Za-z0-9+/=._-]{8,}'),
     re.compile(r'(?i)raw[_ -]?secret[_ -]?payload["' + "'" + r']?\s*[:=]\s*["' + "'" + r']?[A-Za-z0-9+/=._-]{8,}'),
@@ -114,8 +110,11 @@ overclaim_patterns = [
     re.compile(r"production safety proof", re.IGNORECASE),
 ]
 
+# JSON writes a line break as \n. That "n" would make a key at the start of a line
+# look like the end of a word, so every escape becomes a space first.
+unescaped = re.sub(r"\\(?:u[0-9a-fA-F]{4}|.)", " ", text)
 for pattern in secret_patterns:
-    if pattern.search(text):
+    if pattern.search(unescaped):
         raise SystemExit(f"summary contains secret-like material matching {pattern.pattern}: {summary_path}")
 for pattern in overclaim_patterns:
     if pattern.search(text):
@@ -210,7 +209,6 @@ remote_alpha_runtime_security_boundary_main() {
   python3 -I - \
     "${remote_alpha_runtime_security_boundary_schema}" \
     "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH}" \
-    "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_WORKLOAD_ZONE_CONFIG_PATH}" \
     "${summary_tmp_path}" \
     "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_ACCEPT_CVE_31431_MITIGATION_RISK}" <<'PY' || return 1
 import json
@@ -227,9 +225,8 @@ from datetime import datetime, timezone
 
 SCHEMA = sys.argv[1]
 CONFIG_PATH = pathlib.Path(sys.argv[2])
-WORKLOAD_ZONE_CONFIG_PATH = pathlib.Path(sys.argv[3])
-SUMMARY_PATH = pathlib.Path(sys.argv[4])
-ACCEPT_CVE_31431_MITIGATION_RISK = str(sys.argv[5]).lower() in {"1", "true", "yes"}
+SUMMARY_PATH = pathlib.Path(sys.argv[3])
+ACCEPT_CVE_31431_MITIGATION_RISK = str(sys.argv[4]).lower() in {"1", "true", "yes"}
 
 NON_AUTHORITY_LABELS = [
     "not_service_health",
@@ -289,6 +286,124 @@ def run_command(args):
         )
     except FileNotFoundError:
         return None
+
+
+def unit_properties(unit, names, *options):
+    """What systemd says of a unit; nothing without systemd."""
+    proc = run_command(["systemctl", "show", unit, "--property=" + ",".join(names), *options])
+    return dict(line.split("=", 1) for line in (proc.stdout if proc else "").splitlines() if "=" in line)
+
+
+# --- SPIRE's state ---
+# Whether SPIRE is on, switched off or neither on this host. The SPIRE agent
+# helper (scripts/internal/remote_alpha_spire_agent.py, which the SPIRE switch
+# uses), the ES upgrade (scripts/internal/remote_alpha_upgrade_es.py) and the
+# runtime security boundary checker
+# (scripts/internal/remote_alpha_runtime_security_boundary_check.sh) carry this
+# block word for word, and a test holds them together.
+SPIRE_UNITS = ("execution-substrate-spire-bundle-refresh.timer", "spire-agent.service", "spire-server.service")
+SPIRE_UNIT_PROPERTIES = ("LoadState", "ActiveState", "UnitFileState", "MainPID")
+SPIRE_PROGRAMS = ("spire-agent", "spire-server")
+SPIRE_ACCOUNT = "spire"
+
+
+def spire_unit_state(props):
+    """on, off, absent, or what systemd says when it is none of them. Off is
+    stopped and not started at boot. A unit that is stopped but still starts at
+    boot, or that failed, is not off: something else stopped it. A unit without
+    a file is absent only when it does not run either."""
+    active, enabled = props.get("ActiveState") or "unknown", props.get("UnitFileState") or "unknown"
+    if props.get("LoadState") == "not-found":
+        return "absent" if active == "inactive" else f"{active} without a unit file"
+    return {("active", "enabled"): "on", ("inactive", "disabled"): "off"}.get((active, enabled), f"{active} and {enabled}")
+
+
+def spire_may_own(proc_dir, pid, account):
+    """Whether root or SPIRE's account runs the process, on the host itself.
+    Every account, and a run in its container, can start a program under
+    SPIRE's name, but only these two can read SPIRE's data. status gives the
+    account, the real one first: a process can make its files in /proc belong
+    to root."""
+    with open(os.path.join(proc_dir, pid, "status"), "rb") as handle:
+        uid = next(int(line.split()[1]) for line in handle if line.startswith(b"Uid:"))
+    try:
+        accounts = (0, pwd.getpwnam(account).pw_uid)
+    except KeyError:
+        accounts = (0,)  # this host has no such account
+    if uid not in accounts:
+        return False
+    try:
+        namespace, host = (os.readlink(os.path.join(proc_dir, name, "ns", "pid")) for name in (pid, "self"))
+    except (FileNotFoundError, ProcessLookupError):
+        raise
+    except OSError:
+        return True  # only root may look; better one too many than one missed
+    return namespace == host
+
+
+def spire_processes(proc_dir, account):
+    """(PID, program) of each SPIRE agent and server that runs, whatever
+    started it. Their other commands, such as a health check, do not count."""
+    found = []
+    for pid in sorted((name for name in os.listdir(proc_dir) if name.isdigit()), key=int):
+        try:
+            with open(os.path.join(proc_dir, pid, "cmdline"), "rb") as handle:
+                argv = handle.read().split(b"\0")
+            program = os.path.basename(argv[0]).decode("utf-8", "replace")
+            if program in SPIRE_PROGRAMS and argv[1:2] == [b"run"] and spire_may_own(proc_dir, pid, account):
+                found.append((pid, program))
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # it ended in the meantime
+    return found
+
+
+def spire_state(show, units=SPIRE_UNITS, proc_dir="/proc", account=SPIRE_ACCOUNT):
+    """(state, units, strays). state is on, off, absent or, when it is none of
+    them, mixed. units has the state of each unit, and strays the SPIRE
+    programs that run outside the units: with one of those SPIRE is neither on
+    nor off, whatever systemd says. Without the server, the last of units, it is
+    not on. show(unit) gives SPIRE_UNIT_PROPERTIES."""
+    props = {unit: show(unit) for unit in units}
+    states = {unit: spire_unit_state(p) for unit, p in props.items()}
+    main = {p.get("MainPID") for p in props.values()}
+    strays = [(pid, program) for pid, program in spire_processes(proc_dir, account) if pid not in main]
+    kinds = set(states.values()) - {"absent"} or {"absent"}
+    state = "mixed" if strays or len(kinds) > 1 or not kinds <= {"on", "off", "absent"} else kinds.pop()
+    if state == "on" and states[units[-1]] == "absent":
+        state = "mixed"
+    return state, states, strays
+
+
+def spire_stray_text(strays):
+    """One line that names the programs and how to end them."""
+    return (", ".join(f"process {pid} runs {program}" for pid, program in strays) + " outside systemd's units; end "
+            f"{'it' if len(strays) == 1 else 'them'} with sudo kill -9 {' '.join(pid for pid, _ in strays)}")
+
+
+# --- end of SPIRE's state ---
+
+
+# --- the running ES ---
+# Whether es.json says what the running ES does. The SPIRE switch
+# (scripts/internal/remote_alpha_identity_services.py) and the runtime security
+# boundary checker
+# (scripts/internal/remote_alpha_runtime_security_boundary_check.sh) carry this
+# block word for word, and a test holds them together.
+ES_START_PROPERTIES = ("MainPID", "ExecMainStartTimestamp")
+
+
+def es_may_predate_its_config(props, changed):
+    """Whether an ES runs that may have started before its configuration last
+    changed, at the time changed (its st_ctime), and so still does what the
+    file said before. props are ES_START_PROPERTIES as `systemctl show
+    --timestamp=unix` prints them: the second of the start, cut off, so a start
+    in the second of the change counts as earlier."""
+    start = props.get("ExecMainStartTimestamp", "")
+    after = start.startswith("@") and start[1:].isdigit() and int(start[1:]) >= changed
+    return props.get("MainPID") != "0" and not after
+
+
+# --- end of the running ES ---
 
 
 def service_show(service_name):
@@ -1089,19 +1204,30 @@ if not isinstance(execution, dict):
     execution = {}
 
 runtime_support_binary = str(execution.get("runtime_support_binary") or "").strip()
+# Current ES gives no run an identity and refuses a configuration that names
+# the SPIRE agent's socket. An ES that takes one is older than this checker.
 spire_socket_path = str(execution.get("spire_workload_api_socket_path") or "").strip()
 spire_socket = socket_meta(spire_socket_path)
-
-workload_zone_payload, workload_zone_error = read_json_file(WORKLOAD_ZONE_CONFIG_PATH)
-vault_config = {}
-if isinstance(workload_zone_payload, dict):
-    vault_config = workload_zone_payload.get("vault_config") or {}
-if not isinstance(vault_config, dict):
-    vault_config = {}
+try:
+    es_is_older_than_config = es_may_predate_its_config(
+        unit_properties("es.service", ES_START_PROPERTIES, "--timestamp=unix"), CONFIG_PATH.stat().st_ctime
+    )
+except OSError:
+    es_is_older_than_config = True
 
 nomad_service, nomad_service_error = service_show("nomad")
 vault_service, vault_service_error = service_show("vault")
-selector_info, selector_error = spire_selectors()
+proc_dir = os.environ.get("REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_PROC_DIR", "/proc")
+try:
+    spire_now, spire_units, spire_strays = spire_state(
+        lambda unit: unit_properties(unit, SPIRE_UNIT_PROPERTIES), proc_dir=proc_dir
+    )
+except FileNotFoundError:
+    # Not a Linux host, so no Remote Alpha box either.
+    spire_now, spire_units, spire_strays = "unknown", {}, []
+# How scripts/remote_alpha_identity_services.sh off leaves SPIRE.
+spire_switched_off = spire_now == "off"
+selector_info, selector_error = (None, "") if spire_switched_off else spire_selectors()
 nomad_role_context = collect_nomad_role_evidence(nomad_service)
 
 uname_proc = run_command(["uname", "-a"])
@@ -1150,6 +1276,11 @@ runtime_inventory = {
     "os_release": os_release,
     "packages": package_inventory,
     "services": service_inventory,
+    "spire": {
+        "state": spire_now,
+        "units": spire_units,
+        "programs_outside_units": [{"pid": pid, "program": program} for pid, program in spire_strays],
+    },
 }
 
 cve_readiness = {
@@ -1334,52 +1465,80 @@ add_surface(
     "runtime_helper_root_start_posture",
     "accepted_compatibility_edge",
     "warning",
-    "The ES runtime helper/supervisor still starts from root as a documented compatibility edge.",
+    "The ES runtime supervisor still starts from root as a documented compatibility edge.",
     **runtime_helper_details,
 )
 
-spire_traversal_details = {
-    "helper_private": True,
-    "raw_socket_visible_to_workloads": False,
-    "workload_endpoint_env": "EXEC_WORKLOAD_IDENTITY_ENDPOINT",
-    "configured_host_socket_path": spire_socket.get("path") or "",
-    "host_socket_exists": bool(spire_socket.get("exists")),
-    "host_socket_is_unix_socket": bool(spire_socket.get("is_socket")),
-    "observation_status": "observed",
-}
-if not spire_socket_path:
-    spire_traversal_details["observation_status"] = "not_evaluated"
-    spire_traversal_details["observation_reason"] = config_error or "execution.spire_workload_api_socket_path was not available"
-add_surface(
+def add_run_identity_surface(name, summary, older_summary, **details):
+    """A surface that depends on whether ES gives its runs an identity."""
+    details["runs_have_an_identity"] = bool(spire_socket_path)
+    details["observation_status"] = "observed"
+    if spire_socket_path:
+        add_surface(
+            name,
+            "accepted_compatibility_edge",
+            "warning",
+            older_summary + " This ES is older than this checker; current ES gives no run an identity.",
+            **details,
+        )
+        return
+    if config_error or not execution:
+        details["runs_have_an_identity"] = "unknown"
+        details["observation_status"] = "not_evaluated"
+        details["observation_reason"] = config_error or "the ES configuration has no execution part"
+        summary = "Not evaluated: only the ES configuration says whether runs have a workload identity."
+    elif es_is_older_than_config:
+        details["runs_have_an_identity"] = "unknown"
+        details["observation_status"] = "not_evaluated"
+        details["observation_reason"] = "es.service may have started before the ES configuration last changed"
+        summary = "Not evaluated: the running ES may still do what its configuration said before the last change."
+    add_surface(name, "current_invariant", "info", summary, **details)
+
+
+add_run_identity_surface(
     "spire_helper_private_socket_traversal",
-    "accepted_compatibility_edge",
-    "warning",
+    "No run has a workload identity, so no run gets the raw SPIRE socket and none starts the identity helper.",
     "Raw SPIRE traversal remains helper-private; workloads must not receive direct raw-socket access.",
-    **spire_traversal_details,
+    helper_private=True,
+    raw_socket_visible_to_workloads=False,
+    workload_endpoint_env="EXEC_WORKLOAD_IDENTITY_ENDPOINT",
+    configured_host_socket_path=spire_socket.get("path") or "",
+    host_socket_exists=bool(spire_socket.get("exists")),
+    host_socket_is_unix_socket=bool(spire_socket.get("is_socket")),
 )
 
-broad_root_details = {
-    "alpha_only": True,
-    "selectors": ["unix:gid:0", "unix:uid:0"],
-    "observation_status": "observed",
-}
-if selector_info is None:
-    broad_root_details["observation_status"] = "not_evaluated"
-    broad_root_details["observation_reason"] = selector_error
+if spire_switched_off:
+    add_surface(
+        "broad_root_selector_posture",
+        "evidence_only",
+        "info",
+        "SPIRE is switched off, so its broad root selectors give no process an identity.",
+        observation_status="observed",
+        switched_off=True,
+    )
 else:
-    broad_root_details.update(selector_info)
-add_surface(
-    "broad_root_selector_posture",
-    "accepted_compatibility_edge",
-    "warning",
-    "The current broad root selector posture remains an Alpha-only compatibility edge.",
-    **broad_root_details,
-)
+    broad_root_details = {
+        "alpha_only": True,
+        "selectors": ["unix:gid:0", "unix:uid:0"],
+        "observation_status": "observed",
+        "switched_off": False,
+    }
+    if selector_info is None:
+        broad_root_details["observation_status"] = "not_evaluated"
+        broad_root_details["observation_reason"] = selector_error
+    else:
+        broad_root_details.update(selector_info)
+    add_surface(
+        "broad_root_selector_posture",
+        "accepted_compatibility_edge",
+        "warning",
+        "The current broad root selector posture remains an Alpha-only compatibility edge.",
+        **broad_root_details,
+    )
 
-add_surface(
+add_run_identity_surface(
     "workload_visible_identity_endpoint_contract",
-    "current_invariant",
-    "info",
+    "No run has a workload identity, so none gets an identity endpoint or a raw SPIRE socket.",
     "Workloads must discover identity through the workload-visible endpoint contract, not a raw SPIRE socket.",
     endpoint_env_var="EXEC_WORKLOAD_IDENTITY_ENDPOINT",
     raw_spire_socket_exposed_to_workloads=False,
@@ -1426,25 +1585,12 @@ add_surface(
     raw_secret_payload_persisted=False,
 )
 
-workload_zone_details = {
-    "workload_side_auth": True,
-    "es_brokers_vault_tokens": False,
-    "workload_zone_config_path": os.fspath(WORKLOAD_ZONE_CONFIG_PATH),
-    "vault_address": str(vault_config.get("address") or "").strip(),
-    "auth_mount": str(vault_config.get("auth_mount") or "").strip(),
-    "auth_role": str(vault_config.get("auth_role") or "").strip(),
-    "jwt_audience": str(vault_config.get("jwt_audience") or "").strip(),
-    "observation_status": "observed",
-}
-if not vault_config:
-    workload_zone_details["observation_status"] = "not_evaluated"
-    workload_zone_details["observation_reason"] = workload_zone_error or "vault_config was not available"
-add_surface(
+add_run_identity_surface(
     "workload_zone_handoff_posture",
-    "accepted_compatibility_edge",
-    "warning",
+    "No run logs in to Vault: ES hands no run a Vault address, role or login.",
     "Workload-side Vault auth remains a non-secret handoff boundary; ES stages metadata only and does not broker tokens.",
-    **workload_zone_details,
+    workload_side_auth=bool(spire_socket_path),
+    es_brokers_vault_tokens=False,
 )
 
 add_surface(
@@ -1573,7 +1719,6 @@ summary = {
         "effective_uid": os.geteuid(),
         "effective_user": effective_user,
         "config_path": os.fspath(CONFIG_PATH),
-        "workload_zone_config_path": os.fspath(WORKLOAD_ZONE_CONFIG_PATH),
     },
     "runtime_inventory": runtime_inventory,
     "cve_readiness": cve_readiness,

@@ -1,7 +1,6 @@
 package admission
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -434,11 +433,8 @@ func TestOperationalPlanRefusesEachUnsupportedRequirement(t *testing.T) {
 			c.resolved.plan.runtimeCommand.arguments = append(append([]string(nil), c.resolved.plan.runtimeCommand.arguments...), "other")
 			setArgv(c, []string{"wanted"})
 		},
-		"host datacenter differs": func(c *candidate) { c.realm.datacenter += "-other" },
-		"host owner differs":      func(c *candidate) { c.realm.owner.UID++ },
-		"host spire directory differs": func(c *candidate) {
-			c.realm.spireSocket = filepath.Join(filepath.Dir(c.realm.spireSocket), "other", "spire.sock")
-		},
+		"host datacenter differs":          func(c *candidate) { c.realm.datacenter += "-other" },
+		"host owner differs":               func(c *candidate) { c.realm.owner.UID++ },
 		"placement staging root differs":   func(c *candidate) { c.resolved.custodyPlacement.stagingRootDir += "-other" },
 		"placement results root differs":   func(c *candidate) { c.resolved.custodyPlacement.resultsRootDir += "-other" },
 		"empty image issuer":               func(c *candidate) { c.realm.imageIssuer = "" },
@@ -456,17 +452,16 @@ func TestOperationalPlanRefusesEachUnsupportedRequirement(t *testing.T) {
 
 func TestOperationalRealmEncodingBoundsEachStringField(t *testing.T) {
 	base := operationalRealm{host: "host", region: "region", datacenter: "dc",
-		staging: "/staging", results: "/results", spireSocket: "/run/spire.sock"}
+		staging: "/staging", results: "/results"}
 	for name, field := range map[string]struct {
 		max int
 		set func(*operationalRealm, int)
 	}{
-		"host":         {253, func(r *operationalRealm, n int) { r.host = strings.Repeat("h", n) }},
-		"region":       {63, func(r *operationalRealm, n int) { r.region = strings.Repeat("r", n) }},
-		"datacenter":   {63, func(r *operationalRealm, n int) { r.datacenter = strings.Repeat("d", n) }},
-		"staging":      {512, func(r *operationalRealm, n int) { r.staging = "/" + strings.Repeat("s", n-1) }},
-		"results":      {512, func(r *operationalRealm, n int) { r.results = "/" + strings.Repeat("o", n-1) }},
-		"spire socket": {512, func(r *operationalRealm, n int) { r.spireSocket = "/" + strings.Repeat("p", n-1) }},
+		"host":       {253, func(r *operationalRealm, n int) { r.host = strings.Repeat("h", n) }},
+		"region":     {63, func(r *operationalRealm, n int) { r.region = strings.Repeat("r", n) }},
+		"datacenter": {63, func(r *operationalRealm, n int) { r.datacenter = strings.Repeat("d", n) }},
+		"staging":    {512, func(r *operationalRealm, n int) { r.staging = "/" + strings.Repeat("s", n-1) }},
+		"results":    {512, func(r *operationalRealm, n int) { r.results = "/" + strings.Repeat("o", n-1) }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			atLimit := base
@@ -579,10 +574,6 @@ func TestOperationalOriginalEncodingBoundsImageAndPlacement(t *testing.T) {
 		"placement results": {512, func(realm *operationalRealm, r *resolvedExecution, n int) {
 			realm.results = path('o', n)
 			r.custodyPlacement.resultsRootDir = realm.results
-		}},
-		"placement spire socket": {512, func(realm *operationalRealm, r *resolvedExecution, n int) {
-			realm.spireSocket = path('p', n)
-			r.host.spireSourceDir = filepath.Dir(realm.spireSocket)
 		}},
 		"placement datacenter": {63, func(realm *operationalRealm, r *resolvedExecution, n int) {
 			realm.datacenter = strings.Repeat("d", n)
@@ -1672,11 +1663,7 @@ func TestOperationalStageCreateFailureStopsBeforeMaterialize(t *testing.T) {
 
 func TestOperationalMaterializeFailureAfterLastFileStopsBeforeStamp(t *testing.T) {
 	f := makeOperationalFixture(t, "")
-	original := operationalV2Original(t, f)
-	last := "run/platform/es-runtime-support"
-	if len(original.resolved.material.trust.vaultCACertBytes) > 0 || len(original.resolved.material.trust.workloadTLSBundleBytes) > 0 {
-		last = "run/platform/workload-ca-bundle.pem"
-	}
+	const last = "run/platform/es-runtime-support"
 	oldHook := beforeStagingChildRegistrationStatForTest
 	hit := ""
 	beforeStagingChildRegistrationStatForTest = func(relativePath string, fd int, directory bool) {
@@ -2666,7 +2653,7 @@ func TestOperationalEvidenceMatchRefusesArtifactTypeTargetAndProfileMismatch(t *
 	})
 }
 
-func TestOperationalEncodeRefusesInvalidClaimAssessmentAndPreservesTrustFlags(t *testing.T) {
+func TestOperationalEncodeRefusesInvalidClaimAndAssessment(t *testing.T) {
 	f := makeOperationalFixture(t, "")
 	original := operationalV2Original(t, f)
 	t.Run("invalid claim identity returns error", func(t *testing.T) {
@@ -2683,33 +2670,6 @@ func TestOperationalEncodeRefusesInvalidClaimAssessmentAndPreservesTrustFlags(t 
 		wire, err := encodeOperationalOriginal(candidate.delivery, candidate.resolved, candidate.assessment, f.domain.keys, f.domain.realm)
 		if !errors.Is(err, errPrivateReplayUnavailable) || wire != nil {
 			t.Fatalf("invalid assessment: wire=%d err=%v", len(wire), err)
-		}
-	})
-	t.Run("trust flags stay in order", func(t *testing.T) {
-		candidate := original
-		candidate.resolved.plan.authority.trustMaterial.vaultCACert = true
-		candidate.resolved.plan.authority.trustMaterial.workloadTLSBundle = false
-		wire, err := encodeOperationalOriginal(candidate.delivery, candidate.resolved, candidate.assessment, f.domain.keys, f.domain.realm)
-		if err != nil {
-			t.Fatal(err)
-		}
-		reader := privateReplayReader{}
-		fields, err := reader.object(wire[14:], 11, 1, 1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		provenance := privateReplayReader{}
-		pfields, err := provenance.object(fields[7].value, 6, 2, 2)
-		if err != nil {
-			t.Fatal(err)
-		}
-		trust := privateReplayReader{}
-		tfields, err := trust.object(pfields[5].value, 2, 2, 2)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(tfields[0].value, []byte{1}) || !bytes.Equal(tfields[1].value, []byte{0}) {
-			t.Fatalf("trust flags encoded as vault=%v tls=%v", tfields[0].value, tfields[1].value)
 		}
 	})
 	t.Run("256 byte runtime support digest", func(t *testing.T) {
@@ -2998,7 +2958,7 @@ func TestOperationalFormatRedundantChecksReachTheirChecks(t *testing.T) {
 		}
 	})
 	fields := operationalVectorFields(t, original.wire[14:], 11)
-	provenance := operationalVectorFields(t, fields[7], 6)
+	provenance := operationalVectorFields(t, fields[7], 5)
 	wireWith := func(body []byte) []byte {
 		result := binary.BigEndian.AppendUint16([]byte("ESRSPAY3"), operationalScope)
 		result = binary.BigEndian.AppendUint32(result, uint32(len(body)))

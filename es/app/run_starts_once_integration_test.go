@@ -53,7 +53,7 @@ func TestAContainerThatNomadStartsAgainDoesNotStartTheWorkloadAgain(t *testing.T
 		{"the allocation was replaced", false, stopAllocation, 2, 143},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{nomadKeepsState: test.keepsState})
+			stack := startSubmitStackWithOptions(t, submitStackOptions{nomadKeepsState: test.keepsState})
 			publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
 cat /proc/sys/kernel/random/uuid > /execution/run/result/first-start
 echo `+workloadStartedLine+`
@@ -115,7 +115,7 @@ exec sleep 300
 // host takes no new work, and places it later. Until then the run is not over,
 // although its only allocation has ended.
 func TestARunWhoseReplacementNomadHoldsBackIsNotOver(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{})
+	stack := startSubmitStackWithOptions(t, submitStackOptions{})
 	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, "#!/bin/sh\necho "+workloadStartedLine+"\nexec sleep 300\n"))
 	submitted := submitExecution(t, stack, 10, 128)
 	jobID := stack.nomad.waitForExecutionJob(t, submitted.RunID)
@@ -138,7 +138,7 @@ func TestARunWhoseReplacementNomadHoldsBackIsNotOver(t *testing.T) {
 // ES trusts a run when it admits it. A run that Nomad could start only much
 // later, when that trust may be gone, starts nothing.
 func TestARunThatNomadStartsTooLateRunsNothing(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{})
+	stack := startSubmitStackWithOptions(t, submitStackOptions{})
 	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, "#!/bin/sh\necho ran > /execution/run/result/ran\necho "+workloadStartedLine+"\n"))
 	// Of a container that ends right after its start, Nomad now and then keeps
 	// not one line. Then the next run has to say why it was refused.
@@ -214,7 +214,7 @@ func TestARunWhoseContainerWasLostOutOfSightIsNotOver(t *testing.T) {
 			if test.atStart {
 				proxy.onceStarted = test.lose
 			}
-			stack = startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{nomadDockerHost: "unix://" + proxy.path})
+			stack = startSubmitStackWithOptions(t, submitStackOptions{nomadDockerHost: "unix://" + proxy.path})
 			publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
 touch /execution/run/result/started
 while ! test -e /execution/run/result/end; do sleep 0.2; done
@@ -302,7 +302,7 @@ func TestARunWithAProcessKilledForMemoryHasTheExitCodeOfItsEnd(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			proxy := startDockerProxy(t)
 			proxy.stopWith = test.stopWith
-			stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{nomadDockerHost: "unix://" + proxy.path})
+			stack := startSubmitStackWithOptions(t, submitStackOptions{nomadDockerHost: "unix://" + proxy.path})
 			publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, "#!/bin/sh\ntail /dev/zero\necho the child ended with $?\n"+test.then))
 			submitted := submitExecution(t, stack, 30, 128)
 			jobID := stack.nomad.waitForExecutionJob(t, submitted.RunID)
@@ -349,7 +349,7 @@ func TestARunWithAProcessKilledForMemoryHasTheExitCodeOfItsEnd(t *testing.T) {
 // and say what the container says.
 func TestAStopNeverKeepsTheSupervisorFromRecordingTheEnd(t *testing.T) {
 	const files = 3000 // enough work after the workload's end to meet a signal
-	stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{})
+	stack := startSubmitStackWithOptions(t, submitStackOptions{})
 	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
 echo `+workloadStartedLine+`
 i=0
