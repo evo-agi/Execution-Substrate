@@ -141,7 +141,6 @@ func TestAWorkloadThatEndsWhenTheRunIsToldToStopIsStopped(t *testing.T) {
 		}
 	}
 	noToken := func() error { return errors.New("no token") }
-	noTokenLater := func() error { time.Sleep(4 * stopNoticeTime); return errors.New("no token") }
 	for name, test := range map[string]struct {
 		askForToken func() error
 		before      func(helper chan error, signal chan os.Signal, timeout chan time.Time)
@@ -157,10 +156,8 @@ func TestAWorkloadThatEndsWhenTheRunIsToldToStopIsStopped(t *testing.T) {
 			helper <- errors.New("helper")
 			stopAfter(stopNoticeTime/3, syscall.SIGTERM)(nil, signal, nil)
 		}},
-		"while the supervisor waits for a token": {noTokenLater, stopAfter(2*stopNoticeTime, syscall.SIGTERM)},
 	} {
 		t.Run(name, func(t *testing.T) {
-			from := time.Now()
 			kills := endOfAnEndedWorkload(t, test.askForToken, test.before, func(end ownershipnorm.WorkloadEnd, stopped bool, outcome error) error {
 				var exit *exitError
 				if end != ownershipnorm.WorkloadStopped || !stopped || !errors.As(outcome, &exit) || exit.code != 143 {
@@ -168,13 +165,48 @@ func TestAWorkloadThatEndsWhenTheRunIsToldToStopIsStopped(t *testing.T) {
 				}
 				return nil
 			})
-			if took := time.Since(from); took > 4*stopNoticeTime {
-				t.Fatalf("the supervisor went on waiting for a token after the stop, %s in all", took)
-			}
-			if late := name == "while the supervisor waits for a token"; (kills > 0) != late {
+			if kills > 0 {
 				t.Fatalf("what is left of the workload was killed %d times before it was asked to finish", kills)
 			}
 		})
+	}
+}
+
+// A token can take longer to come than the run has time. A stop ends that wait.
+// What is left of the workload has been killed before the supervisor asks.
+func TestAStopEndsTheWaitForAToken(t *testing.T) {
+	kills, killsBefore := 0, 0
+	replaceSignalWorkload(t, func(sig syscall.Signal) error {
+		if sig == syscall.SIGKILL {
+			kills++
+		}
+		return nil
+	})
+	ended := exec.Command("/bin/sh", "-c", "exit 7")
+	workload, stop := make(chan error, 1), make(chan os.Signal, 1)
+	workload <- ended.Run()
+	over := make(chan struct{})
+	t.Cleanup(func() { close(over) })
+	var answered atomic.Bool
+	askForToken := func() error {
+		killsBefore = kills
+		stop <- syscall.SIGTERM
+		select {
+		case <-over:
+		case <-time.After(10 * time.Second):
+			answered.Store(true)
+		}
+		return errors.New("no token")
+	}
+	end, stopped, outcome := waitForWorkloadEnd(supervisorConfig{}, ended.Process, workload, askForToken, nil, stop, nil)
+	if end != ownershipnorm.WorkloadStopped || !stopped || outcome != errToldToStop {
+		t.Errorf("the run's end is %q with outcome %v, stopped %t, want stopped", end, outcome, stopped)
+	}
+	if answered.Load() {
+		t.Error("the supervisor went on waiting for a token after the stop")
+	}
+	if killsBefore != 1 {
+		t.Errorf("what is left of the workload was killed %d times before the supervisor asked for a token, want once", killsBefore)
 	}
 }
 

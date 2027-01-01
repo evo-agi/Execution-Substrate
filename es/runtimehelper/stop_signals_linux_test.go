@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -266,7 +267,8 @@ func TestAStopBeforeTheCallCounts(t *testing.T) {
 }
 
 // What a workload leaves behind can use up the CPU time that a thread needs to
-// take a stop signal. Here the thread takes it once these processes are killed.
+// take a stop signal. Here the thread takes it a moment after these processes are
+// killed, so a look for the signal without a wait comes too early.
 func TestTheSupervisorKillsWhatIsLeftBeforeItLooksForAStop(t *testing.T) {
 	ended := exec.Command("/bin/sh", "-c", "exit 0")
 	if err := ended.Run(); err != nil {
@@ -276,10 +278,14 @@ func TestTheSupervisorKillsWhatIsLeftBeforeItLooksForAStop(t *testing.T) {
 		_, setPending := kernelStatus(t)
 		setPending(fmt.Sprintf("ShdPnd:\t%x\n", 1<<(syscall.SIGTERM-1)), "SigPnd:\t0\n")
 		stop := make(chan os.Signal, 1)
+		var taken sync.WaitGroup
 		replaceSignalWorkload(t, func(sig syscall.Signal) error {
 			if sig == syscall.SIGKILL {
-				stop <- syscall.SIGTERM
-				setPending("ShdPnd:\t0\n", "SigPnd:\t0\n")
+				taken.Go(func() {
+					time.Sleep(50 * time.Millisecond)
+					stop <- syscall.SIGTERM
+					setPending("ShdPnd:\t0\n", "SigPnd:\t0\n")
+				})
 			}
 			return killFails
 		})
@@ -303,6 +309,7 @@ func TestTheSupervisorKillsWhatIsLeftBeforeItLooksForAStop(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("the supervisor waits for a stop signal that no thread can take")
 		}
+		taken.Wait()
 	}
 }
 
