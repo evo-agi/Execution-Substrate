@@ -109,8 +109,8 @@ variables that its runs get, and the add-on that it uses:
   "reaches_workload_vault": false,
   "exit": "10.0.0.1:8080",
   "env": [
-    {"name": "ANTHROPIC_BASE_URL", "value": "http://10.0.0.1:8080"},
-    {"name": "ANTHROPIC_API_KEY", "value_from": "run_identity"}
+    {"name": "ANTHROPIC_BASE_URL", "type": "static", "value": "http://10.0.0.1:8080"},
+    {"name": "ANTHROPIC_API_KEY", "type": "reference", "value": "run_identity"}
   ],
   "addon": {"name": "mags", "scope": "anthropic-coding"}
 }
@@ -118,11 +118,13 @@ variables that its runs get, and the add-on that it uses:
 
 - `exit` is required. It is one private IPv4 address and one port. ES refuses a
   public address, a loopback address, a name and more than one address.
-- `env` lists the environment variables that every run on the lane gets, each
-  with a `name` and either a fixed `value` or
-  `"value_from": "run_identity"`, which puts in the identity of that run. ES
-  does not know what a variable means. It does not compare a `value` with the
-  `exit`: when they differ, the run cannot connect.
+- `env` lists the environment variables that every run on the lane gets. Each
+  has a `name`, a `type` and a `value`, and the `type` says how to read the
+  `value`. With `static` it is the text that every run gets. With `reference`
+  it names what ES puts in when a run starts. One such name exists:
+  `run_identity`, the identity of that run. ES does not know what a variable
+  means. It does not compare a static value with the `exit`: when they differ,
+  the run cannot connect.
 - `addon` names an entry of `addons` and the `scope` that this lane asks of it
   (`.docs/system_overview/addons.md`, section 3). ES hands the scope on and
   does not know what it stands for. Two lanes may have the same scope. An
@@ -140,9 +142,12 @@ ES startup refuses:
 - a lane that names an add-on that `addons` does not list;
 - a variable that is listed twice, that ES or the runtime sets itself, or whose
   name is not a portable one;
-- a variable with both `value` and `value_from`, or with neither;
-- `value_from` with any other value than `run_identity`, and `value_from` on a
-  lane without `addon`, because nobody could then ask what the identity is;
+- a variable without one of these three fields, or with a `type` that is
+  neither `static` nor `reference`;
+- a static value with `${` in it, because the runtime would put something else
+  there;
+- a `reference` to anything but `run_identity`, and one on a lane without
+  `addon`, because nobody could then ask what the identity is;
 - `reaches_workload_vault=true`. No exit to the workload-zone Vault exists yet,
   so a run on one of these lanes gets no workload identity.
 
