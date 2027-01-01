@@ -448,6 +448,82 @@ func TestHealthWithoutAKey(t *testing.T) {
 	shutdown(t, app, 10*time.Second)
 }
 
+// Who starts runs has to hear that none can be served, before one starts for
+// nothing. In both cases MAGS could serve runs when it started.
+func TestHealthWhileNoNewRunCanBeServed(t *testing.T) {
+	t.Parallel()
+
+	vendor := func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, answer) }
+	for _, test := range []struct {
+		name, refusal, readiness string
+		// maxBytes is state.max_bytes, and later is what time it is from the
+		// change on.
+		maxBytes int64
+		later    time.Duration
+		change   func(t *testing.T, f *fixture)
+	}{
+		{"no room for a ledger", "503 ", `"vendor_keys":"ready","spend_records":"unavailable","model_prices":"ready"`, spend.MaxLedgerBytes + 1<<20, 10 * time.Second, func(t *testing.T, f *fixture) {
+			if err := os.WriteFile(filepath.Join(f.State.Dir, "run-1111111111111111.jsonl"), make([]byte, 2<<20), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"the prices have ended", "403 ", `"vendor_keys":"ready","spend_records":"ready","model_prices":"unavailable"`, 1 << 30, 200 * 24 * time.Hour, func(*testing.T, *fixture) {}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newFixture(t)
+			f.State.MaxBytes = test.maxBytes
+			f.platform.expires = now().Add(300 * 24 * time.Hour)
+			var ahead atomic.Int64
+			app, addresses := f.startAt(t, vendor, func() time.Time { return now().Add(time.Duration(ahead.Load())) })
+			health := func(want string) {
+				t.Helper()
+				if status, text := send(t, f.issuer.caller(t, "/service/execution"), http.MethodGet, "https://"+addresses.Control+"/health", nil, nil); status != 200 || !strings.Contains(text, want) {
+					t.Errorf("health: %d %s, want %s", status, text, want)
+				}
+			}
+			health(`{"status":"healthy","ready":true,`)
+			test.change(t, f)
+			ahead.Store(int64(test.later))
+			health(`{"status":"unhealthy","ready":false,`)
+			health(test.readiness)
+			if status, text := ask(t, addresses.Scopes[0]); !strings.HasPrefix(fmt.Sprint(status, " "), test.refusal) {
+				t.Errorf("a new run: %d %s, want %s", status, text, test.refusal)
+			}
+			shutdown(t, app, 10*time.Second)
+		})
+	}
+}
+
+// One scope without a price is enough to be not ready. One model without a
+// price isn't.
+func TestEveryScopeNeedsAModelWithAPrice(t *testing.T) {
+	t.Parallel()
+
+	api := modelAPIs[0]
+	with := func(models ...string) door.Scope {
+		return door.Scope{ModelAPIs: []door.Access{{API: api, Models: models}}}
+	}
+	both := door.Scope{ModelAPIs: append(with("old").ModelAPIs, with("claude-sonnet-5-5").ModelAPIs...)}
+	for name, test := range map[string]struct {
+		scopes []door.Scope
+		want   bool
+	}{
+		"a price":                       {[]door.Scope{with("claude-sonnet-5-5")}, true},
+		"one of two models":             {[]door.Scope{with("old", "claude-sonnet-5-5")}, true},
+		"the second model API":          {[]door.Scope{both}, true},
+		"none":                          {[]door.Scope{with("old")}, false},
+		"none on the second scope":      {[]door.Scope{with("claude-sonnet-5-5"), with("old")}, false},
+		"none on the first of two":      {[]door.Scope{with("old"), with("claude-sonnet-5-5")}, false},
+		"a scope without any model API": {[]door.Scope{{}}, false},
+	} {
+		if got := havePrices(test.scopes, now()); got != test.want {
+			t.Errorf("%s: %v, want %v", name, got, test.want)
+		}
+	}
+}
+
 func TestShutdownLetsARequestEnd(t *testing.T) {
 	t.Parallel()
 

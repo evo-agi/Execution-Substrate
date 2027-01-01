@@ -1216,6 +1216,76 @@ func TestTwoLedgersCannotTakeTheSameRoom(t *testing.T) {
 	}
 }
 
+// Whoever starts runs learns that no new one would get a ledger, before one
+// comes for nothing.
+func TestWhetherOneMoreRunHasRoom(t *testing.T) {
+	t.Parallel()
+
+	clock := newClock()
+	folder := t.TempDir()
+	const inProgress = MaxLedgerBytes + 4<<10
+	store, err := Open(folder, 4<<10+2*inProgress, clock.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	is := func(want bool, when string) {
+		t.Helper()
+		if got := store.HasRoom(); got != want {
+			t.Errorf("%s: %v, want %v", when, got, want)
+		}
+	}
+	begin := func(id string) error {
+		request, err := store.Begin(Run{ID: id, Scope: "agents", ExpiresAt: clock.now().Add(time.Hour), Address: home}, budget)
+		if err == nil {
+			request.Close()
+		}
+		return err
+	}
+	is(true, "an empty folder")
+	if err := begin("run-1"); err != nil {
+		t.Fatal(err)
+	}
+	is(true, "room for one more")
+	store.maxBytes--
+	clock.add(lookInterval)
+	is(false, "one byte too little")
+	store.maxBytes++
+	clock.add(lookInterval)
+	is(true, "exactly enough")
+	if err := begin("run-2"); err != nil {
+		t.Fatal(err)
+	}
+	is(false, "as soon as the last room is taken")
+	if err := os.Remove(filepath.Join(folder, "run-1.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	clock.add(lookInterval - time.Nanosecond)
+	is(false, "the owner has removed a ledger, a moment before the next look")
+	clock.add(time.Nanosecond)
+	is(true, "the next look")
+
+	// What takes the room need not be a ledger of MAGS.
+	if err := os.WriteFile(filepath.Join(folder, "large"), make([]byte, 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	is(true, "something else takes the room, before the next look")
+	if err := begin("run-3"); !errors.Is(err, errFull) {
+		t.Errorf("a run without room: %v", err)
+	}
+	is(false, "a run found none")
+
+	// A folder that MAGS cannot look at has none.
+	if err := os.Remove(filepath.Join(folder, "large")); err != nil {
+		t.Fatal(err)
+	}
+	clock.add(lookInterval)
+	is(true, "room again")
+	store.folder = filepath.Join(folder, "missing")
+	clock.add(lookInterval)
+	is(false, "the folder is missing")
+}
+
 // What a file of the folder counts for, by what is in it. The lock counts for
 // one block.
 func TestTheRoomOfOneFile(t *testing.T) {

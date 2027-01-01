@@ -536,6 +536,55 @@ func TestAnOwnerWhoAllowsNoTimeWithoutAnAnswer(t *testing.T) {
 	})
 }
 
+// The owner's time counts only once a question got no answer, so a run can go on
+// for longer than a short one. These are the limits in
+// model_access_governance.md, section 3: what begins while the last answer is
+// fresh asks a question that may be held back, and waits for that answer.
+func TestHowLongARunGoesOnWhileNobodyAnswers(t *testing.T) {
+	const timeout = 5 * time.Second // run_lookup.timeout_seconds
+	longest := freshFor + runlookup.MaxWait + timeout
+	if longest != 30*time.Second+timeout {
+		t.Fatalf("the page says 30 seconds and the time limit, and here it is %v", longest)
+	}
+	for _, test := range []struct{ owner, want time.Duration }{
+		{0, longest}, {10 * time.Second, longest}, {longest, longest}, {longest + time.Second, longest + time.Second}, {5 * time.Minute, 5 * time.Minute},
+	} {
+		t.Run(test.owner.String(), func(t *testing.T) {
+			inBubble(t, func(t *testing.T) {
+				p, _ := begin(t)
+				runs := New(timed{p, timeout}, time.Now)
+				defer runs.Close()
+				scope := Scope{Name: coding.Name, MaxAnswerAge: test.owner}
+				serves(t, runs, scope).End()
+				synctest.Wait()
+				p.stop(identity)
+				p.slow(2 * time.Hour)
+				time.Sleep(freshFor)
+				use := serves(t, runs, scope)
+				defer use.End()
+				time.Sleep(test.want - freshFor - time.Nanosecond)
+				alive(t, use, "a moment before")
+				time.Sleep(time.Nanosecond)
+				cut(t, use, "at the end", ErrNoAnswer)
+				refuses(t, runs, identity, scope, ErrNoAnswer)
+			})
+		})
+	}
+}
+
+// timed gives up a question as runlookup.Client does: after its wait and the
+// time limit of an answer.
+type timed struct {
+	*platform
+	timeout time.Duration
+}
+
+func (p timed) Ask(ctx context.Context, identity string, wait time.Duration) (runlookup.Answer, error) {
+	ctx, cancel := context.WithTimeout(ctx, wait+p.timeout)
+	defer cancel()
+	return p.platform.Ask(ctx, identity, wait)
+}
+
 // The end of a run counts also while nobody answers.
 func TestTheEndComesBeforeTheOwnersTime(t *testing.T) {
 	inBubble(t, func(t *testing.T) {

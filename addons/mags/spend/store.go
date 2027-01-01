@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -32,6 +33,10 @@ const (
 	// blockBytes is what the size of a file can round up to on a disk.
 	blockBytes = 4 << 10
 )
+
+// lookInterval is the shortest time between two looks of HasRoom while no new
+// run comes.
+const lookInterval = 10 * time.Second
 
 // MaxConcurrentRequests is how many requests of one run MAGS handles at the
 // same time.
@@ -89,7 +94,9 @@ type Store struct {
 
 	// room is held from the look at what all ledgers take to the begin of a
 	// new one. It is locked after the mu of a run, and never before.
-	room sync.Mutex
+	room    sync.Mutex
+	looked  time.Time // when HasRoom last looked, zero once a new run came
+	hasRoom bool      // what it saw
 }
 
 // Open locks the folder. maxBytes is the most that all ledgers together may
@@ -190,14 +197,34 @@ func (s *Store) beginLedger(of Run) error {
 	}
 	s.room.Lock()
 	defer s.room.Unlock()
+	s.looked = time.Time{}
 	used, err := s.usedBytes()
 	if err != nil {
 		return err
 	}
-	if used+MaxLedgerBytes+blockBytes > s.maxBytes {
+	if !s.fits(used) {
 		return errFull
 	}
 	return durable.ReplaceFile(s.ledgerPath(of.ID), first)
+}
+
+// fits reports whether the longest ledger there can be fits beside used bytes.
+func (s *Store) fits(used int64) bool { return used+MaxLedgerBytes+blockBytes <= s.maxBytes }
+
+// HasRoom reports whether the ledger of one more run would fit. It looks at the
+// folder anew when a new run has come since, and otherwise at most once in 10
+// seconds: a health request must not become work for the disk.
+func (s *Store) HasRoom() bool {
+	s.room.Lock()
+	defer s.room.Unlock()
+	if now := s.now(); s.looked.IsZero() || now.Sub(s.looked) >= lookInterval {
+		used, err := s.usedBytes()
+		if err != nil {
+			log.Printf("mags: no new run can use MAGS, because it cannot tell how much room the ledgers take: %v", err)
+		}
+		s.looked, s.hasRoom = now, err == nil && s.fits(used)
+	}
+	return s.hasRoom
 }
 
 // usedBytes is what the files of the folder may come to take.

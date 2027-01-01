@@ -111,7 +111,10 @@ func newApp(cfg config.Config, from outside) (*App, error) {
 		health = append(health, api.Scope{Name: scope.Name, RefusedRunIdentities: scopeDoor.RefusedRunIdentities})
 	}
 	app.control = &http.Server{
-		Handler:      api.NewServer(health, keys.Ready, app.started.Load).Handler(),
+		Handler: api.NewServer(health, api.Checks{
+			IsStarted: app.started.Load, HasKeys: keys.Ready, HasRoom: store.HasRoom,
+			HasPrices: func() bool { return havePrices(scopes, from.now()) },
+		}).Handler(),
 		ReadTimeout:  cfg.ReadTimeout(),
 		WriteTimeout: cfg.WriteTimeout(),
 		ErrorLog:     log.New(os.Stderr, "mags-http: ", log.LstdFlags),
@@ -151,6 +154,22 @@ func scopesOf(cfg config.Config, known []modelapi.API, now time.Time) ([]door.Sc
 		scopes = append(scopes, scope)
 	}
 	return scopes, nil
+}
+
+// havePrices reports whether every scope has a model with a price at now. A run
+// on a scope without one can ask for nothing.
+func havePrices(scopes []door.Scope, now time.Time) bool {
+	for _, scope := range scopes {
+		if !slices.ContainsFunc(scope.ModelAPIs, func(access door.Access) bool {
+			return slices.ContainsFunc(access.Models, func(model string) bool {
+				_, err := access.API.PriceOf(model, now)
+				return err == nil
+			})
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 // readKeys opens the secret store and reads the vendor key of every scope.
