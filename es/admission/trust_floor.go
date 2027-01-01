@@ -41,7 +41,7 @@ func (r trustFloorRefusal) Is(target error) bool { return r.kind != nil && targe
 // made again by itself after a loss would start at the lowest floor and
 // accept trust it had already left behind
 // (.docs/system_overview/contracts.md, section 8, "Trust floor").
-func openTrustFloor(cfg esconfig.StateConfig) (controlstate.Store, controlstate.Floor, error) {
+func openTrustFloor(cfg esconfig.StateConfig) (controlstate.Database, controlstate.Floor, error) {
 	if cfg.Dir == "" {
 		return nil, controlstate.Floor{}, errors.New("state.dir is not set: ES keeps its trust floor there; set it and run `es state init` once (.docs/system_overview/configuration.md, \"state\")")
 	}
