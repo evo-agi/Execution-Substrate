@@ -156,6 +156,8 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 		"journalctl":     h.path("systemd/journalctl.py"),
 		"cgroups":        h.path("systemd/cgroups"),
 		"uid":            os.Geteuid(),
+		// Only the test of a stolen login key waits for the end of its logins.
+		"old_login_seconds": 0,
 	}
 	command := binary + " server -config=/etc/vault.d/vault.hcl"
 	h.writeUnit(t, map[string]any{

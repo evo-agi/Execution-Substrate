@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -95,9 +98,9 @@ func TestVaultSetupKeepsTheSecretsOfAnAddOn(t *testing.T) {
 		reads(first)
 		// The terminal asks again for what cannot be a secret.
 		replaced := h.run(t, "put-secret mags/agent-runs", [2]string{asksForSecret, "\n"}, [2]string{asksForSecret, "kéy\n"}, [2]string{asksForSecret, strings.Repeat("x", 2049) + "\n"},
-			[2]string{asksForSecret, " " + first + "\n"}, [2]string{asksForSecret, first + " \n"}, [2]string{asksForSecret, first + "\n" + first + "\n"},
+			[2]string{asksForSecret, " " + first + "\n"}, [2]string{asksForSecret, first + " \n"}, [2]string{asksForSecret, first + "\n" + first + "\n"}, [2]string{asksForSecret, first + "\nan unfinished line"},
 			[2]string{asksForSecret, second + "\n"}, pastesKey)
-		if replaced.code != 0 || !strings.HasSuffix(replaced.output, "the secret mags/agent-runs is stored, 25 characters. The value from before is gone\n") {
+		if replaced.code != 0 || !strings.Contains(replaced.output, "the secret mags/agent-runs is stored, 25 characters\n") || !strings.HasSuffix(replaced.output, "\nVault gives out no value from before any more\n") {
 			t.Errorf("exit status %d:\n%s", replaced.code, replaced.output)
 		}
 		reads(second)
@@ -131,7 +134,7 @@ func TestVaultSetupKeepsTheSecretsOfAnAddOn(t *testing.T) {
 		h.run(t, "check").requireGood(t)
 
 		deleted := h.run(t, "delete-secret mags/agent-runs", pastesKey)
-		if deleted.code != 0 || !strings.HasSuffix(deleted.output, "the secret mags/agent-runs is deleted\n") {
+		if deleted.code != 0 || !strings.Contains(deleted.output, "the secret mags/agent-runs is deleted\n") {
 			t.Errorf("exit status %d:\n%s", deleted.code, deleted.output)
 		}
 		reads("")
@@ -234,24 +237,84 @@ type vaultLogin struct {
 
 func (h *vaultHost) login(t *testing.T, service string) vaultLogin {
 	t.Helper()
-	pair, err := tls.LoadX509KeyPair(h.path("etc/secret-store", service+".pem"), h.path("etc/secret-store", service+"-key.pem"))
+	return h.loginWith(t, service, h.path("etc/secret-store"))
+}
+
+// loginWith takes the certificate and key of the service from another folder.
+func (h *vaultHost) loginWith(t *testing.T, service, folder string) vaultLogin {
+	t.Helper()
+	pair, err := tls.LoadX509KeyPair(filepath.Join(folder, service+".pem"), filepath.Join(folder, service+"-key.pem"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := h.client(t)
-	r.client.Transport.(*http.Transport).TLSClientConfig.Certificates = []tls.Certificate{pair}
-	r.token = r.call(t, http.MethodPost, "auth/cert/login", map[string]any{"name": service})["auth"].(map[string]any)["client_token"].(string)
-	return vaultLogin{r}
+	l := vaultLogin{h.client(t)}
+	l.client.Transport.(*http.Transport).TLSClientConfig.Certificates = []tls.Certificate{pair}
+	if l.enter(t.Context(), service); l.token == "" {
+		t.Fatalf("%s cannot log in", service)
+	}
+	return l
+}
+
+// enter logs in, or leaves no token.
+func (l vaultLogin) enter(ctx context.Context, service string) {
+	l.token = ""
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, l.address+"/v1/auth/cert/login", strings.NewReader(fmt.Sprintf(`{"name": %q}`, service)))
+	if err != nil {
+		return
+	}
+	response, err := l.client.Do(request)
+	if err != nil {
+		return
+	}
+	defer response.Body.Close()
+	var answer struct {
+		Auth struct {
+			Token string `json:"client_token"`
+		}
+	}
+	if json.NewDecoder(response.Body).Decode(&answer) == nil {
+		l.token = answer.Auth.Token
+	}
+}
+
+// use opens a wrapped answer.
+func (l vaultLogin) use(ctx context.Context, token string) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, l.address+"/v1/sys/wrapping/unwrap", nil)
+	if err != nil {
+		return
+	}
+	request.Header.Set("X-Vault-Token", token)
+	if response, err := l.client.Do(request); err == nil {
+		_ = response.Body.Close()
+	}
+}
+
+// read asks for path and returns what Vault says, or nothing.
+func (l vaultLogin) read(ctx context.Context, path string) string {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, l.address+"/v1/"+path, nil)
+	if err != nil {
+		return ""
+	}
+	request.Header.Set("X-Vault-Token", l.token)
+	response, err := l.client.Do(request)
+	if err != nil {
+		return ""
+	}
+	defer response.Body.Close()
+	body, _ := io.ReadAll(response.Body)
+	return string(body)
 }
 
 // wrap has Vault keep its answer under a token of its own, and returns that.
-func (l vaultLogin) wrap(ctx context.Context, path string) (string, error) {
+func (l vaultLogin) wrap(ctx context.Context, path, ends string) (string, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, l.address+"/v1/"+path, nil)
 	if err != nil {
 		return "", err
 	}
-	request.Header.Set("X-Vault-Token", l.token)
-	request.Header.Set("X-Vault-Wrap-TTL", "1h")
+	if l.token != "" {
+		request.Header.Set("X-Vault-Token", l.token)
+	}
+	request.Header.Set("X-Vault-Wrap-TTL", ends)
 	response, err := l.client.Do(request)
 	if err != nil {
 		return "", err
@@ -298,12 +361,67 @@ func TestVaultSetupTakesAStolenLoginKeyOfAnAddOnBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.run(t, "check").requireFailure(t, "mags's login certificate: "+h.path("etc/secret-store/mags.pem")+" is missing: run configure")
+	h.run(t, "put-secret mags/agent-runs").requireFailure(t, h.path("etc/secret-store/mags.pem")+" is missing: run this script's action configure")
+	// Once the host has the new certificate, Vault still takes the old one
+	// until its role is written. The roles are those of AGS, EGS, ES and MAGS.
+	prefix := h.prefix
+	h.prefix = []string{"/usr/bin/env", "CUT_OFF=before ensure_role 4"}
+	if cut := h.run(t, "configure", pastesKey); cut.code == 0 {
+		t.Fatalf("the run was not cut off:\n%s", cut.output)
+	}
+	h.prefix = prefix
+	replaces := [][2]string{{asksForModelKey, "sk-ant-api03-REPLACED\n"}, pastesKey}
+	h.run(t, "put-secret mags/agent-runs", replaces...).requireFailure(t, "Vault has another login for mags than this host, and whoever has that one could read the secret, so it was not stored: run this script's action configure")
+	if err := thief(); err != nil {
+		t.Fatalf("the copy does not work while the role is the old one: %v", err)
+	}
+
+	// The next run comes much later. What counts is when it writes the role.
+	longAgo := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(h.path("etc/secret-store/mags.pem"), longAgo, longAgo); err != nil {
+		t.Fatal(err)
+	}
+	// The thief logs in once more, just before the role is written, and asks
+	// with that login from then on.
+	login := h.loginWith(t, "mags", h.path("run"))
 	h.run(t, "configure", pastesKey).requireGood(t)
 	if err := thief(); !errors.Is(err, secretstore.ErrRefused) {
 		t.Errorf("the stolen key still opens Vault: %v", err)
 	}
 	if value, err := h.store(t, "mags").Read(t.Context(), "agent-runs"); err != nil || value != "sk-ant-api03-MODEL" {
 		t.Errorf("the add-on reads %q, %v", value, err)
+	}
+	if _, answer := login.request(t, http.MethodGet, "secrets/data/mags/agent-runs", nil); !strings.Contains(fmt.Sprint(answer), "sk-ant-api03-MODEL") {
+		t.Fatalf("the login from before had ended already, so this shows nothing: %v", answer)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	ended := make(chan string)
+	go func() {
+		for ctx.Err() == nil {
+			if body := login.read(ctx, "secrets/data/mags/agent-runs"); strings.Contains(body, "REPLACED") {
+				ended <- body
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		ended <- ""
+	}()
+	delete(h.layout, "old_login_seconds")
+	run := h.run(t, "put-secret mags/agent-runs", replaces...)
+	time.Sleep(time.Second)
+	stop()
+	if body := <-ended; body != "" {
+		t.Errorf("a login from before the new certificate read the new secret: %s", body)
+	}
+	if run.code != 0 || !strings.HasPrefix(run.output, "mags got its login a moment ago. This waits ") {
+		t.Errorf("exit status %d:\n%s", run.code, run.output)
+	}
+	if value, err := h.store(t, "mags").Read(t.Context(), "agent-runs"); err != nil || value != "sk-ant-api03-REPLACED" {
+		t.Errorf("the add-on reads %q, %v", value, err)
+	}
+	// And then nobody waits any more.
+	if run := h.run(t, "put-secret mags/agent-runs", replaces...); run.code != 0 || strings.Contains(run.output, "This waits") {
+		t.Errorf("exit status %d:\n%s", run.code, run.output)
 	}
 }
 
@@ -357,6 +475,13 @@ func TestVaultSetupOpensVaultWithoutTheUserOfAnAddOn(t *testing.T) {
 	h.systemctl(t, "start")
 	h.addons = nil
 	h.run(t, "unseal", pastesKey).requireOpen(t)
+	// Nor does a secret need it.
+	if run := h.run(t, "put-secret mags/agent-runs", [2]string{asksForModelKey, "sk-ant-api03-MODEL\n"}, pastesKey); run.code != 0 {
+		t.Errorf("exit status %d:\n%s", run.code, run.output)
+	}
+	if run := h.run(t, "delete-secret mags/agent-runs", pastesKey); run.code != 0 {
+		t.Errorf("exit status %d:\n%s", run.code, run.output)
+	}
 }
 
 func TestVaultSetupTakesTheLongestNameOfAnAddOn(t *testing.T) {
@@ -436,33 +561,46 @@ func TestVaultSetupReplacesASecretForGood(t *testing.T) {
 		root.call(t, http.MethodPost, "secrets/data/mags/agent-runs", map[string]any{"data": map[string]any{"value": value}})
 	}
 	root.call(t, http.MethodPost, "secrets/config", settings)
+	// The secret has settings of its own too: with these Vault would refuse the
+	// new value, or forget it after a second.
+	root.call(t, http.MethodPost, "secrets/metadata/mags/agent-runs", map[string]any{"max_versions": 7, "cas_required": true, "delete_version_after": "1s"})
 
 	// The add-on has its answer wrapped: Vault keeps a copy of the value under
 	// a token of its own, which opens it once.
 	wrapped := func() func() string {
 		t.Helper()
-		token, err := h.login(t, "mags").wrap(t.Context(), "secrets/data/mags/agent-runs")
+		token, err := h.login(t, "mags").wrap(t.Context(), "secrets/data/mags/agent-runs", "1h")
 		if err != nil {
 			t.Fatal(err)
 		}
-		return func() string {
-			t.Helper()
-			vault := h.client(t)
-			vault.token = token
-			_, answer := vault.request(t, http.MethodPost, "sys/wrapping/unwrap", nil)
-			return fmt.Sprint(answer)
-		}
+		return func() string { return h.unwrap(t, token) }
 	}
 	before, after := wrapped(), wrapped()
-	if answer := before(); !strings.Contains(answer, "LEAKED") {
-		t.Fatalf("a wrapped copy does not hold the value: %s", answer)
-	}
 	// Somebody had Vault write everything into its log as it is.
 	root.call(t, http.MethodDelete, "sys/audit/stdout", nil)
 	root.call(t, http.MethodPut, "sys/audit/stdout", map[string]any{"type": "file", "options": map[string]any{"file_path": "stdout", "log_raw": "true"}})
 
+	// Another log would get the secret too.
+	folder := h.path("open-to-all")
+	if err := errors.Join(os.Mkdir(folder, 0o700), os.Chmod(folder, 0o777)); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(folder, "other-log")
+	root.call(t, http.MethodPut, "sys/audit/other", map[string]any{"type": "file", "options": map[string]any{"file_path": other, "log_raw": "true"}})
+	refused := h.run(t, "put-secret mags/agent-runs", [2]string{asksForModelKey, "REPLACED\n"}, pastesKey)
+	refused.requireFailure(t, "Vault also writes to the audit log other, which this script did not make and which could show the secret, so it was not stored: see the runbook")
+	if strings.Contains(refused.output, "is stored") || strings.Contains(string(h.read(t, "open-to-all/other-log")), "REPLACED") {
+		t.Errorf("the secret was sent:\n%s", refused.output)
+	}
+	root.call(t, http.MethodDelete, "sys/audit/other", nil)
+	h.run(t, "put-secret mags/agent-runs", [2]string{asksForModelKey, h.key + "\n"}, pastesKey).
+		requireFailure(t, "this secret is the unseal key of this Vault, so it was not stored: run this again with the secret")
+	if answer := before(); !strings.Contains(answer, "LEAKED") {
+		t.Fatalf("a wrapped copy does not hold the value: %s", answer)
+	}
+
 	run := put("REPLACED")
-	if !strings.HasSuffix(run.output, ". The value from before is gone\n") {
+	if !strings.HasSuffix(run.output, "\nVault gives out no value from before any more\n") {
 		t.Errorf("the output:\n%s", run.output)
 	}
 	gone("after put-secret")
@@ -477,32 +615,152 @@ func TestVaultSetupReplacesASecretForGood(t *testing.T) {
 	}
 }
 
-// A service that has its answers wrapped again and again holds nothing up: the
-// operator hears of it, and a new signing key is made all the same.
-func TestVaultSetupGoesOnWhileAServiceWrapsItsAnswers(t *testing.T) {
+// unwrap opens an answer that Vault keeps under a token of its own.
+func (h *vaultHost) unwrap(t *testing.T, token string) string {
+	t.Helper()
+	vault := h.client(t)
+	vault.token = token
+	_, answer := vault.request(t, http.MethodPost, "sys/wrapping/unwrap", nil)
+	return fmt.Sprint(answer)
+}
+
+// A run of delete-secret that is cut off in the middle leaves its root token and
+// the wrapped copies of the secret. The next one ends both, also though the
+// secret is gone.
+func TestVaultSetupEndsWhatADeletionLeft(t *testing.T) {
 	t.Parallel()
 	h, pastesKey := addOnHost(t)
 	h.root(t).call(t, http.MethodPost, "secrets/data/mags/agent-runs", map[string]any{"data": map[string]any{"value": "sk-ant-api03-MODEL"}})
-	login := h.login(t, "mags")
-	ctx, stop := context.WithCancel(t.Context())
-	ended := make(chan struct{})
-	go func() {
-		defer close(ended)
-		for ctx.Err() == nil {
-			_, _ = login.wrap(ctx, "secrets/data/mags/agent-runs")
-			time.Sleep(5 * time.Millisecond)
+	copies := [2]string{}
+	for i := range copies {
+		var err error
+		if copies[i], err = h.login(t, "mags").wrap(t.Context(), "secrets/data/mags/agent-runs", "1h"); err != nil {
+			t.Fatal(err)
 		}
+	}
+	prefix := h.prefix
+	h.prefix = []string{"/usr/bin/env", "CUT_OFF=before revoke_other_tokens"}
+	if cut := h.run(t, "delete-secret mags/agent-runs", pastesKey); cut.code == 0 {
+		t.Fatalf("the run was not cut off:\n%s", cut.output)
+	}
+	h.prefix = prefix
+	if answer := h.unwrap(t, copies[0]); !strings.Contains(answer, "sk-ant-api03-MODEL") {
+		t.Fatalf("the copy is gone before the second run: %s", answer)
+	}
+	h.run(t, "delete-secret mags/agent-runs", pastesKey).requireFailure(t, "there is no secret mags/agent-runs")
+	if answer := h.unwrap(t, copies[1]); !strings.Contains(answer, "wrapping token is not valid or does not exist") {
+		t.Errorf("the wrapped copy of the deleted secret is still there: %s", answer)
+	}
+	if tokens := h.root(t).names(t, "auth/token/accessors"); len(tokens) != 1 {
+		t.Errorf("Vault holds %d tokens, want only the test's own", len(tokens))
+	}
+}
+
+// When Vault does not revoke the old tokens, put-secret fails, and says first
+// that the secret is stored.
+func TestVaultSetupSaysThatASecretIsStoredBeforeItFails(t *testing.T) {
+	t.Parallel()
+	h, pastesKey := addOnHost(t)
+	root := h.root(t)
+	for range 2 {
+		root.call(t, http.MethodPost, "auth/token/create-orphan", map[string]any{})
+	}
+	root.call(t, http.MethodPost, "sys/quotas/rate-limit/slow", map[string]any{"path": "auth/token/revoke-accessor", "rate": 1, "interval": "1h"})
+	run := h.run(t, "put-secret mags/agent-runs", [2]string{asksForModelKey, "sk-ant-api03-MODEL\n"}, pastesKey)
+	run.requireFailure(t, "Vault still has 2 old tokens that it did not revoke: run this script's action configure")
+	if !strings.Contains(run.output, "the secret mags/agent-runs is stored, 18 characters\n") {
+		t.Errorf("the operator does not hear that the secret is stored:\n%s", run.output)
+	}
+}
+
+// Every user of the host can have Vault wrap an answer, and open it or let it
+// end while the script works. None of that holds anything up, hides a stranger's
+// token or leaves a copy of a secret that has gone.
+func TestVaultSetupGoesOnWhileOthersHaveAnswersWrapped(t *testing.T) {
+	t.Parallel()
+	h, pastesKey := addOnHost(t)
+	const secret = "secrets/data/mags/agent-runs"
+	h.root(t).call(t, http.MethodPost, secret, map[string]any{"data": map[string]any{"value": "sk-ant-api03-MODEL"}})
+	ctx, stop := context.WithCancel(t.Context())
+	var wrapping sync.WaitGroup
+	defer func() {
+		stop()
+		wrapping.Wait()
 	}()
+	// Those that end in the middle: by themselves, and because they are used.
+	brief := h.login(t, "mags")
+	wrapping.Go(func() {
+		for ctx.Err() == nil {
+			if _, err := brief.wrap(ctx, secret, "1s"); err != nil {
+				brief.enter(ctx, "mags") // its login has ended
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+	})
+	anyone := vaultLogin{h.client(t)}
+	for range 4 {
+		wrapping.Go(func() {
+			for ctx.Err() == nil {
+				if token, err := anyone.wrap(ctx, "sys/internal/ui/mounts", "1h"); err == nil {
+					anyone.use(ctx, token)
+				}
+			}
+		})
+	}
+	// Those that stay hold the secret.
+	var (
+		lock   sync.Mutex
+		copies []string
+	)
+	service := h.login(t, "mags")
+	wrapping.Go(func() {
+		for ctx.Err() == nil {
+			if token, err := service.wrap(ctx, secret, "1h"); err == nil {
+				lock.Lock()
+				copies = append(copies, token)
+				lock.Unlock()
+			} else {
+				service.enter(ctx, "mags")
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	})
+	gone := func(when, value string) {
+		t.Helper()
+		lock.Lock()
+		tokens := slices.Clone(copies)
+		lock.Unlock()
+		if len(tokens) == 0 {
+			t.Fatalf("%s: nothing was wrapped, so this shows nothing", when)
+		}
+		for _, token := range tokens[max(0, len(tokens)-200):] {
+			if answer := h.unwrap(t, token); strings.Contains(answer, value) {
+				t.Errorf("%s, an answer with the secret can still be opened", when)
+				return
+			}
+		}
+	}
+
 	run := h.run(t, "configure --new-signing-key ags", pastesKey)
-	stop()
-	<-ended
 	run.requireGood(t)
-	if !strings.Contains(run.output, " answers of Vault were wrapped during this run, the first of secrets/data/mags/agent-runs. Vault keeps them until the next configure") {
+	if !strings.Contains(run.output, " answers of Vault were wrapped during this run, the first of ") || !strings.Contains(run.output, ". Nobody can open them any more\n") {
 		t.Errorf("the operator does not hear of it:\n%s", run.output)
 	}
 	if keys := len(h.settings(t, "ags").SigningKeys); keys != 2 {
 		t.Errorf("AGS has %d signing keys, want the new one too", keys)
 	}
+	prefix := h.prefix
+	h.prefix = []string{"/usr/bin/env", `STRANGER=["empty_vaults_policies", "POST", "auth/token/create-orphan", {}]`}
+	h.run(t, "configure", pastesKey).requireFailure(t, "[fail] Vault holds something that this script did not make: 1 new token")
+	h.prefix = prefix
+
+	if run := h.run(t, "put-secret mags/agent-runs", [2]string{asksForModelKey, "sk-ant-api03-REPLACED\n"}, pastesKey); run.code != 0 {
+		t.Errorf("exit status %d:\n%s", run.code, run.output)
+	}
+	gone("after put-secret", "sk-ant-api03-MODEL")
+	h.addons = nil
+	h.run(t, "configure --remove-addon mags", pastesKey).requireGood(t)
+	gone("after --remove-addon", "sk-ant-api03-")
 }
 
 // Ctrl-C and a lost terminal at the question for a secret store nothing.

@@ -246,26 +246,37 @@ operator are in the runbook
   Vault make one from the unseal key and revoke it at their end. They also
   revoke every other token that Vault has stored: `configure` at its start, and
   the other two once they have done their work. When new ones have come since
-  its start, `configure` says so and fails. It only names one kind: every
-  service can have Vault wrap an answer, and the token for that opens this one
-  answer and nothing else.
+  its start, `configure` says so and fails. One kind it revokes too, says so and
+  goes on: every user of the host can have Vault wrap an answer, also without a
+  login, and the token for that opens this one answer and nothing else. A token
+  that ends by itself meanwhile holds nothing up. Many of them do: each takes
+  about as long as a request.
 - **An add-on is named once.** `--addon <name>`, with `init` or `configure`,
   gives an optional service a role, a policy, a login certificate and settings
   like those of ES: it reads the secrets in its own folder and does nothing
   else. Every later run knows it by any one of its four files and treats the
   add-on like the other services. `configure --remove-addon <name>` takes its
   rights, every secret in its folder and its files away again, and fails when
-  Vault still has one of the secrets. The script refuses a name whose files or
+  Vault still has one of the secrets. An answer with one of them that Vault had
+  wrapped cannot be opened any more when the run has ended well. The script refuses a name whose files or
   policy would be those of Vault, of AGS, EGS or ES, or of another add-on, such
   as `vault-ca`. When somebody else has made a role or a policy with the
   add-on's name, the add-on's takes its place.
 - **A secret is typed in at a terminal.** `put-secret` asks for it without
-  showing it, and it goes to Vault only. Vault's log gets it as a hash: the
-  script makes sure of that before it sends the secret. It is one line of up to
-  2,048 ASCII characters, without a space at either end. Vault keeps no value
-  from before, and no answer with it that a service had wrapped. The service
-  gets the new one the next time it reads: most read only when they start
-  (section 5).
+  showing it, and it goes to Vault only. Vault's log gets it as a hash: before
+  the script sends the secret, it puts the settings of its own log right, and it
+  refuses when Vault writes to another log too. The secret is one line of up to
+  2,048 ASCII characters, without a space at either end, and not the unseal key
+  of this Vault. Once `put-secret` has ended well, Vault gives out no value from
+  before, and no answer with it that somebody had wrapped. Vault's files can
+  still hold that value, encrypted, and so can a copy of them: whoever has such
+  a file and the unseal key can get it back. The service gets the new one the
+  next time it reads: most read only when they start (section 5).
+- **No login from before reads a new secret.** A login lasts up to 60 seconds,
+  and nobody can take it back. So for 65 seconds after Vault got a new login
+  certificate for a service, `put-secret` waits before it asks for a secret of
+  that service. It refuses while Vault still takes another certificate than the
+  one on the host.
 - **What the script does not know is a fault.** When Vault holds a login
   method, an engine, a role, a policy, a signing key or an audit log that the
   script does not make, `configure` names it, leaves it alone and fails. It
