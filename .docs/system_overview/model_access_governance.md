@@ -109,24 +109,32 @@ in progress too, and what they have spent stays spent.
   that address.
 - It asks ES before a request when it has no answer about the run or the last
   one is older than 15 seconds. While it does something for a run, it keeps one
-  question open that ES answers when the run ends. An add-on can have 256
-  questions open, so MAGS can work for that many runs at the same time. It
-  works for at most two identities of one run at a time, so that no run takes
-  the questions of the others. As soon as ES says that the run is not active,
-  or its `expires_at` passes, MAGS cuts the vendor's request off, also when the
-  connection from the run stays open. Section 6 says what the request then
-  costs.
-- MAGS serves a run at one address only, the one of the request that began its
-  ledger. The first line of the ledger keeps it. A request with the same
-  identity from another address gets `403` with `run_identity_refused`. MAGS
-  compares the address before it counts a request, so this one takes nothing
-  from the run: none of its requests, nothing of its cap and no line in its
-  ledger. For the first such request of each run since MAGS started, it writes
-  one line with both addresses into its own log. When the address of the run
-  itself changes, the same happens: the run has to be started anew. Until MAGS
-  has read the ledger once after its start, it cannot tell the addresses apart.
-  It then refuses every request and counts none for the run. After 10,000 of
-  them it gives the run up (section 8, `spend_record_unavailable`).
+  question waiting that ES answers when the run ends. As soon as ES says that
+  the run is not active, or its `expires_at` passes, MAGS cuts the vendor's
+  request off, also when the connection from the run stays open. Section 6 says
+  what the request then costs.
+- An add-on can have 256 questions open at ES. So MAGS can work for at most that
+  many runs at the same time, and for fewer on one scope, which takes 64
+  connections (section 5). It works for at most two identities of one run at a
+  time, so one run keeps at most two questions waiting. Beside them come short
+  ones: about a value that MAGS does not know yet (section 5 limits how many),
+  and about a run whose last answer is older than 15 seconds while its question
+  is still waiting. When all 256 places are taken, ES has none for the next
+  question, whichever run it is about, and MAGS goes on as if ES had not
+  answered (section 3). With a low `max_answer_age_seconds`, 0 included, that
+  can cut off what is in progress for the run.
+- MAGS serves a run at one address only, the one of the first request for which
+  ES called the run active. MAGS holds the run to it also when it cannot begin
+  the ledger then. The first line of the ledger keeps it. A request with the
+  same identity from another address gets `403` with `run_identity_refused`.
+  MAGS compares the address before it counts a request, so this one takes
+  nothing from the run: none of its requests, nothing of its cap and no line in
+  its ledger. For the first such request of each run since MAGS started, it
+  writes one line with both addresses into its own log. When the address of the
+  run itself changes, the same happens: the run has to be started anew. Until
+  MAGS has read the ledger once after its start, it cannot tell the addresses
+  apart. It then refuses every request and counts none for the run. After 10,000
+  of them it gives the run up (section 8, `spend_record_unavailable`).
 - When ES gives no answer, a run that ES has called active goes on for as long
   as `max_answer_age_seconds` lets it (section 3). Then MAGS refuses it and cuts
   off what is in progress. A run that MAGS does not know is refused at once.
@@ -294,12 +302,17 @@ comes from an address outside the scope's own network.
   It holds it in memory only. When the store says that the key is gone, or that
   MAGS may not have it, MAGS drops it and refuses every request that needs it.
 - MAGS takes API keys only. It refuses the token of a subscription login.
-- A key appears in no log, record, error or answer.
+- MAGS puts a key into no log, record, error or answer. It does not search the
+  vendor's answers for one, and passes them on to the run. Of an answer, the
+  ledger holds at most the ID of the request and the name of the model (section
+  7), and the log at most the status and the name of a count that MAGS cannot
+  read.
 - `GET /health` says that MAGS is ready only while it has every key that its
-  scopes need, the ledger of one more run fits (section 7), and every scope has
-  a model with a current price (section 6). It asks the store for the keys at
-  most once in 10 seconds. It is one answer for all of MAGS, so one missing key
-  stops new runs on every scope.
+  scopes need, the longest ledger of one more run fits (section 7), and every
+  scope has a model with a current price (section 6). It asks the store for the
+  keys at most once in 10 seconds. It looks at the room for a ledger as often,
+  and again after each new run. It is one answer for all of MAGS, so one missing
+  key stops new runs on every scope.
 
 ## 6. Spending
 
@@ -410,7 +423,8 @@ run identity or a key.
 - With two lines at most for each request, the ledger of one run stays under
   40 MiB. The owner sets the most that all ledgers may take. MAGS begins no new
   ledger, and so refuses a new run, when the longest ledgers of all runs in
-  progress might not fit.
+  progress might not fit under that limit, or when the disk has no room for the
+  longest ledger of one more run.
 - MAGS deletes nothing. The owner removes the ledgers of runs whose
   `expires_at` has passed.
 
