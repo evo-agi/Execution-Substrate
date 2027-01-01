@@ -1334,9 +1334,9 @@ func (l *egressLab) talk(from any, first, program string, arguments ...string) f
 	}
 }
 
-// says asks as ES does. shared is what is wrong for every lane, and last for the
-// third one alone.
-func (l *egressLab) says(when, shared, last string) {
+// says asks as ES does. shared is what is wrong for every lane, and own for
+// l.lanes[2] alone.
+func (l *egressLab) says(when, shared, own string) {
 	l.t.Helper()
 	type endpoint struct {
 		Address string `json:"address"`
@@ -1344,15 +1344,17 @@ func (l *egressLab) says(when, shared, last string) {
 		Ready   bool   `json:"ready"`
 		Problem string `json:"problem"`
 	}
-	endpoints := make([]endpoint, len(l.lanes))
-	for i, lane := range l.lanes {
-		endpoints[i] = endpoint{lane + ".1:8080", l.id + "-" + lane + ".1", shared == "", shared}
-	}
-	if last != "" {
-		endpoints[2].Ready, endpoints[2].Problem = false, last
+	// In the order of the settings.
+	var endpoints []endpoint
+	for _, i := range []int{0, 2, 1} {
+		problem := shared
+		if i == 2 {
+			problem += own
+		}
+		endpoints = append(endpoints, endpoint{l.lanes[i] + ".1:8080", l.id + "-" + l.lanes[i] + ".1", problem == "", problem})
 	}
 	wantCode := 0
-	if shared+last != "" {
+	if shared+own != "" {
 		wantCode = 1
 	}
 	stdout, stderr, code := l.tool("check", "--json")
