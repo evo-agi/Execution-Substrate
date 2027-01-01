@@ -411,6 +411,17 @@ func TestARunIsServedAtOneAddress(t *testing.T) {
 	f.reserve(budget).End(Outcome{Status: 200, Charge: 0, EndsBudget: "test"})
 	isRefused("after the end of the budget")
 	f.hasEnded("at home")
+	// Once MAGS has read the ledger, it can tell also while the disk fails.
+	f = newFixture(t)
+	f.begin().Close()
+	f.breakDisk()
+	request := f.begin()
+	request.Refuse(asked, 400, "x") // Now MAGS notices that the disk fails.
+	request.Close()
+	isRefused("while the disk fails")
+	if failures := f.store.runs[runID].failures; failures != 0 {
+		t.Errorf("%d requests from elsewhere count as failures of the run", failures)
+	}
 	// Another run that came first with the identity can use up the requests.
 	// What comes from elsewhere still hears why it is refused.
 	f = newFixture(t)
@@ -1107,7 +1118,7 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 	f.crash()
 	f.hasEnded("after a crash")
 	f.hasEnded("again")
-	says("mags: the budget of " + runID + " ends: MAGS stopped before it could record the end of 1 request(s)")
+	says("mags: the budget of " + runID + " ends: the end of 1 request(s) is not in the ledger")
 }
 
 func TestVendorTextThatIsNotPlainIsLeftOut(t *testing.T) {

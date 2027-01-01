@@ -238,20 +238,21 @@ add-on tests them.
 5. When it gets no answer about a run, it goes on only for a run that ES has
    already called active, and only for a time that the owner has set. It
    refuses a run that it does not know.
-6. It limits how many questions one run, one scope and one address can cause,
-   because all its runs share the 256 questions of section 6. A run that shows
-   several identities is one run. A value that is too long or cannot be an
-   identity causes no question.
+6. It limits how many questions one run can cause, because all its runs share
+   the 256 questions of section 6. A run that shows several identities is one
+   run. About identities that it does not know, it also limits how many
+   questions one scope and one address can cause. A value that is too long or
+   cannot be an identity causes no question.
 7. It counts and records under the `run.id` that ES named, never under
    something that the run says about itself.
 8. It serves a run at one network address only: that of the request with which
    it begins its record of the run, or first tries to. It keeps that address in
    the record, so that from the first record on a restart changes nothing, and
-   refuses the identity from every other address until the run ends. It compares
-   the address before it counts anything for the run. A runtime gives a run one
-   address for as long as it lasts (`.docs/system_overview/egress_lanes.md`,
-   section 4, item 3). Should it change all the same, the add-on refuses the run
-   from then on and says why.
+   refuses the identity from every other address until the run ends. Once it
+   has read that record and written it anew, or has begun it, it compares the
+   address before it counts a request or a cost for the run. A runtime gives a
+   run one address for as long as it lasts (`.docs/system_overview/egress_lanes.md`, section 4, item 3). Should it
+   change all the same, the add-on refuses the run from then on and says why.
 
 ## 8. What ES does not take on
 

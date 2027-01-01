@@ -1213,7 +1213,9 @@ section 5 of that page.
 
 - `state.dir` is an absolute path to a folder of the user that runs MAGS. Make
   it once, before the first start, with mode `0700`. MAGS never makes it: a
-  folder that is gone would look like runs that have spent nothing
+  folder that is gone would look like runs that have spent nothing. So would an
+  empty one: when `state.dir` lies on a volume of its own, start MAGS only after
+  that volume is mounted
 - `http.port` and the `port` of each scope are at least 1. MAGS picks no free
   port by itself
 - No account but root and the one that runs MAGS may be able to replace the
@@ -1258,7 +1260,10 @@ more. While one more would not fit, MAGS says that it is not ready. For example,
   more after a restart of MAGS.
 - After a restart or a failed write MAGS writes a run's ledger anew before it
   goes on, so for a moment that ledger is there twice. Leave that room on the
-  disk.
+  disk. Without it MAGS refuses the requests of that run. A crash in that moment
+  leaves the second one behind, as `<run ID>.jsonl.new`. MAGS removes it when it
+  next writes the ledger anew. If it is still there when you remove the ledger,
+  remove it too.
 
 ## Nomad And Docker
 

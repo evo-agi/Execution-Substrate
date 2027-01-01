@@ -132,6 +132,7 @@ func TestReplaceFileIsOnDiskWhenItReturns(t *testing.T) {
 	if err := ReplaceFile(path, []byte("lost")); !errors.Is(err, errDisk) || content(path) != "new" {
 		t.Errorf("a file that does not reach the disk: %v, and the file holds %q", err, content(path))
 	}
+	nothingIsLeft(t, path)
 	onSync(t, func(name string) error {
 		if name == folder {
 			return errDisk
@@ -158,6 +159,11 @@ func TestReplaceFileOnAFullDisk(t *testing.T) {
 	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
 		t.Fatal(err)
 	}
+	// Syncing what does not fit would only hold the last room for longer.
+	onSync(t, func(name string) error {
+		t.Errorf("%s goes on disk although it is not whole", name)
+		return nil
+	})
 	err := ReplaceFile(path, []byte("too long"))
 	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &before); err != nil {
 		t.Fatal(err)
@@ -167,6 +173,44 @@ func TestReplaceFileOnAFullDisk(t *testing.T) {
 	}
 	if got, err := os.ReadFile(path); err != nil || string(got) != "old" {
 		t.Errorf("the file holds %q, %v", got, err)
+	}
+	nothingIsLeft(t, path)
+}
+
+// A file that does not fit is not begun, so the last room stays for others.
+func TestReplaceFileBeginsNoFileThatDoesNotFit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	// What a crash left behind takes room too, so it goes first.
+	if err := os.WriteFile(path+".new", []byte("left behind"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { hasRoom = HasSpace })
+	fits := false
+	hasRoom = func(folder string, bytes int64) (bool, error) {
+		nothingIsLeft(t, path)
+		if folder != filepath.Dir(path) || bytes != 7 {
+			t.Errorf("room for %d bytes in %s", bytes, folder)
+		}
+		return fits, nil
+	}
+	if err := ReplaceFile(path, []byte("content")); !errors.Is(err, syscall.ENOSPC) {
+		t.Errorf("without room: %v", err)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Errorf("without room, a file is there: %v", err)
+	}
+	fits = true
+	if err := ReplaceFile(path, []byte("content")); err != nil {
+		t.Errorf("with room: %v", err)
+	}
+}
+
+// nothingIsLeft fails the test when a try that failed left its file behind. On
+// a full disk that file would take the last room from all others.
+func nothingIsLeft(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path + ".new"); !os.IsNotExist(err) {
+		t.Errorf("the temporary file is still there: %v", err)
 	}
 }
 
@@ -180,6 +224,7 @@ func TestReplaceFileNeedsAFileThere(t *testing.T) {
 	if err := ReplaceFile(path, []byte("content")); err == nil {
 		t.Error("a file replaced a folder")
 	}
+	nothingIsLeft(t, path)
 }
 
 func TestOneHolderOfAFolder(t *testing.T) {

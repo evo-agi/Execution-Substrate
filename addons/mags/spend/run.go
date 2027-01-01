@@ -116,7 +116,7 @@ func (r *run) read() error {
 		return &RecordError{err: fmt.Errorf("open the ledger of %s: %w", r.ID, err)}
 	}
 	if r.account == nil && len(sums.open) > 0 {
-		log.Printf("mags: the budget of %s ends: MAGS stopped before it could record the end of %d request(s)", r.ID, len(sums.open))
+		log.Printf("mags: the budget of %s ends: the end of %d request(s) is not in the ledger", r.ID, len(sums.open))
 		r.ends = unrecordedEnds(sums)
 	}
 	r.ledger, r.account = ledger, sums
