@@ -508,7 +508,8 @@ func TestARestoredHostGetsItsRevisionsBack(t *testing.T) {
 		t.Fatal(stderr)
 	}
 	h.requireNewest(t, "policy-1", 1, 3)
-	if _, _, text := runPolicy("show", "-config", h.config); !strings.HasSuffix(text, "; the newest one installed; ES starts only under revision 3 or a later one: install the missing ones\n") {
+	if _, _, text := runPolicy("show", "-config", h.config); !strings.HasSuffix(text, "; the newest one installed, but this ES does not start under it: the newest owner policy in state.dir "+h.stateDir+
+		" is revision 1, and this installation has had revision 3: install the revisions after 1 again with es policy install\n") {
 		t.Fatalf("es policy show: %q", text)
 	}
 	code, line, text := h.install("policy-2", h.sign(t, "policy-2", "desk:everyday")...)
@@ -518,6 +519,11 @@ func TestARestoredHostGetsItsRevisionsBack(t *testing.T) {
 	code, line, text = h.install("policy-3", h.sign(t, "policy-3", "desk:everyday")...)
 	if code != 0 || !strings.Contains(line, "; this ES does not start under it (revision 3 of the owner policy: the rules are not Cedar: ") || !strings.Contains(line, "): install a revision 4 that it takes; ") {
 		t.Fatalf("install revision 3: exit %d, %q %q", code, line, text)
+	}
+	if code, printed, text := runPolicy("show", "-config", h.config); code != 0 || printed == "" || strings.Contains(text, "ES decides by") ||
+		!strings.Contains(text, "; the newest one installed, but this ES does not start under it: the owner policy in state.dir "+h.stateDir+": revision 3 of the owner policy: the rules are not Cedar: ") ||
+		!strings.HasSuffix(text, ": install a revision that this ES takes with es policy install\n") {
+		t.Fatalf("es policy show of revision 3: exit %d, %q", code, text)
 	}
 	// Revision 4 is new, so it has to have rules that ES takes.
 	old.Revision, old.Previous = 4, h.digest(t, "policy-3")
@@ -530,6 +536,29 @@ func TestARestoredHostGetsItsRevisionsBack(t *testing.T) {
 		t.Fatalf("install revision 4: exit %d, %q %q", code, line, text)
 	}
 	h.requireNewest(t, "policy-4", 4, 4)
+	if code, _, text := runPolicy("show", "-config", h.config); code != 0 || !strings.HasSuffix(text, "; the newest one installed, which ES decides by\n") {
+		t.Fatalf("es policy show of revision 4: exit %d, %q", code, text)
+	}
+}
+
+// A copy from before the first policy, or a new database, can be told that the
+// installation has had policies. A new revision 1 would not fit there, so es
+// policy show does not ask for one.
+func TestShowAsksForTheRecordedRevisionsAfterARestoreWithoutAPolicy(t *testing.T) {
+	h := newPolicyHost(t)
+	h.draftFirst(t)
+	if code, _, stderr := h.restore(t, nil, "1", h.digest(t, "policy-1")); code != 0 {
+		t.Fatal(stderr)
+	}
+	want := "es policy show: no owner policy is installed, and installation " + h.installation +
+		" has had revision 1: install its revisions from 1 on again, from the owner's record, with es policy install\n"
+	if code, printed, text := runPolicy("show", "-config", h.config); code != 1 || printed != "" || text != want {
+		t.Fatalf("es policy show: exit %d, %q %q, want %q", code, printed, text, want)
+	}
+	if code, _, text := h.install("policy-1", append(h.sign(t, "policy-1", "desk:new", "bag:new", "safe:new"), h.trusted("desk", "bag", "safe")...)...); code != 0 {
+		t.Fatalf("install the recorded revision 1: exit %d, %q", code, text)
+	}
+	h.requireNewest(t, "policy-1", 1, 1)
 }
 
 // F2 of red-team 01 of ES #281. The key desk was stolen, and revision 2 took it
@@ -585,6 +614,8 @@ type failingDatabase struct {
 	floor, add, list error
 	// lists is how often the revisions can be read before list ends a read.
 	lists int
+	// changeFloor is what someone did to the stored floor outside ES.
+	changeFloor func(*controlstate.Floor)
 }
 
 func (d *failingDatabase) OwnerPolicyRevisions(ctx context.Context, visit func(controlstate.OwnerPolicyRevision) error) error {
@@ -598,7 +629,11 @@ func (d *failingDatabase) Floor(ctx context.Context, name controlstate.FloorName
 	if d.floor != nil {
 		return controlstate.Floor{}, d.floor
 	}
-	return d.Database.Floor(ctx, name)
+	floor, err := d.Database.Floor(ctx, name)
+	if d.changeFloor != nil {
+		d.changeFloor(&floor)
+	}
+	return floor, err
 }
 
 func (d *failingDatabase) AddOwnerPolicy(ctx context.Context, next controlstate.OwnerPolicyRevision, digest [32]byte) error {
@@ -652,7 +687,7 @@ func TestShowSaysWhenTheDatabaseCannotBeRead(t *testing.T) {
 		defer database.Close()
 		failing.Database = database
 		var stdout, stderr strings.Builder
-		err = esapp.ShowPolicyOf(&failing, 0, &stdout, &stderr)
+		err = esapp.ShowPolicyOf(&failing, h.stateDir, 0, &stdout, &stderr)
 		return stdout.String() + stderr.String(), err
 	}
 	h.installFirst(t)
@@ -663,6 +698,19 @@ func TestShowSaysWhenTheDatabaseCannotBeRead(t *testing.T) {
 	}
 	if printed, err := show(failingDatabase{}); err != nil || !strings.Contains(printed, "es policy show: revision 1 ") {
 		t.Fatalf("control: a good disk: %q, %v", printed, err)
+	}
+	// A start of ES refuses a policy that the floor does not name, so show does
+	// not say that ES decides by it.
+	digest := h.digest(t, "policy-1")
+	damaged := "; the newest one installed, but this ES does not start under it: the installation database is damaged: the owner policy in state.dir " + h.stateDir +
+		" is revision 1 with the digest " + digest + ", and its floor names revision "
+	for want, change := range map[string]func(*controlstate.Floor){
+		damaged + "1 with the digest sha256:":          func(floor *controlstate.Floor) { floor.Digest[0] ^= 1 },
+		damaged + "0 with the digest " + digest + "\n": func(floor *controlstate.Floor) { floor.Value = 0 },
+	} {
+		if printed, err := show(failingDatabase{changeFloor: change}); err != nil || !strings.Contains(printed, want) || strings.Contains(printed, "ES decides by") {
+			t.Fatalf("a changed floor: %q, %v, want %q", printed, err, want)
+		}
 	}
 }
 

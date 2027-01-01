@@ -382,25 +382,30 @@ func showCommand(flags *flag.FlagSet) func() (stateWork, error) {
 				return err
 			}
 			defer database.Close()
-			return showPolicy(ctx, database, wanted, stdout, stderr)
+			return showPolicy(ctx, database, cfg.State.Dir, wanted, stdout, stderr)
 		}, nil
 	}
 }
 
 // showPolicy writes the policy file of revision wanted in database, or of the
-// newest one when wanted is 0, on stdout and what it is on stderr.
-func showPolicy(ctx context.Context, database controlstate.Database, wanted int64, stdout, stderr io.Writer) error {
+// newest one when wanted is 0, on stdout and what it is on stderr. Of the newest
+// one it says whether ES starts under it, by the check that a start asks.
+// stateDir is the folder of database, for what it says.
+func showPolicy(ctx context.Context, database controlstate.Database, stateDir string, wanted int64, stdout, stderr io.Writer) error {
 	chain, err := controlstate.OwnerPolicyChain(ctx, database)
 	if err != nil {
 		return err
 	}
-	newest, _, ok := chain.Current()
-	if !ok {
-		return fmt.Errorf("no owner policy is installed: make revision 1 with es policy draft -installation %s", chain.Installation())
-	}
 	floor, err := database.Floor(ctx, controlstate.FloorOwnerPolicy)
 	if err != nil {
 		return err
+	}
+	newest, _, ok := chain.Current()
+	if !ok && floor.Value > 0 {
+		return fmt.Errorf("no owner policy is installed, and installation %s has had revision %d: install its revisions from 1 on again, from the owner's record, with es policy install", chain.Installation(), floor.Value)
+	}
+	if !ok {
+		return fmt.Errorf("no owner policy is installed: make revision 1 with es policy draft -installation %s", chain.Installation())
 	}
 	if wanted == 0 {
 		wanted = newest.Revision
@@ -425,11 +430,10 @@ func showPolicy(ctx context.Context, database controlstate.Database, wanted int6
 		return fmt.Errorf("write the policy: %w", err)
 	}
 	place := "the newest one installed, which ES decides by"
-	switch {
-	case shown.Revision != newest.Revision:
+	if shown.Revision != newest.Revision {
 		place = fmt.Sprintf("not in force: the newest one installed is %d", newest.Revision)
-	case newest.Revision < floor.Value:
-		place = fmt.Sprintf("the newest one installed; ES starts only under revision %d or a later one: install the missing ones", floor.Value)
+	} else if _, err := controlstate.OwnerPolicyToStart(chain, floor, stateDir); err != nil {
+		place = fmt.Sprintf("the newest one installed, but this ES does not start under it: %v", err)
 	}
 	fmt.Fprintf(stderr, "es policy show: %s; %s\n", policySummary(document, shown), place)
 	return nil

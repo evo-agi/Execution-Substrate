@@ -19,10 +19,10 @@ func InstallPolicyInto(database controlstate.Database, document []byte, role, si
 	return line, err
 }
 
-// ShowPolicyOf does the work of `es policy show` on database. Only this
-// package's tests use it.
-func ShowPolicyOf(database controlstate.Database, wanted int64, stdout, stderr io.Writer) error {
-	return showPolicy(context.Background(), database, wanted, stdout, stderr)
+// ShowPolicyOf does the work of `es policy show` on database in stateDir. Only
+// this package's tests use it.
+func ShowPolicyOf(database controlstate.Database, stateDir string, wanted int64, stdout, stderr io.Writer) error {
+	return showPolicy(context.Background(), database, stateDir, wanted, stdout, stderr)
 }
 
 // TrimmedMessage is trimmedMessage: a record past its limit has too many

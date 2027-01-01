@@ -143,6 +143,10 @@ func stateDatabaseSum(t *testing.T, f esBinaryDeploymentFixture) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(readIfExists(path))))
 }
 
+// unknownFact is a rule that goes by a fact that this ES does not give, as one
+// for a later ES would.
+var unknownFact = ownerpolicytest.Rule("gpu", "context.gpu_count <= 1", "run")
+
 const firstOwnerPolicyAdvice = `install the first owner policy as .docs/system_overview/configuration.md says, ES, "The owner policy"`
 
 func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
@@ -164,6 +168,9 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 	}
 	installed := func(t *testing.T, f esBinaryDeploymentFixture) {
 		ownerpolicytest.Install(t, f.StateDir, ownerpolicytest.PermitEverything)
+	}
+	untaken := func(t *testing.T, f esBinaryDeploymentFixture) {
+		ownerpolicytest.InstallUntaken(t, f.StateDir, unknownFact)
 	}
 	configured := func(change func(map[string]any)) func(*testing.T, esBinaryDeploymentFixture) {
 		return func(t *testing.T, f esBinaryDeploymentFixture) {
@@ -275,8 +282,12 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 			if _, err := esapp.MarkStateRestored(context.Background(), config, 0, 2, [32]byte{1}); err != nil {
 				t.Fatal(err)
 			}
-		}, state: "inactive/dead", classification: "blocker", summary: "...the newest one installed; ES starts only under revision 2 or a later one: install the missing ones",
+		}, state: "inactive/dead", classification: "blocker", summary: "...; the newest one installed, but this ES does not start under it: the newest owner policy in state.dir <state.dir> is revision 1, " +
+			"and this installation has had revision 2: install the revisions after 1 again with es policy install",
 			blockers: "service_posture owner_policy", asked: true},
+		// The policy is the newest one, but a start of the new ES refuses it.
+		"a stopped ES with rules that the new ES does not take": {host: untaken, state: "inactive/dead", classification: "blocker",
+			summary: "...: install a revision that this ES takes with es policy install", blockers: "service_posture owner_policy", asked: true},
 		"es policy show cannot run": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
 			installed(t, f)
 			fakeSetpriv(t, f, "#!/bin/sh\necho \"setpriv: $2 refused\" >&2\nexit 127\n")
@@ -382,8 +393,9 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 	}
 }
 
-// Apply on a host without a policy installs and restarts nothing, and after the
-// first policy it starts the stopped unit with the new ES.
+// Apply on a host without a policy, or with one that the new ES does not start
+// under, installs and restarts nothing. After the first policy it starts the
+// stopped unit with the new ES.
 func TestRemoteAlphaESBinaryDeploymentAppliesOnceTheOwnerPolicyIsInstalled(t *testing.T) {
 	t.Parallel()
 	host := newOwnerPolicyHost(t)
@@ -400,6 +412,13 @@ func TestRemoteAlphaESBinaryDeploymentAppliesOnceTheOwnerPolicyIsInstalled(t *te
 	if without.err == nil || without.summary["overall_classification"] != "blocker" || !strings.Contains(fmt.Sprint(without.summary["blockers"]), firstOwnerPolicyAdvice) ||
 		readIfExists(without.fixture.MutationLogPath) != "<missing>" || readIfExists(without.fixture.LiveESBinaryPath) != "old es live binary\n" {
 		t.Fatalf("apply without an owner policy: %v\n%s", without.err, without.output)
+	}
+	refused := apply(t, func(f esBinaryDeploymentFixture) {
+		ownerpolicytest.InstallUntaken(t, f.StateDir, unknownFact)
+	})
+	if refused.err == nil || refused.summary["overall_classification"] != "blocker" || !strings.Contains(fmt.Sprint(refused.summary["blockers"]), "but this ES does not start under it") ||
+		readIfExists(refused.fixture.MutationLogPath) != "<missing>" || readIfExists(refused.fixture.LiveESBinaryPath) != "old es live binary\n" {
+		t.Fatalf("apply under rules that the new ES does not take: %v\n%s", refused.err, refused.output)
 	}
 	with := apply(t, func(f esBinaryDeploymentFixture) {
 		ownerpolicytest.Install(t, f.StateDir, ownerpolicytest.PermitEverything)

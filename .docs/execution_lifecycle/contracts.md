@@ -1660,6 +1660,10 @@ A policy is one JSON document, with these fields in this order:
 - The database also has a floor: the highest revision this installation has had,
   with its digest. ES does not start under an older one, so putting an old policy
   back needs a new revision that the owner signs.
+- ES does not start under rules that it does not take. An installed revision can
+  have some after a change of ES, or after a restore, which needs every revision
+  back. `es policy show` asks the same check as a start of ES. It says whether
+  this ES starts under the newest revision, and if not, why.
 - After a restore of the database, the owner's own record gives the floor: the
   number and the digest of the newest revision (`es state mark-restored
   -highest-policy-revision -policy-digest`). The number alone would not do. In

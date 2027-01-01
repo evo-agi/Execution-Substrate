@@ -1032,7 +1032,8 @@ of the installation is to join this database rather than a second store.
   revision took out, so it still accepts what a stolen one signs. ES refuses a
   revision `<p>` with another digest than `<d>`. A wrong revision before it is
   only seen at the next one, which then does not fit: put the same copy in
-  place again and start over.
+  place again and start over. At the end, `es policy show -config <es.json>` says
+  whether ES starts under the newest one.
 - No tool lowers the floor. When `es state init` or `es state mark-restored`
   was given too high a value, raise EGS's `publication.update_revision` above
   it, or stop ES, remove the files in `state.dir` and run `es state init` with

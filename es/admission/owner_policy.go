@@ -39,24 +39,13 @@ func openOwnerPolicy(ctx context.Context, database controlstate.Database, stateD
 	if err != nil {
 		return nil, fmt.Errorf("read the owner policy in state.dir %s: %w", stateDir, err)
 	}
-	newest, document, ok := chain.Current()
-	if !ok {
-		return nil, fmt.Errorf("state.dir %s has no owner policy, and ES runs nothing that the owner's rules do not permit: install revision 1 with es policy install (.docs/system_overview/configuration.md, \"The owner policy\")", stateDir)
-	}
 	floor, err := database.Floor(ctx, controlstate.FloorOwnerPolicy)
 	if err != nil {
 		return nil, fmt.Errorf("read the owner policy's floor in state.dir %s: %w", stateDir, err)
 	}
-	if newest.Revision < floor.Value {
-		return nil, fmt.Errorf("the newest owner policy in state.dir %s is revision %d, and this installation has had revision %d: install the revisions after %d again with es policy install", stateDir, newest.Revision, floor.Value, newest.Revision)
-	}
-	policy, err := ownerpolicy.Load(document)
+	policy, err := controlstate.OwnerPolicyToStart(chain, floor, stateDir)
 	if err != nil {
-		return nil, fmt.Errorf("the owner policy in state.dir %s: %w: install a revision that this ES takes with es policy install", stateDir, err)
-	}
-	if newest.Revision > floor.Value || floor.Digest != policy.Digest {
-		return nil, fmt.Errorf("%w: the owner policy in state.dir %s is revision %d with the digest %s, and its floor names revision %d with the digest %s",
-			controlstate.ErrCorrupt, stateDir, newest.Revision, controlstate.DigestText(policy.Digest), floor.Value, controlstate.DigestText(floor.Digest))
+		return nil, err
 	}
 	// What this process read can be what the kernel holds and the disk does
 	// not, after a write whose outcome was unknown. Once the floor is written
@@ -65,6 +54,7 @@ func openOwnerPolicy(ctx context.Context, database controlstate.Database, stateD
 	if _, err := database.ConfirmFloor(ctx, controlstate.FloorOwnerPolicy, floor.Revision); err != nil {
 		return nil, fmt.Errorf("write the owner policy's floor in state.dir %s again: %w: check that disk, then start ES again", stateDir, err)
 	}
+	newest, _, _ := chain.Current()
 	keys := make([]string, 0, len(newest.OwnerKeys))
 	for _, key := range newest.OwnerKeys {
 		keys = append(keys, fmt.Sprintf("%s (%s) %s", key.Name, key.Role, key.Fingerprint()))

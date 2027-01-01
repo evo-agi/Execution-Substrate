@@ -63,6 +63,31 @@ func OwnerPolicyChain(ctx context.Context, database Database) (*ownerpolicy.Chai
 	return chain, nil
 }
 
+// OwnerPolicyToStart returns the policy that ES starts under: the newest
+// revision of chain, with the rules that this ES takes. The error says why ES
+// does not start under it. floor is the floor FloorOwnerPolicy, and stateDir
+// the folder of the database, for the error. A start of ES and `es policy show`
+// both ask here, so show never says that ES decides by a policy that a start
+// refuses.
+func OwnerPolicyToStart(chain *ownerpolicy.Chain, floor Floor, stateDir string) (ownerpolicy.Policy, error) {
+	newest, document, ok := chain.Current()
+	if !ok {
+		return ownerpolicy.Policy{}, fmt.Errorf("state.dir %s has no owner policy, and ES runs nothing that the owner's rules do not permit: install revision 1 with es policy install (.docs/system_overview/configuration.md, \"The owner policy\")", stateDir)
+	}
+	if newest.Revision < floor.Value {
+		return ownerpolicy.Policy{}, fmt.Errorf("the newest owner policy in state.dir %s is revision %d, and this installation has had revision %d: install the revisions after %d again with es policy install", stateDir, newest.Revision, floor.Value, newest.Revision)
+	}
+	policy, err := ownerpolicy.Load(document)
+	if err != nil {
+		return ownerpolicy.Policy{}, fmt.Errorf("the owner policy in state.dir %s: %w: install a revision that this ES takes with es policy install", stateDir, err)
+	}
+	if newest.Revision > floor.Value || floor.Digest != policy.Digest {
+		return ownerpolicy.Policy{}, fmt.Errorf("%w: the owner policy in state.dir %s is revision %d with the digest %s, and its floor names revision %d with the digest %s",
+			ErrCorrupt, stateDir, newest.Revision, DigestText(policy.Digest), floor.Value, DigestText(floor.Digest))
+	}
+	return policy, nil
+}
+
 const (
 	addOwnerPolicySQL   = `INSERT INTO es_owner_policy (revision, document, signatures) VALUES (?, ?, ?)`
 	listOwnerPolicySQL  = `SELECT revision, document, signatures FROM es_owner_policy ORDER BY revision`

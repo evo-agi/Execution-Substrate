@@ -6686,7 +6686,9 @@ The required operator flow for this binary-deployment surface is:
    is a blocker otherwise. It is only a warning when nothing else is wrong with
    the unit, there is something to install, and the payload's `es policy show`,
    which the check then runs as the user `es`, names a policy that the new ES
-   starts under.
+   starts under. While `es.service` runs, it holds the database. The check then
+   knows only that this ES started under a policy, and not that the new one takes
+   its rules.
    The backup that apply makes holds the two binaries and not the installation
    database. Going back to an ES from before the owner policy needs a copy of
    the folder that `state.dir` names from before the first policy was installed

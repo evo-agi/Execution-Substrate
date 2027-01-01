@@ -96,6 +96,22 @@ func Rules(t testing.TB, rules string) *ownerpolicy.Rules {
 // database in dir, under two new keys, and returns its document.
 func Install(t testing.TB, dir, rules string) []byte {
 	t.Helper()
+	Rules(t, rules)
+	return install(t, dir, rules)
+}
+
+// InstallUntaken installs, as Install does, rules that this ES does not take,
+// as a restore leaves them or a change of ES. ES does not start under them.
+func InstallUntaken(t testing.TB, dir, rules string) []byte {
+	t.Helper()
+	if _, err := ownerpolicy.LoadRules(rules); err == nil {
+		t.Fatalf("this ES takes the rules %q", rules)
+	}
+	return install(t, dir, rules)
+}
+
+func install(t testing.TB, dir, rules string) []byte {
+	t.Helper()
 	ctx := context.Background()
 	database, err := controlstate.Open(ctx, dir)
 	if err != nil {
@@ -108,7 +124,6 @@ func Install(t testing.TB, dir, rules string) []byte {
 	}
 	everyday, spare := NewKey(t, "test-everyday", ownerpolicy.RoleEveryday), NewKey(t, "test-spare", ownerpolicy.RoleSpare)
 	document := Encode(t, First(installation.ID, rules, everyday, spare))
-	Rules(t, rules)
 	signatures, err := ownerpolicy.EncodeSignatures([]ownerpolicy.Signature{
 		everyday.Sign(t, document, ownerpolicy.RoleNew), spare.Sign(t, document, ownerpolicy.RoleNew),
 	})
