@@ -19,17 +19,18 @@ then:
 - What the submitter is told about a run comes from the runtime and from the
   retained result, as [the lifecycle contracts](contracts.md) say, also once the
   run has ended.
-- A run that was never taken answers its submitter as a run that does not exist,
-  and ES asks the runtime nothing about it.
+- A run whose record says that it was never taken answers its submitter as a run
+  that does not exist, and ES asks the runtime nothing about it.
 - ES takes one thing as proof that a run was never taken: that it did not try to
   send Nomad the job. When it tried and Nomad did not confirm the job, a refusal
   by Nomad included, the handoff stays not confirmed.
 - ES stores the handoff beside the answer to the submit, and the answer does not
-  wait for it. So once Nomad has confirmed the job, a disk that hangs keeps no
-  submitter from the run ID.
-- A handoff that is not confirmed once the submit is over, also because ES could
-  not store it, becomes confirmed only when the submitter asks about the run and
-  Nomad shows its job.
+  wait for it. So however long that write takes, it keeps no submitter from the
+  run ID once Nomad has confirmed the job.
+- As long as ES does not know that it has stored how a handoff went, it takes the
+  handoff as not confirmed. It stores a handoff as confirmed only after Nomad has
+  confirmed the job to the submit, or has shown it for a later request of the
+  submitter.
 - No keyed submit is in use, so nothing on this page that speaks of one is.
 - No record is closed, trimmed or deleted. The database keeps one for each run.
 

@@ -141,9 +141,11 @@ type sqliteStore struct {
 	// runsMu guards runs. No call holds it while it waits for the disk, so Run
 	// answers while a write hangs. A call that holds both locks took mu first.
 	runsMu sync.RWMutex
-	// runs is each run record as the database has it, by run ID: Open reads
-	// them, and each stored opening and handoff follows. It is nil before that
-	// and after Close.
+	// runs is each run record as ES knows it to be stored, by run ID: Open
+	// reads them, and each opening and handoff follows once its write has
+	// succeeded. After ErrCommitUnknown the database can hold a write that runs
+	// lacks, until the database is opened again. It is nil before Open has read
+	// them and after Close.
 	runs map[string]RunRecord
 	// maxDecisions, maxDecisionsPerCaller and now are MaxDecisions,
 	// MaxDecisionsPerCaller and the clock; tests set others.

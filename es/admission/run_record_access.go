@@ -15,25 +15,21 @@ const runRecordUnavailableMessage = "ES could not read its own record of the run
 // run is the run that the route goes on with: the one that the caller asked
 // about, or a run that does not exist when that one is another caller's.
 // recorded says that the record named the caller, so the caller is the run's
-// submitter and the job's submitter is not compared again. fetched says that
-// accessRunRecord asked Nomad for the job to decide whether a run with a
-// not-confirmed handoff is shown; job and jobErr hold that answer for the route
-// to use instead of asking again.
+// submitter and the job's submitter is not compared again. unconfirmed says
+// that this record's handoff is not confirmed, so a job that Nomad shows
+// confirms it.
 type runRecordAccess struct {
-	run      executionLocator
-	recorded bool
-	fetched  bool
-	job      nomadJobSummary
-	jobErr   *Error
+	run         executionLocator
+	recorded    bool
+	unconfirmed bool
 }
 
 // accessRunRecord decides whether the caller in ctx may ask about the run,
 // using the run record when it has one. Every lifecycle route calls it before
 // it asks Nomad for anything or reads any output. Without a record, the caller
 // is left to the job's submitter as before. With a record that names the
-// caller, the record decides and asks nothing of Nomad; a run never taken is
-// execution_not_found, and a run shown by Nomad while its handoff is not
-// confirmed is confirmed here. For the run of another caller, or a request
+// caller, the record decides, and a run that it calls never taken is
+// execution_not_found. For the run of another caller, or a request
 // without a caller, the route goes on with a run ID drawn for this request,
 // which names no run: nothing that Nomad or a disk tells about the run that the
 // caller asked about can then reach the answer. An unreadable record is a
@@ -70,19 +66,21 @@ func (s *Service) accessRunRecord(ctx context.Context, locator executionLocator)
 	case controlstate.HandoffNeverTaken:
 		return runRecordAccess{}, executionNotFoundError()
 	}
-	access := runRecordAccess{run: locator, recorded: true}
-	if s.nomadClient == nil || !s.cfg.SubmitConfigured() {
-		return access, nil
+	return runRecordAccess{run: locator, recorded: true, unconfirmed: true}, nil
+}
+
+// fetchRunJob asks Nomad for the job of the run that a lifecycle route goes on
+// with. When the run's handoff is not confirmed and Nomad shows the job, ES
+// stores it as confirmed, also for a caller that has left meanwhile.
+func (s *Service) fetchRunJob(ctx context.Context, access runRecordAccess) (nomadJobSummary, *Error) {
+	if access.unconfirmed {
+		ctx = context.WithoutCancel(ctx)
 	}
-	job, jobErr := s.nomadClient.fetchJob(recordCtx, locator.JobID())
-	access.fetched = true
-	if jobErr != nil {
-		access.jobErr = jobErr
-		return access, nil
+	job, err := s.nomadClient.fetchJob(ctx, access.run.JobID())
+	if err == nil && access.unconfirmed {
+		s.handoffs.store(s.runs, access.run.RunID, controlstate.HandoffConfirmed)
 	}
-	access.job = job
-	s.handoffs.store(runs, locator.RunID, controlstate.HandoffConfirmed)
-	return access, nil
+	return job, err
 }
 
 // submitterError is the one check all four lifecycle routes make after the

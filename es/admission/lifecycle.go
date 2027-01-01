@@ -156,12 +156,9 @@ func (s *Service) Status(ctx context.Context, runID string) (ExecutionStatusResu
 	}
 	locator = access.run
 
-	job, jobErr := access.job, access.jobErr
-	if !access.fetched {
-		job, jobErr = s.nomadClient.fetchJob(ctx, locator.JobID())
-	}
-	if jobErr != nil {
-		return ExecutionStatusResult{}, jobErr
+	job, err := s.fetchRunJob(ctx, access)
+	if err != nil {
+		return ExecutionStatusResult{}, err
 	}
 	if err := access.submitterError(ctx, job); err != nil {
 		return ExecutionStatusResult{}, err
@@ -260,12 +257,9 @@ func (s *Service) logs(ctx context.Context, runID string, allowIncomplete bool) 
 	}
 	locator = access.run
 
-	job, jobErr := access.job, access.jobErr
-	if !access.fetched {
-		job, jobErr = s.nomadClient.fetchJob(ctx, locator.JobID())
-	}
-	if jobErr != nil {
-		return ExecutionLogsResult{}, jobErr
+	job, err := s.fetchRunJob(ctx, access)
+	if err != nil {
+		return ExecutionLogsResult{}, err
 	}
 	if err := access.submitterError(ctx, job); err != nil {
 		return ExecutionLogsResult{}, err
@@ -344,12 +338,9 @@ func (s *Service) Cancel(ctx context.Context, runID string) (ExecutionCancelResu
 	}
 	locator = access.run
 
-	job, jobErr := access.job, access.jobErr
-	if !access.fetched {
-		job, jobErr = s.nomadClient.fetchJob(ctx, locator.JobID())
-	}
-	if jobErr != nil {
-		return ExecutionCancelResult{}, jobErr
+	job, err := s.fetchRunJob(ctx, access)
+	if err != nil {
+		return ExecutionCancelResult{}, err
 	}
 	if err := access.submitterError(ctx, job); err != nil {
 		return ExecutionCancelResult{}, err

@@ -9,10 +9,9 @@ import (
 )
 
 // runHandoffs stores how the handoffs of runs went, beside the requests that
-// find it out: a disk that hangs, or a caller whose requests keep the database
-// busy, then keeps no submitter from the ID of a run that Nomad has confirmed
-// and holds up no answer about one. Until a handoff is stored, and for good when it
-// never is, the record says "not confirmed", and ES asks Nomad for that run.
+// find it out. However long such a write takes, it keeps no submitter from the
+// ID of a run that Nomad has confirmed and holds up no answer about a run. Until
+// ES knows that a handoff is stored, the record says "not confirmed".
 type runHandoffs struct {
 	mu sync.Mutex
 	// waiting has the ID of each run whose handoff is being stored.
