@@ -300,7 +300,7 @@ func TestSupervisorCountsTheOutputAndWaitsForItsCopy(t *testing.T) {
 // While the supervisor waits for the copy of the log, something can kill it, for
 // example Nomad at its own time limit. How the run ended is on record by then.
 func TestTheEndOfARunIsOnRecordBeforeTheWaitForItsLog(t *testing.T) {
-	container := newSupervisorContainer(t, "#!/bin/sh\nexit 3\n")
+	container := newSupervisorContainer(t, "#!/bin/sh\necho text\nexit 3\n") // without a text there is no log to wait for
 	allocation := filepath.Join(container.rootDir, "alloc")
 	if err := os.MkdirAll(filepath.Join(allocation, "logs"), 0o755); err != nil {
 		t.Fatal(err)

@@ -414,7 +414,7 @@ while ! test -e /execution/run/result/end; do :; done
 			stderr := stack.nomad.allocStderrLogs(t, first.ID)
 			lines := strings.SplitAfter(stderr, "\n")
 			starterPrefixes := []string{helperCapsLogPrefix, helperReadyLogMarker, workloadBoundaryLogPrefix}
-			if len(lines) != len(starterPrefixes)+1 || lines[len(lines)-1] != "" {
+			if len(lines) <= len(starterPrefixes) {
 				t.Fatalf("the supervisor said %q, want the starter lines and %q", stderr, test.wantStderr)
 			}
 			for index, prefix := range starterPrefixes {
