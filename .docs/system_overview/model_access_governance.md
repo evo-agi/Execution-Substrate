@@ -69,7 +69,7 @@ section 4.
   the time for an answer that is not held back. MAGS adds the `wait` to it for a
   question that may be.
 - Each scope has an address of its own. `bind_address` and `port` are the
-  `exit` of the lanes that name it. MAGS closes a connection from an address
+  `address` in the exit of the lanes that name it. MAGS closes a connection from an address
   outside `client_subnet`. No two scopes share an address or a part of a
   network.
 - `model_apis` lists the model APIs of the scope, at least one and each at most

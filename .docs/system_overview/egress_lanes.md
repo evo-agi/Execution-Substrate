@@ -107,38 +107,43 @@ setting that skips a check.
 
 ## 5. What the owner configures
 
-A lane in `admission_policy.workload_grants.egress_lanes` gains its exit, the
-variables that its runs get, and the add-on that it uses:
+A lane in `admission_policy.workload_grants.egress_lanes` gains its exit and the
+variables that its runs get:
 
 ```json
 {
   "name": "claude-coding",
   "reaches_workload_vault": false,
-  "exit": "10.0.0.1:8080",
+  "exits": [
+    {"type": "addon", "address": "10.0.0.1:8080", "name": "mags", "scope": "anthropic-coding"}
+  ],
   "env": [
     {"name": "ANTHROPIC_BASE_URL", "type": "static", "value": "http://10.0.0.1:8080"},
     {"name": "ANTHROPIC_API_KEY", "type": "reference", "value": "run_identity"}
-  ],
-  "addon": {"name": "mags", "scope": "anthropic-coding"}
+  ]
 }
 ```
 
-- `exit` is required. It is one private IPv4 address and one port. ES refuses a
-  public address, a loopback address, a name and more than one address.
-- `env` lists the environment variables that every run on the lane gets. Each
-  has a `name`, a `type` and a `value`, and the `type` says how to read the
-  `value`. With `static` it is the text that every run gets. With `reference`
-  it names what ES puts in when a run starts. One such name exists:
-  `run_identity`, the identity of that run. ES does not know what a variable
-  means. It does not compare a static value with the `exit`: when they differ,
-  the run cannot connect.
-- `addon` names an entry of `addons` and the `scope` that this lane asks of it
-  (`.docs/system_overview/addons.md`, section 3). ES hands the scope on and
-  does not know what it stands for. Two lanes may have the same scope. An
-  add-on never learns the name of a lane.
-- `env` and `addon` may be left out. A tool that asks ES nothing needs only an
-  `exit` and its variables. ES then starts a run without knowing whether the
-  tool works. A run whose tool is down reaches less, never more.
+- `exits` is required and has exactly one entry. It is a list because more than
+  one is a change that may come (section 7).
+- Each entry has an `address` and a `type`. The `address` is one private IPv4
+  address and one port. ES refuses a public address, a loopback address and a
+  name. The `type` says what listens there and which other fields the entry has.
+- With `addon` it is an add-on. `name` is its entry in `addons`, and `scope` is
+  what this lane asks of it (`.docs/system_overview/addons.md`, section 3). ES
+  hands the scope on and does not know what it stands for. Two lanes may have
+  the same scope. An add-on never learns the name of a lane.
+- With `service` it is any other program. It asks ES nothing, and ES asks it
+  nothing. The entry has no other field. ES starts a run without knowing
+  whether the program works. A run whose program is down reaches less, never
+  more.
+- `env` lists the environment variables that every run on the lane gets, and
+  may be left out. Each has a `name`, a `type` and a `value`, and the `type`
+  says how to read the `value`. With `static` it is the text that every run
+  gets. With `reference` it names what ES puts in when a run starts. One such
+  name exists: `run_identity`, the identity of that run. ES does not know what
+  a variable means. It does not compare a static value with the `address` of
+  the exit: when they differ, the run cannot connect.
 - The grant rule does not change: it names a lane, and admission still decides
   in names only.
 - ES holds no list of model APIs, models or prices, and has no setting for
@@ -146,15 +151,18 @@ variables that its runs get, and the add-on that it uses:
 
 ES startup refuses:
 
-- a lane that names an add-on that `addons` does not list;
+- a lane with no entry in `exits`, or with more than one;
+- an exit whose `type` is neither `addon` nor `service`, and one that lacks a
+  field of its type or has a field of another;
+- an exit that names an add-on that `addons` does not list;
 - a variable that is listed twice, that ES or the runtime sets itself, or whose
   name is not a portable one;
 - a variable without one of these three fields, or with a `type` that is
   neither `static` nor `reference`;
 - a static value with `${` in it, because the runtime would put something else
   there;
-- a `reference` to anything but `run_identity`, and one on a lane without
-  `addon`, because nobody could then ask what the identity is;
+- a `reference` to anything but `run_identity`, and one on a lane whose exit is
+  not an `addon`, because nobody could then ask what the identity is;
 - `reaches_workload_vault=true`. No exit to the workload-zone Vault exists yet,
   so a run on one of these lanes gets no workload identity.
 
@@ -192,9 +200,12 @@ question of a general filtering proxy at an exit back to the owner:
 - a run needs a destination other than a model API;
 - the red-team of MAGS asks for one.
 
-An exit to the workload-zone Vault is such a change too. Until it exists, no
-run on these lanes gets a workload identity, and no runtime profile that needs
-a credential can run on them.
+More than one exit for a lane is such a change too, because the lookup answers
+one add-on for each run.
+
+So is an exit to the workload-zone Vault. Until it exists, no run on these
+lanes gets a workload identity, and no runtime profile that needs a credential
+can run on them.
 
 ## 8. What a lane does not stop
 
