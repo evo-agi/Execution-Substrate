@@ -107,7 +107,7 @@ func TestCacheWritesByLifetime(t *testing.T) {
 		// A total above its parts is not lost.
 		`"input_tokens":1,"cache_creation_input_tokens":12,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":6}`: {Input: 1, CacheWrite5m: 6, CacheWrite1h: 6, Output: 2},
 		`"input_tokens":0,"cache_read_input_tokens":9`:     {CacheRead: 9, Output: 2},
-		`"cache_creation_input_tokens":9`:                  {CacheWrite5m: 9, Output: 2},
+		`"input_tokens":0,"cache_creation_input_tokens":9`: {CacheWrite5m: 9, Output: 2},
 		`"input_tokens":5,"cache_creation_input_tokens":5`: {Input: 5, CacheWrite5m: 5, Output: 2},
 		`"input_tokens":5,"cache_read_input_tokens":5`:     {Input: 5, CacheRead: 5, Output: 2},
 	} {
@@ -181,6 +181,9 @@ func TestCountsThatMAGSCannotRead(t *testing.T) {
 
 	for name, test := range map[string]struct{ text, want string }{
 		"no input at all":        {withUsage(`"input_tokens":0`), "no count of its input"},
+		"only cache writes":      {withUsage(`"cache_creation_input_tokens":9,"cache_read_input_tokens":9`), "no count of its input"},
+		"an input of null":       {withUsage(`"input_tokens":null,"cache_read_input_tokens":9`), "no count of its input"},
+		"an input without count": {withUsage(`"input_tokens":{},"cache_read_input_tokens":9`), "no count of its input"},
 		"no input count":         {withUsage(``), "no count of its input"},
 		"no model":               {strings.Replace(answer, `"model":"claude-sonnet-5-5",`, "", 1), "names no model"},
 		"no model and no count":  {strings.Replace(withUsage(`"input_tokens":-1`), `"model":"claude-sonnet-5-5",`, "", 1), `"input_tokens"`},

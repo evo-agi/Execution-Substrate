@@ -123,8 +123,8 @@ type entry struct {
 	uses     map[*Use]struct{}
 	watched  bool // watch runs
 	// askedFor is where the request came from that caused question, and
-	// watchedFor the same for the requests that caused the last one of watch. It
-	// is empty once watch has ended.
+	// watchedFor the same for the requests that the last one of watch was sent
+	// for. It is empty once watch has ended.
 	askedFor   netip.Addr
 	watchedFor []netip.Addr
 	changed    chan struct{} // wakes watch
@@ -143,15 +143,19 @@ func (e *entry) wake() {
 // worksFor reports whether the identity has a use from an address, or a question
 // because of one.
 func (e *entry) worksFor(address netip.Addr) bool {
-	return slices.Contains(e.addresses(), address) ||
-		e.question != nil && e.askedFor == address || slices.Contains(e.watchedFor, address)
+	for use := range e.uses {
+		if use.address == address {
+			return true
+		}
+	}
+	return e.question != nil && e.askedFor == address || slices.Contains(e.watchedFor, address)
 }
 
-// addresses are those from which the identity is in use.
-func (e *entry) addresses() []netip.Addr {
+// followed are the addresses of the uses for which a question waits.
+func (e *entry) followed() []netip.Addr {
 	var all []netip.Addr
 	for use := range e.uses {
-		if !slices.Contains(all, use.address) {
+		if use.followed && !slices.Contains(all, use.address) {
 			all = append(all, use.address)
 		}
 	}
@@ -202,12 +206,14 @@ type Use struct {
 	// Run is the run, as the platform named it.
 	Run runlookup.Answer
 
-	scope   Scope
-	address netip.Addr // where its request came from
-	ctx     context.Context
-	cancel  context.CancelCauseFunc
-	runs    *Runs
-	entry   *entry
+	scope    Scope
+	address  netip.Addr // where its request came from
+	ctx      context.Context
+	cancel   context.CancelCauseFunc
+	runs     *Runs
+	entry    *entry
+	identity string
+	followed bool // Runs.mu guards it
 }
 
 // Context ends when the run may not go on, when the context that Begin got
@@ -230,9 +236,29 @@ func (u *Use) End() {
 	u.cancel(nil)
 }
 
+// Follow keeps a question about the run waiting until End, so that the use ends
+// as soon as the run may not go on. Call it once it is certain that the request
+// came from the run itself. Whoever else has an identity of the run could
+// otherwise keep questions waiting, of which the platform takes only a number.
+func (u *Use) Follow() {
+	r, e := u.runs, u.entry
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	u.followed = true
+	r.cutOff(e, r.now()) // What nobody watched until now can have ended.
+	if _, goesOn := e.uses[u]; !goesOn {
+		return
+	}
+	if !e.watched {
+		e.watched = true
+		r.wait.Go(func() { r.watch(e, u.identity) })
+	}
+	e.wake()
+}
+
 // Begin finds out which run an identity stands for and whether it may do
-// something in scope. address is where the request came from. While the Use
-// lasts, MAGS keeps asking about the run. An error is one of this package, or
+// something in scope. address is where the request came from. What takes longer
+// than a look at the run needs Use.Follow. An error is one of this package, or
 // the cause for which ctx ended.
 func (r *Runs) Begin(ctx context.Context, identity string, scope Scope, address netip.Addr) (*Use, error) {
 	r.mu.Lock()
@@ -270,14 +296,9 @@ func (r *Runs) Begin(ctx context.Context, identity string, scope Scope, address 
 	if !r.hasPlace(e, address) {
 		return nil, ErrTooManyIdentities
 	}
-	use := &Use{Run: e.run, scope: scope, address: address, runs: r, entry: e}
+	use := &Use{Run: e.run, scope: scope, address: address, runs: r, entry: e, identity: identity}
 	use.ctx, use.cancel = context.WithCancelCause(ctx)
 	e.uses[use] = struct{}{}
-	if !e.watched {
-		e.watched = true
-		r.wait.Go(func() { r.watch(e, identity) })
-	}
-	e.wake() // it has to end this use in time too
 	return use, nil
 }
 
@@ -358,10 +379,10 @@ func (r *Runs) take(e *entry, answer runlookup.Answer, err error) {
 	e.take(answer, err, now)
 }
 
-// watch keeps one question about a run open while MAGS does something for it,
-// and ends that as soon as the run may not go on. A question that is open when
-// the last use ends stays until its answer comes, so that the next use finds
-// it there.
+// watch keeps one question about a run open while a use is followed, and ends
+// every use as soon as the run may not go on. A question that is open when the
+// last one ends stays until its answer comes, so that the next use finds it
+// there.
 func (r *Runs) watch(e *entry, identity string) {
 	type result struct {
 		answer runlookup.Answer
@@ -373,7 +394,8 @@ func (r *Runs) watch(e *entry, identity string) {
 		r.mu.Lock()
 		now := r.now()
 		next := r.cutOff(e, now)
-		if len(e.uses) == 0 && !pending || r.open.Err() != nil {
+		followed := e.followed()
+		if len(followed) == 0 && !pending || r.open.Err() != nil {
 			e.watched, e.watchedFor = false, nil
 			r.mu.Unlock()
 			return
@@ -382,7 +404,7 @@ func (r *Runs) watch(e *entry, identity string) {
 			if from := e.asked.Add(pause); now.Before(from) {
 				next = min(next, from.Sub(now))
 			} else {
-				pending, e.asked, e.watchedFor = true, now, e.addresses()
+				pending, e.asked, e.watchedFor = true, now, followed
 				r.wait.Go(func() {
 					answer, err := r.asker.Ask(r.open, identity, runlookup.MaxWait)
 					results <- result{answer, err}

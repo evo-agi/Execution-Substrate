@@ -74,6 +74,9 @@ type platform struct {
 	asked   int
 	latency time.Duration // of an answer that is not held back
 	noWait  bool          // holds back no answer
+	// waiting is how many questions wait for the end of a run, and most how many
+	// there have been at once.
+	waiting, most int
 }
 
 func (p *platform) set(change func()) {
@@ -96,6 +99,10 @@ func (p *platform) Ask(ctx context.Context, identity string, wait time.Duration)
 		p.mu.Unlock()
 		time.Sleep(latency)
 		p.mu.Lock()
+	} else {
+		p.waiting++
+		p.most = max(p.most, p.waiting)
+		defer func() { p.waiting-- }()
 	}
 	for {
 		answer, err, changed := p.runs[identity], p.err, p.changed
@@ -136,6 +143,9 @@ type fixture struct {
 	seen   []*http.Request
 	bodies []string
 	client net.Addr // where the next connections seem to come from, if not from here
+	// looks is how long the store takes each time that it asks for the time. It
+	// does so for every request before it compares the address.
+	looks time.Duration
 }
 
 // now is a clock that starts on a day on which the models have a price, so that
@@ -167,7 +177,13 @@ func newFixture(t *testing.T, change ...func(*fixture)) *fixture {
 		f.mu.Unlock()
 		handler(w, r)
 	}))
-	store, err := spend.Open(f.folder, 1<<40, f.time)
+	store, err := spend.Open(f.folder, 1<<40, func() time.Time {
+		f.mu.Lock()
+		looks := f.looks
+		f.mu.Unlock()
+		time.Sleep(looks)
+		return f.time()
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -617,6 +633,57 @@ func TestARunIdentityAtAnotherAddress(t *testing.T) {
 	f.comeFrom(nil)
 	if status, _, body, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
 		t.Errorf("at home again: %d %s, %v", status, body, err)
+	}
+}
+
+// The platform takes a number of questions from MAGS, for all runs together. So
+// whoever shows identities of a run elsewhere keeps none of them waiting.
+func TestAnIdentityShownElsewhereKeepsNoQuestionWaiting(t *testing.T) {
+	t.Parallel()
+
+	shown := []string{"identity.0", "identity.1", "identity.2", "identity.3"}
+	f := newFixture(t, func(f *fixture) {
+		for _, identity := range shown {
+			f.platform.runs[identity] = f.platform.runs[f.identity]
+		}
+	})
+	arrived, end := make(chan struct{}), make(chan struct{})
+	f.answerWith(func(w http.ResponseWriter, r *http.Request) {
+		close(arrived)
+		<-end
+		streams(startEvent+deltaEvent+stopEvent)(w, r)
+	})
+	own := make(chan int, 1)
+	go func(r *http.Request) {
+		status, _, _, _ := f.do(r)
+		own <- status
+	}(f.request(strings.NewReader(smallBody)))
+	select {
+	case <-arrived:
+	case status := <-own:
+		t.Fatalf("the run itself: %d", status)
+	}
+	// A question could begin while the store looks at the address.
+	f.mu.Lock()
+	f.looks = 100 * time.Millisecond
+	f.mu.Unlock()
+	for range 2 {
+		for i, identity := range shown {
+			time.Sleep(600 * time.Millisecond) // two new identities of one address in a second
+			f.comeFrom(&net.TCPAddr{IP: net.IPv4(127, 0, 0, byte(2+i/2)), Port: 50000})
+			r := f.request(strings.NewReader(smallBody))
+			r.Header.Set("X-Api-Key", identity)
+			f.refuses(identity, r, 403, "permission_error", runIdentityRefused)
+		}
+	}
+	f.platform.set(func() {
+		if f.platform.waiting != 1 || f.platform.most != 1 {
+			t.Errorf("%d questions wait, and at most %d did; want the run's own one", f.platform.waiting, f.platform.most)
+		}
+	})
+	close(end)
+	if status := <-own; status != 200 {
+		t.Errorf("the run itself: %d", status)
 	}
 }
 

@@ -142,10 +142,18 @@ func (p *platform) Ask(ctx context.Context, identity string, wait time.Duration)
 	return runlookup.Answer{}, ctx.Err()
 }
 
+// follow does what the door does when the request came from the run itself.
+func follow(use *Use, err error) (*Use, error) {
+	if err == nil {
+		use.Follow()
+	}
+	return use, err
+}
+
 // serves begins a use and expects it.
 func serves(t *testing.T, runs *Runs, scope Scope) *Use {
 	t.Helper()
-	use, err := runs.Begin(t.Context(), identity, scope, address)
+	use, err := follow(runs.Begin(t.Context(), identity, scope, address))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +452,7 @@ func TestRequestsShareAQuestion(t *testing.T) {
 		for i := range 50 {
 			wait.Go(func() {
 				time.Sleep(time.Duration(i) * 50 * time.Millisecond)
-				use, err := runs.Begin(t.Context(), identity, coding, address)
+				use, err := follow(runs.Begin(t.Context(), identity, coding, address))
 				if err != nil {
 					t.Error(err)
 					return
@@ -742,7 +750,7 @@ func TestARunHasQuestionsAboutTwoIdentitiesAtATime(t *testing.T) {
 		p.start("other", "run-2", coding.Name, time.Hour)
 		start := func(identity string) *Use {
 			t.Helper()
-			use, err := runs.Begin(t.Context(), identity, coding, address)
+			use, err := follow(runs.Begin(t.Context(), identity, coding, address))
 			if err != nil {
 				t.Fatalf("%s: %v", identity, err)
 			}
@@ -780,7 +788,7 @@ func TestARunHasQuestionsAboutTwoIdentitiesAtATime(t *testing.T) {
 		results := make(chan error, 3)
 		for _, identity := range []string{identity, "second", "third"} {
 			go func() {
-				use, err := runs.Begin(t.Context(), identity, coding, address)
+				use, err := follow(runs.Begin(t.Context(), identity, coding, address))
 				if err == nil {
 					defer use.End()
 				}
@@ -833,6 +841,105 @@ func TestWhatIsShownElsewhereKeepsNoRunOut(t *testing.T) {
 	})
 }
 
+// Nothing keeps a question waiting before it is certain that the request came
+// from the run itself. So whoever else has identities of a run causes a quick
+// question about each, and no more.
+func TestOnlyWhatIsFollowedKeepsAQuestionWaiting(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
+		p, runs := begin(t)
+		looks := func(identity string) *Use {
+			t.Helper()
+			use, err := runs.Begin(t.Context(), identity, coding, elsewhere)
+			if err != nil {
+				t.Fatalf("%s: %v", identity, err)
+			}
+			return use
+		}
+		for i := range 24 {
+			identity := fmt.Sprintf("shown.%d", i)
+			p.start(identity, "run-1", coding.Name, time.Hour)
+			looks(identity).End()
+			time.Sleep(pause)
+		}
+		long := looks(identity)
+		time.Sleep(time.Minute)
+		if p.set(func() {}); p.most != 0 || p.questions() != 25 {
+			t.Errorf("%d questions waited at once, and there were %d in all, want 0 and 25", p.most, p.questions())
+		}
+		long.Follow()
+		time.Sleep(pause)
+		alive(t, long, "followed after a minute")
+		if p.set(func() {}); p.waiting != 1 {
+			t.Errorf("%d questions wait for the use that is followed, want 1", p.waiting)
+		}
+
+		// A question that waits for the run itself keeps no place elsewhere.
+		also := looks(identity)
+		defer also.End()
+		time.Sleep(runlookup.MaxWait)
+		long.End()
+		time.Sleep(runlookup.MaxWait)
+		synctest.Wait()
+		if open := p.open(); open != 0 {
+			t.Errorf("%d questions wait for a use that nobody follows", open)
+		}
+	})
+}
+
+// What ended a run before its use is followed counts at once then.
+func TestFollowSeesWhatEndedTheRunBefore(t *testing.T) {
+	for name, c := range map[string]struct {
+		happens func(t *testing.T, p *platform, runs *Runs)
+		want    error
+	}{
+		"its end": {func(*testing.T, *platform, *Runs) { time.Sleep(time.Hour) }, ErrRefused},
+		"no stop": {func(*testing.T, *platform, *Runs) { time.Sleep(time.Minute) }, nil},
+		"a stop": {func(t *testing.T, p *platform, runs *Runs) {
+			time.Sleep(time.Minute)
+			p.stop(identity)
+			refuses(t, runs, identity, coding, ErrRefused) // whoever asked has heard it
+		}, ErrRefused},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T) {
+				p, runs := begin(t)
+				use, err := runs.Begin(t.Context(), identity, coding, address)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer use.End()
+				c.happens(t, p, runs)
+				asked := p.questions()
+				use.Follow()
+				if got := use.Err(); got != c.want { // without a wait for anything
+					t.Errorf("%v, want %v", got, c.want)
+				}
+				synctest.Wait()
+				if more := p.questions() - asked; (more == 0) != (c.want != nil) {
+					t.Errorf("%d more questions", more)
+				}
+			})
+		})
+	}
+}
+
+// A use that has ended is followed in vain.
+func TestFollowAfterTheEnd(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
+		p, runs := begin(t)
+		use, err := runs.Begin(t.Context(), identity, coding, address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		use.End()
+		use.Follow()
+		time.Sleep(time.Minute)
+		if got := p.questions(); got != 1 {
+			t.Errorf("%d questions, want 1", got)
+		}
+	})
+}
+
 // Each address has two places for the identities of a run.
 func TestTwoIdentitiesOfARunForEachAddress(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
@@ -842,7 +949,7 @@ func TestTwoIdentitiesOfARunForEachAddress(t *testing.T) {
 		}
 		from := func(at netip.Addr, identity string, want error) *Use {
 			t.Helper()
-			use, err := runs.Begin(t.Context(), identity, coding, at)
+			use, err := follow(runs.Begin(t.Context(), identity, coding, at))
 			if err != want {
 				t.Fatalf("%s from %s: %v, want %v", identity, at, err, want)
 			}
@@ -883,7 +990,7 @@ func TestOneRunTakesNoQuestionsOfTheOthers(t *testing.T) {
 		for i := range 300 {
 			identity := fmt.Sprintf("greedy.%d", i)
 			p.start(identity, "run-greedy", coding.Name, time.Hour)
-			if use, err := runs.Begin(t.Context(), identity, strict, address); err == nil {
+			if use, err := follow(runs.Begin(t.Context(), identity, strict, address)); err == nil {
 				defer use.End()
 				served++
 			} else if err != ErrTooManyIdentities {
@@ -898,7 +1005,7 @@ func TestOneRunTakesNoQuestionsOfTheOthers(t *testing.T) {
 		for i := range 254 {
 			identity := fmt.Sprintf("other.%d", i)
 			p.start(identity, fmt.Sprintf("run-other-%d", i), coding.Name, time.Hour)
-			use, err := runs.Begin(t.Context(), identity, strict, netip.AddrFrom4([4]byte{172, 31, 2, byte(i)}))
+			use, err := follow(runs.Begin(t.Context(), identity, strict, netip.AddrFrom4([4]byte{172, 31, 2, byte(i)})))
 			if err != nil {
 				t.Fatalf("run %d beside the greedy one: %v", i, err)
 			}
@@ -971,7 +1078,7 @@ func TestAUseEndsWithItsContext(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
 		_, runs := begin(t)
 		ctx, cancel := context.WithCancel(t.Context())
-		use, err := runs.Begin(ctx, identity, coding, address)
+		use, err := follow(runs.Begin(ctx, identity, coding, address))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1144,7 +1251,7 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 		cut(t, use, "with another run", ErrRefused)
 
 		p.start("third.identity", "run-3", coding.Name, time.Hour)
-		if _, err := runs.Begin(t.Context(), "third.identity", coding, address); err != nil {
+		if _, err := follow(runs.Begin(t.Context(), "third.identity", coding, address)); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(1500 * time.Millisecond)

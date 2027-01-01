@@ -296,6 +296,8 @@ func (d *Door) ServeHTTP(plain http.ResponseWriter, r *http.Request) {
 	var order order
 	var no *refusal
 	if err == nil {
+		// The ledger has compared the address, so the request is the run's own.
+		use.Follow()
 		// A run that may not go on must not keep MAGS waiting for its body.
 		stop := context.AfterFunc(use.Context(), func() { _ = control.SetReadDeadline(past) })
 		order, no = d.prepare(ctx, plain, r, access, &asked)
