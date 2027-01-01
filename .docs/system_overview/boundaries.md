@@ -894,7 +894,7 @@ This section described CGS, which is retired and removed ([Workstream D decision
 
 **Purpose**
 
-Be the only way from a run on an egress lane to a model API, so that a run never holds a vendor key and never spends more than its cap. MAGS is an optional add-on in `addons/mags`. ES does not depend on it: a run that calls no model needs no MAGS, and nothing outside `addons/mags` may import from it. MAGS's code names no platform either. The contract is `model_access_governance.md`.
+Be the only way from a run on an egress lane to a model API, so that a run never holds a vendor key and is stopped at its cap. MAGS is an optional add-on in `addons/mags`. ES does not depend on it: a run that calls no model needs no MAGS, and nothing outside `addons/mags` may import from it. MAGS's code names no platform either. The contract is `model_access_governance.md`.
 
 **Current ownership**
 

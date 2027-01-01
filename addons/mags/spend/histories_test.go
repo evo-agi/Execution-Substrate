@@ -72,11 +72,12 @@ func sumOf(t *testing.T, text string, most money.Amount, over bool) (spent, open
 }
 
 // Random histories of one run next to a model of its budget: reservations, ends,
-// refusals, restarts, crashes, and a disk that fails for a while. The seeds are
-// fixed, so a history that fails fails again.
+// refusals, restarts, crashes, and a disk that fails for a while. A request that
+// is open at a restart or a crash ends the budget. The seeds are fixed, so a
+// history that fails fails again.
 func TestRandomHistoriesKeepTheCap(t *testing.T) {
 	const histories, steps = 150, 80
-	var granted, refusedByCap, restarts, crashes, outages, endedBudgets int
+	var granted, refusedByCap, restarts, crashes, outages, endedBudgets, unrecorded int
 	for seed := range uint64(histories) {
 		rng := rand.New(rand.NewPCG(seed, 7))
 		f := newFixture(t)
@@ -85,18 +86,30 @@ func TestRandomHistoriesKeepTheCap(t *testing.T) {
 			amount  money.Amount
 		}
 		var open []sent
-		var spent, lost money.Amount // lost is what a restart left reserved
+		var spent money.Amount
 		ended, over := false, false
 		committed := func() money.Amount {
-			sum := spent + lost
+			sum := spent
 			for _, s := range open {
 				sum += s.amount
 			}
 			return sum
 		}
-		forget := func() {
+		// stop is what a stop leaves. Before most of them every request ends, or
+		// no history would go on for long.
+		stop := func() {
+			keep := rng.IntN(8) == 0
 			for _, s := range open {
-				lost += s.amount
+				if keep {
+					ended = true
+				} else {
+					s.request.End(Outcome{Status: 200, Charge: s.amount})
+				}
+				s.request.Close()
+				spent += s.amount
+			}
+			if keep && len(open) > 0 {
+				unrecorded++
 			}
 			open = nil
 		}
@@ -153,7 +166,7 @@ func TestRandomHistoriesKeepTheCap(t *testing.T) {
 				spent += outcome.Charge
 			case pick == 16:
 				restarts++
-				forget()
+				stop()
 				f.restart()
 			case pick == 17:
 				// A crash: nothing is settled, the lock goes with the process.
@@ -163,9 +176,8 @@ func TestRandomHistoriesKeepTheCap(t *testing.T) {
 					request.Close()
 				}
 				crashes++
-				forget()
-				f.store.lock.Close()
-				f.open()
+				stop()
+				f.crash()
 			}
 		}
 		if request, _ := f.store.Begin(f.run, budget); request != nil {
@@ -175,7 +187,7 @@ func TestRandomHistoriesKeepTheCap(t *testing.T) {
 		if gotSpent != spent || gotSpent+gotOpen != committed() || gotEnded != ended {
 			t.Fatalf("seed %d: the ledger says %v spent, %v open, ended %v; the model %v, %v, %v", seed, gotSpent, gotOpen, gotEnded, spent, committed()-spent, ended)
 		}
-		forget()
+		stop()
 		f.restart()
 		request, err := f.store.Begin(f.run, budget)
 		if ended != errors.Is(err, ErrBudgetEnded) {
@@ -191,8 +203,8 @@ func TestRandomHistoriesKeepTheCap(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("%d histories: %d granted, %d refused by the cap, %d restarts, %d crashes, %d outages, %d ended budgets", histories, granted, refusedByCap, restarts, crashes, outages, endedBudgets)
-	if granted == 0 || refusedByCap == 0 || restarts == 0 || crashes == 0 || outages == 0 || endedBudgets == 0 {
+	t.Logf("%d histories: %d granted, %d refused by the cap, %d restarts, %d crashes, %d outages, %d budgets ended by an answer and %d by a stop", histories, granted, refusedByCap, restarts, crashes, outages, endedBudgets, unrecorded)
+	if granted == 0 || refusedByCap == 0 || restarts == 0 || crashes == 0 || outages == 0 || endedBudgets == 0 || unrecorded == 0 {
 		t.Error("a kind of step never happened")
 	}
 }

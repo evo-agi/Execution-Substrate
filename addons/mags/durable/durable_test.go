@@ -132,6 +132,7 @@ func TestReplaceFileIsOnDiskWhenItReturns(t *testing.T) {
 	if err := ReplaceFile(path, []byte("lost")); !errors.Is(err, errDisk) || content(path) != "new" {
 		t.Errorf("a file that does not reach the disk: %v, and the file holds %q", err, content(path))
 	}
+	nothingIsLeft(t, path)
 	onSync(t, func(name string) error {
 		if name == folder {
 			return errDisk
@@ -158,6 +159,11 @@ func TestReplaceFileOnAFullDisk(t *testing.T) {
 	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
 		t.Fatal(err)
 	}
+	// Syncing what does not fit would only hold the last room for longer.
+	onSync(t, func(name string) error {
+		t.Errorf("%s goes on disk although it is not whole", name)
+		return nil
+	})
 	err := ReplaceFile(path, []byte("too long"))
 	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &before); err != nil {
 		t.Fatal(err)
@@ -167,6 +173,44 @@ func TestReplaceFileOnAFullDisk(t *testing.T) {
 	}
 	if got, err := os.ReadFile(path); err != nil || string(got) != "old" {
 		t.Errorf("the file holds %q, %v", got, err)
+	}
+	nothingIsLeft(t, path)
+}
+
+// A file that does not fit is not begun, so the last room stays for others.
+func TestReplaceFileBeginsNoFileThatDoesNotFit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	// What a crash left behind takes room too, so it goes first.
+	if err := os.WriteFile(path+".new", []byte("left behind"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { hasRoom = HasSpace })
+	fits := false
+	hasRoom = func(folder string, bytes int64, files uint64) (bool, error) {
+		nothingIsLeft(t, path)
+		if folder != filepath.Dir(path) || bytes != 7 || files != 1 {
+			t.Errorf("room for %d bytes and %d files in %s", bytes, files, folder)
+		}
+		return fits, nil
+	}
+	if err := ReplaceFile(path, []byte("content")); !errors.Is(err, syscall.ENOSPC) {
+		t.Errorf("without room: %v", err)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Errorf("without room, a file is there: %v", err)
+	}
+	fits = true
+	if err := ReplaceFile(path, []byte("content")); err != nil {
+		t.Errorf("with room: %v", err)
+	}
+}
+
+// nothingIsLeft fails the test when a try that failed left its file behind. On
+// a full disk that file would take the last room from all others.
+func nothingIsLeft(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path + ".new"); !os.IsNotExist(err) {
+		t.Errorf("the temporary file is still there: %v", err)
 	}
 }
 
@@ -180,6 +224,7 @@ func TestReplaceFileNeedsAFileThere(t *testing.T) {
 	if err := ReplaceFile(path, []byte("content")); err == nil {
 		t.Error("a file replaced a folder")
 	}
+	nothingIsLeft(t, path)
 }
 
 func TestOneHolderOfAFolder(t *testing.T) {
@@ -211,9 +256,9 @@ func TestOneHolderOfAFolder(t *testing.T) {
 	again.Close()
 }
 
+// Without t.Parallel: for a moment the process that becomes df holds every file
+// of this one, so also the lock of a test that runs beside it.
 func TestHasSpace(t *testing.T) {
-	t.Parallel()
-
 	folder := t.TempDir()
 	// What another program of the machine says is left, in blocks of 1 KiB.
 	output, err := exec.Command("df", "-Pk", folder).Output()
@@ -235,25 +280,50 @@ func TestHasSpace(t *testing.T) {
 		{folder, 1, true}, {folder, left << 9, true}, {folder, left << 11, false}, {folder, math.MaxInt64, false},
 		{full, 1, false}, // the disk of a system folder has no room for anybody
 	} {
-		if got, err := HasSpace(test.folder, test.bytes); got != test.want || err != nil {
+		if got, err := HasSpace(test.folder, test.bytes, 1); got != test.want || err != nil {
 			t.Errorf("room for %d bytes in %s, where %d KiB are left: %v, %v", test.bytes, test.folder, left, got, err)
 		}
 	}
-	if got, err := HasSpace(filepath.Join(folder, "missing"), 1); got || !errors.Is(err, os.ErrNotExist) {
+	if got, err := HasSpace(filepath.Join(folder, "missing"), 1, 1); got || !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a missing folder: %v, %v", got, err)
 	}
 }
 
-// A disk can have many bytes left and no place for the name of a file.
-func TestADiskWithoutPlaceForAFile(t *testing.T) {
-	t.Parallel()
-
-	for left, want := range map[uint64]bool{0: false, 1: true} {
-		if got := hasSpace(&syscall.Statfs_t{Files: 100, Ffree: left, Bavail: 1 << 40}, 1); got != want {
-			t.Errorf("%d of 100 files left: %v", left, got)
+// A disk can have many bytes left and no place for one more file. This one has
+// so many places in all, and the files of the folder take theirs.
+func TestADiskWithFewPlacesForFiles(t *testing.T) {
+	folder, path := "", ""
+	places := 0
+	t.Cleanup(func() { statfs = syscall.Statfs })
+	statfs = func(_ string, disk *syscall.Statfs_t) error {
+		files, err := os.ReadDir(folder)
+		*disk = syscall.Statfs_t{Files: 100, Ffree: uint64(places - len(files)), Bavail: 1 << 40}
+		return err
+	}
+	onSync(t, func(string) error {
+		files, err := os.ReadDir(folder)
+		if len(files) > places {
+			t.Errorf("%d files on a disk with %d places", len(files), places)
+		}
+		return err
+	})
+	for places = range 4 {
+		folder = t.TempDir()
+		path = filepath.Join(folder, "file")
+		fits, err := HasSpace(folder, 1, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A new file takes one place. To replace it takes another for a moment.
+		err = ReplaceFile(path, []byte("new"))
+		if err == nil {
+			err = ReplaceFile(path, []byte("newer"))
+		}
+		if want := places >= 2; fits != want || (err == nil) != want || err != nil && !errors.Is(err, syscall.ENOSPC) {
+			t.Errorf("%d places: %v before, then %v", places, fits, err)
 		}
 	}
-	if !hasSpace(&syscall.Statfs_t{Bavail: 1 << 40}, 1) {
+	if !hasSpace(&syscall.Statfs_t{Bavail: 1 << 40}, 1, 2) {
 		t.Error("a disk that does not count files has no room")
 	}
 }

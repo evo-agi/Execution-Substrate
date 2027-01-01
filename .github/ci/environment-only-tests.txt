@@ -203,6 +203,13 @@ skips-itself execution-substrate/es/controlstate TestControlStateChildProcess
 # refusals, the UID's among them, in the gate without root.
 skips-itself execution-substrate/es/app TestESLauncherStateDirCheckAcceptsFoldersOfESsUserAsRoot
 
+# addons/mags/spend: what MAGS says about its readiness must fit what a new run
+# gets on disks that have 0 to 3 places for files left. A small disk of its own
+# needs a mount, so root, and the runner runs the tests without root.
+# TestADiskWithFewPlacesForFiles in addons/mags/durable holds the count of the
+# places in the gate without root.
+skips-itself execution-substrate/addons/mags/spend TestADiskWithFewPlacesForFilesAsRoot
+
 # Scripts package: the Remote Alpha host firewall's real-kernel and real-sshd
 # tests (scripts/remote_alpha_host_firewall.sh). The first three build
 # network namespaces, load the rendered nftables ruleset and check real

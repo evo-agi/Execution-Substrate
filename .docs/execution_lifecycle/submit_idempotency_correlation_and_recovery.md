@@ -101,7 +101,7 @@ ES currently assigns a random public `run_id` and then uses the current internal
 
 Current `run_id` creation happens before execution-package staging. Execution-package staging happens before Nomad registration. Current submit returns a bounded `202` `SubmitResult` only after ES has confirmed a Nomad registration response. The current successful receipt contains `run_id`, and status, logs, cancel, and result lookup currently require `run_id`.
 
-Current ES has no broad durable run registry and no ES-owned lifecycle store. Status is projected from Nomad. Retained results are ES-owned opaque bundles keyed by `run_id`, not lifecycle truth.
+Current ES has no broad durable run registry and no ES-owned lifecycle store. Its [run record](run_record.md) holds who submitted a run and what ES knows of its handoff. Status is projected from Nomad. Retained results are ES-owned opaque bundles keyed by `run_id`, not lifecycle truth.
 
 On every post-claim return, current submit closes held descriptors and retains
 the visible staged root. This includes an uncertain Nomad response and is not
@@ -1501,11 +1501,11 @@ execution existed, and a key is never reused.
   receipt on positive proof only. Its timer runs well inside Nomad's
   garbage-collection windows. It sends nothing and adds no claim; it is
   neither a lifecycle store nor a capability probe, and status, logs and
-  results stay projected from Nomad. The [run record](run_record.md), which is
-  not implemented either, uses the same pass (its section 6) and changes where
-  they come from once a run has ended or Nomad no longer holds it (its section
-  7). It stays open while the claim can still send the run and the run has no
-  end record (its section 5).
+  results stay projected from Nomad. The [run record](run_record.md) is to use
+  the same pass (its section 6) and to change where they come from once a run has
+  ended or Nomad no longer holds it (its section 7), which is not implemented
+  either. It stays open while the claim can still send the run and the run has
+  no end record (its section 5).
 - Where ES proves that no request byte reached Nomad, because no connection
   was ever obtained, it records that durably and may dispatch again under a
   new first marker with the same `run_id` and job ID. Nomad's register-if-new

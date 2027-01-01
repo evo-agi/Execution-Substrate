@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -155,6 +156,26 @@ func (f *fixture) hasNoRequestLeft(why string) {
 	}
 }
 
+// useUp gives the run a ledger with all requests but those that are left, and
+// restarts MAGS.
+func (f *fixture) useUp(left int) {
+	f.t.Helper()
+	var ledger bytes.Buffer
+	ledger.WriteString(f.ledger())
+	size := int64(1)
+	for number := strings.Count(f.ledger(), "\n"); number <= MaxRequests-left; number++ {
+		encoded, err := encodeLine(line{Event: eventRefused, Request: number, Status: 400, RequestBytes: &size})
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		ledger.Write(encoded)
+	}
+	if err := os.WriteFile(f.path(), ledger.Bytes(), 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+	f.restart()
+}
+
 const usd = money.Amount(1_000_000_000)
 
 func TestTheLinesOfALedger(t *testing.T) {
@@ -245,13 +266,11 @@ func TestTheCapHoldsForWhatIsSpentAndReserved(t *testing.T) {
 	first.End(Outcome{Status: 200, Charge: usd})
 	// 1 spent and 2 reserved.
 	refuses(2*usd + 1)
+	second.End(Outcome{Status: 200, Charge: 2 * usd})
 	f.restart()
-	// The open reservation counts after a restart.
+	// What is spent stays spent after a restart.
 	refuses(2*usd + 1)
-	third := f.reserve(2 * usd)
-	third.End(Outcome{Status: 200, Charge: 0})
-	// Its request ends with the store that is gone, and nothing comes back.
-	_ = second
+	f.reserve(2 * usd).End(Outcome{Status: 200, Charge: 0})
 	refuses(2*usd + 1)
 	f.reserve(2 * usd)
 	refuses(1)
@@ -390,21 +409,46 @@ func TestARunIsServedAtOneAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	isRefused("once the disk is well")
-	// Another run that came first with the identity can use up the requests.
-	// What comes from elsewhere still hears why it is refused.
-	for f.store.runs[runID] == nil || f.store.runs[runID].begun < MaxRequests {
-		request, err := f.store.Begin(f.run, budget)
-		if err != nil {
-			t.Fatal(err)
-		}
-		request.Close()
-	}
-	isRefused("after the last request")
-	f.hasNoRequestLeft("at home")
-	f.restart()
 	f.reserve(budget).End(Outcome{Status: 200, Charge: 0, EndsBudget: "test"})
 	isRefused("after the end of the budget")
 	f.hasEnded("at home")
+	// Once MAGS has read the ledger, it can tell also while the disk fails.
+	f = newFixture(t)
+	f.begin().Close()
+	f.breakDisk()
+	request := f.begin()
+	request.Refuse(asked, 400, "x") // Now MAGS notices that the disk fails.
+	request.Close()
+	isRefused("while the disk fails")
+	if failures := f.store.runs[runID].failures; failures != 0 {
+		t.Errorf("%d requests from elsewhere count as failures of the run", failures)
+	}
+	// What an earlier MAGS left open ends with the run's own next request, also
+	// when one from elsewhere comes first, and whether the disk works or not.
+	for _, fails := range []bool{false, true} {
+		f = newFixture(t)
+		f.reserve(usd)
+		f.crash()
+		before := f.ledger()
+		if fails {
+			f.store.sync = func(*os.File) error { return errors.New("a broken disk") }
+		}
+		isRefused("first after a crash")
+		if after := f.ledger(); after != before {
+			t.Errorf("a request from elsewhere changed the ledger to %s", after)
+		}
+		if failures := f.store.runs[runID].failures; failures != 0 {
+			t.Errorf("after a crash, %d requests from elsewhere count as failures of the run", failures)
+		}
+		f.store.sync = (*os.File).Sync
+		f.hasEnded("at home after a crash")
+	}
+	// Another run that came first with the identity can use up the requests.
+	// What comes from elsewhere still hears why it is refused.
+	f = newFixture(t)
+	f.useUp(0)
+	isRefused("after the last request")
+	f.hasNoRequestLeft("at home")
 
 	// It is the first address, not a fixed one, and each run has its own.
 	stranger.ID = "run-1"
@@ -517,58 +561,62 @@ func TestARunHasAllItsRequestsOnce(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
-	// A ledger with all requests but two.
-	var ledger bytes.Buffer
-	ledger.WriteString(f.ledger())
-	size := int64(1)
-	for number := 1; number <= MaxRequests-2; number++ {
-		encoded, err := encodeLine(line{Event: eventRefused, Request: number, Status: 400, RequestBytes: &size})
-		if err != nil {
-			t.Fatal(err)
-		}
-		ledger.Write(encoded)
-	}
-	if err := os.WriteFile(f.path(), ledger.Bytes(), 0o600); err != nil {
+	f.useUp(2)
+	f.begin().Refuse(Asked{}, 400, "x")
+	// Only a line counts, so that a restart changes nothing.
+	f.begin().Close()
+	// Three requests at the same time, and one line is left.
+	late, refused, last := f.begin(), f.begin(), f.begin()
+	if err := last.Reserve(asked, usd); err != nil {
 		t.Fatal(err)
 	}
-	f.begin().Refuse(Asked{}, 400, "x")
-	// This one leaves no line, and counts all the same.
-	f.begin()
+	full := f.ledger()
+	if err := late.Reserve(asked, 0); !errors.Is(err, ErrBudgetEnded) {
+		t.Fatalf("Reserve = %v", err)
+	}
+	refused.Refuse(Asked{}, 400, "x")
+	if f.ledger() != full {
+		t.Fatal("there is a line after the last request")
+	}
 	f.hasNoRequestLeft("after the last request")
-	f.hasNoRequestLeft("and again")
+	last.End(Outcome{Status: 200, Charge: 1})
+	if len(f.ends()) != 1 {
+		t.Errorf("ends in the ledger: %q", f.ends())
+	}
+	f.hasNoRequestLeft("after its end")
 	f.restart()
-	f.begin().Refuse(Asked{}, 400, "x")
-	f.hasNoRequestLeft("after the last line, too")
-	f.restart()
-	f.hasNoRequestLeft("after another restart")
+	f.hasNoRequestLeft("after a restart")
 }
 
 func TestALineThatACrashCutOffIsDropped(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
-	f.reserve(3 * usd)
-	reserved := f.ledger()
+	f.reserve(3 * usd).End(Outcome{Status: 200, Charge: 3 * usd})
+	before := f.ledger()
 	f.reserve(2 * usd).End(Outcome{Status: 200, Charge: 0})
 	whole := f.ledger()
-	for cut := len(reserved); cut < len(whole); cut++ {
+	for cut := len(before); cut < len(whole); cut++ {
 		if err := os.WriteFile(f.path(), []byte(whole[:cut]), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		f.restart()
+		end := strings.LastIndexByte(whole[:cut], '\n') + 1
+		// The second reservation is there, and its end is not.
+		if strings.Contains(whole[:end], `"request":2`) {
+			f.hasEnded(fmt.Sprintf("cut at %d", cut))
+			if got := f.ledger(); got != whole[:end]+`{"event":"ended","request":2,"charged_usd":"2.000000000","ends_budget":"end not recorded"}`+"\n" {
+				t.Fatalf("cut at %d: ledger %s", cut, got)
+			}
+			continue
+		}
 		request := f.begin()
 		request.Refuse(Asked{}, 400, "x")
 		request.Close()
-		end := strings.LastIndexByte(whole[:cut], '\n') + 1
 		if got := f.ledger(); !strings.HasPrefix(got, whole[:end]+`{"event":"refused"`) || strings.Count(got, "\n") != strings.Count(whole[:end], "\n")+1 {
 			t.Fatalf("cut at %d: ledger %s", cut, got)
 		}
-		// The second reservation counts when its line is whole and its end is
-		// not there.
 		left := 2 * usd
-		if strings.Contains(whole[:end], `"request":2`) {
-			left = 0
-		}
 		request = f.begin()
 		if err := request.Reserve(asked, left+1); !errors.Is(err, ErrSpendLimit) {
 			t.Fatalf("cut at %d: more than %s is left: %v", cut, left, err)
@@ -749,11 +797,6 @@ func TestALedgerThatCannotBeWrittenNow(t *testing.T) {
 		t.Fatal(err)
 	}
 	isTemporary("read", first.Reserve(asked, usd))
-	// Requests that MAGS cannot record come to an end too.
-	begun := f.store.runs[runID].begun
-	f.store.runs[runID].begun = MaxRequests
-	f.hasNoRequestLeft("after the last request, without a ledger")
-	f.store.runs[runID].begun = begun
 	if err := errors.Join(os.Remove(f.folder), os.Rename(f.folder+"x", f.folder)); err != nil {
 		t.Fatal(err)
 	}
@@ -765,9 +808,9 @@ func TestALedgerThatCannotBeWrittenNow(t *testing.T) {
 	if err := first.Reserve(asked, 5*usd); err != nil {
 		t.Fatal(err)
 	}
-	// Each request that could not begin counts.
-	if got := f.store.runs[runID].begun; got != 4 {
-		t.Errorf("%d requests begun, want 4", got)
+	// Each request that MAGS refused because of the ledger counts.
+	if got := f.store.runs[runID].failures; got != 4 {
+		t.Errorf("%d failures, want 4", got)
 	}
 }
 
@@ -857,34 +900,123 @@ func TestAnEndIsWrittenOnce(t *testing.T) {
 	}
 }
 
-// MAGS writes such an end when it stops, too. A crash loses it: then the
-// reservation counts as spent, as for any request without an end.
+// crash is a new MAGS after one that wrote nothing at its end.
+func (f *fixture) crash() {
+	f.t.Helper()
+	if err := f.store.lock.Close(); err != nil {
+		f.t.Fatal(err)
+	}
+	f.open()
+}
+
+// MAGS writes such an end when it stops, too.
 func TestAnEndThatTheDiskRefusedAndAStop(t *testing.T) {
 	t.Parallel()
 
-	stopped := newFixture(t)
-	sent := stopped.reserve(usd)
-	repair := stopped.breakDisk()
-	sent.End(Outcome{Status: 200, Charge: usd, EndsBudget: "a reason"})
+	f := newFixture(t)
+	first, second := f.reserve(usd), f.reserve(usd)
+	repair := f.breakDisk()
+	first.End(Outcome{Status: 200, Charge: 1})
+	second.End(Outcome{Status: 200, Charge: 2})
 	repair()
-	stopped.restart()
-	stopped.hasEnded("after a stop")
-
-	crashed := newFixture(t)
-	sent = crashed.reserve(usd)
-	repair = crashed.breakDisk()
-	sent.End(Outcome{Status: 200, Charge: 0})
-	repair()
-	if err := crashed.store.lock.Close(); err != nil {
-		t.Fatal(err)
-	}
-	crashed.open()
-	request := crashed.begin()
-	if err := request.Reserve(asked, 4*usd+1); !errors.Is(err, ErrSpendLimit) {
+	f.restart()
+	// The budget goes on with what is left.
+	request := f.begin()
+	if err := request.Reserve(asked, 5*usd-2); !errors.Is(err, ErrSpendLimit) {
 		t.Errorf("Reserve = %v", err)
 	}
-	if err := request.Reserve(asked, 4*usd); err != nil {
+	if err := request.Reserve(asked, 5*usd-3); err != nil {
 		t.Error(err)
+	}
+}
+
+// Whatever keeps the end of a request out of the ledger, a budget that it ended
+// stays ended. After a start MAGS cannot tell such a request from one that
+// ended well, so the budget ends with each.
+func TestABudgetThatHasEndedStaysEnded(t *testing.T) {
+	t.Parallel()
+
+	const lost = `{"event":"ended","request":1,"charged_usd":"1.000000000","ends_budget":"end not recorded"}` + "\n"
+	ends := Outcome{Status: 200, Charge: 2 * usd, EndsBudget: "a reason"}
+	for name, c := range map[string]struct {
+		next func(f *fixture, sent *Request)
+		end  string // what the ledger says in the end, if it is not lost
+	}{
+		"a stop in good order": {func(f *fixture, sent *Request) {
+			sent.End(ends)
+			f.restart()
+		}, `"charged_usd":"2.000000000","ends_budget":"a reason"}` + "\n"},
+		"a disk that works again before the stop": {func(f *fixture, sent *Request) {
+			repair := f.breakDisk()
+			sent.End(ends)
+			repair()
+			f.restart()
+		}, `"charged_usd":"2.000000000","ends_budget":"a reason"}` + "\n"},
+		"a stop in good order while the disk still fails": {func(f *fixture, sent *Request) {
+			repair := f.breakDisk()
+			sent.End(ends)
+			f.restart()
+			repair()
+		}, ""},
+		"a second stop like this": {func(f *fixture, sent *Request) {
+			repair := f.breakDisk()
+			sent.End(ends)
+			f.restart()
+			var record *RecordError
+			if _, err := f.store.Begin(f.run, budget); !errors.As(err, &record) || record.Permanent {
+				f.t.Errorf("while the disk fails: %v", err)
+			}
+			f.restart()
+			repair()
+		}, ""},
+		"a crash while the disk fails": {func(f *fixture, sent *Request) {
+			repair := f.breakDisk()
+			sent.End(ends)
+			repair()
+			f.crash()
+		}, ""},
+		"a crash before the end": {func(f *fixture, _ *Request) { f.crash() }, ""},
+		"a crash right after a start": {func(f *fixture, _ *Request) {
+			f.crash()
+			// The line is not safe on disk when the sync fails.
+			f.store.sync = func(*os.File) error { return syscall.EIO }
+			if _, err := f.store.Begin(f.run, budget); !errors.Is(err, syscall.EIO) {
+				f.t.Errorf("while the disk fails: %v", err)
+			}
+			f.crash()
+		}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			c.next(f, f.reserve(usd))
+			f.hasEnded("the next request")
+			if c.end == "" {
+				c.end = lost
+			}
+			if got := f.ends(); len(got) != 1 || !strings.HasSuffix(got[0], c.end) {
+				t.Errorf("ends in the ledger: %q", got)
+			}
+			f.restart()
+			f.hasEnded("after another restart")
+			f.crash()
+			f.hasEnded("after another crash")
+		})
+	}
+}
+
+// Every request without an end counts as spent after a start.
+func TestReservationsThatAreOpenAfterAStartAreSpent(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.reserve(usd).End(Outcome{Status: 200, Charge: 1})
+	f.reserve(usd)
+	f.reserve(2 * usd)
+	f.crash()
+	f.hasEnded("after a crash")
+	if spent, open, ended := sumOf(t, f.ledger(), budget, false); spent != 3*usd+1 || open != 0 || !ended {
+		t.Errorf("the ledger says %v spent, %v open, ended %v", spent, open, ended)
 	}
 }
 
@@ -976,16 +1108,12 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 	f := newFixture(t)
 	stranger := f.run
 	stranger.Address = away
-	// Also when the run has no request left.
-	f.begin().Close()
-	f.store.runs[runID].begun = MaxRequests
 	for range 2 {
 		if _, err := f.store.Begin(stranger, budget); !errors.Is(err, ErrOtherAddress) {
 			t.Fatal(err)
 		}
 	}
 	says("mags: the identity of " + runID + " came from 10.0.0.8, but the run is at 10.0.0.7, so MAGS refuses it there")
-	f.store.runs[runID].begun = 1
 
 	refused, sent := f.begin(), f.reserve(usd)
 	f.store.sync = func(*os.File) error { return syscall.EIO }
@@ -998,12 +1126,20 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.isDamaged("ledger")
+	f.store.runs[runID].failures = MaxRequests
 	f.isDamaged("ledger, again")
 	says("mags: the ledger of " + runID + " is damaged: it has no first line")
 	refused.Refuse(Asked{}, 400, "x")
 	says("mags: a refused request leaves no line: the ledger of " + runID + " is damaged: it has no first line")
 	sent.End(Outcome{Status: 200})
 	says("mags: the end of 2 request(s) is not in the ledger: the ledger of " + runID + " is damaged: it has no first line")
+
+	f = newFixture(t)
+	f.reserve(usd)
+	f.crash()
+	f.hasEnded("after a crash")
+	f.hasEnded("again")
+	says("mags: the budget of " + runID + " ends: the end of 1 request(s) is not in the ledger")
 }
 
 func TestVendorTextThatIsNotPlainIsLeftOut(t *testing.T) {
@@ -1089,8 +1225,8 @@ func TestALedgerThatCannotBegin(t *testing.T) {
 		t.Fatal(err)
 	}
 	request.Close()
-	if got := f.store.runs["run-1"].begun; got != 1 {
-		t.Errorf("%d requests begun, want 1", got)
+	if got := f.store.runs["run-1"].account.requests; got != 0 {
+		t.Errorf("%d requests count, want none", got)
 	}
 }
 
@@ -1114,9 +1250,51 @@ func TestALedgerThatNeverBegins(t *testing.T) {
 		isRefused(false, "state.max_bytes")
 	}
 	f.store.maxBytes = room
-	isRefused(true, "MAGS could not read or begin it 10000 times")
+	isRefused(true, "MAGS could not read or write it 10000 times")
 	if _, err := os.Lstat(filepath.Join(f.folder, "run-1.jsonl")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the ledger: %v", err)
+	}
+	// It is no end of the budget, so a new start of MAGS may forget it.
+	f.restart()
+	request, err := f.store.Begin(other, budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Close()
+}
+
+// The same for a ledger that MAGS has read before, in each step of a request.
+func TestALedgerThatIsNeverWrittenAgain(t *testing.T) {
+	t.Parallel()
+
+	another := func(f *fixture, _ *Request) error { _, err := f.store.Begin(f.run, budget); return err }
+	waited := func(_ *fixture, waiting *Request) error { return waiting.Reserve(asked, 0) }
+	for name, c := range map[string]struct {
+		fail func(f *fixture)
+		next func(f *fixture, waiting *Request) error
+	}{
+		"another request":       {func(f *fixture) { f.breakDisk() }, another},
+		"a request that waited": {func(f *fixture) { f.breakDisk() }, waited},
+		// The disk takes the whole ledger, and no line after it.
+		"only the reservation": {func(f *fixture) { f.store.sync = func(*os.File) error { return syscall.EIO } }, waited},
+	} {
+		f := newFixture(t)
+		waiting := f.begin()
+		c.fail(f)
+		var record *RecordError
+		if err := waiting.Reserve(asked, 0); !errors.As(err, &record) || record.Permanent {
+			t.Fatalf("%s: %v", name, err)
+		}
+		r := f.store.runs[runID]
+		r.failures += MaxRequests - 4
+		for range 3 {
+			if err := c.next(f, waiting); !errors.As(err, &record) || record.Permanent {
+				t.Fatalf("%s: %v", name, err)
+			}
+		}
+		if err := c.next(f, waiting); !errors.As(err, &record) || !record.Permanent || !strings.Contains(err.Error(), "MAGS could not read or write it 10000 times") {
+			t.Errorf("%s, after the last time: %v", name, err)
+		}
 	}
 }
 
@@ -1308,7 +1486,7 @@ func TestADiskWithoutRoomForOneMoreRun(t *testing.T) {
 	store.folder, store.maxBytes = folder, room
 
 	left, broken := int64(MaxLedgerBytes+4<<10), error(nil)
-	store.hasSpace = func(of string, bytes int64) (bool, error) {
+	store.hasSpace = func(of string, bytes int64, _ uint64) (bool, error) {
 		if of != folder {
 			t.Errorf("asked about %s", of)
 		}
@@ -1353,6 +1531,61 @@ func TestADiskWithoutRoomForOneMoreRun(t *testing.T) {
 	left = 0
 	if err := begin(); err != nil {
 		t.Errorf("a run that has its ledger: %v", err)
+	}
+}
+
+// MAGS is ready exactly when a new run can begin, however few places for files
+// the disk has. A run that has its ledger needs one place.
+func TestADiskWithFewPlacesForFilesAsRoot(t *testing.T) {
+	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
+		t.Skip("needs root on Linux to make a disk with few places")
+	}
+	for places := range 4 {
+		folder := t.TempDir()
+		mount := exec.Command("mount", "-t", "tmpfs", "-o", "size=200m,nr_inodes=20", "tmpfs", folder)
+		mount.Dir = "/"
+		if output, err := mount.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, output)
+		}
+		unmount := exec.Command("umount", "--lazy", folder)
+		unmount.Dir = "/"
+		t.Cleanup(func() { _ = unmount.Run() })
+		f := newFixture(t) // with a run that has its ledger
+		content := f.ledger()
+		f.folder = folder
+		if err := os.WriteFile(f.path(), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.restart()
+		f.store.maxBytes = math.MaxInt64
+		for taken := 0; ; taken++ {
+			var disk syscall.Statfs_t
+			if err := syscall.Statfs(folder, &disk); err != nil {
+				t.Fatal(err)
+			}
+			if disk.Ffree == uint64(places) {
+				break
+			}
+			if err := os.WriteFile(filepath.Join(folder, fmt.Sprint("other-", taken)), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		begin := func(id string) error {
+			run := f.run
+			run.ID = id
+			request, err := f.store.Begin(run, budget)
+			if err == nil {
+				request.Close()
+			}
+			return err
+		}
+		if err := begin(runID); (err == nil) != (places >= 1) {
+			t.Errorf("%d places: a run with a ledger gets %v", places, err)
+		}
+		ready := f.store.HasRoom()
+		if err := begin("run-1"); ready != (places >= 2) || (err == nil) != ready {
+			t.Errorf("%d places: ready %v, and a new run gets %v", places, ready, err)
+		}
 	}
 }
 

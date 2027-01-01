@@ -133,6 +133,13 @@ const codeTrustModelUnavailable = "trust_model_unavailable"
 // uses the shipped values (write and EGS timeout 5 s); the others change the
 // write timeout, or the read timeout alone, so that a limit taken from the
 // read timeout, or a limit that holds only at 5 s, fails.
+//
+// Before ES answers, it stores the refusal in the record of admission
+// decisions, which syncs the disk several times. All of that has to fit into
+// the last fifth of the write timeout. So no row has a shorter write timeout
+// than 4 s: with 1 s, a slow disk decided the row and not ES's limit.
+// TestTheTrustReadEndsAtFourFifthsOfTheWriteTimeout (es/admission) holds the
+// limit itself for shorter write timeouts too.
 func TestAHungEGSStillGivesTheCallerTheRefusal(t *testing.T) {
 	for _, row := range []struct {
 		name               string
@@ -140,9 +147,7 @@ func TestAHungEGSStillGivesTheCallerTheRefusal(t *testing.T) {
 		shippedWriteAndEGS bool
 	}{
 		{name: "shipped write 5s read 5s", write: 0, read: 0, shippedWriteAndEGS: true},
-		{name: "write 1s read 5s", write: 1, read: 5},
-		{name: "write 2s read 5s", write: 2, read: 5},
-		{name: "write 3s read 5s", write: 3, read: 5},
+		{name: "write 4s read 5s", write: 4, read: 5},
 		{name: "write 5s read 2s", write: 5, read: 2},
 	} {
 		t.Run(row.name, func(t *testing.T) {

@@ -206,7 +206,8 @@ func (d *Door) refusedByStore(err error, reservation money.Amount) *refusal {
 	case errors.Is(err, spend.ErrExpired), errors.Is(err, spend.ErrOtherAddress):
 		return d.refusedRun(err)
 	case errors.As(err, &record) && record.Permanent:
-		// spend has logged it, once.
+		// The log of spend says so once for a damaged ledger. A run that comes
+		// back with another scope has no line there.
 		no = refuse(http.StatusForbidden, spendRecordUnavailable, "the spend record of this run cannot be used; start a new run")
 	default:
 		log.Printf("mags: %v", err)
@@ -295,6 +296,8 @@ func (d *Door) ServeHTTP(plain http.ResponseWriter, r *http.Request) {
 	var order order
 	var no *refusal
 	if err == nil {
+		// The ledger has compared the address, so the request is the run's own.
+		use.Follow()
 		// A run that may not go on must not keep MAGS waiting for its body.
 		stop := context.AfterFunc(use.Context(), func() { _ = control.SetReadDeadline(past) })
 		order, no = d.prepare(ctx, plain, r, access, &asked)

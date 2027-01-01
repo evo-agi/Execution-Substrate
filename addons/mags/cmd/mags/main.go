@@ -17,6 +17,7 @@ import (
 	"execution-substrate/addons/mags/api"
 	"execution-substrate/addons/mags/app"
 	"execution-substrate/addons/mags/config"
+	"execution-substrate/internal/observability"
 	"execution-substrate/internal/pathtrust"
 )
 
@@ -34,6 +35,7 @@ func loadConfig(path string) (config.Config, error) {
 }
 
 func run(arguments []string, stderr io.Writer, now func() time.Time) int {
+	log.SetOutput(observability.LogOutput(stderr))
 	flags := flag.NewFlagSet("mags", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	configPath := flags.String("config", "", "Absolute path to the MAGS JSON config file")

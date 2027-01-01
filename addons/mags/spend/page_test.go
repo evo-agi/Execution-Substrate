@@ -40,11 +40,23 @@ func TestTheLimitsOnTheContractPage(t *testing.T) {
 
 	testutil.ContainsAll(t, page, testutil.Read(t, page),
 		"| Requests at the same time for one run | 8 |",
-		"| Requests of one run in total, refused ones included | 10,000, then its budget ends |",
+		"| Requests of one run with a line in its ledger, refused ones included | 10,000, then its budget ends |",
 		"| One line of a ledger | 2 KiB |",
 	)
 	if MaxConcurrentRequests != 8 || MaxRequests != 10_000 || MaxLineBytes != 2<<10 {
 		t.Errorf("the code has %d, %d and %d", MaxConcurrentRequests, MaxRequests, MaxLineBytes)
+	}
+}
+
+// The page says how often MAGS looks at the room for a ledger by the sentence
+// about the keys before it.
+func TestTheLookOnTheContractPage(t *testing.T) {
+	t.Parallel()
+
+	testutil.ContainsAll(t, page, testutil.Compact(testutil.Read(t, page)),
+		"keys at most once in 10 seconds. It looks at the room for a ledger as often,")
+	if lookInterval != 10*time.Second {
+		t.Errorf("the code looks every %s", lookInterval)
 	}
 }
 

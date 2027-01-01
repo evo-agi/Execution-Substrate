@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -36,6 +37,7 @@ type Server struct {
 	mu         sync.Mutex
 	tokens     map[string]bool
 	silent     bool
+	repeats    bool
 	signatures int
 }
 
@@ -58,7 +60,7 @@ func NewServer(t testing.TB, role string) *Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/auth/cert/login", s.login)
 	mux.HandleFunc("POST /v1/transit/sign/{key}", s.withToken(s.sign))
-	mux.HandleFunc("GET /v1/secrets/data/"+role+"/{name}", s.withToken(s.read))
+	mux.HandleFunc("GET /v1/secrets/data/"+role+"/{name}", s.withToken(s.repeat(s.read)))
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		answerErrors(w, http.StatusForbidden, "permission denied")
 	})
@@ -102,6 +104,37 @@ func (s *Server) isSilent() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.silent
+}
+
+// SetRepeats makes the server send each answer with a secret once more after
+// it, which nobody asked for.
+func (s *Server) SetRepeats() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.repeats = true
+}
+
+func (s *Server) repeat(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		repeats := s.repeats
+		s.mu.Unlock()
+		if !repeats {
+			next(w, r)
+			return
+		}
+		kept := httptest.NewRecorder()
+		next(kept, r)
+		answer := fmt.Sprintf("HTTP/1.1 %d OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", kept.Code, kept.Body.Len(), kept.Body)
+		connection, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			panic(err)
+		}
+		defer connection.Close()
+		for range 2 {
+			_, _ = io.WriteString(connection, answer)
+		}
+	}
 }
 
 // Signatures returns how many signatures the server was asked for.

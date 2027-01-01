@@ -172,8 +172,8 @@ func TestOnlyA200IsAnAnswer(t *testing.T) {
 		"busy":     "the answer has status 429",
 		"away":     "the answer has status 503",
 		"long":     "the answer is longer than 65536 bytes",
-		"cut":      "read the answer: unexpected EOF",
-		"header":   "net/http: HTTP/1.x transport connection broken: net/http: server response headers exceeded",
+		"cut":      "read the answer: the connection ended before the whole answer was there",
+		"header":   "the server's answer cannot be read",
 	} {
 		before := asked.Load()
 		answer, err := c.Ask(t.Context(), token, 0)
@@ -182,6 +182,43 @@ func TestOnlyA200IsAnAnswer(t *testing.T) {
 		}
 		if got := asked.Load() - before; got != 1 {
 			t.Errorf("%s: asked %d times", token, got)
+		}
+	}
+}
+
+// An error of a question ends in the log. net/http quotes there what it cannot
+// read, and the platform knows the identity.
+func TestNoErrorQuotesThePlatform(t *testing.T) {
+	t.Parallel()
+
+	const identity = "eyJhbGciOi.the-identity.c2lnbmF0dXJl"
+	const broken, short = "the server's answer cannot be read", "the connection ended before the whole answer was there"
+	for sends, want := range map[string]string{
+		identity + "\r\n\r\n":                                                                broken,
+		"HTTP/1.1 " + identity + " OK\r\n\r\n":                                               broken,
+		"HTTP/" + identity + " 200 OK\r\n\r\n":                                               broken,
+		"HTTP/1.1 200 OK\r\n" + identity + "\r\n\r\n":                                        broken,
+		"HTTP/1.1 200 OK\r\nContent-Length: " + identity + "\r\n\r\n":                        broken,
+		"HTTP/1.1 200 OK\r\nTransfer-Encoding: " + identity + "\r\n\r\n":                     broken,
+		"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + identity + "\r\n":          "read the answer: " + broken,
+		"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + identity + "\r\n\r\n": "read the answer: " + broken,
+		"HTTP/1.1 200 OK\r\nA: " + identity:                                                  short,
+		"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + identity:                          "read the answer: " + short,
+		"HTTP/1.1 200 OK\r\nContent-Length: 36\r\n\r\n" + identity:                           "the answer is not a JSON object",
+		"HTTP/1.1 500 " + identity + "\r\nContent-Length: 0\r\n\r\n":                         "the answer has status 500",
+		"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"active\":true}":                     "the answer names no run.id and scope of 1 to 63 lower-case letters, digits and hyphens",
+	} {
+		_, settings := platform(t, func(w http.ResponseWriter, _ *http.Request) {
+			connection, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer connection.Close()
+			_, _ = io.WriteString(connection, sends)
+		})
+		if answer, err := client(t, settings).Ask(t.Context(), identity, 0); err == nil || err.Error() != want || answer != (Answer{}) {
+			t.Errorf("%q: %+v, %v, want %s", sends, answer, err, want)
 		}
 	}
 }

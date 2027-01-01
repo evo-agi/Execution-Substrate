@@ -153,7 +153,8 @@ const maxCount = 1_000_000_000
 func (m *meter) usage(fields map[string]json.RawMessage) {
 	for _, name := range slices.Sorted(maps.Keys(fields)) {
 		value := fields[name]
-		if isEmpty(value) {
+		// A count of 0 for the input is one: Reading asks whether it was there.
+		if isEmpty(value) && (name != inputTokens || string(value) != "0") {
 			continue
 		}
 		switch name {
@@ -278,13 +279,14 @@ func (m *meter) Reading() modelapi.Reading {
 			reading.UnknownPrice = "model"
 		}
 	}
+	_, hasInput := m.counts[inputTokens]
 	switch {
 	case reading.Unclear != "":
 	case !reading.Complete:
 		reading.Unclear = "the answer broke off"
 	case m.model == "":
 		reading.Unclear = "the answer names no model"
-	case m.counts[inputTokens]+m.counts[cacheReadTokens]+m.counts[cacheWriteTokens] == 0:
+	case !hasInput || m.counts[inputTokens]+m.counts[cacheReadTokens]+m.counts[cacheWriteTokens] == 0:
 		reading.Unclear = "the answer has no count of its input"
 	}
 	return reading

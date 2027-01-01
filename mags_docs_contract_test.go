@@ -35,26 +35,26 @@ var magsConfigurationText = []string{
 	"- the secret store, with every vendor key that a scope names (below)",
 	"- the vendor's API on port 443, and a name resolver that finds it. MAGS trusts the certificate authorities of its operating system for the vendor, so its host or image must have them. It ignores `SSL_CERT_FILE`, `SSL_CERT_DIR` and proxy variables",
 	"### Minimal valid configuration",
-	"- `state.dir` is an absolute path to a folder of the user that runs MAGS. Make it once, before the first start, with mode `0700`. MAGS never makes it: a folder that is gone would look like runs that have spent nothing",
+	"- `state.dir` is an absolute path to a folder of the user that runs MAGS. Make it once, before the first start, with mode `0700`. MAGS never makes it: a folder that is gone would look like runs that have spent nothing. So would an empty one: when `state.dir` lies on a volume of its own, start MAGS only after that volume is mounted",
 	"- `http.port` and the `port` of each scope are at least 1. MAGS picks no free port by itself",
 	"- No account but root and the one that runs MAGS may be able to replace the config file, a file that `tls`, `run_lookup` or `secret_store` names, or `state.dir`, by its own mode or that of a folder above it (\"Paths a service trusts\"). MAGS checks this when it starts",
 	"- Only one MAGS may use a `state.dir`. A second one does not start",
 	"### Vendor keys",
 	"- The key is an API key that starts with `sk-ant-api`. MAGS refuses the token of a subscription login.",
 	"- The operator puts it into the store. In Vault it is the field `value` of the secret `<role>/<key_name>` in the engine `secrets/`, such as `mags/agent-runs` ([secret_store.md](secret_store.md#6-vault)). MAGS's role may read that folder and nothing else. `scripts/vault_setup.sh` does not make this role yet.",
-	"- To replace a key, store the new one under the same name. MAGS needs no restart: the new key serves every request that starts after that.",
-	"- To take a key away, delete the secret. MAGS then refuses every request that needs it with `vendor_key_unavailable`, and says that it is not ready.",
+	"- To replace a key, store the new one under the same name. MAGS needs no restart: while the store answers, the new key serves every request that starts after that.",
+	"- To take a key away, delete the secret. Once the store has told MAGS that it is gone, MAGS refuses every request that needs it with `vendor_key_unavailable`, and says that it is not ready. While the store is unavailable, MAGS goes on with the key that it read last. So also end a key at the vendor.",
 	"- There is no file, variable or command that gives MAGS a key.",
 	"### How much `state.max_bytes` must allow",
-	"A run may write a ledger of up to 40 MiB, so MAGS counts that much for each run whose `expires_at` has not passed. It counts the real size for each other run. It begins no new ledger, and refuses that run with `spend_record_unavailable`, when the total would pass `state.max_bytes` or the disk has no room for 40 MiB more. While one more would not fit, MAGS says that it is not ready. For example, 4 GiB is room for about 100 runs at the same time.",
-	"- MAGS deletes nothing. Remove the file `<state.dir>/<run ID>.jsonl` only after the `expires_at` in its first line. Until then the run would get its cap once more.",
-	"- After a restart or a failed write MAGS writes a run's ledger anew before it goes on, so for a moment that ledger is there twice. Leave that room on the disk.",
+	"A run may write a ledger of up to 40 MiB, so MAGS counts that much for each run whose `expires_at` has not passed. It counts the real size for each other run. It begins no new ledger, and refuses that run with `spend_record_unavailable`, when the total would pass `state.max_bytes` or the disk has no room for 40 MiB and two files more. While one more would not fit, MAGS says that it is not ready. For example, 4 GiB is room for about 100 runs at the same time.",
+	"- MAGS deletes no ledger. Remove the file `<state.dir>/<run ID>.jsonl` only after the `expires_at` in its first line. Without it, the run can get its cap once more after a restart of MAGS.",
+	"- After a restart or a failed write MAGS writes a run's ledger anew before it goes on, so for a moment that ledger is there twice. Leave that room on the disk. Without it MAGS refuses the requests of that run. A crash in that moment leaves the second one behind, as `<run ID>.jsonl.new`. MAGS removes it when it next writes the ledger anew. If it is still there when you remove the ledger, remove it too.",
 }
 
 var magsBoundaryText = []string{
 	"## 10A. MAGS boundary",
 	"**Purpose**",
-	"Be the only way from a run on an egress lane to a model API, so that a run never holds a vendor key and never spends more than its cap. MAGS is an optional add-on in `addons/mags`. ES does not depend on it: a run that calls no model needs no MAGS, and nothing outside `addons/mags` may import from it. MAGS's code names no platform either. The contract is `model_access_governance.md`.",
+	"Be the only way from a run on an egress lane to a model API, so that a run never holds a vendor key and is stopped at its cap. MAGS is an optional add-on in `addons/mags`. ES does not depend on it: a run that calls no model needs no MAGS, and nothing outside `addons/mags` may import from it. MAGS's code names no platform either. The contract is `model_access_governance.md`.",
 	"**Current ownership**",
 	"- What a scope means: the models of its runs, the vendor key, and the most that one run may spend",
 	"- The closed list of requests, headers, and answer headers of each model API",
@@ -89,7 +89,7 @@ func TestTheSectionsAboutMAGSAreDocumented(t *testing.T) {
 	assertContainsAll(t, "architecture MAGS", compactText(mustRead(t, ".docs/system_overview/architecture.md")),
 		"| MAGS | Optional add-on in `addons/mags`: the way from a run to a model API, with the vendor keys, models, and spending cap. Implemented, and not yet in use by ES |",
 		"With the optional add-on MAGS, once ES gives runs a lane: ```text run -> MAGS -> model API MAGS -> ES ```",
-		"- MAGS is an optional add-on that runs as a service of its own. ES and every run that calls no model work without it. No run reaches it yet: ES gives a run a lane with an exit only when the later changes of `.docs/system_overview/runtime_identity_handoff.md`, section 11.10, land. The contract is `.docs/system_overview/model_access_governance.md`.",
+		"- MAGS is an optional add-on that runs as a service of its own. ES and every run that calls no model work without it. No run reaches it yet: ES gives a run a lane with an endpoint only when the later changes of `.docs/system_overview/runtime_identity_handoff.md`, section 11.10, land. The contract is `.docs/system_overview/model_access_governance.md`.",
 		"- `internal/exactkeys` is the cross-cutting check that a config file repeats no key and spells every key exactly, used by ES and MAGS.",
 	)
 	assertContainsAll(t, "boundaries MAGS", compactText(mustRead(t, boundaries)),
@@ -98,7 +98,7 @@ func TestTheSectionsAboutMAGSAreDocumented(t *testing.T) {
 		"| `internal/exactkeys` | Cross-cutting check of JSON config files for ES and MAGS: refuses a key repeated in one object and a key that differs from its field in letter case only | Support layer only; which files a service holds to it stays service-local |",
 	)
 	assertContainsAll(t, "README MAGS", compactText(mustRead(t, "README.md")),
-		"MAGS, an optional add-on, does too, but for the address where runs call it.",
+		"MAGS, an optional add-on, does too, but for the address where runs call it and for the vendor, to which it shows no certificate.",
 		"Optional add-ons live in `addons/`. ES and every run that does not use an add-on work without it, and no other code in this repository may need it.",
 		"| MAGS (Model Access Governance Service) | The way from a run to a model API, for runs such as coding agents. Holds the vendor keys, lets a run use only the models that the owner listed, and stops it at its spending cap. No run uses it yet: ES gives no run a way to it. |",
 		"- `addons/` for optional add-ons, one folder each: `addons/mags/`",
@@ -110,6 +110,19 @@ func TestTheSectionsAboutMAGSAreDocumented(t *testing.T) {
 	assertContainsAll(t, "example configs MAGS", compactText(mustRead(t, ".examples/config/README.md")),
 		"`mags.json` is the template of MAGS, the Model Access Governance Service. ES does not use MAGS yet. The file holds no vendor key: the operator puts the key into the secret store (`.docs/system_overview/configuration.md`, \"MAGS\"). The network of its scope, `10.0.0.0/24`, is a placeholder.",
 	)
+}
+
+// What Go says about a refused connection can quote the client, so both kinds
+// of servers of MAGS log it as those of the other services do.
+func TestTheServersOfMAGSLogTheirErrorsAsEveryService(t *testing.T) {
+	t.Parallel()
+
+	const app = "addons/mags/app/app.go"
+	testutil.ContainsAll(t, app, testutil.Read(t, app),
+		`observability.NewServerErrorLog("mags-http: ")`,
+		`observability.NewServerErrorLog("mags-scope-" + scope.Name + ": ")`,
+	)
+	testutil.ContainsNone(t, app, testutil.Read(t, app), "log.New(")
 }
 
 // The pages say that the setup of Vault makes no role for MAGS. The change that

@@ -241,7 +241,7 @@ At a design level:
   compatibility contract; ES does not sanitize, interpret, or promote raw
   content into scheduler, CP run-control, credential, or policy authority
 
-This is a bounded projection model, not rich execution tracking. ES does not maintain a run store, aggregate multiple allocations into its own timeline, or synthesize lifecycle state from staging side effects.
+This is a bounded projection model, not rich execution tracking. ES does not maintain a store of run states, aggregate multiple allocations into its own timeline, or synthesize lifecycle state from staging side effects.
 The lifecycle projection revision lets consumers compare equality or change for the same run without treating Nomad job IDs, allocation IDs, or ES staging side effects as contract. It is not parseable or orderable scheduler state.
 The outcome evidence descriptors let consumers distinguish what ES observed or retained for the current response without treating those labels as scheduler IDs, write preconditions, log/result revisions, policy truth, credential truth, or a global ES run revision.
 The authority handoff fact lets consumers see the ES-selected runtime authority path without treating it as live credential state, scheduler identity, or Control Plane orchestration truth.
@@ -281,7 +281,7 @@ This is intentionally not a general output platform. It does not create callback
 - The status `lifecycle_projection.revision` is an opaque same-run read-coordination token derived from Nomad observation, not a write precondition, ordering token, Nomad identifier or index, or an ES lifecycle-state version.
 - `outcome_evidence` is read-only response evidence. It does not add scheduler identifiers, result-content interpretation, log completeness guarantees, cancellation completion truth, or write coordination.
 - `:submit` returns a bounded submission receipt rather than a durable run model.
-- ES does not own lifecycle persistence, lifecycle reconciliation, or a parallel run registry.
+- ES does not own lifecycle persistence, lifecycle reconciliation, or a parallel run registry. Its [run record](run_record.md) says who submitted a run and what ES knows of its handoff, and holds no state of the run.
 - Runtime identity or runtime credential failures remain workload/runtime failures rather than creating a new ES lifecycle phase.
 - `authority_handoff` is read-only handoff evidence and does not become lifecycle state, write coordination, or a live credential claim.
 - Docker is the task runtime under Nomad for the current submitted execution slice.
@@ -334,10 +334,11 @@ These rules are active today, but they should be treated as scoped slice design 
 
 These absences are part of the current design shape, not missing implementation work.
 
-One exception is accepted and not implemented: the [run record](run_record.md).
-ES keeps one record for each run that it admits, and looks after the open ones
-in one read-only pass. It is no lifecycle-state store, and the pass repairs,
-retries and schedules nothing.
+One exception is accepted: the [run record](run_record.md). ES keeps one record
+for each run that it admits. Its first part is implemented, with the run's
+submitter and its handoff. ES is also to look after the open records in one
+read-only pass, which is not implemented. The record is no lifecycle-state store,
+and the pass repairs, retries and schedules nothing.
 
 Selected for the reliable keyed path, not implemented yet
 ([submit and recovery](submit_idempotency_correlation_and_recovery.md) section
