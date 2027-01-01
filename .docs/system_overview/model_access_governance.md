@@ -307,10 +307,10 @@ comes from an address outside the scope's own network.
   MAGS may not have it, MAGS drops it and refuses every request that needs it.
 - MAGS takes API keys only. It refuses the token of a subscription login.
 - MAGS puts a key into no log, record, error or answer. It does not search the
-  vendor's answers for one, and passes them on to the run. Of an answer, the
-  ledger holds at most the ID of the request and the name of the model (section
-  7), and the log at most the status and the name of a count that MAGS cannot
-  read.
+  vendor's answers for one, and passes them on to the run. Of the text that the
+  vendor sends, the ledger keeps at most the ID of the request and the name of
+  the model (section 7), and the log at most the name of a count that MAGS
+  cannot read.
 - `GET /health` says that MAGS is ready only while it has every key that its
   scopes need, the longest ledger of one more run fits (section 7), and every
   scope has a model with a current price (section 6). It asks the store for the
@@ -405,8 +405,8 @@ request that MAGS refuses has one line:
 
 `tokens` in a line of an end are there when the answer is complete, or when
 the charge comes from the counts of an incomplete one. `ends_budget` says why
-that request ended the run's budget. A ledger never holds a body, a header, a
-run identity or a key.
+that request ended the run's budget. MAGS writes no body, no run identity and no
+key into a ledger, and of the headers only the ID of the vendor's request.
 
 - MAGS begins a ledger at the first request of a run that ES calls active, and
   never for anyone else. A request that MAGS refuses because of its identity,
@@ -435,8 +435,9 @@ run identity or a key.
 A ledger that is missing looks like a run that never called. So whoever deletes
 the ledger of a run in progress gives that run its cap once more. The address
 that the run is held to goes with it, so the next address that shows the run's
-identity counts as the run's. MAGS makes this harder in one way: it does not start when its folder of ledgers is
-missing, and never makes that folder itself.
+identity counts as the run's. MAGS makes this harder in one way: it does not
+start when its folder of ledgers is missing, and never makes that folder
+itself.
 
 Every ledger names its format in a `schema` object
 (`.docs/system_overview/naming.md`, section 5). MAGS refuses the requests of a
