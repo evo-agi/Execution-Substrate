@@ -283,12 +283,12 @@ func TestResultOfARunThatDidNotFinishSaysWhatHelps(t *testing.T) {
 	for _, tc := range []struct{ code, advice, runbook string }{
 		{
 			"result_incomplete",
-			"The run's result may be incomplete, because its workload did not end by itself or how it ended was not recorded, as the message says. To get what is there, send GET /v1/executions/<run_id>/result?allow_incomplete=true. ",
+			"The run's result may be incomplete; the message says why. To get what is there, send GET /v1/executions/<run_id>/result?allow_incomplete=true. ",
 			"For `409 result_incomplete`, the result may be incomplete: ask with `GET /v1/executions/{run_id}/result?allow_incomplete=true` to get what is there.",
 		},
 		{
 			"result_lost",
-			"The run is over and never handed its files back, so asking again gives the same answer: if you still need the result, submit the run again. The files are still in the host staging folder execution.staging_root_dir/<run_id>. ",
+			"The run is over and never handed its files back, so no result can come: if you still need it, submit the run again. The files are still in the host staging folder execution.staging_root_dir/<run_id>. ",
 			"For `409 result_lost`, the run ended without handing its files back: if you still need the result, submit the run again; the files are still in the retained staging.",
 		},
 	} {

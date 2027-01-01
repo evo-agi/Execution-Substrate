@@ -2544,12 +2544,12 @@ has no result. Otherwise the supervisor does the same however the workload ends:
    `run/platform/ownership-normalization.json`.
 5. It stops the identity helper, if the run has one, and records how the run
    ended (section 12A).
-6. It waits until Nomad has copied the run's log (section 8), and exits.
+6. It gives Nomad time to copy the run's log (section 8), and exits.
 
-A workload process is any process of the workload user `10000:10000`. The
-supervisor sends its signals with that user's rights, so one signal reaches all
-of them at once, also those that left the workload's session or process group,
-and no other process. When one of the steps 2 to 4 fails, for example because a
+A workload process is any process of the workload user `10000:10000`. One signal
+that the supervisor sends with that user's rights reaches all of them at once,
+also those that left the workload's session or process group, and no other
+process. When one of the steps 2 to 4 fails, for example because a
 workload process is still there 5 seconds after `SIGKILL`, the supervisor writes
 no marker.
 
@@ -2614,17 +2614,17 @@ The marker says how the workload ended:
   there.
 - A stop that reaches the supervisor while it still prepares the run ends the
   run without the rest of the preparation, with exit code `143`. The workload
-  then never starts, and there is no marker and no result (`409 result_lost`).
-  When the stop comes just as the preparation ends, the workload can still start.
-  It is then told to finish, and the run is `stopped`. A stop that comes before
-  the supervisor has recorded the run's start (section 12A) can also end it
-  without any record: the run then never started (`404 result_not_found`).
+  then never starts, and there is no marker and no result. When the stop comes
+  just as the preparation ends, the workload can still start. It is then told to
+  finish, and the run is `stopped`. A stop that comes before the supervisor has
+  recorded the run's start (section 12A) can also end it without any record: the
+  run then never started.
 - When memory runs out, the kernel chooses the process that it ends by its memory
   and its `oom_score_adj`. A workload starts with 500 and the supervisor has 0,
   so the kernel usually ends a process of the workload, also when the memory of
   the host runs out. A workload can lower its own value to 0. The kernel can then
   end the supervisor instead, and a run whose files are not handed back yet loses
-  its result (`409 result_lost`).
+  its result.
 - Sockets and named pipes that a workload leaves in its working folder do not
   stop the hand-back. In `/execution/run/result` they do: a result holds only
   files and folders.
@@ -2695,15 +2695,25 @@ with a test that uses a result with such a setting.
   result folder, and ES looks for that same marker again after it has read the
   result. When it is gone, ES keeps nothing and answers
   `409 result_unavailable`.
-- Until the run is over, `result` answers `409 result_unavailable`: a result can
-  still come. When the run is over and left no marker, none can come, and ES
-  answers:
-  - `409 result_lost` when the supervisor recorded the run's start (section
-    12A). The workload may have written something. Its files stay in the run's
-    staging tree.
-  - `404 result_not_found` when it recorded no start, for example because the
-    run was cancelled before Nomad placed it, or because its image could not be
-    pulled. The workload never ran.
+- While ES has kept no result of a run, `result` goes by what `status` answers
+  for it (section 12):
+  - When `status` answers `submitted` or `running`, `result` answers
+    `409 result_unavailable`. As far as ES knows, a result can still come.
+  - When `status` answers `terminal` and the run left no marker, no result can
+    come as far as ES knows. `result` then answers `409 result_lost` when the
+    supervisor recorded the run's start (section 12A): the workload may have
+    written something, and ES leaves its files in the run's staging tree. It
+    answers `404 result_not_found` when the supervisor recorded no start, for
+    example because the run was cancelled before Nomad placed it, or because its
+    image could not be pulled.
+  - When `status` answers `terminal` and the run left a marker but nothing in
+    `/execution/run/result`, `result` answers `404 result_not_found`, however
+    its workload ended.
+  - These answers go by what ES finds in the run's staging folder. When somebody
+    has deleted or changed that folder, they can be different, for example
+    `404 result_not_found` for a run that started.
+- `404 result_not_found` says neither that the workload never ran nor that it
+  finished. Its exit code in status does not say that it finished either.
 - `409 result_unavailable` can also be the answer when the run is over, for
   example when ES cannot read the run's marker.
 - A plain `GET /v1/executions/{run_id}/result` returns only the result of a
@@ -2715,9 +2725,6 @@ with a test that uses a result with such a setting.
   however the workload ended. An `allow_incomplete` with any other value, or
   given more than once, is `400 invalid_request`, and so is a query that ES
   cannot read whole (section 8).
-- A run with a marker that left no file in `/execution/run/result` answers
-  `404 result_not_found`, however its workload ended. A `404` never says that the
-  workload finished; its exit code in status does not either.
 - The current route shape, public `run_id` lookup, `application/gzip` encoding, and successful outcome-evidence headers are the active bounded compatibility retrieval path for those ES-owned bundles.
 - Result retention is idempotent:
   - repeated terminal `status`, `logs`, and `result` calls are safe
@@ -2845,9 +2852,9 @@ marker of version 1. Because the HMAC covers it, nobody without the key can
 make an incomplete result look complete.
 Version 2, `result.commit.v2` with first line `es-retained-result-commit-v2`,
 is version 3 without the `workload_end` line. ES still reads it, with the end
-`not_recorded`, and no longer writes it. An ES from before version 3 reads only
-version 2, so it cannot read a version 3 result. A run with records of both
-versions has no valid record. Version 1 of the record, `result.commit.v1` with first line
+`not_recorded`, and no longer writes it. An ES from before version 3 cannot read
+a version 3 result. A run with records of both versions has no valid record.
+Version 1 of the record, `result.commit.v1` with first line
 `es-retained-result-commit-v1`, at most 512 bytes, had no submitter line. ES no longer reads or
 writes it: a final with only a v1 record is a final without a valid record.
 All integer fields are unsigned, fixed-width hexadecimal, most significant
@@ -2948,9 +2955,9 @@ Successful response is:
 | `allow_incomplete` has a value other than `true`, or is given more than once, or ES cannot read the whole query | `400` | `invalid_request` |
 | Execution is not terminal, result is not retained yet, or the retained result or its storage is not readable or usable | `409` | `result_unavailable` |
 | The result is incomplete, and the request does not say `allow_incomplete=true` | `409` | `result_incomplete` |
-| The run started, is over, and never handed its files back | `409` | `result_lost` |
+| The run's result is lost (section 9) | `409` | `result_lost` |
 | The run's result is over a result limit | `409` | `result_too_large` |
-| Execution is terminal but no retained result bundle exists | `404` | `result_not_found` |
+| Execution is terminal, no retained result bundle exists, and none of the rows above fits | `404` | `result_not_found` |
 | Nomad unavailable or unusable runtime response while the endpoint still needs terminal lookup | `503` | `execution_runtime_unavailable` |
 
 ### Bounded slice notes
@@ -3019,7 +3026,7 @@ Successful response is `200` JSON with these fields:
 - Cancel does not purge the Nomad job.
 - Cancel does not create a durable ES cancellation record.
 - Cancel does not return proof that the workload has stopped. Callers must use status reads for later terminal observation.
-- Cancel does not discard what the workload had written. The supervisor hands it back as an incomplete result if it can do so within Nomad's wait (section 9).
+- Cancel does not discard what the workload had written. The supervisor hands it back if it can do so within Nomad's wait, normally as an incomplete result (section 9).
 
 ### Reopened seams
 
@@ -3093,7 +3100,7 @@ Successful response is `200` JSON with these fields:
 - When something already has that name, the supervisor starts nothing, changes nothing the first start left behind, and exits with code `125`.
 - A run can start only within one hour of its admission. Nomad can hold a job for much longer until a client is there and has the memory and CPU for it, and nothing sees a revocation in between. The supervisor compares the host's clock with the modification time of its own program, which ES writes for each run before the last trust check of the admission. When more than an hour has passed, or the clock is more than a minute behind that time, it starts nothing and exits with code `123`. It has recorded the start by then, so the run never starts later.
 - When it cannot create or sync the file, or read that time, it starts nothing and exits with code `1`. The file can exist all the same, and a later start then exits with `125` although the workload never ran.
-- Once the run has ended, the supervisor writes its end record: `run-ended.json` in the same folder, with the run's exit code and the allocation it ran in. The record is there as a whole or not at all, and it is on stable storage before the supervisor exits. When the supervisor handed the run's files back (section 9), so are the files in `/execution/run/result` and the hand-back marker, without which ES keeps no result. Only the stdout record and the wait for the log come after the end record (section 8), so what kills the supervisor during that wait does not change how the run ended. A start that the supervisor refuses leaves no end record.
+- Once the run has ended, the supervisor writes its end record: `run-ended.json` in the same folder, with the run's exit code and the allocation it ran in. The record is there as a whole or not at all, and it is on stable storage before the supervisor exits. When the supervisor handed the run's files back (section 9) and could write this record, so are the files in `/execution/run/result` and the hand-back marker, without which ES keeps no result. Only the stdout record and the wait for the log come after the end record (section 8), so what kills the supervisor during that wait does not change how the run ended. A start that the supervisor refuses leaves no end record.
 - When the supervisor cannot write the end record, it exits with `1` where it would have exited with `0` or `125`: ES does not believe a `0` without the record, and would take the `125` for a refused start.
 - ES syncs every file and folder it staged for the run to stable storage before it hands the run to Nomad, so a start after a power cut finds its inputs whole.
 
@@ -3103,7 +3110,7 @@ Successful response is `200` JSON with these fields:
 - A run can end without an end record: the supervisor was killed, or the host lost power, before it could write one. ES also has none once someone has deleted the run's folder.
 - A start that ended after the file was written and before the workload started, for example in a power cut, also used up the run. To run the workload then, submit a new run, which ES admits anew.
 - The hour limits when a run can start. It stops no run that has started. It holds only as far as the host's clock is right: on a host whose clock stood still or was set back, a run can start later.
-- It does not cover a run that an ES without this rule submitted. Such a run has no end record, so after the upgrade of ES its status is `running` when it ended with `0`, also if it was `terminal` before, and ES hands out its result only if it had retained it by then. When it ended with another exit code and left no hand-back marker, `result` answers `404 result_not_found` although it may have written files. Let these runs end and fetch their results before the upgrade.
+- It does not cover a run that an ES without this rule submitted. Such a run has no end record, so after the upgrade of ES its status is `running` when it ended with `0`, also if it was `terminal` before, and ES hands out its result only if it had retained it by then. When it ended with another exit code and left no hand-back marker, `result` can answer `404 result_not_found` although it may have written files. Let these runs end and fetch their results before the upgrade.
 
 ## 13. Failure and status-code matrix
 
@@ -3132,9 +3139,9 @@ Successful response is `200` JSON with these fields:
 | Logs of a run that has ended not complete, or not known to be | `logs` | `409` | JSON | `logs_incomplete` |
 | Result not ready, not retained yet, or not readable or usable | `result` | `409` | JSON | `result_unavailable` |
 | Incomplete result, asked for without `allow_incomplete=true` | `result` | `409` | JSON | `result_incomplete` |
-| Run started, over, and never handed its files back | `result` | `409` | JSON | `result_lost` |
+| Result lost (section 9) | `result` | `409` | JSON | `result_lost` |
 | Result over a result limit | `result` | `409` | JSON | `result_too_large` |
-| Terminal execution has no retained result bundle | `result` | `404` | JSON | `result_not_found` |
+| Terminal execution has no retained result bundle, and none of the rows above fits | `result` | `404` | JSON | `result_not_found` |
 | Aggregate artifact evidence unavailable after registration | `:prepare`, `:submit` | `503` | JSON | `artifact_evidence_unavailable` |
 | ES cannot store its decision (section 5C) | `:prepare`, `:submit` | `503` | JSON | `decision_record_unavailable` |
 | Submit ended while ES resolved the run, checked Nomad's access control, stored the run's admit or a newer trust floor, or staged or checked the run's files, and no refusal of a step stands | `:submit` | `500` | JSON | `submission_failed`; no run was started |
