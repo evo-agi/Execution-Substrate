@@ -2,7 +2,6 @@ package scripts_test
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -11,10 +10,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	esapp "execution-substrate/es/app"
-	esconfig "execution-substrate/es/config"
-	"execution-substrate/es/ownerpolicy/ownerpolicytest"
 )
 
 type esBinaryDeploymentFixture struct {
@@ -193,7 +188,7 @@ echo "%s config accepted"
 		t.Fatal(err)
 	}
 	initStateDatabase(t, stateDir)
-	ownerpolicytest.Install(t, stateDir, ownerpolicytest.PermitEverything)
+	installFirstOwnerPolicy(t, stateDir)
 	if err := os.Symlink(filepath.Join(stateDir, "es-state.sqlite3"), procDatabasePath); err != nil {
 		t.Fatal(err)
 	}
@@ -226,15 +221,6 @@ echo "%s config accepted"
 		ProcDatabasePath: procDatabasePath,
 		ConfigCheckLog:   configCheckLog,
 		StateDir:         stateDir,
-	}
-}
-
-// initStateDatabase makes an installation database in dir as es state init does,
-// so without an owner policy.
-func initStateDatabase(t *testing.T, dir string) {
-	t.Helper()
-	if _, err := esapp.InitState(context.Background(), esconfig.Config{State: esconfig.StateConfig{Dir: dir}}, 0); err != nil {
-		t.Fatal(err)
 	}
 }
 

@@ -133,6 +133,21 @@ func replaceStateDatabase(t *testing.T, f esBinaryDeploymentFixture, write func(
 	write(path)
 }
 
+// initStateDatabase makes an installation database in dir as es state init does,
+// so without an owner policy.
+func initStateDatabase(t *testing.T, dir string) {
+	t.Helper()
+	if _, err := esapp.InitState(context.Background(), esconfig.Config{State: esconfig.StateConfig{Dir: dir}}, 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// installFirstOwnerPolicy installs revision 1 in the installation database in dir.
+func installFirstOwnerPolicy(t *testing.T, dir string) {
+	t.Helper()
+	ownerpolicytest.Install(t, dir, ownerpolicytest.PermitEverything)
+}
+
 // withoutOwnerPolicy gives the host a new installation database, as es state init
 // makes it.
 func withoutOwnerPolicy(t *testing.T, f esBinaryDeploymentFixture) {

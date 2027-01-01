@@ -6676,27 +6676,29 @@ The required operator flow for this binary-deployment surface is:
    `plan.service_identity_matches_current_supported_posture=true`.
    The new ES does not start without an owner policy, so check-only and apply
    look for one in the installation database that `state.dir` in `es.json` names.
-   A database without one is the blocker `owner_policy`, which says so, and apply
-   then installs nothing and restarts nothing. The way out is the first policy,
-   installed with the new `es` while `es.service` is stopped, as
-   `.docs/system_overview/configuration.md` says (ES, "The owner policy", "On a
-   host with an ES from before the owner policy"). The old ES refuses the
-   database after that, so leave `es.service` stopped and run check-only and
-   apply again: apply installs the new ES and starts it. A stopped `es.service`
-   is a blocker otherwise. It is only a warning when nothing else is wrong with
-   the unit, there is something to install, and the payload's `es policy show`,
-   which the check then runs as the user `es`, names a policy that the new ES
-   takes. A start also writes to the database, and the check does not try that: on
-   a disk that takes no write the new ES does not start.
+   A database without one is the blocker `owner_policy`, unless an ES is just
+   starting on it (below), and apply then installs nothing and restarts nothing.
+   The way out is the first policy, installed with the new `es` while
+   `es.service` is stopped, as `.docs/system_overview/configuration.md` says (ES,
+   "The owner policy", "On a host with an ES from before the owner policy"). An
+   old ES that uses the database refuses it after that, so leave `es.service`
+   stopped and run check-only and apply again: apply installs the new ES and
+   starts it. A stopped `es.service` is a blocker otherwise. It is only a warning
+   when nothing else is wrong with the unit, there is something to install, and
+   the payload's `es policy show`, which the check then runs as the user `es`,
+   names a policy that the new ES takes. A start also writes to the database, and
+   the check does not try that: on a disk that takes no write the new ES does not
+   start.
    While `es.service` runs, ES holds the database, and nothing else can read the
    policy. The check then passes only when the unit's main process has this
    database open, in a format that holds the owner policy, because an ES does not
    run on such a database without a policy. It does not tell whether the new ES
-   takes the rules. A running ES that does not have this database open, such as an
-   ES from before it, is the blocker `owner_policy` too: stop `es.service` and run
-   the check again. An ES that is still starting opens the database before it looks
-   for a policy, so the check can pass in the moment before that ES refuses to
-   start. Apply then replaces an ES that did not work either. A database of a
+   takes the rules. A running ES that does not have this database open, such as
+   an ES from before it, is the blocker `owner_policy` too: stop `es.service` and
+   run the check again. An ES that is still starting opens the database before it
+   looks for a policy, and with a long record of admission decisions it can take
+   about a minute to get there. Until that ES refuses to start, the check can
+   pass. Apply then replaces an ES that did not work either. A database of a
    format that the new ES does not read is the blocker `owner_policy`, whether ES
    runs or not.
    The backup that apply makes holds the two binaries and not the installation
