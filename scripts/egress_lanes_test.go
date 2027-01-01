@@ -126,6 +126,8 @@ type egressLab struct {
 	lanes            [2]string // the first three numbers of their addresses
 	hostPort, local  string
 	runs             [3]string // containers, two on the first lane
+	plain            string    // a container on Docker's ordinary network
+	machine          []string  // what puts a command on another machine
 	address          [3]string
 	asked            string // the file with the packets that left a lane
 	rules, docker    string
@@ -205,12 +207,15 @@ func (l *egressLab) serve(uid uint32, prefix []string, arguments ...string) {
 	}
 }
 
-// ask connects from somewhere: a run, or an account of the host.
+// ask connects from somewhere: a container, an account of the host, or another
+// machine.
 func (l *egressLab) ask(from any, kind, address, port string) string {
 	l.t.Helper()
 	probe := []string{"-I", "-S", "-c", egressProbe, kind, address, port}
 	command := hostCommand("/usr/bin/python3", probe...)
 	switch from := from.(type) {
+	case []string:
+		command = hostCommand(from[0], append(append(from[1:len(from):len(from)], command.Args[0]), probe...)...)
 	case string:
 		command = hostCommand(l.docker, append([]string{"exec", from, l.python}, probe...)...)
 	case uint32:
@@ -267,7 +272,7 @@ func newEgressLab(t *testing.T) *egressLab {
 				t.Logf("%s\n%s", strings.Join(show, " "), output)
 			}
 		}
-		for _, run := range l.runs {
+		for _, run := range append(l.runs[:], l.plain) {
 			_ = hostCommand(l.docker, "rm", "--force", run).Run()
 		}
 		if _, stderr, code := l.tool("remove"); code != 0 {
@@ -283,15 +288,15 @@ func newEgressLab(t *testing.T) *egressLab {
 	l.run("ip", "address", "add", egressHost+"/30", "dev", l.id)
 	l.run("ip", "address", "add", "10.251.213.1/30", "dev", l.id)
 	l.run("ip", "link", "set", l.id, "up")
-	inside := []string{"ip", "netns", "exec", l.id}
+	l.machine = []string{"ip", "netns", "exec", l.id}
 	l.run("ip", "-n", l.id, "address", "add", egressInternet+"/30", "dev", "uplink")
 	l.run("ip", "-n", l.id, "address", "add", egressNeighbour+"/30", "dev", "uplink")
 	l.run("ip", "-n", l.id, "link", "set", "uplink", "up")
 	l.run("ip", "-n", l.id, "route", "add", "default", "via", egressHost)
 	for _, port := range []string{"443", "80", "53"} {
-		l.serve(0, inside, egressInternet, port, "internet")
+		l.serve(0, l.machine, egressInternet, port, "internet")
 	}
-	l.serve(0, inside, egressNeighbour, "443", "neighbour", l.asked)
+	l.serve(0, l.machine, egressNeighbour, "443", "neighbour", l.asked)
 	l.serve(0, nil, egressHost, "53", "resolver", l.asked)
 	l.serve(l.another, nil, "0.0.0.0", l.hostPort, "host")
 	l.serve(l.another, nil, "127.0.0.1", l.local, "local")
@@ -302,6 +307,8 @@ func newEgressLab(t *testing.T) *egressLab {
 	if output, err := importing.CombinedOutput(); err != nil {
 		t.Fatalf("docker import: %v: %s", err, output)
 	}
+	l.plain = l.id + "-plain"
+	l.container(l.plain, "bridge")
 	return l
 }
 
@@ -317,32 +324,35 @@ func (l *egressLab) apply() {
 	}
 }
 
-// start puts the runs on their lanes and the servers at the exits.
+// container starts one on a network of Docker and waits for its server.
+func (l *egressLab) container(name, network string) {
+	l.t.Helper()
+	// The capabilities are those of es/admission/submit.go.
+	arguments := []string{"run", "--detach", "--name", name, "--network", network, "--dns", egressHost, "--cap-drop", "all"}
+	for _, capability := range []string{"chown", "dac_override", "fowner", "kill", "setgid", "setpcap", "setuid"} {
+		arguments = append(arguments, "--cap-add", capability)
+	}
+	for _, folder := range []string{"/usr", "/bin", "/lib", "/lib64"} {
+		if _, err := os.Stat(folder); err == nil {
+			arguments = append(arguments, "--volume", folder+":"+folder+":ro")
+		}
+	}
+	l.run(l.docker, append(arguments, l.id, l.python, "-I", "-c", egressServer, "0.0.0.0", "7000", "run")...)
+	for range 50 {
+		if logs, _ := hostCommand(l.docker, "logs", name).Output(); strings.Contains(string(logs), "ready") {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// start puts the runs on their lanes.
 func (l *egressLab) start() {
 	l.t.Helper()
 	for i := range l.runs {
 		l.runs[i] = fmt.Sprintf("%s-run%d", l.id, i)
-		lane := l.lanes[i/2]
-		// The capabilities are those of es/admission/submit.go.
-		arguments := []string{"run", "--detach", "--name", l.runs[i], "--network", l.id + "-" + lane + ".1", "--dns", egressHost,
-			"--cap-drop", "all"}
-		for _, capability := range []string{"chown", "dac_override", "fowner", "kill", "setgid", "setpcap", "setuid"} {
-			arguments = append(arguments, "--cap-add", capability)
-		}
-		for _, folder := range []string{"/usr", "/bin", "/lib", "/lib64"} {
-			if _, err := os.Stat(folder); err == nil {
-				arguments = append(arguments, "--volume", folder+":"+folder+":ro")
-			}
-		}
-		arguments = append(arguments, l.id, l.python, "-I", "-c", egressServer, "0.0.0.0", "7000", "run")
-		l.run(l.docker, arguments...)
+		l.container(l.runs[i], l.id+"-"+l.lanes[i/2]+".1")
 		l.address[i] = l.run(l.docker, "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", l.runs[i])
-		for range 50 {
-			if logs, _ := hostCommand(l.docker, "logs", l.runs[i]).Output(); strings.Contains(string(logs), "ready") {
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
 	}
 }
 
@@ -372,6 +382,10 @@ func (l *egressLab) holds(when string) {
 		{"the host's root to an exit", uint32(0), "tcp", exit, "8080", "cut"},
 		{"a program of the host to an exit", l.another, "tcp", exit, "8080", "cut"},
 		{"the service itself to its exit", l.service, "tcp", exit, "8080", "cut"},
+		{"a container on no lane to an exit", l.plain, "tcp", exit, "8080", "cut"},
+		{"a container on no lane to the host", l.plain, "tcp", exit, l.hostPort, "host"},
+		{"another machine to an exit", l.machine, "tcp", exit, "8080", "cut"},
+		{"another machine to the host", l.machine, "tcp", exit, l.hostPort, "host"},
 		{"a program of the host to a run", uint32(0), "tcp", l.address[0], "7000", "cut"},
 		{"the service to the internet", l.service, "tcp", egressInternet, "443", "internet"},
 		{"the service to its resolver", l.service, "udp", egressInternet, "53", "internet"},
@@ -445,6 +459,8 @@ fcntl.ioctl(socket.socket(), 0x8916, struct.pack("16sH2s4s8x", b"eth0", socket.A
 		{`(?m)^\t\tiifname \{.*\} drop\n`, l.runs[0], l.lanes[0] + ".1", l.hostPort, "host"},
 		{`(?m)^\t\t[io]ifname \{.*\} drop\n`, l.runs[0], egressInternet, "443", "internet"},
 		{`(?m)^\t\tip daddr \. tcp dport .* drop\n`, uint32(0), l.lanes[0] + ".1", "8080", "service"},
+		{`(?m)^\t\tip daddr \. tcp dport .* drop\n`, l.plain, l.lanes[0] + ".1", "8080", "service"},
+		{`(?m)^\t\tip daddr \. tcp dport .* drop\n`, l.machine, l.lanes[0] + ".1", "8080", "service"},
 		{`(?m)^\t\tip saddr .* meta skuid != .* drop\n`, l.runs[2], l.lanes[1] + ".1", "8080", "stranger"},
 		{`(?m)^\t\tip daddr \{.*\} drop\n`, l.service, egressNeighbour, "443", "neighbour"},
 		{`(?m)^\t\tdrop\n`, l.service, egressInternet, "80", "internet"},
