@@ -168,8 +168,8 @@ skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallHostVaultSou
 skips-itself execution-substrate/scripts TestRemoteAlphaResetDisposableVaultKnowsItsOwnVault
 
 # The host firewall's real-kernel and real-sshd tests, for the reason that
-# environment-only-tests.txt gives: the first three build network namespaces
-# and load nftables, the fourth runs sshd -t, and all four need root. The
+# environment-only-tests.txt gives: the first four build network namespaces
+# and load nftables, the fifth runs sshd -t, and all five need root. The
 # runner runs the tests without root.
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallRealKernelApplyConfirmRollback
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallRealKernelBridgeIsolation
