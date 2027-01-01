@@ -1,0 +1,22 @@
+package durable
+
+import (
+	"os"
+	"syscall"
+)
+
+// HasSpace reports whether the disk of a folder has room now for one more file
+// of so many bytes, for an account without special rights.
+func HasSpace(folder string, bytes int64) (bool, error) {
+	var disk syscall.Statfs_t
+	if err := syscall.Statfs(folder, &disk); err != nil {
+		return false, &os.PathError{Op: "statfs", Path: folder, Err: err}
+	}
+	return hasSpace(&disk, bytes), nil
+}
+
+func hasSpace(disk *syscall.Statfs_t, bytes int64) bool {
+	// A file system without a limit for the number of its files says 0 of 0.
+	oneMoreFile := disk.Files == 0 || disk.Ffree > 0
+	return oneMoreFile && disk.Bavail > uint64(bytes)/max(1, blockSize(disk))
+}

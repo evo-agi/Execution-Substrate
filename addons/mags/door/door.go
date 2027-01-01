@@ -25,6 +25,7 @@ import (
 	"execution-substrate/addons/mags/vendorclient"
 	"execution-substrate/addons/mags/vendorkeys"
 	"execution-substrate/internal/httpx"
+	"execution-substrate/internal/observability"
 	"execution-substrate/internal/secretstore"
 )
 
@@ -451,7 +452,7 @@ func (d *Door) pass(ctx context.Context, w answerWriter, use *activeruns.Use, re
 			// The run hung up, or may not go on. There is no status then.
 			panic(http.ErrAbortHandler)
 		}
-		log.Printf("mags: request to %s: %v", order.api.Name(), err)
+		log.Printf("mags: request to %s: %v", order.api.Name(), observability.LogTextError(err))
 		outcome.Status, outcome.Refusal = http.StatusBadGateway, vendorUnreachable
 		settle()
 		refuse(http.StatusBadGateway, vendorUnreachable, "the vendor could not be reached or gave no answer in time; try again later").write(w, order.api)
@@ -460,7 +461,7 @@ func (d *Door) pass(ctx context.Context, w answerWriter, use *activeruns.Use, re
 	defer answer.Body.Close()
 	outcome.VendorRequestID = order.api.RequestID(answer.Header)
 	if encoding := answer.Header.Get("Content-Encoding"); answer.StatusCode < http.StatusOK || (encoding != "" && encoding != "identity") {
-		log.Printf("mags: %s answered with status %d and content encoding %q, which MAGS cannot pass on", order.api.Name(), answer.StatusCode, encoding)
+		log.Printf("mags: %s answered with status %d and with a content encoding: %v; MAGS cannot pass that on", order.api.Name(), answer.StatusCode, encoding != "")
 		outcome.Status, outcome.Refusal = http.StatusBadGateway, vendorUnreachable
 		settle()
 		refuse(http.StatusBadGateway, vendorUnreachable, "the vendor gave an answer that MAGS cannot read; try again later").write(w, order.api)

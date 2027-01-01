@@ -208,6 +208,12 @@ func TestCountsThatMAGSCannotRead(t *testing.T) {
 			t.Errorf("the count %s: %+v", count, reading)
 		}
 	}
+	// The reason goes into the log, and the vendor can write anything here.
+	for _, name := range []string{"sk-ant-api00-key", "Input_tokens", `a\nb`, strings.Repeat("a", 65), ""} {
+		if reading := read(t, withUsage(`"input_tokens":1,"`+name+`":3`)); reading.Unclear != "the answer has a usage field that MAGS cannot read" {
+			t.Errorf("a field named %q: %+v", name, reading)
+		}
+	}
 }
 
 func TestAnAnswerWithAPriceThatTheTableDoesNotHold(t *testing.T) {

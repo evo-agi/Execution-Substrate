@@ -196,6 +196,59 @@ func TestARequestThatWasSentIsNotCalledUnsent(t *testing.T) {
 	}
 }
 
+// An error of a request that was sent ends in the log. net/http quotes there
+// what it cannot read, and the vendor knows the key.
+func TestNoErrorQuotesTheVendor(t *testing.T) {
+	t.Parallel()
+
+	const key = "sk-ant-api00-stand-in-key"
+	const broken, short, late = "the vendor's answer breaks the rules of HTTP", "unexpected EOF", "the vendor gave no answer in time"
+	for _, test := range []struct{ name, sends, want string }{
+		{"the first line", key + "\r\n\r\n", broken},
+		{"the status", "HTTP/1.1 " + key + " OK\r\n\r\n", broken},
+		{"the version", "HTTP/" + key + " 200 OK\r\n\r\n", broken},
+		{"a header", "HTTP/1.1 200 OK\r\n" + key + "\r\n\r\n", broken},
+		{"the length", "HTTP/1.1 200 OK\r\nContent-Length: " + key + "\r\n\r\n", broken},
+		{"the form of the body", "HTTP/1.1 200 OK\r\nTransfer-Encoding: " + key + "\r\n\r\n", broken},
+		{"a piece of the body", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + key + "\r\n", broken},
+		{"a header after the body", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + key + "\r\n\r\n", broken},
+		{"nothing", "", short},
+		{"a part of the headers", "HTTP/1.1 200 OK\r\nA: " + key, short},
+		{"a part of the body", "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + key, short},
+		{"nothing for a long time", "wait", late},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			service := standin.Start(t, standin.Host, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				connection, _, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer connection.Close()
+				if test.sends == "wait" {
+					_, _ = connection.Read(make([]byte, 1)) // until the client hangs up
+					return
+				}
+				_, _ = io.WriteString(connection, test.sends)
+			}))
+			client := service.Client()
+			if test.sends == "wait" {
+				vendorclient.SetFirstAnswerLimit(client, 100*time.Millisecond)
+			}
+			answer, err := client.Post(t.Context(), url, header(), nil)
+			if err == nil {
+				_, err = io.ReadAll(answer.Body)
+				answer.Body.Close()
+			}
+			if err == nil || err.Error() != test.want || notSent(err) {
+				t.Errorf("%v, want %s", err, test.want)
+			}
+		})
+	}
+}
+
 func TestACanceledRequestEnds(t *testing.T) {
 	t.Parallel()
 
