@@ -1467,6 +1467,26 @@ func TestResultWithRunRecordAndNoKeptResultUsesNomadAnswer(t *testing.T) {
 	}
 }
 
+// ES answers a kept result before it compares the job's submitter, so only a
+// run without one shows that the result route follows the record there too.
+func TestResultThatIsNotKeptFollowsTheRecordAboutItsSubmitter(t *testing.T) {
+	for _, handoff := range []controlstate.RunHandoff{controlstate.HandoffConfirmed, controlstate.HandoffNotConfirmed} {
+		t.Run(string(handoff), func(t *testing.T) {
+			records := newAccessRunRecords()
+			records.put(accessRecord(accessRunID, testGrantCaller, handoff))
+			nomad := newAccessNomad()
+			nomad.jobSubmitter = testOtherCaller
+			service, locator := newAccessRouteFixtureWithoutKeptResult(t, records, nomad)
+			bundle, err := service.Result(testCallerContext(), locator.RunID)
+			settleRunHandoffs(t, service)
+			if len(bundle.Payload) != 0 {
+				t.Fatalf("a run that is not over returned the result %q", bundle.Payload)
+			}
+			assertAccessError(t, err, resultUnavailableError("execution is not terminal"))
+		})
+	}
+}
+
 func accessHTTPHandler(t *testing.T, service *Service, caller string) http.Handler {
 	t.Helper()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
