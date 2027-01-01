@@ -13,6 +13,7 @@ import (
 
 	"execution-substrate/es/admission/internal/grantcaller"
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/controlstate"
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/observability"
 )
@@ -88,6 +89,18 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (_ SubmitResul
 	if recordErr := decision.admit(ctx, locator); recordErr != nil {
 		return SubmitResult{}, recordErr
 	}
+	submitJobCalled := false
+	if decision.hasRunRecords() {
+		defer func() {
+			recovered := recover()
+			if recovered != nil {
+				panic(recovered)
+			}
+			if !submitJobCalled {
+				decision.setRunHandoff(controlstate.HandoffNeverTaken)
+			}
+		}()
+	}
 	run := newResolvedRunProjection(resolved.plan, resolved.host, submitter, locator)
 	roots, rootsErr := qualifyExecutionRoots(resolved.custodyPlacement.stagingRootDir, resolved.custodyPlacement.resultsRootDir, nil)
 	if rootsErr != nil {
@@ -146,6 +159,7 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (_ SubmitResul
 	}
 
 	_, submitErr := s.nomadClient.submitJob(ctx, jobSpec)
+	submitJobCalled = true
 	if submitErr != nil {
 		decision.notConfirmed()
 		return SubmitResult{}, &Error{
@@ -154,6 +168,7 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (_ SubmitResul
 			Message: "execution submission failed",
 		}
 	}
+	decision.setRunHandoff(controlstate.HandoffConfirmed)
 	return SubmitResult{
 		Success:          true,
 		Submitted:        true,

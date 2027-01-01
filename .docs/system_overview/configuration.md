@@ -837,9 +837,10 @@ they were not passed or waived.
 `state.dir` names the folder of ES's installation database,
 `es-state.sqlite3`. Today it holds the installation (a random 32-byte ID and
 an epoch), ES's trust floor (`.docs/system_overview/contracts.md`, section 8,
-"Trust floor") and the record of ES's admission decisions
-(`.docs/execution_lifecycle/contracts.md`, section 5C); further control state
-of the installation is to join this database rather than a second store.
+"Trust floor"), the record of ES's admission decisions
+(`.docs/execution_lifecycle/contracts.md`, section 5C) and the run records
+(`.docs/execution_lifecycle/run_record.md`); further control state of the
+installation is to join this database rather than a second store.
 
 - `state.dir` must be an absolute path without a trailing slash, `.` or `..`,
   in valid UTF-8, with no control character such as a line break or a tab and
@@ -928,7 +929,9 @@ of the installation is to join this database rather than a second store.
   `es state restore` again before you start ES, which would otherwise run
   on the restored floor. The record of admission decisions goes on after the
   copy's newest entry; what ES recorded after the copy was made is only in the
-  database you replaced and in what you printed. When the database is lost
+  database you replaced and in what you printed. A run that ES admitted after
+  the copy was made has no run record then: its Nomad job and its kept result
+  say who submitted it, as long as they are there. When the database is lost
   with no copy, run `es state init` with `<n>` instead, and raise EGS the same
   way.
 - No tool lowers the floor. When `es state init` or `es state restore` was
@@ -938,7 +941,8 @@ of the installation is to join this database rather than a second store.
   stopped part-way can leave a file that ES and `es state init` both
   refuse; remove the files in `state.dir` and run `es state init` again.
   Removing them removes the record of admission decisions too: print it first,
-  as below.
+  as below. It also removes the run records, and then a run's Nomad job and its
+  kept result say who submitted it, as long as they are there.
 - Read the record of admission decisions with ES stopped, as the user ES runs
   as: `es state decisions -config <es.json> > <file>`. It writes the entries to
   standard output as they are stored, the oldest first, one JSON object on each
@@ -998,13 +1002,19 @@ of the installation is to join this database rather than a second store.
   from an entry that it cannot store, and it can say that it is ready while it
   still refuses every request (`.docs/execution_lifecycle/contracts.md`, section
   5C). So look for the `503` and its line in the log too.
-- The database has a format, 2 since it holds the record. The first ES or
+- The run records are one row for each run that ES admits, written with the
+  entry of its admit. `es state decisions` does not print them, `es state
+  trim-decisions` leaves them, and no command trims them yet. ES reads them all
+  when it starts and keeps them in memory: for each run about 300 bytes and the
+  length of its submitter's SPIFFE ID.
+- The database has a format, 3 since it holds the run records. The first ES or
   `es state` command that reads the record and opens a database of format 1
-  brings it to format 2, and keeps the installation and the floor. An older ES
-  refuses a database of format 2. So before you upgrade ES on a host where you
-  may go back, stop ES and copy the folder. To go back, stop ES, keep the
-  folder of format 2 elsewhere for its record, put the copy in its place, and
-  apply the restore rule above with the older ES.
+  or 2 brings it to format 3, and keeps the installation, the floor and any
+  entries of the record of admission decisions. An older ES refuses a database
+  of format 3. So before you upgrade ES on a host where you may go back, stop
+  ES and copy the folder. To go back, stop ES, keep the folder of format 3
+  elsewhere for its record, put the copy in its place, and apply the restore
+  rule above with the older ES.
 
 ### Folders that runs reach
 

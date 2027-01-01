@@ -977,8 +977,8 @@ whole run-root reclamation, adoption, or alternate claim path is selected.
 ### 7.4 Exact synchronized mutable-state inventory
 
 The non-test production source under `./es/...` and `./cmd/es/...` contains
-58 structurally synchronization-bearing fields: nine direct lock fields,
-four `atomic.Bool` fields, and 45 transitive reference, request or wrapper
+62 structurally synchronization-bearing fields: eleven direct lock fields,
+four `atomic.Bool` fields, and 47 transitive reference, request or wrapper
 fields. The private fixture code is included in this source inventory. The
 private replay path remains runtime-unwired.
 `OperationalCustody.prestageProof` and `operationalProvider.exchangeEntry` are
@@ -989,7 +989,9 @@ protects proof configuration.
 | Category | Exact field and type | Protected fact | Writers | Readers | Lifetime |
 | --- | --- | --- | --- | --- | --- |
 | Lock | `es/admission:Service.mu:sync.RWMutex` | `trustModel *egscontract.RuntimeTrustPolicy` and `trustModelSequence int64`, the newest trust model the Service accepted; `trustSequence int64`, `trustLists [32]byte`, `trustListsKnown bool`, `trustFloorRevision int64`, `trustFloorStale bool` and `trustFloorUnconfirmed bool`, the Service's copy of the trust floor its installation database stores (`.docs/system_overview/contracts.md`, section 8, "Trust floor"); verified startup state; and the order of a trust load or an admission's acceptance against the install of the one-shot operational view | `Service.acceptTrustModel`, called by `Service.Initialize` and `Service.currentTrustModel` under the lock; `Service.holdTrustFloor`, called by `Service.acceptTrustModel` and, through `Service.holdTrustFloorOf`, by `Service.installOperationalAdmission` and `Service.confirmOperationalAdmission` under the lock; `NewService`, which sets `trustFloorUnconfirmed` in the Service it makes, and `Service.confirmTrustFloor`, called by `NewService`, both before the Service is shared; `Service.setTrustFloor`, called by `NewService` and `Service.confirmTrustFloor` before the Service is shared and by `Service.holdTrustFloor`; `Service.Close`, which marks the floor to be read again, under the lock; `Service.Initialize` | `Service.acceptTrustModel`, `Service.confirmTrustFloor`, `Service.holdTrustFloor`, `Service.installOperationalAdmission` | Admission service instance |
-| Lock | `es/controlstate:sqliteStore.mu:sync.Mutex` | The one connection to the installation database, which holds the database's lock for as long as it is open, its closed state, `decisionFailure error`, why the record of admission decisions did not take an entry, which stops further entries after one of unknown outcome, and `entriesOf map[string]int64`, how many entries of that record each caller has | `sqliteStore.Close`; `sqliteStore.AppendDecision`, which writes `decisionFailure` and `entriesOf`; `sqliteStore.CheckDecisionRecord`, which writes `decisionFailure`; `sqliteStore.TrimDecisions` and `sqliteStore.verify`, which write `entriesOf` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.ConfirmFloor`, `sqliteStore.AppendDecision`, `sqliteStore.CheckDecisionRecord`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.upgrade`, `sqliteStore.verify` | One open installation database, one ES process |
+| Lock | `es/controlstate:sqliteStore.mu:sync.Mutex` | The one connection to the installation database, which holds the database's lock for as long as it is open, its closed state, `decisionFailure error`, why the last entry of the record of admission decisions or the last handoff of a run was not stored, which stops further entries and handoffs after one of unknown outcome, and `entriesOf map[string]int64`, how many entries of that record each caller has | `sqliteStore.Close`; `sqliteStore.AppendDecision` and `sqliteStore.AdmitRun`, which write `decisionFailure` and `entriesOf`; `sqliteStore.SetHandoff` and `sqliteStore.CheckDecisionRecord`, which write `decisionFailure`; `sqliteStore.TrimDecisions` and `sqliteStore.verify`, which write `entriesOf` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.ConfirmFloor`, `sqliteStore.AppendDecision`, `sqliteStore.AdmitRun`, `sqliteStore.SetHandoff`, `sqliteStore.CheckDecisionRecord`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.upgrade`, `sqliteStore.verify` | One open installation database, one ES process |
+| Lock | `es/controlstate:sqliteStore.runsMu:sync.RWMutex` | `runs map[string]RunRecord`, the run records that ES knows to be stored in the installation database | `sqliteStore.keepRuns`, called by `sqliteStore.verifyLocked` and `sqliteStore.Close`; `sqliteStore.keepRun`, called by `sqliteStore.AdmitRun` and `sqliteStore.SetHandoff` once their transaction is stored | `sqliteStore.Run` | One open installation database, one ES process. No call holds it while it waits for the disk, and a call that holds both locks took `sqliteStore.mu` first. |
+| Lock | `es/admission:runHandoffs.mu:sync.Mutex` | `waiting map[string]bool`, the runs whose handoff is being stored | `runHandoffs.store`, and the goroutine that it starts for the write of one run | `runHandoffs.store` | Admission service instance. No call holds it while it waits for the disk. |
 | Lock | `es/admission/internal/admissionstate:state.mu:sync.RWMutex` | The one-shot operational view of one Service, its monotonic withdrawal and supersession latches, and the last confirmation time | `State.Install`, `State.Withdraw`, `State.Confirm` | `State.Commissioned`, `State.Installable`, `State.Confirmable`, `State.Current`, `State.Inspect` | Admission service instance |
 | Lock | `es/app:App.mu:sync.RWMutex` | `started bool`, `listener net.Listener` | `App.Start` writes both. `App.Shutdown` writes `started`. | `App.Started` reads `started`. `App.Addr` reads `listener`. | App instance |
 | Lock | `es/runtimehelper:helperServer.mu:sync.RWMutex` | `token cachedToken` | `helperServer.fetchAndStoreToken` | `helperServer.currentToken` | Runtime-helper process |
@@ -1023,6 +1025,8 @@ protects proof configuration.
 | Reference | `es/admission/internal/reliablesubmit:OperationalRefusalRecord.access:*reliablesubmit.OperationalAccess` | Binds the refusal record to the callback access and exact marker projection. |
 | Reference | `es/admission:liveSender.owner:*admission.handoffOwner` | Binds the single sender to its callback owner. |
 | Reference | `es/admission:liveSender.self:*admission.liveSender` | Rejects a copy of the marker continuation. |
+| Reference | `es/admission:Service.handoffs:admission.runHandoffs` | Holds the handoffs that one Service is storing. |
+| Reference | `es/admission:decision.handoffs:*admission.runHandoffs` | Names its Service's handoffs for the one that a `:submit` finds out. |
 | Reference | `es/admission:Service.trustModelOwner:*admission.Service` | Binds the verified startup trust publication to its original Service before private commissioning. |
 | Reference | `es/admission:handoffOwner.service:*admission.Service` | Samples that Service's latches and confirmation deadline before transport entry. |
 | Reference | `es/admission/internal/reliablesubmit:PrivateReplayProgressCustody.self:*reliablesubmit.PrivateReplayProgressCustody` | The issuer sets its own identity once at open. Close, lookup and qualification check it for that handle's lifetime. |
@@ -1068,13 +1072,22 @@ package map, `reservedRuntimeEnvKeys`, is static lookup vocabulary. There is no 
 follows three invocation-local references into the existing descriptor tree:
 `handoffOwner.stage`, `liveSender.owner`, and `liveSender.self`. They retain
 the held stage for revalidation and do not introduce a stage registry. It also
-finds one map, `sqliteStore.entriesOf`: how many entries each caller has in the
+finds three maps. `sqliteStore.entriesOf` says how many entries each caller has in the
 record of admission decisions. The stored record is what counts: `sqliteStore.verify`
 counts it anew each time the database is opened, and ES holds the database's
 lock while it is open. The map says only whether the record has room for one
-more entry of a caller, and is no claim, lease or run state. SQLite owns committed claim, progress, key and grant/use state.
-The private primitives protect handle and invocation lifetimes and one-use
-consumption. Reference carriers convey those same protections without
+more entry of a caller, and is no claim, lease or run state.
+`sqliteStore.runs` holds the run records, so that what a run record says is
+known without waiting for the disk. The stored rows are what counts here too:
+`sqliteStore.verifyLocked` reads them each time the database is opened, and a
+write reaches the map only once it is stored. `runHandoffs.waiting` names the
+runs whose handoff is being stored, so that each has one write at a time. It
+decides nothing about a run, and what it held is gone when ES stops. The scan
+reaches it through `Service.handoffs` and `decision.handoffs`, and through the
+two fields that name a Service, `Service.trustModelOwner` and
+`handoffOwner.service`. SQLite owns committed claim, progress, key and grant/use
+state. The private primitives protect handle and invocation lifetimes and
+one-use consumption. Reference carriers convey those same protections without
 independent authority. These fields confer no durable run truth, process-global
 state, lease, registry, poison subsystem, worker, or staging/results-root
 authority. The rejected A3 topology in §7.5 remains excluded.
@@ -1123,7 +1136,8 @@ Production source inventories therefore reject every `unix.Flock` but the one
 reviewed call in `claimRunRoot`, which locks a single keyed run root for one
 attempt and couples no roots, any unreviewed
 package-level mutable map or synchronization object, any map beside a
-synchronization field except `sqliteStore.entriesOf` (§7.4), and the exact
+synchronization field except `sqliteStore.entriesOf`, `sqliteStore.runs` and
+`runHandoffs.waiting` (§7.4), and the exact
 normalized token set
 `.execution-substrate-namespace-lease-v1`, `namespacelease`,
 `namespaceregistry`, `stagingregistry`, `resultsregistry`,

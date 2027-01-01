@@ -58,7 +58,7 @@ Top-level interaction notes:
 - AGS is the write-time publication boundary. It publishes artifacts through ARS rather than owning storage itself.
 - ES is the main composition boundary. It consumes ARS and EGS inputs to admit and submit work.
 - Nomad is the execution backend and lifecycle authority for submitted work.
-- ES status exposes a bounded `lifecycle_projection` fact derived from Nomad observation so consumers can compare status reads without inferring scheduler identifiers or ES-owned run persistence.
+- ES status exposes a bounded `lifecycle_projection` fact derived from Nomad observation so consumers can compare status reads without inferring scheduler identifiers or run states kept by ES.
 - ES submit/status expose a bounded non-secret `authority_handoff` fact when ES can state the submitted runtime authority path from facts it selected and handed off. This is not live credential state or scheduler identity.
 - The Workstream F F0 runtime-identity handoff ownership decision lives in
   `.docs/system_overview/runtime_identity_handoff.md`: runtime identity
@@ -120,7 +120,7 @@ ES exposes lifecycle and log endpoints, but it does so by deriving state from No
 
 Selected for the reliable keyed path ([submit and recovery](../execution_lifecycle/submit_idempotency_correlation_and_recovery.md) section 18): one ES-owned, observe-only reconciler that records the registration receipts of ES's own keyed claims. It records no lifecycle state; status, logs and results stay derived from Nomad. Not implemented yet; the previous paragraph describes current behavior.
 
-Accepted for every run, also not implemented: a [run record](../execution_lifecycle/run_record.md), which holds the submitter, the handoff and the end of each run that ES admits. The runtime stays the authority on whether a run that it holds goes on, and ES answers from its own copy only once the run has ended, never started, or is no longer held by the runtime.
+Accepted for every run: a [run record](../execution_lifecycle/run_record.md), which holds the submitter, the handoff and the end of each run that ES admits. The submitter and the handoff are implemented: ES stores them in its installation database, and they decide who may ask about the run or cancel it. The end is not implemented. The runtime stays the authority on whether a run that it holds goes on, and ES is to answer from its own copy only once the run has ended, never started, or is no longer held by the runtime.
 
 ### Policy / authorization flow
 
