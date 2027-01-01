@@ -1,0 +1,475 @@
+#!/usr/bin/env -S python3 -I
+"""Make and check the closed networks that runs on an egress lane use.
+
+usage: egress_lanes.py apply|check|remove
+
+What a lane has to guarantee is said in .docs/system_overview/egress_lanes.md,
+section 4. Two walls keep it on a host with Docker:
+
+  the network  One Docker network for each exit. It has no way out, and Docker
+               lets no container on it reach another. Lanes with the same exit
+               share it.
+  the rules    One nftables table for all lanes, before the rules of everybody
+               else. It lets a run reach only its exit, keeps every other
+               program away from there, and limits what the service at the exit
+               can reach. A unit loads it before Docker and Nomad start.
+
+  apply   Bring the host to what the settings say. Safe to repeat. A network
+          that a run still uses is not changed.
+  check   Say whether everything is in place. Changes nothing.
+  remove  Take the networks, the rules and the unit away. The settings stay.
+
+The settings are in /etc/execution-substrate/egress-lanes.json:
+
+  {"schema": {"name": "execution-substrate.egress-lanes", "version": "v1"},
+   "services": [
+     {"account": "mags",
+      "exits": [{"address": "10.231.0.1", "port": 8080, "subnet": "10.231.0.0/24"}],
+      "local_ports": [8200, 8445]}]}
+
+A service runs as its own account. It listens at its exits. Besides that it can
+reach the name resolvers of the host, port 443 of public addresses, and its
+local_ports at 127.0.0.1.
+
+Exit status: 0 on success, 1 when something failed or is not as it should be,
+2 on usage.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import dataclasses
+import fcntl
+import ipaddress
+import json
+import os
+import pwd
+import stat
+import subprocess
+import sys
+
+SCHEMA = {"name": "execution-substrate.egress-lanes", "version": "v1"}
+LABEL = "execution-substrate.egress-lanes"
+# Where a service at an exit must not go: every address that is not public.
+NOT_PUBLIC_V4 = (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+    "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
+)
+NOT_PUBLIC_V6 = ("::1/128", "::ffff:0:0/96", "fc00::/7", "fe80::/10", "ff00::/8")
+PRIVATE = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+
+
+@dataclasses.dataclass(frozen=True)
+class Layout:
+    """Everything the tool touches on a host. Tests use other places."""
+
+    settings: str = "/etc/execution-substrate/egress-lanes.json"
+    rules: str = "/etc/execution-substrate/egress-lanes.nft"
+    unit: str = "execution-substrate-egress-lanes.service"
+    unit_dir: str = "/etc/systemd/system"
+    resolvers: str = "/etc/resolv.conf"
+    table: str = "es_egress_lanes"
+    # A bridge is this and the address of its exit in hexadecimal. The kernel
+    # allows 15 characters.
+    bridge: str = "esl"
+    network: str = "egress-lane-"
+    nft: str = "/usr/sbin/nft"
+    docker: str = "/usr/bin/docker"
+    systemctl: str = "/usr/bin/systemctl"
+    unshare: str = "/usr/bin/unshare"
+    # The user that runs the tool and owns what it writes.
+    uid: int = 0
+
+
+class Failure(Exception):
+    """What is wrong and what to do about it, in one line."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Exit:
+    address: ipaddress.IPv4Address
+    port: int
+    subnet: ipaddress.IPv4Network
+
+
+@dataclasses.dataclass(frozen=True)
+class Service:
+    account: str
+    uid: int
+    exits: tuple[Exit, ...]
+    local_ports: tuple[int, ...]
+
+
+def run(argv: list[str], ok: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess:
+    done = subprocess.run(
+        argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
+        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "HOME": "/nonexistent"},
+    )
+    if done.returncode not in ok:
+        reason = (done.stderr.strip() or done.stdout.strip() or f"exit status {done.returncode}").splitlines()[0]
+        raise Failure(f"{' '.join(argv[:3])}: {reason}")
+    return done
+
+
+# --- the settings ---
+
+
+def fields(where: str, value: object, *names: str) -> list:
+    if not isinstance(value, dict) or sorted(value) != sorted(names):
+        raise Failure(f"{where} must have exactly these fields: {', '.join(names)}")
+    return [value[name] for name in names]
+
+
+def ports(where: str, values: object) -> tuple[int, ...]:
+    if not isinstance(values, list) or any(type(v) is not int or not 1 <= v <= 65535 for v in values):
+        raise Failure(f"{where} must be a list of port numbers")
+    return tuple(sorted(set(values)))
+
+
+def read_exit(where: str, value: object) -> Exit:
+    address, port, subnet = fields(where, value, "address", "port", "subnet")
+    try:
+        found = Exit(ipaddress.IPv4Address(address), ports(where + ".port", [port])[0], ipaddress.IPv4Network(subnet))
+    except (ValueError, TypeError) as e:
+        raise Failure(f"{where}: {e}") from None
+    if not isinstance(address, str) or not isinstance(subnet, str):
+        raise Failure(f"{where}: address and subnet must be text")
+    if not any(found.subnet.subnet_of(n) for n in PRIVATE) or not 16 <= found.subnet.prefixlen <= 29:
+        raise Failure(f"{where}.subnet must be a private network from /16 to /29")
+    if found.address not in found.subnet or found.address in (found.subnet[0], found.subnet[-1]):
+        raise Failure(f"{where}.address must be an address of a host in {found.subnet}")
+    return found
+
+
+def parse(text: str) -> tuple[Service, ...]:
+    try:
+        schema, listed = fields("the settings", json.loads(text), "schema", "services")
+    except json.JSONDecodeError as e:
+        raise Failure(f"the settings are not JSON: {e}") from None
+    if schema != SCHEMA:
+        raise Failure(f"schema must be {json.dumps(SCHEMA)}")
+    if not isinstance(listed, list) or not listed:
+        raise Failure("services must name at least one service")
+    services = []
+    for i, value in enumerate(listed):
+        where = f"services[{i}]"
+        account, exits, local = fields(where, value, "account", "exits", "local_ports")
+        try:
+            uid = pwd.getpwnam(account).pw_uid
+        except (KeyError, TypeError, ValueError):
+            raise Failure(f"{where}.account: there is no account {account!r}; create it first") from None
+        if uid == 0:
+            raise Failure(f"{where}.account must not be root, which no rule can hold")
+        if not isinstance(exits, list) or not exits:
+            raise Failure(f"{where}.exits must name at least one exit")
+        services.append(Service(
+            account, uid, tuple(read_exit(f"{where}.exits[{j}]", e) for j, e in enumerate(exits)),
+            ports(where + ".local_ports", local),
+        ))
+    if len({s.uid for s in services}) != len(services):
+        raise Failure("two services have the same account; the rules could not tell them apart")
+    subnets = [e.subnet for s in services for e in s.exits]
+    for i, one in enumerate(subnets):
+        if any(one.overlaps(other) for other in subnets[:i]):
+            raise Failure(f"the subnet {one} overlaps another one; each exit needs its own")
+    return tuple(services)
+
+
+def read_trusted(L: Layout, path: str) -> str:
+    """Reads a file that nobody but root can have written or put there."""
+    place = path
+    while True:
+        try:
+            info = os.lstat(place)
+        except FileNotFoundError:
+            raise Failure(f"{place} does not exist") from None
+        if stat.S_ISLNK(info.st_mode) or info.st_uid not in (0, L.uid) or (
+            info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
+        ):
+            raise Failure(f"{place} must belong to root, be no link, and be writable by nobody else")
+        if place == "/":
+            break
+        place = os.path.dirname(place)
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+# --- the network ---
+
+
+def bridge_name(L: Layout, exit: Exit) -> str:
+    return f"{L.bridge}{int(exit.address):08x}"
+
+
+def network_name(L: Layout, exit: Exit) -> str:
+    return f"{L.network}{exit.address}"
+
+
+def network_options(L: Layout, exit: Exit) -> dict[str, str]:
+    return {
+        "com.docker.network.bridge.enable_icc": "false",
+        "com.docker.network.bridge.name": bridge_name(L, exit),
+    }
+
+
+def networks(L: Layout, *names: str) -> list[dict]:
+    """The networks with these names, or all that this tool made."""
+    if not names:
+        names = tuple(run([L.docker, "network", "ls", "-q", "--filter", f"label={LABEL}={L.network}"]).stdout.split())
+        if not names:
+            return []
+    done = run([L.docker, "network", "inspect", *names], ok=(0, 1))
+    if done.returncode and "not found" not in done.stderr:
+        raise Failure(f"Docker does not answer: {done.stderr.strip().splitlines()[0]}")
+    return json.loads(done.stdout or "[]")
+
+
+def network_problem(L: Layout, exit: Exit) -> str:
+    name = network_name(L, exit)
+    found = networks(L, name)
+    if not found:
+        return f"the network {name} is missing"
+    one = found[0]
+    ranges = one["IPAM"]["Config"]
+    if not (
+        one["Driver"] == "bridge" and one["Internal"] and not one["EnableIPv6"]
+        and one["Options"] == network_options(L, exit) and one["Labels"] == {LABEL: L.network}
+        and [(r.get("Subnet"), r.get("Gateway")) for r in ranges] == [(str(exit.subnet), str(exit.address))]
+    ):
+        return f"the network {name} differs from the settings"
+    if not os.path.isdir(f"/sys/class/net/{bridge_name(L, exit)}"):
+        return f"the bridge of the network {name} is missing; restart Docker"
+    return ""
+
+
+def make_network(L: Layout, exit: Exit) -> None:
+    options = [part for item in network_options(L, exit).items() for part in ("--opt", "=".join(item))]
+    run([L.docker, "network", "create", "--driver", "bridge", "--internal", "--ipv6=false",
+         "--subnet", str(exit.subnet), "--gateway", str(exit.address), "--label", f"{LABEL}={L.network}",
+         *options, network_name(L, exit)])
+
+
+def remove_network(L: Layout, name: str) -> None:
+    try:
+        run([L.docker, "network", "rm", name])
+    except Failure as e:
+        raise Failure(f"the network {name} cannot be removed, probably because a run uses it; wait for its end ({e})") from None
+
+
+# --- the rules ---
+
+
+def resolvers(L: Layout) -> list[str]:
+    try:
+        with open(L.resolvers, encoding="utf-8") as f:
+            named = [line.split()[1] for line in f if line.startswith("nameserver") and len(line.split()) > 1]
+        return sorted({str(ipaddress.ip_address(name)) for name in named})
+    except (OSError, ValueError) as e:
+        raise Failure(f"{L.resolvers} names no resolver that a rule can use: {e}") from None
+
+
+def rules_text(L: Layout, services: tuple[Service, ...]) -> str:
+    exits = [e for s in services for e in s.exits]
+    bridges = "{ " + ", ".join(sorted(f'"{bridge_name(L, e)}"' for e in exits)) + " }"
+    all_exits = "{ " + ", ".join(sorted(f"{e.address} . {e.port}" for e in exits)) + " }"
+    lines = [
+        "# Written by scripts/egress_lanes.sh from its settings. Change those, then run it again.",
+        "# What a lane guarantees: .docs/system_overview/egress_lanes.md, section 4.",
+        f"table inet {L.table}", f"delete table inet {L.table}",
+        f"table bridge {L.table}", f"delete table bridge {L.table}",
+        "", f"table inet {L.table} {{",
+        "\tchain input {",
+        "\t\ttype filter hook input priority filter - 20; policy accept;",
+        *(f'\t\tiifname "{bridge_name(L, e)}" ip saddr {e.subnet} ip daddr {e.address} tcp dport {e.port} accept' for e in exits),
+        f"\t\tiifname {bridges} drop",
+        # Also from the host itself, whose programs are no runs.
+        f"\t\tip daddr . tcp dport {all_exits} drop",
+        "\t}",
+        "\tchain forward {",
+        "\t\ttype filter hook forward priority filter - 20; policy accept;",
+        f"\t\tiifname {bridges} drop",
+        f"\t\toifname {bridges} drop",
+        "\t}",
+        "\tchain output {",
+        "\t\ttype filter hook output priority filter - 20; policy accept;",
+        # No other program can take the place of the service and get what a run
+        # sends.
+        *(f"\t\tip saddr {e.address} tcp sport {e.port} meta skuid != {s.uid} drop" for s in services for e in s.exits),
+        *(f"\t\tmeta skuid {s.uid} goto service_{s.uid}" for s in services),
+        "\t}",
+    ]
+    for s in services:
+        lines += [f"\tchain service_{s.uid} {{", "\t\tct state { established, related } accept"]
+        for resolver in resolvers(L):
+            family = "ip6" if ":" in resolver else "ip"
+            lines.append(f"\t\t{family} daddr {resolver} meta l4proto {{ tcp, udp }} th dport 53 accept")
+        if s.local_ports:
+            lines.append(f"\t\tip daddr 127.0.0.1 tcp dport {{ {', '.join(map(str, s.local_ports))} }} accept")
+        lines += [
+            f"\t\tip daddr {{ {', '.join(NOT_PUBLIC_V4)} }} drop",
+            f"\t\tip6 daddr {{ {', '.join(NOT_PUBLIC_V6)} }} drop",
+            "\t\ttcp dport 443 accept",
+            "\t\tdrop",
+            "\t}",
+        ]
+    lines += [
+        "}", "", f"table bridge {L.table} {{",
+        "\tchain forward {",
+        "\t\ttype filter hook forward priority filter - 20; policy accept;",
+        f"\t\tmeta ibrname {bridges} drop",
+        "\t}",
+        "}", "",
+    ]
+    return "\n".join(lines)
+
+
+LIST = 'for family in inet bridge; do "$1" -s list table "$family" "$2" || exit; done'
+
+
+def rules_problem(L: Layout, text: str) -> str:
+    """Compares what the kernel holds with what it makes of the text."""
+    try:
+        with open(L.rules, encoding="utf-8") as f:
+            if f.read() != text:
+                return f"{L.rules} differs from the settings"
+    except FileNotFoundError:
+        return f"{L.rules} is missing"
+    held = run(["/bin/sh", "-c", LIST, "sh", L.nft, L.table], ok=(0, 1))
+    # In a network namespace of its own, which ends with the command.
+    wanted = run([L.unshare, "--net", "/bin/sh", "-c", f'"$1" -f "$3" && {LIST}', "sh", L.nft, L.table, L.rules])
+    return "" if held.stdout == wanted.stdout else "the kernel does not hold the rules of the lanes"
+
+
+def unit_text(L: Layout) -> str:
+    return f"""# Written by scripts/egress_lanes.sh.
+[Unit]
+Description=Rules around the closed networks of agent runs
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target docker.service nomad.service shutdown.target
+# Whoever starts or reloads nftables.service empties every table. These come
+# back with it.
+After=nftables.service
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+Conflicts=shutdown.target
+RequiresMountsFor={os.path.dirname(L.rules)}
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={L.nft} -f {L.rules}
+ExecReload={L.nft} -f {L.rules}
+
+[Install]
+WantedBy=sysinit.target nftables.service
+"""
+
+
+def unit_problem(L: Layout) -> str:
+    try:
+        with open(f"{L.unit_dir}/{L.unit}", encoding="utf-8") as f:
+            if f.read() != unit_text(L):
+                return f"{L.unit} differs from what this tool writes"
+    except FileNotFoundError:
+        return f"{L.unit} is missing"
+    for word in ("is-enabled", "is-active"):
+        if run([L.systemctl, word, "--quiet", L.unit], ok=(0, 1, 3, 4)).returncode:
+            return f"{L.unit} is not {word[3:]}"
+    return ""
+
+
+def write_file(path: str, text: str, accept=lambda path: None) -> None:
+    with open(path + ".new", "w", encoding="utf-8") as f:
+        os.fchmod(f.fileno(), 0o644)
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    accept(path + ".new")
+    os.rename(path + ".new", path)
+    folder = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
+
+
+# --- the commands ---
+
+
+def problems(L: Layout, services: tuple[Service, ...]) -> list[str]:
+    exits = [e for s in services for e in s.exits]
+    found = [unit_problem(L), rules_problem(L, rules_text(L, services)), *(network_problem(L, e) for e in exits)]
+    names = {network_name(L, e) for e in exits}
+    found += [f"the network {n['Name']} is not in the settings" for n in networks(L) if n["Name"] not in names]
+    return [problem for problem in found if problem]
+
+
+def check(L: Layout) -> None:
+    services = parse(read_trusted(L, L.settings))
+    found = problems(L, services)
+    for problem in found:
+        print(f"problem: {problem}")
+    if found:
+        raise Failure("the lanes are not in place; run apply")
+    for s in services:
+        for e in s.exits:
+            print(f"ready: {e.address}:{e.port} on {network_name(L, e)} for {s.account}")
+
+
+def apply(L: Layout) -> None:
+    services = parse(read_trusted(L, L.settings))
+    exits = {network_name(L, e): e for s in services for e in s.exits}
+    text = rules_text(L, services)
+    # The rules come first, and the new ones cover the networks to come. A
+    # network that goes loses its runs before it loses its rules.
+    for found in networks(L):
+        if found["Name"] not in exits or network_problem(L, exits[found["Name"]]):
+            remove_network(L, found["Name"])
+    write_file(L.rules, text, lambda path: run([L.nft, "-c", "-f", path]))
+    write_file(f"{L.unit_dir}/{L.unit}", unit_text(L))
+    run([L.systemctl, "daemon-reload"])
+    run([L.systemctl, "enable", "--quiet", L.unit])
+    run([L.systemctl, "restart", L.unit])
+    for name, exit in exits.items():
+        if not networks(L, name):
+            make_network(L, exit)
+    check(L)
+
+
+def remove(L: Layout) -> None:
+    for found in networks(L):
+        remove_network(L, found["Name"])
+    if os.path.exists(f"{L.unit_dir}/{L.unit}"):
+        run([L.systemctl, "disable", "--now", "--quiet", L.unit])
+    for path in (f"{L.unit_dir}/{L.unit}", L.rules):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+    run([L.systemctl, "daemon-reload"])
+    for family in ("inet", "bridge"):
+        run([L.nft, f"table {family} {L.table}; delete table {family} {L.table}"])
+    print("removed: the networks, the rules and the unit")
+
+
+def main(argv: list[str], L: Layout = Layout()) -> int:
+    parser = argparse.ArgumentParser(prog="egress_lanes.sh", description="The closed networks of agent runs.")
+    parser.add_argument("command", choices=("apply", "check", "remove"))
+    command = {"apply": apply, "check": check, "remove": remove}[parser.parse_args(argv).command]
+    if os.geteuid() != L.uid:
+        print("egress_lanes: run it with sudo", file=sys.stderr)
+        return 1
+    try:
+        folder = os.open(os.path.dirname(L.settings), os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        command(L)
+    except BlockingIOError:
+        print("egress_lanes: another run of this tool is not done; wait for it", file=sys.stderr)
+        return 1
+    except (Failure, OSError, subprocess.TimeoutExpired) as e:
+        print(f"egress_lanes: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

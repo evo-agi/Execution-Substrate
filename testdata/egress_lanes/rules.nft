@@ -1,0 +1,44 @@
+# Written by scripts/egress_lanes.sh from its settings. Change those, then run it again.
+# What a lane guarantees: .docs/system_overview/egress_lanes.md, section 4.
+table inet es_egress_lanes
+delete table inet es_egress_lanes
+table bridge es_egress_lanes
+delete table bridge es_egress_lanes
+
+table inet es_egress_lanes {
+	chain input {
+		type filter hook input priority filter - 20; policy accept;
+		iifname "esl0ae70001" ip saddr 10.231.0.0/24 ip daddr 10.231.0.1 tcp dport 8080 accept
+		iifname "esl0ae70101" ip saddr 10.231.1.0/24 ip daddr 10.231.1.1 tcp dport 8081 accept
+		iifname { "esl0ae70001", "esl0ae70101" } drop
+		ip daddr . tcp dport { 10.231.0.1 . 8080, 10.231.1.1 . 8081 } drop
+	}
+	chain forward {
+		type filter hook forward priority filter - 20; policy accept;
+		iifname { "esl0ae70001", "esl0ae70101" } drop
+		oifname { "esl0ae70001", "esl0ae70101" } drop
+	}
+	chain output {
+		type filter hook output priority filter - 20; policy accept;
+		ip saddr 10.231.0.1 tcp sport 8080 meta skuid != 1 drop
+		ip saddr 10.231.1.1 tcp sport 8081 meta skuid != 1 drop
+		meta skuid 1 goto service_1
+	}
+	chain service_1 {
+		ct state { established, related } accept
+		ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept
+		ip6 daddr 2001:db8::53 meta l4proto { tcp, udp } th dport 53 accept
+		ip daddr 127.0.0.1 tcp dport { 8200, 8445 } accept
+		ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 } drop
+		ip6 daddr { ::1/128, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8 } drop
+		tcp dport 443 accept
+		drop
+	}
+}
+
+table bridge es_egress_lanes {
+	chain forward {
+		type filter hook forward priority filter - 20; policy accept;
+		meta ibrname { "esl0ae70001", "esl0ae70101" } drop
+	}
+}
