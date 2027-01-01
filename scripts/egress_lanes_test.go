@@ -90,6 +90,7 @@ func TestEgressLanesRefuseWrongSettings(t *testing.T) {
 		{"no JSON", `{"schema"`, `"schema"`, "the settings are not JSON"},
 		{"another version", `"v1"`, `"v2"`, "schema must be"},
 		{"an unknown field", `"local_ports"`, `"ports"`, "services[0] must have exactly these fields"},
+		{"one field more", `"local_ports"`, `"note": "", "local_ports"`, "services[0] must have exactly these fields"},
 		{"an unknown account", `"daemon"`, `"no-such-account"`, `services[0].account: there is no account 'no-such-account'; create it first`},
 		{"an account that is no text", `"daemon"`, `1`, "services[0].account: there is no account 1"},
 		{"root", `"daemon"`, `"root"`, "services[0].account must not be root"},
@@ -103,6 +104,7 @@ func TestEgressLanesRefuseWrongSettings(t *testing.T) {
 		{"a network with an address in it", `"10.231.1.0/24"`, `"10.231.1.1/24"`, "has host bits set"},
 		{"an address of another network", `"10.231.1.1"`, `"10.231.2.1"`, "services[0].exits[1].address must be an address of a host in 10.231.1.0/24"},
 		{"the address of the network", `"10.231.1.1"`, `"10.231.1.0"`, "must be an address of a host"},
+		{"two services of one account", `"10.231.1.0/24"}]}`, `"10.231.1.0/24"}]}, {"account": "daemon", "local_ports": [], "exits": [{"address": "10.231.2.1", "port": 8080, "subnet": "10.231.2.0/24"}]}`, "two services have the same account"},
 		{"networks that overlap", `"10.231.1.0/24"`, `"10.231.0.0/16"`, "overlaps another one"},
 	} {
 		if strings.Count(egressLanesSettings, test.old) != 1 {
@@ -224,7 +226,7 @@ func (l *egressLab) ask(from any, kind, address, port string) string {
 const (
 	egressInternet  = "198.51.100.2" // on no list of addresses that are not public
 	egressHost      = "198.51.100.1" // the host as the internet sees it
-	egressNeighbour = "10.0.0.2"
+	egressNeighbour = "10.251.213.2" // an address that the machine running the tests is unlikely to use itself
 )
 
 func newEgressLab(t *testing.T) *egressLab {
@@ -259,6 +261,12 @@ func newEgressLab(t *testing.T) *egressLab {
 		"table": "es_" + l.id, "bridge": fmt.Sprintf("e%x", number%0xffff), "network": l.id + "-",
 	}
 	t.Cleanup(func() {
+		if t.Failed() { // what the machine brings along may be the reason
+			for _, show := range [][]string{{"ip", "-4", "address"}, {"ip", "-4", "route"}, {"ip", "-4", "rule"}, {"/usr/sbin/nft", "list", "ruleset"}} {
+				output, _ := hostCommand(show[0], show[1:]...).CombinedOutput()
+				t.Logf("%s\n%s", strings.Join(show, " "), output)
+			}
+		}
 		for _, run := range l.runs {
 			_ = hostCommand(l.docker, "rm", "--force", run).Run()
 		}
@@ -273,7 +281,7 @@ func newEgressLab(t *testing.T) *egressLab {
 	l.run("ip", "netns", "add", l.id)
 	l.run("ip", "link", "add", l.id, "type", "veth", "peer", "name", "uplink", "netns", l.id)
 	l.run("ip", "address", "add", egressHost+"/30", "dev", l.id)
-	l.run("ip", "address", "add", "10.0.0.1/30", "dev", l.id)
+	l.run("ip", "address", "add", "10.251.213.1/30", "dev", l.id)
 	l.run("ip", "link", "set", l.id, "up")
 	inside := []string{"ip", "netns", "exec", l.id}
 	l.run("ip", "-n", l.id, "address", "add", egressInternet+"/30", "dev", "uplink")
