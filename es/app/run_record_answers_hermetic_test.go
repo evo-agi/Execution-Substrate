@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -16,7 +17,7 @@ import (
 // every request that it gets.
 type answersNomad struct {
 	mu       sync.Mutex
-	state    string // "answers", "forgot every job", "answers 503" or "breaks every connection"
+	state    string // "answers", "forgot every job", "answers 503", "breaks every connection", "answers about a job with nothing" or "cuts its answer about a job"
 	register string // "accepts", "loses its answer" or "refuses with 503"
 	jobs     map[string]answersNomadJob
 	last     string // the job of the last registration, whatever became of it
@@ -60,6 +61,12 @@ func (n *answersNomad) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "job not found", http.StatusNotFound)
 	case r.Method == http.MethodGet && rest == "allocations":
 		_, _ = w.Write([]byte(job.allocations))
+	case r.Method == http.MethodGet && n.state == "answers about a job with nothing":
+		w.WriteHeader(http.StatusOK)
+	case r.Method == http.MethodGet && n.state == "cuts its answer about a job":
+		w.Header().Set("Content-Length", "1000")
+		_, _ = w.Write([]byte(`{"ID":`))
+		panic(http.ErrAbortHandler)
 	case r.Method == http.MethodGet:
 		_ = json.NewEncoder(w).Encode(map[string]any{"ID": jobID, "Status": job.status, "ModifyIndex": 10, "Meta": job.meta})
 	default:
@@ -121,7 +128,8 @@ func (n *answersNomad) take() []string {
 // holds for every route, for a run that works, one whose result ES keeps and
 // two whose handoff to Nomad ES could not confirm, and whatever state Nomad
 // and the folder of the kept results are in. Status, headers and body are the
-// same byte for byte, and so are the requests that ES sends Nomad.
+// same byte for byte, and so are the requests that ES sends Nomad, but for the
+// run ID in them, which is never the one of the other caller's run.
 func TestRunRecordHermeticAnotherCallerGetsTheAnswerForAnUnknownRun(t *testing.T) {
 	nomad := &answersNomad{state: "answers", register: "accepts", jobs: map[string]answersNomadJob{}}
 	stack := startResolvedPlanCustodyHermeticStack(t, nomad)
@@ -151,6 +159,11 @@ func TestRunRecordHermeticAnotherCallerGetsTheAnswerForAnUnknownRun(t *testing.T
 	nomad.finish("exec-" + kept)
 	leaveHermeticResult(t, stack, kept)
 
+	const (
+		unknown = "run-0000000000000000"
+		other   = "operator/local/other"
+	)
+	runIDInRequest := regexp.MustCompile(`run-[0-9a-f]{16}`)
 	type answer struct {
 		Status int
 		Header http.Header
@@ -166,7 +179,10 @@ func TestRunRecordHermeticAnotherCallerGetsTheAnswerForAnUnknownRun(t *testing.T
 		got := answer{Status: response.StatusCode, Header: response.Header.Clone(), Body: strings.ReplaceAll(string(mustReadBody(t, response.Body)), runID, "<run>")}
 		got.Header.Del("Date")
 		for _, request := range nomad.take() {
-			got.Nomad = append(got.Nomad, strings.ReplaceAll(request, runID, "<run>"))
+			if caller == other && runID != unknown && strings.Contains(request, runID) {
+				t.Errorf("for another caller ES asked Nomad about the run: %s", request)
+			}
+			got.Nomad = append(got.Nomad, runIDInRequest.ReplaceAllString(request, "<run>"))
 		}
 		return got
 	}
@@ -181,7 +197,6 @@ func TestRunRecordHermeticAnotherCallerGetsTheAnswerForAnUnknownRun(t *testing.T
 		{"result", http.MethodGet, "/result"},
 		{"cancel", http.MethodPost, ":cancel"},
 	}
-	const unknown = "run-0000000000000000"
 	resultsRoot := filepath.Join(stack.rootDir, "es-results")
 	must := func(err error) {
 		t.Helper()
@@ -197,7 +212,7 @@ func TestRunRecordHermeticAnotherCallerGetsTheAnswerForAnUnknownRun(t *testing.T
 		must(os.Remove(resultsRoot))
 		must(os.Rename(resultsRoot+".away", resultsRoot))
 	}
-	// What another caller gets for each route. The first four steps change only
+	// What another caller gets for each route. The first six steps change only
 	// what Nomad says, the next one spoils the folder of the kept results, and
 	// the last one ends Nomad.
 	for _, world := range []struct {
@@ -210,6 +225,8 @@ func TestRunRecordHermeticAnotherCallerGetsTheAnswerForAnUnknownRun(t *testing.T
 		{"Nomad forgot every job", func() { nomad.set("forgot every job", "") }, func() {}, map[string]int{"status": 404, "logs": 404, "result": 404, "cancel": 404}},
 		{"Nomad answers 503", func() { nomad.set("answers 503", "") }, func() {}, map[string]int{"status": 503, "logs": 503, "result": 503, "cancel": 503}},
 		{"Nomad breaks every connection", func() { nomad.set("breaks every connection", "") }, func() {}, map[string]int{"status": 503, "logs": 503, "result": 503, "cancel": 503}},
+		{"Nomad answers about a job with nothing", func() { nomad.set("answers about a job with nothing", "") }, func() {}, map[string]int{"status": 404, "logs": 404, "result": 404, "cancel": 404}},
+		{"Nomad cuts its answer about a job", func() { nomad.set("cuts its answer about a job", "") }, func() {}, map[string]int{"status": 404, "logs": 404, "result": 404, "cancel": 404}},
 		{"a file stands where the kept results belong", func() { nomad.set("answers", ""); putAFileInItsPlace() }, putItBack,
 			map[string]int{"status": 404, "logs": 404, "result": 409, "cancel": 404}},
 		{"Nomad is down", func() { stack.nomadServer.Close() }, func() {}, map[string]int{"status": 503, "logs": 503, "result": 503, "cancel": 503}},
@@ -218,12 +235,12 @@ func TestRunRecordHermeticAnotherCallerGetsTheAnswerForAnUnknownRun(t *testing.T
 			world.enter()
 			defer world.leave()
 			for _, route := range routes {
-				want := ask(route.method, unknown, route.suffix, "operator/local/other")
+				want := ask(route.method, unknown, route.suffix, other)
 				if want.Status != world.want[route.name] {
 					t.Errorf("%s of an unknown run: %+v, want status %d", route.name, want, world.want[route.name])
 				}
 				for _, run := range runs {
-					if got := ask(route.method, run.id, route.suffix, "operator/local/other"); !reflect.DeepEqual(got, want) {
+					if got := ask(route.method, run.id, route.suffix, other); !reflect.DeepEqual(got, want) {
 						t.Errorf("%s of %s, for another caller:\n got %+v\nwant %+v", route.name, run.name, got, want)
 					}
 				}

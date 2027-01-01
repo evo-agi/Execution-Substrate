@@ -368,11 +368,11 @@ func (s *sqliteStore) CheckDecisionRecord(ctx context.Context) error {
 	return s.decisionFailure
 }
 
-// decisionsStopped refuses every entry after one whose outcome is unknown. The
-// caller holds mu.
+// decisionsStopped refuses every entry and every handoff after one whose outcome
+// is unknown. The caller holds mu.
 func (s *sqliteStore) decisionsStopped() error {
 	if errors.Is(s.decisionFailure, ErrCommitUnknown) {
-		return fmt.Errorf("%w: of an earlier entry, so the record takes no further one until it is opened again", ErrCommitUnknown)
+		return fmt.Errorf("%w: of an earlier write, so the record takes no further entry until it is opened again", ErrCommitUnknown)
 	}
 	return nil
 }

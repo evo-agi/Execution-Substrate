@@ -479,6 +479,8 @@ type Service struct {
 	// runs is the port to the run records in the same database. NewService sets
 	// it once. It is nil in a Service made without NewService.
 	runs controlstate.RunRecords
+	// handoffs stores there how the handoff of a run went.
+	handoffs runHandoffs
 
 	mu sync.RWMutex
 	// trustModel and trustModelSequence are the trust lists and the sequence

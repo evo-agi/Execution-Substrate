@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -39,7 +41,26 @@ func runRecordOf(t *testing.T, records RunRecords, runID string) RunRecord {
 	if err != nil {
 		t.Fatalf("read run %s: %v", runID, err)
 	}
+	requireRunsAsStored(t, records)
 	return record
+}
+
+// requireRunsAsStored compares what the store answers about runs with the rows
+// of its database.
+func requireRunsAsStored(t *testing.T, records RunRecords) {
+	t.Helper()
+	store := records.(*sqliteStore)
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	rows, err := loadRunRecords(context.Background(), store.conn)
+	if err != nil {
+		t.Fatalf("read the run records of the database: %v", err)
+	}
+	store.runsMu.RLock()
+	defer store.runsMu.RUnlock()
+	if !maps.Equal(rows, store.runs) {
+		t.Fatalf("the store answers from %+v, and its database holds %+v", store.runs, rows)
+	}
 }
 
 func requireRunAbsent(t *testing.T, records RunRecords, runID string) {
@@ -48,6 +69,7 @@ func requireRunAbsent(t *testing.T, records RunRecords, runID string) {
 	if !errors.Is(err, ErrNoRunRecord) || record != (RunRecord{}) {
 		t.Fatalf("run %s: %+v, %v, want ErrNoRunRecord", runID, record, err)
 	}
+	requireRunsAsStored(t, records)
 }
 
 func requireSameRunRecord(t *testing.T, got, want RunRecord) {
@@ -871,6 +893,18 @@ func TestAdmitRunRefusesABadOpeningBeforeATransaction(t *testing.T) {
 // is refused without stopping the record.
 func TestAdmitRunLimitsAndRecordedRuns(t *testing.T) {
 	ctx := context.Background()
+	t.Run("a runtime and a reference of one character", func(t *testing.T) {
+		dir := newFolder(t)
+		initAt(t, dir, 0)
+		store := openAt(t, dir)
+		admit := admitted("run-0000000000000001")
+		opening := runOpening(admit)
+		opening.Runtime, opening.Reference = "n", "r"
+		admitRunTo(t, store, admit, opening)
+		if record := runRecordOf(t, store, admit.Run.ID); record.RunOpening != opening {
+			t.Fatalf("the record of the run begins with %+v, want %+v", record.RunOpening, opening)
+		}
+	})
 	t.Run("a run that has a record", func(t *testing.T) {
 		dir := newFolder(t)
 		initAt(t, dir, 0)
@@ -880,7 +914,7 @@ func TestAdmitRunLimitsAndRecordedRuns(t *testing.T) {
 		recorded := runRecordOf(t, store, first.Run.ID)
 		again, room, err := store.AdmitRun(ctx, first, runOpening(first))
 		t.Logf("an admit of a recorded run: %v", err)
-		if !errors.Is(err, ErrRunRecorded) || !zeroStored(again) || room != (DecisionRoom{}) {
+		if !errors.Is(err, ErrRunRecorded) || errors.Is(err, ErrNoRunRecord) || !zeroStored(again) || room != (DecisionRoom{}) {
 			t.Fatalf("an admit of a recorded run: %+v, %+v, %v, want ErrRunRecorded", again, room, err)
 		}
 		if held, err := store.DecisionRange(ctx); err != nil || held != (DecisionRange{First: 1, Last: 1}) {
@@ -1181,9 +1215,9 @@ func TestSetHandoffRefusalsWritesAndUnknownCommit(t *testing.T) {
 		for _, word := range []RunHandoff{HandoffNotConfirmed, RunHandoff("maybe")} {
 			err := store.SetHandoff(ctx, admit.Run.ID, word)
 			t.Logf("SetHandoff with %q: %v", word, err)
-			if err == nil || !strings.Contains(err.Error(), "confirmed or never taken") ||
-				errors.Is(err, ErrUnavailable) || errors.Is(err, ErrCommitUnknown) {
-				t.Fatalf("SetHandoff with %q: %v, want a refusal before the transaction", word, err)
+			want := "a run's handoff is only stored as confirmed or never taken, not " + strconv.Quote(string(word))
+			if err == nil || err.Error() != want {
+				t.Fatalf("SetHandoff with %q: %v, want %s", word, err, want)
 			}
 		}
 	})
@@ -1194,7 +1228,7 @@ func TestSetHandoffRefusalsWritesAndUnknownCommit(t *testing.T) {
 		for _, word := range []RunHandoff{HandoffConfirmed, HandoffNeverTaken} {
 			err := store.SetHandoff(ctx, "run-0000000000000009", word)
 			t.Logf("SetHandoff of a missing run with %s: %v", word, err)
-			if !errors.Is(err, ErrNoRunRecord) || errors.Is(err, ErrCommitUnknown) {
+			if !errors.Is(err, ErrNoRunRecord) || errors.Is(err, ErrRunRecorded) || errors.Is(err, ErrCommitUnknown) {
 				t.Fatalf("SetHandoff of a missing run with %s: %v", word, err)
 			}
 		}
@@ -1394,9 +1428,9 @@ func runViewSQL(overrides map[string]string) string {
 	return "ALTER TABLE es_run RENAME TO kept; CREATE VIEW es_run AS SELECT " + strings.Join(selects, ", ") + " FROM kept"
 }
 
-// A value that the schema should have made impossible makes Run answer
-// ErrCorrupt, and a run without a record answers ErrNoRunRecord.
-func TestRunRefusesValuesTheSchemaShouldForbid(t *testing.T) {
+// A value that the schema should have made impossible is damage, and ES reads
+// no run records beside it. A run without a record answers ErrNoRunRecord.
+func TestRunRecordsWithValuesTheSchemaShouldForbidAreNotRead(t *testing.T) {
 	ctx := context.Background()
 	storedID := "run-0000000000000001"
 	longID := strings.Repeat("r", 129)
@@ -1434,56 +1468,53 @@ func TestRunRefusesValuesTheSchemaShouldForbid(t *testing.T) {
 	rows := []struct {
 		name      string
 		overrides map[string]string
-		queryID   string
 	}{
-		{"an empty run ID", map[string]string{"run_id": "''"}, ""},
-		{"a run ID over 128 characters", map[string]string{"run_id": "'" + longID + "'"}, longID},
-		{"a run ID that differs in case from the one asked for", map[string]string{"run_id": "run_id COLLATE NOCASE"}, strings.ToUpper(storedID)},
-		{"an empty submitter", map[string]string{"submitter": "''"}, storedID},
-		{"an empty runtime", map[string]string{"runtime": "''"}, storedID},
-		{"an empty reference", map[string]string{"reference": "''"}, storedID},
-		{"a decision epoch of 0", map[string]string{"decision_epoch": "0"}, storedID},
-		{"a decision sequence of 0", map[string]string{"decision_sequence": "0"}, storedID},
-		{"a decision hash of 31 bytes", map[string]string{"decision_hash": "zeroblob(31)"}, storedID},
-		{"a decision hash of 33 bytes", map[string]string{"decision_hash": "zeroblob(33)"}, storedID},
-		{"a decision hash that is text", map[string]string{"decision_hash": "'" + strings.Repeat("a", 64) + "'"}, storedID},
-		{"a submitter that is not a word", map[string]string{"submitter": "123"}, storedID},
-		{"a runtime that is not a word", map[string]string{"runtime": "123"}, storedID},
-		{"a reference that is not a word", map[string]string{"reference": "123"}, storedID},
-		{"a decision epoch that is not a number", map[string]string{"decision_epoch": "'x'"}, storedID},
-		{"a decision sequence that is not a number", map[string]string{"decision_sequence": "'x'"}, storedID},
-		{"an opened time that is text", map[string]string{"opened_at": "'x'"}, storedID},
-		{"an opened time that is NULL", map[string]string{"opened_at": "NULL"}, storedID},
-		{"a handoff that is NULL", map[string]string{"handoff": "NULL"}, storedID},
-		{"a handoff word outside the three", map[string]string{"handoff": "'maybe'"}, storedID},
-		{"a confirmed handoff with no time", map[string]string{"handoff": "'confirmed'", "handoff_at": "NULL"}, storedID},
-		{"a not-confirmed handoff with a time", map[string]string{"handoff": "'not_confirmed'", "handoff_at": "123"}, storedID},
-		{"a handoff time that is text", map[string]string{"handoff": "'confirmed'", "handoff_at": "'x'"}, storedID},
+		{"an empty run ID", map[string]string{"run_id": "''"}},
+		{"a run ID over 128 characters", map[string]string{"run_id": "'" + longID + "'"}},
+		{"an empty submitter", map[string]string{"submitter": "''"}},
+		{"an empty runtime", map[string]string{"runtime": "''"}},
+		{"an empty reference", map[string]string{"reference": "''"}},
+		{"a decision epoch of 0", map[string]string{"decision_epoch": "0"}},
+		{"a decision sequence of 0", map[string]string{"decision_sequence": "0"}},
+		{"a decision hash of 31 bytes", map[string]string{"decision_hash": "zeroblob(31)"}},
+		{"a decision hash of 33 bytes", map[string]string{"decision_hash": "zeroblob(33)"}},
+		{"a decision hash that is text", map[string]string{"decision_hash": "'" + strings.Repeat("a", 64) + "'"}},
+		{"a submitter that is not a word", map[string]string{"submitter": "123"}},
+		{"a runtime that is not a word", map[string]string{"runtime": "123"}},
+		{"a reference that is not a word", map[string]string{"reference": "123"}},
+		{"a decision epoch that is not a number", map[string]string{"decision_epoch": "'x'"}},
+		{"a decision sequence that is not a number", map[string]string{"decision_sequence": "'x'"}},
+		{"an opened time that is text", map[string]string{"opened_at": "'x'"}},
+		{"an opened time that is NULL", map[string]string{"opened_at": "NULL"}},
+		{"a handoff that is NULL", map[string]string{"handoff": "NULL"}},
+		{"a handoff word outside the three", map[string]string{"handoff": "'maybe'"}},
+		{"a confirmed handoff with no time", map[string]string{"handoff": "'confirmed'", "handoff_at": "NULL"}},
+		{"a not-confirmed handoff with a time", map[string]string{"handoff": "'not_confirmed'", "handoff_at": "123"}},
+		{"a handoff time that is text", map[string]string{"handoff": "'confirmed'", "handoff_at": "'x'"}},
 	}
 	wantDetails := map[string]string{
-		"an empty run ID":                                      "run ID that breaks its rules",
-		"a run ID over 128 characters":                         "run ID that breaks its rules",
-		"a run ID that differs in case from the one asked for": "names run",
-		"an empty submitter":                                   "empty submitter",
-		"an empty runtime":                                     "empty runtime",
-		"an empty reference":                                   "empty reference",
-		"a decision epoch of 0":                                "decision epoch below 1",
-		"a decision sequence of 0":                             "decision sequence below 1",
-		"a decision hash of 31 bytes":                          "decision hash that is not 32 bytes",
-		"a decision hash of 33 bytes":                          "decision hash that is not 32 bytes",
-		"a decision hash that is text":                         "decision hash that is not bytes",
-		"a submitter that is not a word":                       "submitter that is not a word",
-		"a runtime that is not a word":                         "runtime that is not a word",
-		"a reference that is not a word":                       "reference that is not a word",
-		"a decision epoch that is not a number":                "decision epoch that is not a number",
-		"a decision sequence that is not a number":             "decision sequence that is not a number",
-		"an opened time that is text":                          "opened time that is not an integer number of milliseconds",
-		"an opened time that is NULL":                          "opened time that is not an integer number of milliseconds",
-		"a handoff that is NULL":                               "handoff that is not a word",
-		"a handoff word outside the three":                     "handoff word that is not one of the three",
-		"a confirmed handoff with no time":                     "names no handoff time",
-		"a not-confirmed handoff with a time":                  "is not confirmed and names a handoff time",
-		"a handoff time that is text":                          "names no handoff time",
+		"an empty run ID":                          "run ID that breaks its rules",
+		"a run ID over 128 characters":             "run ID that breaks its rules",
+		"an empty submitter":                       "empty submitter",
+		"an empty runtime":                         "empty runtime",
+		"an empty reference":                       "empty reference",
+		"a decision epoch of 0":                    "decision epoch below 1",
+		"a decision sequence of 0":                 "decision sequence below 1",
+		"a decision hash of 31 bytes":              "decision hash that is not 32 bytes",
+		"a decision hash of 33 bytes":              "decision hash that is not 32 bytes",
+		"a decision hash that is text":             "decision hash that is not bytes",
+		"a submitter that is not a word":           "submitter that is not a word",
+		"a runtime that is not a word":             "runtime that is not a word",
+		"a reference that is not a word":           "reference that is not a word",
+		"a decision epoch that is not a number":    "decision epoch that is not a number",
+		"a decision sequence that is not a number": "decision sequence that is not a number",
+		"an opened time that is text":              "opened time that is not an integer number of milliseconds",
+		"an opened time that is NULL":              "opened time that is not an integer number of milliseconds",
+		"a handoff that is NULL":                   "handoff that is not a word",
+		"a handoff word outside the three":         "handoff word that is not one of the three",
+		"a confirmed handoff with no time":         "names no handoff time",
+		"a not-confirmed handoff with a time":      "is not confirmed and names a handoff time",
+		"a handoff time that is text":              "names no handoff time",
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
@@ -1495,10 +1526,10 @@ func TestRunRefusesValuesTheSchemaShouldForbid(t *testing.T) {
 			if _, err := store.conn.ExecContext(ctx, runViewSQL(row.overrides)); err != nil {
 				t.Fatal(err)
 			}
-			record, err := store.Run(ctx, row.queryID)
-			t.Logf("%s: %+v, %v", row.name, record, err)
-			if !errors.Is(err, ErrCorrupt) || record != (RunRecord{}) {
-				t.Fatalf("%s: %+v, %v, want ErrCorrupt and no record", row.name, record, err)
+			runs, err := loadRunRecords(ctx, store.conn)
+			t.Logf("%s: %+v, %v", row.name, runs, err)
+			if !errors.Is(err, ErrCorrupt) || runs != nil {
+				t.Fatalf("%s: %+v, %v, want ErrCorrupt and no records", row.name, runs, err)
 			}
 			if want, ok := wantDetails[row.name]; ok && !strings.Contains(err.Error(), want) {
 				t.Fatalf("%s: %v, want the refusal to name %q", row.name, err, want)
@@ -1523,10 +1554,30 @@ func TestRunRefusesValuesTheSchemaShouldForbid(t *testing.T) {
 		if _, err := store.conn.ExecContext(ctx, `ALTER TABLE es_run RENAME TO gone`); err != nil {
 			t.Fatal(err)
 		}
-		record, err := store.Run(ctx, storedID)
-		t.Logf("Run without the run table: %v", err)
-		if !errors.Is(err, ErrCorrupt) || record != (RunRecord{}) || !strings.Contains(err.Error(), "no such table") {
-			t.Fatalf("Run without the run table: %+v, %v, want ErrCorrupt naming the missing table", record, err)
+		runs, err := loadRunRecords(ctx, store.conn)
+		t.Logf("the run records without their table: %v", err)
+		if !errors.Is(err, ErrCorrupt) || runs != nil || !strings.Contains(err.Error(), "no such table") {
+			t.Fatalf("the run records without their table: %+v, %v, want ErrCorrupt naming the missing table", runs, err)
+		}
+	})
+	t.Run("two records of one run", func(t *testing.T) {
+		dir := newFolder(t)
+		initAt(t, dir, 0)
+		store := openAt(t, dir).(*sqliteStore)
+		admit := admitted(storedID)
+		admitRunTo(t, store, admit, runOpening(admit))
+		for _, statement := range []string{
+			`ALTER TABLE es_run RENAME TO stored`,
+			`CREATE TEMP VIEW es_run AS SELECT * FROM stored UNION ALL SELECT * FROM stored`,
+		} {
+			if _, err := store.conn.ExecContext(ctx, statement); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runs, err := loadRunRecords(ctx, store.conn)
+		t.Logf("two records of one run: %v", err)
+		if !errors.Is(err, ErrCorrupt) || runs != nil || !strings.Contains(err.Error(), "two records") {
+			t.Fatalf("two records of one run: %+v, %v, want ErrCorrupt naming both", runs, err)
 		}
 	})
 }
@@ -1713,10 +1764,87 @@ func TestAdmitRunAppendDecisionSetHandoffAndRunAtOnce(t *testing.T) {
 			t.Fatalf("run %s after the goroutines is %+v", id, record)
 		}
 	}
+	before := maps.Clone(store.(*sqliteStore).runs)
+	if want := len(pre) + goroutines*perGoroutine; len(before) != want {
+		t.Fatalf("the store knows %d runs, want %d", len(before), want)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if after := openAt(t, dir).(*sqliteStore).runs; !maps.Equal(after, before) {
+		t.Fatalf("opened again, the store answers from %+v, want %+v", after, before)
+	}
 }
 
-// Run and Close may be called at the same time: Run holds the store's lock
-// while it checks whether the database is closed and reads its row.
+// A write that waits for a disk that hangs holds up no Run: not of its own run,
+// not of another and not of one that has no record. Once it is stored, Run
+// answers with it.
+func TestRunAnswersWhileAWriteWaitsForTheDisk(t *testing.T) {
+	ctx := context.Background()
+	first, second := admitted("run-0000000000000001"), admitted("run-0000000000000002")
+	for _, test := range []struct {
+		name  string
+		write func(store Database) error
+		after map[string]RunHandoff
+	}{
+		{"an admit", func(store Database) error {
+			_, _, err := store.AdmitRun(ctx, second, runOpening(second))
+			return err
+		}, map[string]RunHandoff{first.Run.ID: HandoffNotConfirmed, second.Run.ID: HandoffNotConfirmed}},
+		{"a handoff", func(store Database) error {
+			return store.SetHandoff(ctx, first.Run.ID, HandoffConfirmed)
+		}, map[string]RunHandoff{first.Run.ID: HandoffConfirmed}},
+		{"a refusal", func(store Database) error {
+			_, _, err := store.AppendDecision(ctx, refused("another"))
+			return err
+		}, map[string]RunHandoff{first.Run.ID: HandoffNotConfirmed}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := newFolder(t)
+			initAt(t, dir, 0)
+			store := openAt(t, dir).(*sqliteStore)
+			admitRunTo(t, store, first, runOpening(first))
+			waits, goOn := make(chan struct{}), make(chan struct{})
+			store.now = func() time.Time {
+				close(waits)
+				<-goOn
+				return time.Now()
+			}
+			written := make(chan error, 1)
+			go func() { written <- test.write(store) }()
+			<-waits
+			answered := make(chan struct{})
+			go func() {
+				defer close(answered)
+				if record, err := store.Run(ctx, first.Run.ID); err != nil || record.Handoff != HandoffNotConfirmed {
+					t.Errorf("the first run while the write waits: %+v, %v", record, err)
+				}
+				for _, id := range []string{second.Run.ID, "run-0000000000000003"} {
+					if record, err := store.Run(ctx, id); !errors.Is(err, ErrNoRunRecord) || record != (RunRecord{}) {
+						t.Errorf("run %s while the write waits: %+v, %v, want ErrNoRunRecord", id, record, err)
+					}
+				}
+			}()
+			select {
+			case <-answered:
+			case <-time.After(60 * time.Second):
+				t.Error("Run did not answer within 60 s while a write waited")
+			}
+			close(goOn)
+			<-answered
+			if err := <-written; err != nil {
+				t.Fatal(err)
+			}
+			for id, handoff := range test.after {
+				if record := runRecordOf(t, store, id); record.Handoff != handoff {
+					t.Errorf("run %s after the write: %+v, want %s", id, record, handoff)
+				}
+			}
+		})
+	}
+}
+
+// Run and Close may be called at the same time.
 func TestRunAndCloseAtOnce(t *testing.T) {
 	ctx := context.Background()
 	dir := newFolder(t)

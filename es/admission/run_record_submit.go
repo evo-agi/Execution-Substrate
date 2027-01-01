@@ -2,7 +2,6 @@ package admission
 
 import (
 	"context"
-	"log"
 
 	"execution-substrate/es/controlstate"
 )
@@ -36,14 +35,12 @@ func (d *decision) hasRunRecords() bool {
 	return d != nil && d.runs != nil
 }
 
-// setRunHandoff stores how the handoff of the run went. A handoff that cannot
-// be stored changes neither the answer nor the run: ES logs it and goes on.
-func (d *decision) setRunHandoff(ctx context.Context, handoff controlstate.RunHandoff) {
+// setRunHandoff has the handoff of the run stored and does not wait for it. A
+// handoff that cannot be stored changes neither the answer nor the run, and
+// counts for the next decisions as controlstate.RunRecords.SetHandoff says.
+func (d *decision) setRunHandoff(handoff controlstate.RunHandoff) {
 	if d == nil || d.runs == nil || d.known.Run == nil {
 		return
 	}
-	runID := d.known.Run.ID
-	if err := d.runs.SetHandoff(context.WithoutCancel(ctx), runID, handoff); err != nil {
-		log.Printf("es run record: ES could not store how the handoff of run %s went: %v", runID, err)
-	}
+	d.handoffs.store(d.runs, d.known.Run.ID, handoff)
 }

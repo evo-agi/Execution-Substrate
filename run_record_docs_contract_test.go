@@ -25,7 +25,8 @@ var runRecordText = []string{
 	"- What the submitter is told about a run comes from the runtime and from the retained result, as [the lifecycle contracts](contracts.md) say, also once the run has ended.",
 	"- A run that was never taken answers its submitter as a run that does not exist, and ES asks the runtime nothing about it.",
 	"- ES takes one thing as proof that a run was never taken: that it did not try to send Nomad the job. When it tried and Nomad did not confirm the job, a refusal by Nomad included, the handoff stays not confirmed.",
-	"- A handoff that is not confirmed when the submit ends, also because ES could not store it, becomes confirmed only when the submitter asks about the run and Nomad shows its job.",
+	"- ES stores the handoff beside the answer to the submit, and the answer does not wait for it. So once Nomad has confirmed the job, a disk that hangs keeps no submitter from the run ID.",
+	"- A handoff that is not confirmed once the submit is over, also because ES could not store it, becomes confirmed only when the submitter asks about the run and Nomad shows its job.",
 	"- No keyed submit is in use, so nothing on this page that speaks of one is.",
 	"- No record is closed, trimmed or deleted. The database keeps one for each run.",
 	"## 2. The gaps it closes",
@@ -103,7 +104,7 @@ var runRecordText = []string{
 	"- It is the same pass as the reconciler of keyed claims ([submit and recovery](submit_idempotency_correlation_and_recovery.md), section 18), not a second loop.",
 	"- One run that cannot be read does not hold up the others.",
 	"## 7. Who may ask, and what ES answers",
-	"- The record decides who may ask. `status`, `logs`, `result` and `cancel` answer only the submitter that it names, whatever the runtime's own copy of the run or the record of the kept result says. Any other caller gets exactly the answer for a run that does not exist, and ES comes to it by the same steps: when the request is for the result, it checks the folder of the kept results, and then it asks the runtime for the run. So the two answers are the same also while the runtime does not answer. For that caller ES reads no output and stops nothing.",
+	"- The record decides who may ask. `status`, `logs`, `result` and `cancel` answer only the submitter that it names, whatever the runtime's own copy of the run or the record of the kept result says. Any other caller gets exactly the answer for a run that does not exist, and ES comes to it by the same steps: when the request is for the result, it checks the folder of the kept results, and then it asks the runtime for the run. So the two answers are the same also while the runtime does not answer. ES takes these two steps with a run ID that it draws for the request and that names no run, so nothing that the runtime or a disk tells about the run can reach the answer. For that caller ES reads no output and stops nothing.",
 	"- A run without a record is one that an older ES submitted, one whose record the owner trimmed, or one whose record was lost with the database. ES then decides by the submitter in the runtime's own copy of the run and in the record of the kept result. ES therefore goes on writing the submitter in both, where the runtime has a place for it. For a runtime that has none, such a run is not found.",
 	"- `status` comes from the runtime until the record has a final report, and from the record after that. The answer then says that it is ES's stored copy, whose report it is and when ES read it.",
 	"- `logs` comes from the runtime until ES has kept the log, and from the kept log after that. A log that ES could not keep still comes from the runtime, by today's rules, for as long as the runtime has it. `result` serves only a kept result, as today.",
@@ -127,6 +128,7 @@ var runRecordText = []string{
 	"- A record can be trimmed (section 9) only once Nomad no longer has the job itself.",
 	"## 9. Where it is kept, and for how long",
 	"- The record is part of ES's installation database ([configuration](../system_overview/configuration.md), ES, \"state\"), not of a second one. It holds facts, and no output.",
+	"- ES reads all records when it starts and keeps them in memory, so who may ask about a run is known without waiting for a disk. The database stays what counts: a change reaches the memory only once it is stored.",
 	"- Kept output is in a store for content, today files under `execution.results_root_dir`, which only root and the user ES runs as can read. Each entry belongs to one run, so deleting the output of one run never touches that of another.",
 	"- ES reaches both only through interfaces that name no path, no host and no SQL. So a database and an object store that several hosts share can take their place later, without a change to what a run leaves or to this record. None is chosen.",
 	"- ES deletes no record itself. The owner trims closed records with ES stopped. An open record cannot be trimmed. Trimming a record first deletes the output of its run under the conditions below, without waiting for the time to be over. It tells the owner which files it had to leave, because no record names them after that. A record can be trimmed only once the runtime says that it no longer holds the run. Before that, a request could bring back output that the trim had deleted, because ES treats a run without a record as today (section 7).",
@@ -240,10 +242,17 @@ const runRecordDecision = "- Run record (accepted direction; the submitter and t
 var runRecordRules = []string{
 	"- `status`, `logs`, `result` and `cancel` answer only the run's submitter. Any other allowed caller gets exactly the answer for a `run_id` that names no run: `404 execution_not_found` with the message `execution was not found`. " +
 		"While Nomad does not answer, both get `503 execution_runtime_unavailable`, because ES takes the same steps for both: it reads the run record, for `result` it checks the results root, and it looks the job up. For that caller ES reads no allocation, logs or result bytes, retains nothing and sends no stop request.",
+	"- When the run of another caller has a run record, ES takes the steps after that one with a `run_id` that it draws for this request and that names no run. So nothing that Nomad or a disk tells about the run can reach the answer. " +
+		"When such a run has no run record, ES looks up the run's own job, and for `result` opens the run's retained folder before and authenticates its record, when one exists. " +
+		"An answer about that job that ES cannot read, as when Nomad breaks it off, then gives `503 execution_runtime_unavailable`, which shows that the run is there.",
 	"- ES records the submitter in three places. The first decides: ES's own [run record](run_record.md), which ES stores for each run that it admits, before it creates anything for the run or sends Nomad the job. The submitter that it names is the run's submitter, whatever the other two places say. " +
 		"A run that an ES from before the run record submitted has none, and neither has one whose record was lost with the installation database. For such a run the other two places decide.",
-	"- A run that ES admitted and never tried to send to Nomad answers its submitter `404 execution_not_found` on these four routes too, and ES asks Nomad nothing about it.",
-	"- When ES cannot read the run record, `status`, `logs`, `result` and `cancel` answer every caller `503 execution_runtime_unavailable`, and ES asks Nomad nothing.",
+	"- A run whose run record says that it was never taken answers its submitter `404 execution_not_found` on these four routes too, and ES asks Nomad nothing about it. " +
+		"The record says so once ES has stored that it did not try to send the run to Nomad. " +
+		"Until then, and for good when ES could not store it or stopped before it did, the handoff is not confirmed, and ES asks Nomad for the run's job.",
+	"- ES holds the run records in memory as its installation database has them. It reads them when it starts, and does not start when it cannot. " +
+		"So these four routes wait for no disk under `state.dir`, and for no other request that stores something there, to learn what the run record says. " +
+		"Were ES ever unable to read one, they would answer every caller `503 execution_runtime_unavailable`, and ES would ask Nomad nothing.",
 	"ES serves a retained result only when both this record and the run record, where there is one, name the caller.",
 	"- Before the job lookup, ES reads its run record (section 4, run submitter). Right after the lookup it judges the caller: by the run record, or by the job's run submitter for a run that has no run record. A run the caller did not submit answers `execution_not_found`, before any allocation read.",
 }

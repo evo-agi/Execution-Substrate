@@ -49,9 +49,9 @@ const (
 	insertRunSQL = `INSERT INTO es_run (run_id, submitter, runtime, reference,
     decision_epoch, decision_sequence, decision_hash, opened_at, handoff, handoff_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'not_confirmed', NULL)`
-	loadRunSQL = `SELECT run_id, submitter, runtime, reference, decision_epoch,
+	loadRunsSQL = `SELECT run_id, submitter, runtime, reference, decision_epoch,
     decision_sequence, decision_hash, opened_at, handoff, handoff_at
-FROM es_run WHERE run_id = ?`
+FROM es_run`
 	loadHandoffSQL = `SELECT handoff FROM es_run WHERE run_id = ?`
 	setHandoffSQL  = `UPDATE es_run SET handoff = ?, handoff_at = ? WHERE run_id = ?`
 )
@@ -68,7 +68,8 @@ func (s *sqliteStore) AdmitRun(ctx context.Context, admit Decision, opening RunO
 	if err := checkRunOpening(admit, opening); err != nil {
 		return StoredDecision{}, DecisionRoom{}, err
 	}
-	return s.appendDecision(ctx, admit, func(ctx context.Context, tx *sql.Tx, stored StoredDecision, installation Installation, now time.Time) error {
+	record := RunRecord{RunOpening: opening, Handoff: HandoffNotConfirmed}
+	stored, room, err := s.appendDecision(ctx, admit, func(ctx context.Context, tx *sql.Tx, stored StoredDecision, installation Installation, now time.Time) error {
 		var exists int
 		err := tx.QueryRowContext(ctx, runExistsSQL, opening.RunID).Scan(&exists)
 		switch {
@@ -79,8 +80,36 @@ func (s *sqliteStore) AdmitRun(ctx context.Context, admit Decision, opening RunO
 		}
 		_, err = tx.ExecContext(ctx, insertRunSQL, opening.RunID, opening.Submitter, opening.Runtime, opening.Reference,
 			installation.Epoch, stored.Sequence, stored.Hash[:], now.UnixMilli())
+		record.Decision = RunDecision{Epoch: installation.Epoch, Sequence: stored.Sequence, Hash: stored.Hash}
+		record.OpenedAt = storedTime(now.UnixMilli())
 		return err
 	})
+	if err != nil {
+		return StoredDecision{}, DecisionRoom{}, err
+	}
+	s.keepRun(record)
+	return stored, room, nil
+}
+
+// storedTime is the time that the database holds as so many milliseconds.
+func storedTime(milliseconds int64) time.Time {
+	return time.UnixMilli(milliseconds).UTC()
+}
+
+// keepRun puts the record of one run, as the database now has it, in the place
+// of what the store knew of that run. The caller holds mu.
+func (s *sqliteStore) keepRun(record RunRecord) {
+	s.runsMu.Lock()
+	defer s.runsMu.Unlock()
+	s.runs[record.RunID] = record
+}
+
+// keepRuns puts runs in the place of every record that the store knew. The
+// caller holds mu.
+func (s *sqliteStore) keepRuns(runs map[string]RunRecord) {
+	s.runsMu.Lock()
+	defer s.runsMu.Unlock()
+	s.runs = runs
 }
 
 // checkRunOpening refuses an opening that does not name the admitted run, its
@@ -131,6 +160,8 @@ func (s *sqliteStore) SetHandoff(ctx context.Context, runID string, handoff RunH
 	if err != nil {
 		return err
 	}
+	at := s.now().UnixMilli()
+	changed := false
 	err = s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var stored any
 		err := tx.QueryRowContext(ctx, loadHandoffSQL, runID).Scan(&stored)
@@ -146,7 +177,7 @@ func (s *sqliteStore) SetHandoff(ctx context.Context, runID string, handoff RunH
 		}
 		switch RunHandoff(current) {
 		case HandoffNotConfirmed:
-			result, err := tx.ExecContext(ctx, setHandoffSQL, string(handoff), s.now().UnixMilli(), runID)
+			result, err := tx.ExecContext(ctx, setHandoffSQL, string(handoff), at, runID)
 			if err != nil {
 				return err
 			}
@@ -157,6 +188,7 @@ func (s *sqliteStore) SetHandoff(ctx context.Context, runID string, handoff RunH
 			if affected != 1 {
 				return fmt.Errorf("%w: the handoff of run %s changed under its write", ErrCorrupt, runID)
 			}
+			changed = true
 			return nil
 		case HandoffConfirmed, HandoffNeverTaken:
 			if current == string(handoff) {
@@ -177,44 +209,60 @@ func (s *sqliteStore) SetHandoff(ctx context.Context, runID string, handoff RunH
 		}
 		return err
 	}
+	if changed {
+		record := s.runs[runID]
+		record.Handoff, record.HandoffAt = handoff, storedTime(at)
+		s.keepRun(record)
+	}
 	return nil
 }
 
 func (s *sqliteStore) Run(ctx context.Context, runID string) (RunRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
+	if _, err := uncancelable(ctx); err != nil {
+		return RunRecord{}, err
+	}
+	s.runsMu.RLock()
+	defer s.runsMu.RUnlock()
+	if s.runs == nil {
 		return RunRecord{}, ErrClosed
 	}
-	ctx, err := uncancelable(ctx)
-	if err != nil {
-		return RunRecord{}, err
-	}
-	return loadRunRecord(ctx, s.conn, runID)
-}
-
-// loadRunRecord reads one row of es_run and checks it against the rules that
-// the table's constraints should have made hold. A row that breaks one is
-// damage, whatever wrote it.
-func loadRunRecord(ctx context.Context, q queryer, runID string) (RunRecord, error) {
-	var id, submitter, runtimeName, reference any
-	var epoch, sequence, hash, openedAt, handoff, handoffAt any
-	err := q.QueryRowContext(ctx, loadRunSQL, runID).Scan(&id, &submitter, &runtimeName, &reference,
-		&epoch, &sequence, &hash, &openedAt, &handoff, &handoffAt)
-	if errors.Is(err, sql.ErrNoRows) {
+	record, ok := s.runs[runID]
+	if !ok {
 		return RunRecord{}, fmt.Errorf("%w: %s", ErrNoRunRecord, runID)
 	}
-	if err != nil {
-		return RunRecord{}, mapError(err)
-	}
-	record, err := decodeRunRecord(id, submitter, runtimeName, reference, epoch, sequence, hash, openedAt, handoff, handoffAt)
-	if err != nil {
-		return RunRecord{}, err
-	}
-	if record.RunID != runID {
-		return RunRecord{}, fmt.Errorf("%w: a run record names run %q where %q was asked for", ErrCorrupt, record.RunID, runID)
-	}
 	return record, nil
+}
+
+// loadRunRecords reads every row of es_run and checks each against the rules
+// that the table's constraints should have made hold. A row that breaks one is
+// damage, whatever wrote it, and so are two rows of one run.
+func loadRunRecords(ctx context.Context, q rowsQueryer) (map[string]RunRecord, error) {
+	rows, err := q.QueryContext(ctx, loadRunsSQL)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	defer rows.Close()
+	runs := map[string]RunRecord{}
+	for rows.Next() {
+		var id, submitter, runtimeName, reference any
+		var epoch, sequence, hash, openedAt, handoff, handoffAt any
+		if err := rows.Scan(&id, &submitter, &runtimeName, &reference,
+			&epoch, &sequence, &hash, &openedAt, &handoff, &handoffAt); err != nil {
+			return nil, mapError(err)
+		}
+		record, err := decodeRunRecord(id, submitter, runtimeName, reference, epoch, sequence, hash, openedAt, handoff, handoffAt)
+		if err != nil {
+			return nil, err
+		}
+		if _, twice := runs[record.RunID]; twice {
+			return nil, fmt.Errorf("%w: run %q has two records", ErrCorrupt, record.RunID)
+		}
+		runs[record.RunID] = record
+	}
+	if err := rows.Err(); err != nil {
+		return nil, mapError(err)
+	}
+	return runs, nil
 }
 
 // decodeRunRecord checks the values of one es_run row and returns the record
@@ -294,7 +342,7 @@ func decodeRunRecord(id, submitter, runtimeName, reference, epoch, sequence, has
 			Epoch:    epochValue,
 			Sequence: sequenceValue,
 		},
-		OpenedAt: time.UnixMilli(openedValue).UTC(),
+		OpenedAt: storedTime(openedValue),
 		Handoff:  word,
 	}
 	copy(record.Decision.Hash[:], hashValue)
@@ -308,7 +356,7 @@ func decodeRunRecord(id, submitter, runtimeName, reference, epoch, sequence, has
 		if !ok {
 			return damaged("is confirmed or never taken and names no handoff time")
 		}
-		record.HandoffAt = time.UnixMilli(handoffValue).UTC()
+		record.HandoffAt = storedTime(handoffValue)
 	default:
 		return damaged("has a handoff word that is not one of the three")
 	}

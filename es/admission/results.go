@@ -47,34 +47,26 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 		return ExecutionResultBundle{}, err
 	}
 
+	locator = access.run
+
 	submitter := runSubmitterFrom(ctx)
-	if access.foreign {
-		submitter = runSubmitter{}
-	}
 	bundle, retained, runPair, retainedErr := s.readRetainedResultPair(locator, submitter)
 	if retained {
 		return bundle, nil
 	}
 	if retainedErr != nil && !runPair {
 		// The results root failed before ES opened this run's folder: every
-		// caller and run_id that reaches this read gets this answer, so it
-		// tells no caller anything about this run, and a topology failure is
-		// not replaced by a Nomad answer.
+		// run_id gets this answer, so it tells no caller anything about this
+		// run, and a topology failure never falls through to Nomad.
 		return ExecutionResultBundle{}, retainedErr
 	}
-	// A run record that names the caller decided before the kept result was
-	// read (run_record_access.go), and then the job's submitter is not
-	// compared again. A run record of another submitter, or a request without
-	// a caller, reads the kept result with the zero runSubmitter, so no kept
-	// result is served; after the runtime check and the job lookup the route
-	// refuses at the end, before an invalid pair's error (run_record_access.go).
-	// Without such a record, no retained record shows that the caller
-	// submitted the run, so answer as for a run_id without a retained bundle
-	// until the live job shows it: a caller that is not the run's submitter
-	// gets exactly the answer for a run that does not exist (contracts
-	// section 4, run submitter). An invalid pair of this run is answered only
-	// to its submitter, after the job lookup and nothing else: ES neither
-	// retains nor repairs it.
+	// No retained record shows that the caller submitted the run, so answer
+	// as for a run_id without a retained bundle. Unless the run record named
+	// the caller, that lasts until the live job shows it: a caller that is not
+	// the run's submitter gets exactly the answer for a run that does not
+	// exist (contracts section 4, run submitter). An invalid pair of this run
+	// is answered only to its submitter, after the job lookup and nothing
+	// else: ES neither retains nor repairs it.
 	if err := s.lifecycleRuntimeUnavailableError(); err != nil {
 		return ExecutionResultBundle{}, err
 	}
@@ -418,8 +410,7 @@ func (s *Service) readRetainedResultBundle(locator executionLocator, submitter r
 // readRetainedResultPair is readRetainedResultBundle that also reports
 // whether an error concerns the run's own pair (runPair true), found after
 // ES opened the run's folder, or the results root as a whole, found before
-// any of the run's own files, which every caller and run_id that reaches this
-// read gets alike.
+// any of the run's own files, which every run_id gets alike.
 func (s *Service) readRetainedResultPair(locator executionLocator, submitter runSubmitter) (bundle ExecutionResultBundle, ok bool, runPair bool, readErr *Error) {
 	if strings.TrimSpace(s.cfg.Execution.ResultsRootDir) == "" {
 		return ExecutionResultBundle{}, false, false, nil

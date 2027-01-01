@@ -76,8 +76,9 @@ type decision struct {
 	privateExecutionValue
 	record controlstate.DecisionRecord
 	// runs is the port to the run records of a :submit, when the Service has
-	// one.
-	runs controlstate.RunRecords
+	// one, and handoffs stores how the handoff of that run went.
+	runs     controlstate.RunRecords
+	handoffs *runHandoffs
 	// known holds everything but the outcome, the stage and the answer.
 	known controlstate.Decision
 	// judging is the mount that ES judges now, or nil while it judges the
@@ -97,7 +98,7 @@ func (s *Service) beginDecision(ctx context.Context, operation string) (context.
 	if s.decisions == nil {
 		return ctx, nil
 	}
-	d := &decision{record: s.decisions, runs: s.runs, stage: stageRequest, known: controlstate.Decision{
+	d := &decision{record: s.decisions, runs: s.runs, handoffs: &s.handoffs, stage: stageRequest, known: controlstate.Decision{
 		Operation: operation,
 		Caller:    grantcaller.From(ctx).Principal(),
 		Config:    s.decisionConfig,

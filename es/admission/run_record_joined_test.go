@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"execution-substrate/es/controlstate"
 )
@@ -284,7 +285,9 @@ func withJoinedRunRecordDatabase(t *testing.T, stateDir string, use func(control
 func (f *joinedRunRecordFixture) submit(t *testing.T) (SubmitResult, *Error) {
 	t.Helper()
 	ctx := WithRequestBody(testCallerContext(), []byte("joined run record submit request"))
-	return f.service.Submit(ctx, f.request)
+	result, refusal := f.service.Submit(ctx, f.request)
+	settleRunHandoffs(t, f.service)
+	return result, refusal
 }
 
 func (f *joinedRunRecordFixture) submitSuccess(t *testing.T) string {
@@ -329,12 +332,12 @@ func assertJoinedRunRecordMatchesUnknown(
 ) {
 	t.Helper()
 	for _, route := range lifecycleRoutes {
-		answer, err := route.call(fixture.service, ctx, runID)
+		answer, err := callSettled(t, route, fixture.service, ctx, runID)
 		if !reflect.DeepEqual(answer, zeroValueOf(answer)) {
 			t.Fatalf("%s answer = %+v, want the zero value", route.name, answer)
 		}
 		assertJoinedRunRecordError(t, route.name, err, wantErr)
-		unknownAnswer, unknownErr := route.call(fixture.service, ctx, accessUnknownRunID)
+		unknownAnswer, unknownErr := callSettled(t, route, fixture.service, ctx, accessUnknownRunID)
 		if !reflect.DeepEqual(answer, unknownAnswer) {
 			t.Fatalf("%s answer = %+v, unknown run answer = %+v", route.name, answer, unknownAnswer)
 		}
@@ -532,6 +535,7 @@ func TestRunRecordJoinedRegistrationRefusalConfirmsWhenJobShows(t *testing.T) {
 	}
 	restarted := newJoinedRunRecordFixtureAt(t, stateDir, standIn)
 	status, err := restarted.service.Status(testCallerContext(), runID)
+	settleRunHandoffs(t, restarted.service)
 	if err != nil {
 		t.Fatalf("submitter status after restart: %+v", err)
 	}
@@ -616,7 +620,7 @@ func TestRunRecordJoinedStopsBeforeNomadStoresNeverTaken(t *testing.T) {
 	}
 	restarted := newJoinedRunRecordFixtureAt(t, stateDir, standIn)
 	for _, route := range lifecycleRoutes {
-		answer, err := route.call(restarted.service, testCallerContext(), runID)
+		answer, err := callSettled(t, route, restarted.service, testCallerContext(), runID)
 		if !reflect.DeepEqual(answer, zeroValueOf(answer)) {
 			t.Fatalf("%s answer = %+v, want the zero value", route.name, answer)
 		}
@@ -639,6 +643,7 @@ func TestRunRecordJoinedSurvivesRestartWhenJobNamesNobody(t *testing.T) {
 	}
 	restarted := newJoinedRunRecordFixtureAt(t, stateDir, standIn)
 	status, err := restarted.service.Status(testCallerContext(), runID)
+	settleRunHandoffs(t, restarted.service)
 	if err != nil {
 		t.Fatalf("submitter status after restart: %+v", err)
 	}
@@ -659,6 +664,7 @@ func TestRunRecordJoinedLostDatabaseUsesJobMetaAgain(t *testing.T) {
 	fixture.stopDatabase(t)
 	restarted := newJoinedRunRecordFixtureAt(t, newTestStateDir(t), standIn)
 	status, err := restarted.service.Status(testCallerContext(), runID)
+	settleRunHandoffs(t, restarted.service)
 	if err != nil {
 		t.Fatalf("submitter status after database loss: %+v", err)
 	}
@@ -668,3 +674,76 @@ func TestRunRecordJoinedLostDatabaseUsesJobMetaAgain(t *testing.T) {
 	secondCtx := callerContext(context.Background(), testOtherCaller)
 	assertJoinedRunRecordMatchesUnknown(t, restarted, secondCtx, runID, executionNotFoundError())
 }
+
+// A request that keeps the installation database to itself, as one does while
+// the disk hangs under its write, holds up none of the four routes: not for the
+// submitter, not for another caller and not for a run that does not exist.
+func TestRunRecordJoinedRoutesAnswerWhileTheDatabaseIsBusy(t *testing.T) {
+	fixture := newJoinedRunRecordFixtureAt(t, newTestStateDir(t), newJoinedRunRecordNomad())
+	runID := fixture.submitSuccess(t)
+	busy := make(chan struct{})
+	goOn := make(chan struct{})
+	ended := make(chan error, 1)
+	holdOnce := sync.OnceFunc(func() {
+		close(busy)
+		<-goOn
+	})
+	go func() {
+		ended <- fixture.database.Decisions(context.Background(), 0, func(controlstate.StoredDecision) error {
+			holdOnce()
+			return nil
+		})
+	}()
+	select {
+	case <-busy:
+	case err := <-ended:
+		t.Fatalf("control: the database was read without an entry: %v", err)
+	case <-time.After(60 * time.Second):
+		t.Fatal("control: nothing keeps the database busy after 60 s")
+	}
+	waits := make(chan error, 1)
+	go func() { _, err := fixture.database.Installation(context.Background()); waits <- err }()
+	answered := make(chan struct{})
+	go func() {
+		defer close(answered)
+		other := callerContext(context.Background(), testOtherCaller)
+		for _, route := range lifecycleRoutes {
+			_, submitterErr := route.call(fixture.service, testCallerContext(), runID)
+			code := ""
+			if submitterErr != nil {
+				code = submitterErr.Code
+			}
+			if want := map[string]string{"logs": codeLogsUnavailable, "result": codeResultUnavailable}[route.name]; code != want {
+				t.Errorf("%s for the submitter: %+v, want the code %q of a run that Nomad has not started", route.name, submitterErr, want)
+			}
+			for what, err := range map[string]*Error{
+				"another caller's run": lastOf(route.call(fixture.service, other, runID)),
+				"an unknown run":       lastOf(route.call(fixture.service, other, accessUnknownRunID)),
+			} {
+				if err == nil || *err != *executionNotFoundError() {
+					t.Errorf("%s of %s: %+v, want %+v", route.name, what, err, executionNotFoundError())
+				}
+			}
+		}
+	}()
+	select {
+	case <-answered:
+	case <-time.After(60 * time.Second):
+		t.Error("the routes did not answer within 60 s while the database was busy")
+	}
+	select {
+	case err := <-waits:
+		t.Errorf("control: another read of the database did not wait: %v", err)
+	default:
+	}
+	close(goOn)
+	<-answered
+	if err := <-ended; err != nil {
+		t.Errorf("read the decisions: %v", err)
+	}
+	if err := <-waits; err != nil {
+		t.Errorf("read the installation: %v", err)
+	}
+}
+
+func lastOf(_ any, err *Error) *Error { return err }
