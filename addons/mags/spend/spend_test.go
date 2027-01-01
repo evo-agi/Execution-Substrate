@@ -1094,6 +1094,7 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.isDamaged("ledger")
+	f.store.runs[runID].failures = MaxRequests
 	f.isDamaged("ledger, again")
 	says("mags: the ledger of " + runID + " is damaged: it has no first line")
 	refused.Refuse(Asked{}, 400, "x")
