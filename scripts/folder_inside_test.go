@@ -247,8 +247,8 @@ os.chmod(auto, int(mode, 8))
 	}
 }
 
-// A file on the way is no folder, and a folder that is bad by its name and from
-// inside is named once.
+// A file on the way is no folder. A problem that a folder has by its name and
+// from inside, in the same words, is named once.
 func TestUpgradesNameEachFolderProblemOnce(t *testing.T) {
 	t.Parallel()
 
@@ -268,10 +268,10 @@ open(base + "/way/file", "w").close()
 	}
 }
 
-// Where the layout has a folder, entry_problem of the host updates names one
-// that cannot be entered, also when the look that asks whether it went away
-// fails too ("down"), or already the first look at it ("dead"). One that went
-// away is "nothing there".
+// Where the layout has a folder, entry_problem of the host updates names it for
+// each of these errors on the way in, also when the look that asks whether it
+// went away fails too ("down"), or already the first look at it ("dead"). When a
+// look at its name says that nothing is there, it is "nothing there".
 func TestHostUpdatesNameAFolderThatCannotBeEntered(t *testing.T) {
 	t.Parallel()
 
@@ -378,9 +378,9 @@ for folder in sys.argv[3:]:
 }
 
 // The folders on the way to the time stamp of the daily updates are not all of
-// the layout. check names one that cannot be entered too, and then doesn't say
-// that another account could write the stamp. A stamp that cannot be looked at is
-// no folder, so there the system's error says what is wrong.
+// the layout. On this host, check names the one that cannot be entered, and
+// doesn't say that another account could write the stamp. A stamp that cannot be
+// looked at is no folder, so there the system's error says what is wrong.
 func TestHostUpdatesCheckNamesAFolderOnTheWayToAStamp(t *testing.T) {
 	t.Parallel()
 	h := newInstalledHost(t)
