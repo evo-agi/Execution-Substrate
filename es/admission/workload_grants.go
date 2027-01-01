@@ -166,8 +166,9 @@ func newWorkloadGrantFacts(caller grantcaller.Caller, runtimeProfile string, art
 //
 // A zero ConnectionCaller carries no caller. ES admission reads the caller
 // to match workload grants and as the run submitter: :submit records it in
-// the run's job, and the lifecycle routes compare it with that record
-// (contracts section 4, run submitter). It never becomes ES request or
+// the run's record and in its job, and the lifecycle routes compare it with
+// the record, or with the job for a run without a record (contracts section 4,
+// run submitter). It never becomes ES request or
 // response grammar. A context without one matches no grant, so its run gets
 // no network; :submit refuses it, and the lifecycle routes answer it as for
 // a run that does not exist.

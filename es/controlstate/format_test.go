@@ -13,11 +13,46 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"execution-substrate/es/controlstate/controlstatetest"
 )
 
 // Databases of an older format are those of an ES from before the owner's
 // policy, which is still installed or can come back. So ES changes their
 // format only in a write that stores something about that policy.
+
+// formatThree makes a database of format 3, as ES made it before the owner's
+// policy: the database of formatTwo with the admit of one run and its record.
+func formatThree(t *testing.T) string {
+	t.Helper()
+	requireSchemaKept(t, 3, "472eecf34a7a922bb6cf6cc43d75b531ce4725acafb2b5adb40acb410ea2f3d3")
+	dir := newFolder(t)
+	controlstatetest.Write(t, filepath.Join(dir, FileName), 3)
+	return dir
+}
+
+// runOfFormatThree is the run record that formatThree holds.
+const runOfFormatThree = "run-0000000000000001"
+
+// requireRunKept says whether the database holds the run of formatThree as an
+// older ES stored it, or no run when it comes from an older format.
+func requireRunKept(t *testing.T, store Database, format int64) {
+	t.Helper()
+	if format < runRecordFormat {
+		if record, err := store.Run(context.Background(), runOfFormatThree); !errors.Is(err, ErrNoRunRecord) {
+			t.Fatalf("a database from before the run records holds the run %+v (%v)", record, err)
+		}
+		return
+	}
+	admit := decisionsOf(t, store, 1)[0]
+	requireSameRunRecord(t, runRecordOf(t, store, runOfFormatThree), RunRecord{
+		RunOpening: runOpening(admitted(runOfFormatThree)),
+		Decision:   RunDecision{Epoch: 3, Sequence: admit.Sequence, Hash: admit.Hash},
+		OpenedAt:   time.Date(2027, 1, 1, 17, 0, 0, 0, time.UTC),
+		Handoff:    HandoffConfirmed,
+		HandoffAt:  time.Date(2027, 1, 1, 17, 0, 1, 0, time.UTC),
+	})
+}
 
 func databaseBytes(t *testing.T, dir string) []byte {
 	t.Helper()
@@ -43,6 +78,7 @@ var olderFormats = []struct {
 }{
 	{1, formatOne, ""},
 	{2, formatTwo, "1"},
+	{3, formatThree, "1 2"},
 }
 
 func TestOnlyTheOwnerPolicyChangesAnOlderFormat(t *testing.T) {
@@ -62,11 +98,19 @@ func TestOnlyTheOwnerPolicyChangesAnOlderFormat(t *testing.T) {
 			if got := sequencesOf(entries); err != nil || got != older.entries || held.Count() != int64(len(entries)) {
 				t.Fatalf("the record has the entries %q and the range %+v (%v), want %q", got, held, err, older.entries)
 			}
-			// ES writes no entry before it has a policy, and an older ES would
-			// take an entry of this one for damage.
-			want := fmt.Sprintf("in format 3, and it has format %d", older.format)
+			requireRunKept(t, store, older.format)
+			// ES writes no entry and no run before it has a policy, and an older
+			// ES would take an entry of this one for damage.
+			want := fmt.Sprintf("in format 4, and it has format %d", older.format)
 			if _, _, err := store.AppendDecision(ctx, refused("early")); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), want) {
 				t.Fatalf("append: %v", err)
+			}
+			early := admitted("run-0000000000000002")
+			if _, _, err := store.AdmitRun(ctx, early, runOpening(early)); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), want) {
+				t.Fatalf("admit a run: %v", err)
+			}
+			if err := store.SetHandoff(ctx, runOfFormatThree, HandoffConfirmed); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), want) {
+				t.Fatalf("store a handoff: %v", err)
 			}
 			if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), want) {
 				t.Fatalf("check the record: %v", err)
@@ -93,7 +137,13 @@ func TestOnlyTheOwnerPolicyChangesAnOlderFormat(t *testing.T) {
 			addPolicy(t, store, 1)
 			// The same store goes on in the new format.
 			requirePolicies(t, store, 1)
+			requireRunKept(t, store, older.format)
 			appendTo(t, store, refused("after"))
+			later := admitted("run-0000000000000002")
+			admitRunTo(t, store, later, runOpening(later))
+			if err := store.SetHandoff(ctx, later.Run.ID, HandoffNeverTaken); err != nil {
+				t.Fatalf("store a handoff after the first policy: %v", err)
+			}
 			if err := store.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -108,8 +158,12 @@ func TestOnlyTheOwnerPolicyChangesAnOlderFormat(t *testing.T) {
 			}
 			// The record goes on from the entries it held, in the version ES
 			// writes now.
+			requireRunKept(t, store, older.format)
+			if record := runRecordOf(t, store, later.Run.ID); record.Handoff != HandoffNeverTaken || record.Decision.Sequence != int64(len(entries)+2) {
+				t.Fatalf("the first run after the policy has the record %+v", record)
+			}
 			after := decisionsOf(t, store, 0)
-			if len(after) != len(entries)+1 {
+			if len(after) != len(entries)+2 {
 				t.Fatalf("the record holds %+v", after)
 			}
 			for i, entry := range entries {
@@ -117,12 +171,12 @@ func TestOnlyTheOwnerPolicyChangesAnOlderFormat(t *testing.T) {
 					t.Fatalf("entry %d changed to %s", i+1, after[i].Entry)
 				}
 			}
-			last, previous := after[len(entries)], [32]byte{}
+			next, previous := after[len(entries)], [32]byte{}
 			if len(entries) > 0 {
 				previous = entries[len(entries)-1].Hash
 			}
-			if !strings.Contains(string(last.Entry), fmt.Sprintf(`"version":"v2"},"sequence":%d,"previous":"%s"`, len(entries)+1, DigestText(previous))) {
-				t.Fatalf("the record goes on with %s", last.Entry)
+			if !strings.Contains(string(next.Entry), fmt.Sprintf(`"version":"v2"},"sequence":%d,"previous":"%s"`, len(entries)+1, DigestText(previous))) {
+				t.Fatalf("the record goes on with %s", next.Entry)
 			}
 		})
 	}
@@ -134,8 +188,31 @@ func digestOfRevision(revision int64) [32]byte {
 }
 
 // The owner can trim the record of an ES from before the owner policy.
-func TestATrimKeepsFormatTwo(t *testing.T) {
+func TestATrimKeepsAnOlderFormat(t *testing.T) {
 	ctx := context.Background()
+	trimFirst := func(t *testing.T, dir string, format int64) Database {
+		store := openAt(t, dir)
+		first := decisionsOf(t, store, 0)[0]
+		if left, err := store.TrimDecisions(ctx, 1, first.Hash); err != nil || left != (DecisionRange{First: 2, Last: 2}) {
+			t.Fatalf("trim: %+v %v", left, err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := formatIn(t, dir); got != format {
+			t.Fatalf("a trim left format %d", got)
+		}
+		store = openAt(t, dir)
+		if got := sequencesOf(decisionsOf(t, store, 0)); got != "2" {
+			t.Fatalf("a trim left the entries %q", got)
+		}
+		return store
+	}
+	trimmed := trimFirst(t, formatThree(t), 3)
+	if runs := trimmed.(*sqliteStore).runs; len(runs) != 1 {
+		t.Fatalf("a trim left the runs %+v", runs)
+	}
+
 	dir := formatTwo(t)
 	store := openAt(t, dir)
 	first := decisionsOf(t, store, 0)
@@ -150,19 +227,7 @@ func TestATrimKeepsFormatTwo(t *testing.T) {
 	if err := rawExec(t, dir, fmt.Sprintf(`INSERT INTO es_decision (sequence, entry) VALUES (2, x'%x')`, second)); err != nil {
 		t.Fatal(err)
 	}
-	store = openAt(t, dir)
-	if left, err := store.TrimDecisions(ctx, 1, first[0].Hash); err != nil || left != (DecisionRange{First: 2, Last: 2}) {
-		t.Fatalf("trim: %+v %v", left, err)
-	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if format := formatIn(t, dir); format != 2 {
-		t.Fatalf("a trim left format %d", format)
-	}
-	if got := sequencesOf(decisionsOf(t, openAt(t, dir), 0)); got != "2" {
-		t.Fatalf("a trim left the entries %q", got)
-	}
+	trimFirst(t, dir, 2)
 }
 
 // A restore without a policy leaves the older ES a database it can start on.
@@ -195,6 +260,7 @@ func TestARestoreChangesAnOlderFormatOnlyForAPolicy(t *testing.T) {
 			if got := sequencesOf(decisionsOf(t, store, 0)); got != older.entries {
 				t.Fatalf("a restore left the entries %q", got)
 			}
+			requireRunKept(t, store, older.format)
 		})
 	}
 }
@@ -222,6 +288,37 @@ func TestAPolicyWithNoRoomLeavesTheOlderFormat(t *testing.T) {
 				}
 				if err := change(store); err == nil || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrCommitUnknown) {
 					t.Fatalf("with no room: %v", err)
+				}
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(databaseBytes(t, dir), before) {
+					t.Fatal("the database changed")
+				}
+			})
+		}
+	}
+}
+
+// A first policy that fails at any one of its statements leaves the older
+// format, whole.
+func TestAPolicyThatFailsAtAnyStatementLeavesTheOlderFormat(t *testing.T) {
+	ctx := context.Background()
+	first, digest := policyRevision(1)
+	for _, older := range olderFormats {
+		var steps []string
+		for format := older.format; format < schemaVersion; format++ {
+			steps = append(append(steps, upgradeOf(format)...), fmt.Sprintf("PRAGMA user_version = %d", format+1))
+		}
+		for i, step := range append(steps, addOwnerPolicySQL, raiseOwnerPolicySQL) {
+			name, _, _ := strings.Cut(step, "\n")
+			t.Run(fmt.Sprintf("format %d, statement %d: %s", older.format, i+1, name), func(t *testing.T) {
+				dir := older.make(t)
+				before := databaseBytes(t, dir)
+				store, fail := failingStoreAt(t, dir)
+				fail.statement, fail.statementErr = step, errors.New("the statement failed for the test")
+				if err := store.AddOwnerPolicy(ctx, first, digest); err == nil || errors.Is(err, ErrCommitUnknown) || !strings.Contains(err.Error(), "failed for the test") {
+					t.Fatalf("a policy whose statement fails: %v", err)
 				}
 				if err := store.Close(); err != nil {
 					t.Fatal(err)

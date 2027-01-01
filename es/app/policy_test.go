@@ -405,7 +405,7 @@ func TestPolicyCommandsSayToStopES(t *testing.T) {
 // On a host from before the owner policy, the commands that the owner needs
 // before the first install leave the database to the older ES.
 func TestOnlyTheFirstInstallChangesTheDatabaseOfAnOlderES(t *testing.T) {
-	for _, format := range []int64{1, 2} {
+	for _, format := range []int64{1, 2, 3} {
 		t.Run(fmt.Sprint("format ", format), func(t *testing.T) {
 			h := newPolicyHost(t)
 			database := filepath.Join(h.stateDir, controlstate.FileName)

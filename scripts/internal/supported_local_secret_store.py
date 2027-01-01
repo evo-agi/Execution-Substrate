@@ -44,6 +44,9 @@ def load_vault_setup():
 
 
 setup = load_vault_setup()
+# Its advice is for a host whose services run already. A proof starts them
+# after this tool.
+setup.advise_restart = lambda service: None
 
 
 def config_text(L, certificate: str, key: str) -> bytes:

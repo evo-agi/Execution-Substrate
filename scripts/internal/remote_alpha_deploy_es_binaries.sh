@@ -393,8 +393,8 @@ CONFIG_CHECKS = (
 # ownerPolicyFormat and schemaVersion in es/controlstate).
 STATE_DATABASE_NAME = "es-state.sqlite3"
 STATE_DATABASE_ID = b"ESST"
-OWNER_POLICY_FORMAT = 3
-STATE_DATABASE_NEWEST_FORMAT = 3
+OWNER_POLICY_FORMAT = 4
+STATE_DATABASE_NEWEST_FORMAT = 4
 # How the last line of the payload's es policy show ends when that ES takes the
 # policy it names (showPolicy in es/app/policy.go).
 OWNER_POLICY_TAKEN = "; the newest one installed, and this ES takes it"

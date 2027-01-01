@@ -604,7 +604,7 @@ func TestNewServiceStartsOnlyOverItsInstallationDatabase(t *testing.T) {
 	refused(t, dir, "state.dir "+dir+" has no owner policy, and ES runs nothing that the owner's rules do not permit: install revision 1 with es policy install")
 	// An ES that does not start for want of a policy leaves the database as it
 	// was, so on a host from before the owner policy the older ES starts again.
-	for _, format := range []int64{1, 2} {
+	for _, format := range []int64{1, 2, 3} {
 		older := filepath.Join(workspace, fmt.Sprint("format-", format))
 		if err := os.Mkdir(older, 0o700); err != nil {
 			t.Fatal(err)

@@ -130,9 +130,11 @@ var decisionRecordContract = []string{
 		"For a `:submit` that is before anything is staged or sent to Nomad. " +
 		"The message is `ES could not record its decision, so it admitted nothing: send the request again, and tell the operator if this repeats`.",
 	"- That holds for a refusal too, and not for the second entry of an admitted run: when ES cannot store that one, it only logs the failure, because the answer about the run says more.",
+	"- How the handoff of a run went is stored in the same database, beside the answer ([run record](run_record.md), section 5). When ES cannot store it, ES logs that, and the answer to the submit and the run stay as they are. " +
+		"In the rules below, a handoff that ES could not store counts like an entry that it could not store. A handoff takes no room in the record, and one that ES stores ends nothing that an earlier failure began.",
 	"- When the disk refuses to write an entry, as when it is full or a quota is used up, nothing was stored. " +
 		"ES answers as above, tries the disk again with the next request, and goes on without a restart once the disk takes entries again.",
-	"- When ES cannot tell whether the disk holds an entry, as after a disk error at the last sync of a write, the record takes no further entry, and ES answers every `:prepare` and `:submit` as above, until it is restarted: check the disk, then restart ES.",
+	"- When ES cannot tell whether the disk holds an entry, as after a disk error at the last sync of a write, the record takes no further entry, ES stores no further handoff of a run, and ES answers every `:prepare` and `:submit` as above, until it is restarted: check the disk, then restart ES.",
 	"- When the record is full, ES refuses every decision in the same way until the owner trims it. " +
 		"When one caller has no room left, ES refuses the requests of that caller in the same way until a trim has removed entries of it, and decides on those of the other callers as before.",
 	"- `GET /health` answers `\"ready\": false`, with `\"decision_record\": \"unavailable\"` under `readiness`, once ES knows that the record takes no entry from any caller: after a write of unknown outcome, while the record is full, while ES cannot read it, and after an entry that ES could not store because of an error of the disk or the database, until it has stored one again or the try below succeeds.",
@@ -163,6 +165,8 @@ var decisionRecordContract = []string{
 	"- A disk that hangs holds the request, past `http.write_timeout_seconds` too. " +
 		"When the disk goes on, ES goes on with it, but starts no run for a `:submit` that has ended by then (section 6). " +
 		"If ES had admitted that run, the second entry has the outcome `refuse`.",
+	"- While a disk that hangs holds the write of a run's handoff, `GET /health`, every `:prepare` and every `:submit` can wait with it, also after Nomad has taken the job. " +
+		"The run ID of a run that Nomad has confirmed does not wait for that write, and neither do `status`, `logs`, `result` and `cancel`.",
 	"- A caller that section 4 accepts can use up its own room in the record with requests, and ten such callers together can fill the record for everyone. " +
 		"A caller is one SPIFFE ID, so whoever can issue client certificates below an allowed path prefix can be all ten. " +
 		"Many requests of one caller also slow the others down, because ES stores one entry at a time.",
@@ -222,12 +226,13 @@ var decisionRecordProcedures = []string{
 	"- `GET /health` says that ES is not ready, with `\"decision_record\": \"unavailable\"`, once ES knows that the record takes no entry from any caller, and ES then logs the cause on a line that starts with `es health: the record of admission decisions takes no entry`. " +
 		"ES learns that the disk is full only from an entry that it cannot store, and it can say that it is ready while it still refuses every request (`.docs/execution_lifecycle/contracts.md`, section 5C). " +
 		"So look for the `503` and its line in the log too.",
-	"- The database has a format, 3 since it holds the owner policy. " +
+	"- The run records are one row for each run that ES admits, written with the entry of its admit. `es decisions export` does not print them, `es decisions trim` leaves them, and no command trims them yet. ES reads them all when it starts and keeps them in memory: for each run about 300 bytes and the length of its submitter's SPIFFE ID.",
+	"- The database has a format, 4 since it holds the owner policy. " +
 		"ES and its commands leave a database of an older format as it is until there is a policy to store: " +
-		"`es policy install` brings it to format 3 with the first revision, and `es state mark-restored` does with a `-highest-policy-revision` above 0. " +
-		"Both keep the installation, the floors and the record. " +
-		"An older ES refuses a database of format 3. So before you install the first policy on a host where you may go back, stop ES and copy the folder. " +
-		"To go back, stop ES, keep the folder of format 3 elsewhere for its record, put the copy in its place, and apply the restore rule above with the older ES. " +
+		"`es policy install` brings it to format 4 with the first revision, and `es state mark-restored` does with a `-highest-policy-revision` above 0. " +
+		"Both keep the installation, the floors, the record and the run records. " +
+		"An older ES refuses a database of format 4. So before you install the first policy on a host where you may go back, stop ES and copy the folder. " +
+		"To go back, stop ES, keep the folder of format 4 elsewhere for its record, put the copy in its place, and apply the restore rule above with the older ES. " +
 		"That ES keeps no floor for the owner policy. " +
 		"So when you upgrade it again, apply the restore rule with the new ES as well, before you install a policy: without `-highest-policy-revision` and `-policy-digest` from your record, the new ES would also start under a revision older than your newest.",
 }
@@ -288,14 +293,21 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 		"- No ES-owned checkpoint or terminal decision persistence: the record of admission decisions (section 14) says what ES admitted and refused, not how a run ended",
 	)
 	assertContainsAll(t, "lock inventory", compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")),
-		"| Lock | `es/controlstate:sqliteStore.mu:sync.Mutex` | The one connection to the installation database, which holds the database's lock for as long as it is open, its closed state, `decisionFailure error`, why the record of admission decisions did not take an entry, which stops further entries after one of unknown outcome, and `entriesOf map[string]int64`, how many entries of that record each caller has | `sqliteStore.Close`; "+
-			"`sqliteStore.AppendDecision`, which writes `decisionFailure` and `entriesOf`; `sqliteStore.CheckDecisionRecord`, which writes `decisionFailure`; `sqliteStore.TrimDecisions` and `sqliteStore.verify`, which write `entriesOf` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.ConfirmFloor`, `sqliteStore.AddOwnerPolicy`, `sqliteStore.OwnerPolicyRevisions`, `sqliteStore.AppendDecision`, `sqliteStore.CheckDecisionRecord`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.verify` | One open installation database, one ES process |",
+		"| Lock | `es/controlstate:sqliteStore.mu:sync.Mutex` | The one connection to the installation database, which holds the database's lock for as long as it is open, its closed state, `decisionFailure error`, why the last entry of the record of admission decisions or the last handoff of a run was not stored, which stops further entries and handoffs after one of unknown outcome, and `entriesOf map[string]int64`, how many entries of that record each caller has | `sqliteStore.Close`; "+
+			"`sqliteStore.AppendDecision` and `sqliteStore.AdmitRun`, which write `decisionFailure` and `entriesOf`; `sqliteStore.SetHandoff` and `sqliteStore.CheckDecisionRecord`, which write `decisionFailure`; `sqliteStore.TrimDecisions` and `sqliteStore.verify`, which write `entriesOf` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.ConfirmFloor`, `sqliteStore.AddOwnerPolicy`, `sqliteStore.OwnerPolicyRevisions`, `sqliteStore.AppendDecision`, `sqliteStore.AdmitRun`, `sqliteStore.SetHandoff`, `sqliteStore.CheckDecisionRecord`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.verify` | One open installation database, one ES process |",
+		"| Lock | `es/controlstate:sqliteStore.runsMu:sync.RWMutex` | `runs map[string]RunRecord`, the run records that ES knows to be stored in the installation database | `sqliteStore.keepRuns`, called by `sqliteStore.verify` and `sqliteStore.Close`; `sqliteStore.keepRun`, called by `sqliteStore.AdmitRun` and `sqliteStore.SetHandoff` once their transaction is stored | `sqliteStore.Run` | "+
+			"One open installation database, one ES process. No call holds it while it waits for the disk, and a call that holds both locks took `sqliteStore.mu` first. |",
 	)
 	assertContainsAll(t, "map beside a lock", compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")),
-		"It also finds one map, `sqliteStore.entriesOf`: how many entries each caller has in the record of admission decisions. "+
+		"It also finds three maps. `sqliteStore.entriesOf` says how many entries each caller has in the record of admission decisions. "+
 			"The stored record is what counts: `sqliteStore.verify` counts it anew each time the database is opened, and ES holds the database's lock while it is open. "+
-			"The map says only whether the record has room for one more entry of a caller, and is no claim, lease or run state.",
-		"any map beside a synchronization field except `sqliteStore.entriesOf` (§7.4),",
+			"The map says only whether the record has room for one more entry of a caller, and is no claim, lease or run state. "+
+			"`sqliteStore.runs` holds the run records, so that what a run record says is known without waiting for the disk. "+
+			"The stored rows are what counts here too: `sqliteStore.verify` reads them each time the database is opened, and a write reaches the map only once it is stored. "+
+			"`runHandoffs.waiting` names the runs whose handoff is being stored, so that each has one write at a time. "+
+			"It decides nothing about a run, and what it held is gone when ES stops. "+
+			"The scan reaches it through `Service.handoffs` and `decision.handoffs`, and through the two fields that name a Service, `Service.trustModelOwner` and `handoffOwner.service`.",
+		"any map beside a synchronization field except `sqliteStore.entriesOf`, `sqliteStore.runs` and `runHandoffs.waiting` (§7.4),",
 	)
 	assertContainsAll(t, "reliable submit commissioning gate", compactText(mustRead(t, ".docs/execution_lifecycle/reliable_submit_operational_handoff.md")),
 		"| `CP-DECISION-RECORD` | Every delivery that ES admits or refuses on this path has an entry in the record of ES's admission decisions (`.docs/execution_lifecycle/contracts.md`, section 5C), the admit before the provider can send the job, and ES admits nothing that it cannot record. "+

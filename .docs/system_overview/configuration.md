@@ -924,10 +924,11 @@ Minimal vault-auth example:
 `state.dir` names the folder of ES's installation database,
 `es-state.sqlite3`. Today it holds the installation (a random 32-byte ID and
 an epoch), ES's trust floor (`.docs/system_overview/contracts.md`, section 8,
-"Trust floor"), the owner policy with its own floor ("The owner policy" below)
-and the record of ES's admission decisions
-(`.docs/execution_lifecycle/contracts.md`, section 5C); further control state
-of the installation is to join this database rather than a second store.
+"Trust floor"), the owner policy with its own floor ("The owner policy" below),
+the record of ES's admission decisions
+(`.docs/execution_lifecycle/contracts.md`, section 5C) and the run records
+(`.docs/execution_lifecycle/run_record.md`); further control state of the
+installation is to join this database rather than a second store.
 
 - `state.dir` must be an absolute path without a trailing slash, `.` or `..`,
   in valid UTF-8, with no control character such as a line break or a tab and
@@ -1022,7 +1023,9 @@ of the installation is to join this database rather than a second store.
   before you start ES, which would otherwise run on the restored floor. The
   record of admission decisions goes on after the copy's newest entry; what ES
   recorded after the copy was made is only in the database you replaced and in
-  what you exported. When the database is lost with no copy, run `es state
+  what you exported. A run that ES admitted after the copy was made has no run
+  record then: its Nomad job and its kept result say who submitted it, as long
+  as they are there. When the database is lost with no copy, run `es state
   init` with `<n>` instead, and raise EGS the same way. That makes a new
   installation with a new ID, so it needs a new revision 1 of the owner policy.
 - `es state mark-restored` sets the owner policy's floor in the same way, with
@@ -1041,9 +1044,11 @@ of the installation is to join this database rather than a second store.
   part-way can leave a file that ES and `es state init` both refuse; remove the
   files in `state.dir` and run `es state init` again. Removing them removes the
   owner policy and the record of admission decisions too: export the record
-  first, as below. When `-highest-policy-revision` was too high or
-  `-policy-digest` was wrong, ES does not start: put the same copy in place
-  again and run `es state mark-restored` with the right ones.
+  first, as below. It also removes the run records, and then a run's Nomad job
+  and its kept result say who submitted it, as long as they are there. When
+  `-highest-policy-revision` was too high or `-policy-digest` was wrong, ES does
+  not start: put the same copy in place again and run `es state mark-restored`
+  with the right ones.
 - Read the record of admission decisions with ES stopped, as the user ES runs
   as: `es decisions export -config <es.json> > <file>`. It writes the entries
   to standard output as they are stored, the oldest first, one JSON object on
@@ -1104,15 +1109,20 @@ of the installation is to join this database rather than a second store.
   from an entry that it cannot store, and it can say that it is ready while it
   still refuses every request (`.docs/execution_lifecycle/contracts.md`, section
   5C). So look for the `503` and its line in the log too.
-- The database has a format, 3 since it holds the owner policy. ES and its
+- The run records are one row for each run that ES admits, written with the
+  entry of its admit. `es decisions export` does not print them, `es decisions
+  trim` leaves them, and no command trims them yet. ES reads them all when it
+  starts and keeps them in memory: for each run about 300 bytes and the length of
+  its submitter's SPIFFE ID.
+- The database has a format, 4 since it holds the owner policy. ES and its
   commands leave a database of an older format as it is until there is a policy
-  to store: `es policy install` brings it to format 3 with the first revision,
+  to store: `es policy install` brings it to format 4 with the first revision,
   and `es state mark-restored` does with a `-highest-policy-revision` above 0.
-  Both keep the installation, the floors and the record. An older ES refuses a
-  database of format 3. So before you install the first policy on a host where
-  you may go back, stop ES and copy the folder. To go back, stop ES, keep the
-  folder of format 3 elsewhere for its record, put the copy in its place, and
-  apply the restore rule above with the older ES. That ES keeps no floor for
+  Both keep the installation, the floors, the record and the run records. An
+  older ES refuses a database of format 4. So before you install the first
+  policy on a host where you may go back, stop ES and copy the folder. To go
+  back, stop ES, keep the folder of format 4 elsewhere for its record, put the
+  copy in its place, and apply the restore rule above with the older ES. That ES keeps no floor for
   the owner policy. So when you upgrade it again, apply the restore rule with
   the new ES as well, before you install a policy: without
   `-highest-policy-revision` and `-policy-digest` from your record, the new ES
@@ -1698,7 +1708,8 @@ repo-derived AGS runtime inputs remain:
 - AGS client cert `/etc/execution-substrate/tls/ags-client-cert.pem`
 - AGS client key `/etc/execution-substrate/tls/ags-client-key.pem`
 - ARS root CA `/etc/execution-substrate/tls/runtime-ca.pem`
-- signer material location `/etc/execution-substrate/ags.json`
+- signing key in the secret store, named by `signer.key_name` in `/etc/execution-substrate/ags.json`
+- files that AGS logs in to the secret store with: `vault-ca.pem`, `ags.pem` and `ags-key.pem` in `/etc/execution-substrate/secret-store`
 - no AGS-local state directory
 - journald/stdout logging only
 - systemd unit path `/etc/systemd/system/ags.service`
@@ -1899,7 +1910,8 @@ repo-derived EGS runtime inputs remain:
 - EGS-readable server cert `/etc/execution-substrate/egs-tls/egs-server-cert.pem`
 - EGS-readable server key `/etc/execution-substrate/egs-tls/egs-server-key.pem`
 - EGS-readable client CA / runtime root CA `/etc/execution-substrate/egs-tls/runtime-ca.pem`
-- signer material location `/etc/execution-substrate/egs.json`
+- signing key in the secret store, named by `signer.key_name` in `/etc/execution-substrate/egs.json`
+- files that EGS logs in to the secret store with: `vault-ca.pem`, `egs.pem` and `egs-key.pem` in `/etc/execution-substrate/secret-store`
 - runtime-trust policy location `/etc/execution-substrate/egs.json`
 - publication metadata location `/etc/execution-substrate/egs.json`
 - no EGS-local writable state paths
@@ -1914,10 +1926,10 @@ EGS reads the shared paths above only until the host is hardened:
 `scripts/remote_alpha_harden_egs_service.sh` reads them when a host's
 pre-hardening `egs.json` still names the shared TLS directory, copies them into
 `/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated
-paths. After that step, and on any later run, EGS reads only the dedicated
-paths under `/etc/execution-substrate/egs-tls`. AGS keeps reading
-`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't
-remove it.
+paths. After that step, and on any later run, EGS reads its server cert, its
+server key and its client CA only from `/etc/execution-substrate/egs-tls`. AGS
+keeps reading `/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA,
+so don't remove it.
 
 The repo-owned host-local hardening command for that EGS de-root step is
 `scripts/remote_alpha_harden_egs_service.sh`. It must be run as root,

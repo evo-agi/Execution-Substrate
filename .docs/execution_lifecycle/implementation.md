@@ -131,12 +131,15 @@ These labels matter because implementation shape and public contract are related
 | `es/admission/owner_policy.go` | Opening the owner policy at start, and asking its rules about a run, its network and each of its mounts (`contracts.md`, section 5D). The document, the signatures and the evaluation are in `es/ownerpolicy`, and its storage and floor in `es/controlstate` | Rule text or rule ids in a public answer, rules from a request or from `es.json`, an evaluator outside ES's process | ES decides what may run by what the owner signed, and by nothing a caller or another service can supply |
 | `es/admission/static_script_payload.go` | The one read of a `static-script` payload and the check of its shape | Judging what the script does, CP prompt/workspace parsing | The bytes that were checked are the bytes that run |
 | `es/admission/decision_record.go` | What ES puts into its record of admission decisions for one `:prepare` or `:submit`, the refusal when an entry cannot be stored, and the log line of each entry | How the record is stored, checked and trimmed (`es/controlstate/decision.go`), what a run does after its admission, any decision | This keeps admits and refusals in one record without letting an entry decide |
+| `es/admission/run_record_submit.go` | Storing the opening of a run's record in the transaction of its admit, and how the run's handoff went | How the record is stored (`es/controlstate/run_record.go`), the end of a run | This is what lets ES know a run's submitter before the run exists |
+| `es/admission/run_record_handoff.go` | Storing how a run's handoff went beside the requests that find it out, one write at a time for each run | What the handoff was (`es/admission/submit.go`, `es/admission/run_record_access.go`), how it is stored (`es/controlstate/run_record.go`) | This keeps that write from holding up the run ID of a run that Nomad has confirmed, and the four routes that answer about a run |
+| `es/admission/run_record_access.go` | Who may ask about a run or cancel it, by the run record, and confirming a handoff once Nomad shows the run | The job's submitter, which decides for a run without a run record (`es/admission/run_submitter.go`), a run's state | This keeps another caller's request about a run with a run record on the steps of one about a run that does not exist |
 | `es/admission/executionpackage.go` | Run-scoped staging layout, container-visible runtime layout, payload staging, reserved result-path staging, and shared mount-spec/wrapper assembly inputs | Artifact verification, lifecycle projection, public DTOs | This localizes the current submit-side package-resolution and staging conventions |
 | `es/admission/runtimeprofile.go` | Runtime-profile selection, the profile's image and artifact type, and the owner's limits of `agent/v1` | Package-kind redesign, lifecycle semantics, secret brokerage | This keeps the one place that names ES's runtime profiles small |
 | `es/admission/authorityhandoff.go` | Bounded non-secret authority handoff DTO assembly and recovery from submitted runtime specs | Live credential state, policy approval state, scheduler identity, lifecycle storage | This keeps the CP-consumable handoff read surface grounded in facts ES selected and injected |
 | `es/admission/resolved_execution_plan.go` | Private admitted-request ownership, one pre-side-effect resolved-plan freeze, captured submit material, and narrow typed post-freeze projections | Public DTOs, reliable-submit binding/witness/custody, lifecycle truth, scheduler reconciliation | This prevents submit decisions and material from being re-derived or re-read after side effects begin |
-| `es/admission/submit.go` | Post-freeze `Submit` orchestration, execution-locator creation, run projection, retained staging custody, typed Nomad job assembly (including the run submitter's job meta), one Nomad submission, and unchanged receipt construction | Pre-freeze source resolution, lifecycle projection after submission, an ES run store | This is where ES crosses from the frozen private plan into the current real execution handoff |
-| `es/admission/lifecycle.go` | `Status`, `Logs`, `Cancel`, internal execution-locator resolution, Nomad lookup helpers, the run submitter check, projected-allocation policy use, and terminal-result retention triggers | Any ES-owned lifecycle store, retry orchestration, allocation aggregation | This is the post-submit lifecycle projection path |
+| `es/admission/submit.go` | Post-freeze `Submit` orchestration, execution-locator creation, run projection, retained staging custody, typed Nomad job assembly (including the run submitter's job meta), one Nomad submission, and unchanged receipt construction | Pre-freeze source resolution, lifecycle projection after submission, a store of run states | This is where ES crosses from the frozen private plan into the current real execution handoff |
+| `es/admission/lifecycle.go` | `Status`, `Logs`, `Cancel`, internal execution-locator resolution, Nomad lookup helpers, the run submitter check after the lookup, projected-allocation policy use, and terminal-result retention triggers | Any ES-owned lifecycle store, retry orchestration, allocation aggregation | This is the post-submit lifecycle projection path |
 | `es/admission/results.go` | Retained result bundle lookup, idempotent tar.gz packaging of `/execution/run/result`, and result endpoint service behavior | Output semantics, Control Plane checkpoint meaning, lifecycle ownership | This keeps the retained-result slice narrow and ES-owned without turning it into orchestration state |
 | `es/admission/runtimeidentity.go` | Reserved runtime path definitions, endpoint env conventions, run-scoped endpoint derivation, overlap validation | Endpoint implementation, token minting, token population | This is the boundary guardrail for runtime-identity handoff |
 | `es/admission/mounts.go` | Runtime mount request validation, mount artifact revalidation, mount staging and archive extraction inside the run-scoped execution-package layout | General artifact publication, lifecycle state | This is where mount side effects and mount-specific trust checks live |
@@ -601,13 +604,16 @@ Where ES stops and Nomad takes over:
 
 - `resolveExecutionLocator` trims and validates `run_id` against `^run-[0-9a-f]{16}$`.
 - `resolveExecutionLocator` resolves the current internal locator whose scheduler lookup is `exec-<run_id>`.
-- `fetchJob` reads the Nomad job summary.
-- `runSubmitterError` (`es/admission/run_submitter.go`) compares the job's
+- `accessRunRecord` (`es/admission/run_record_access.go`) reads the run record. It ends the request when ES cannot read the record, and for the submitter of a run whose record says that it was never taken. When the run has a record that does not name the caller, as for a request without a caller, it draws a run ID that names no run, and the route goes on with that one, so that every later step is the one of a run that does not exist.
+- `fetchRunJob` asks Nomad for the job (`fetchJob`). When that gives no error and the handoff of the submitter's run was not confirmed, it calls `runHandoffs.store` to store the handoff as confirmed. Neither function checks that Nomad's answer names the job. `result` serves a retained bundle before this step.
+- For a run without a run record, `runSubmitterError` (`es/admission/run_submitter.go`) compares the job's
   `execution_substrate.run_submitter` meta with the caller in the request
-  context, byte for byte, right after `fetchJob`. A missing or different
-  submitter returns the same `404 execution_not_found` error `fetchJob`
-  returns for a job Nomad does not hold, so no allocation, log, stop or
-  retention call follows for a caller that is not the run's submitter.
+  context, byte for byte, right after `fetchJob`. With a run record,
+  `accessRunRecord` has decided before `fetchJob`, and for the submitter the
+  job's meta is not compared. A missing or different submitter returns the same
+  `404 execution_not_found` error `fetchJob` returns for a job Nomad does not
+  hold, so no allocation, log, stop or retention call follows for a caller that
+  is not the run's submitter.
 - `observeRun` reads the job's allocations, with one request and after `fetchJob`, applies the explicit current projected-allocation policy (`projectAllocations`), and says whether the run is over and with which exit code ([contracts](contracts.md) section 12).
 - Once the job is `dead` and Nomad is done with every allocation (`nomadAllocation.done`), `observeRun` reads the run's `platform` folder (`readRunFolder`). It tries up to five times, because ES refuses its folders while the host's mounts change, and Docker changes them whenever a container starts or ends. The supervisor's `run-ended.json` (`es/internal/runend`) decides that the run is over, with which exit code, and which allocation did the work. Without it, Nomad must show how every allocation ended (`nomadTaskState.endSeen`), and a `run-started` file whose start Nomad does not show, or a folder that is gone, keeps the run from being over: ES answers `404 execution_not_found` when Nomad shows no allocation or only refused starts, and `running` otherwise.
 - The status path derives the public `lifecycle_projection` fact from implementation-private Nomad lifecycle observation inputs, without exposing Nomad job IDs, allocation IDs, or backend revision structure.
@@ -615,7 +621,7 @@ Where ES stops and Nomad takes over:
 
 Status path:
 
-- Fetch job summary and check the run submitter.
+- Read the run record, fetch job summary and check the run submitter.
 - Build a minimal `ExecutionStatusResult` with `lifecycle_projection.source = "nomad"` and an opaque same-run read-coordination `lifecycle_projection.revision`.
 - Add `outcome_evidence` with `source = "nomad"`, the current observation label (`nomad_job_projection`, `nomad_projected_allocation`, or `nomad_task_state_projection`), the same lifecycle projection token, and whether provider terminal state was observed.
 - Recover `authority_handoff` from the submitted runtime spec when the internal ES handoff metadata and submitted environment are present.
@@ -631,7 +637,7 @@ Status path:
 
 Logs path:
 
-- Fetch job summary and check the run submitter.
+- Read the run record, fetch job summary and check the run submitter.
 - Resolve the currently projected allocation.
 - Require task `task` to be in `running` or `dead`.
 - If the run is over, attempt result retention before fetching stdout, so that
@@ -642,13 +648,13 @@ Logs path:
 
 Cancel path:
 
-- Fetch job summary and check the run submitter.
+- Read the run record, fetch job summary and check the run submitter.
 - Stop the job through Nomad with `purge=false`.
 - Return bounded cancel receipt with outcome evidence `nomad_stop_request_accepted` and `provider_terminal_observed = false`, without exposing Nomad job identifiers publicly or claiming the workload has stopped.
 
 **Implementation invariants**
 
-- ES does not consult any ES-owned run store for lifecycle lookup.
+- ES consults its run record only for who may ask and for the handoff. What a run does is read from Nomad.
 - `projectAllocations` is the only allocation-selection logic in the current implementation.
 - Post-submit lifecycle reads are read-through from Nomad rather than reconstructed from staging directories or ES memory. How a run ended is the one exception: the supervisor's end record in the run's staging folder goes before what Nomad says ([contracts](contracts.md) section 12).
 - The lifecycle projection revision is a same-run status read token only; callers may compare it for the same run, and no lifecycle write path accepts it as a precondition.
@@ -1196,7 +1202,7 @@ The most important implementation facts are backed by integration tests:
 - Result integration coverage confirms an allowed caller can submit a current-slice static-script workload, wait for terminal status, fetch the retained result bundle while the same staging root remains, receive `404 result_not_found` for terminal runs with no result files, receive `403` as a disallowed caller, and repeat result fetches idempotently.
 - `es/admission/runtimeidentity_test.go` confirms reserved runtime path overlap is rejected while `/execution/mounts/...` remains allowed.
 - `es/app/observability_integration_test.go` confirms inbound request wrapping and outbound dependency-edge logging, including trace propagation across ES -> ARS health checks.
-- `es/app/execution_loop_integration_test.go` confirms the end-to-end implementation path can drive publish -> prepare -> submit -> status/logs summaries without an ES-owned run store.
+- `es/app/execution_loop_integration_test.go` confirms the end-to-end implementation path can drive publish -> prepare -> submit -> status/logs summaries, with the run's states read from Nomad.
 
 Operator helper ownership in the current slice:
 
@@ -1232,7 +1238,7 @@ Operator helper ownership in the current slice:
 - `Prepare` is a bounded but live code path.
 - `Prepare` and `Submit` now share one internal admission helper instead of maintaining separate admission pipelines.
 - ES stores its admission decisions in its installation database, and what an entry says decides nothing (`es/controlstate/decision.go`, contracts section 5C). The entries are no run state.
-- ES has no lifecycle store and uses one explicit internal execution-locator policy whose current lookup is `run_id -> exec-<run_id>`.
+- ES has no lifecycle store (its run record holds the submitter and the handoff, and no state) and uses one explicit internal execution-locator policy whose current lookup is `run_id -> exec-<run_id>`.
 - Lifecycle uses one explicit projected-allocation policy instead of a broader allocation model.
 - Log retrieval is a minimal single-allocation stdout path.
 - Result retrieval is a retained tar.gz bundle path for `/execution/run/result`, not a broad output platform.
@@ -1250,7 +1256,7 @@ These are active implementation choices, not automatically permanent design comm
 
 **Deliberate absences**
 
-- No run persistence
+- No persistence of run states
 - No background lifecycle workers
 - No retry or reschedule orchestration
 - No multi-allocation aggregation

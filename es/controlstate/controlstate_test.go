@@ -274,8 +274,8 @@ func TestInitMakesANewInstallationWithTheGivenFloor(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if storedApplicationID != 0x45535354 || storedVersion != 3 {
-		t.Fatalf("the database has application ID 0x%x and format %d, want 0x45535354 and format 3", storedApplicationID, storedVersion)
+	if storedApplicationID != 0x45535354 || storedVersion != 4 {
+		t.Fatalf("the database has application ID 0x%x and format %d, want 0x45535354 and format 4", storedApplicationID, storedVersion)
 	}
 	store := openAt(t, dir)
 	stored, err := store.Installation(context.Background())
@@ -1000,7 +1000,7 @@ func TestOpenRefusesADatabaseOfAnotherKindFormatOrSchema(t *testing.T) {
 		want      error
 	}{
 		"another application ID":          {`PRAGMA application_id = 1`, ErrUnsupported},
-		"a newer format":                  {`PRAGMA user_version = 4`, ErrUnsupported},
+		"a newer format":                  {`PRAGMA user_version = 5`, ErrUnsupported},
 		"an older format than its schema": {`PRAGMA user_version = 1`, ErrCorrupt},
 		"a dropped trigger of the record": {`DROP TRIGGER es_decision_kept`, ErrCorrupt},
 		"no format":                       {`PRAGMA user_version = 0`, ErrUnsupported},
@@ -1332,10 +1332,11 @@ func TestControlStateChildProcess(t *testing.T) {
 // stored. "confirm" does the same with ConfirmFloor, writing "ok
 // <revision>", and "append" with AppendDecision, writing "ok <sequence>".
 // "policy" opens dir, writes "start" and installs revision 1 of the owner's
-// policy, which brings a database of format 1 to the current format. "init" writes "start" and makes the installation database in dir
-// with the trust floor at 7. "read" opens the database file with SQLite
-// itself, as another program would, reads the floor in a transaction it
-// keeps open, writes "start", and holds that read until it is killed.
+// policy, which brings a database of format 1 to the current format. "init"
+// writes "start" and makes the installation database in dir with the trust
+// floor at 7. "read" opens the database file with SQLite itself, as another
+// program would, reads the floor in a transaction it keeps open, writes
+// "start", and holds that read until it is killed.
 func runChild(mode, dir string) int {
 	ctx := context.Background()
 	switch mode {

@@ -229,7 +229,7 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 	const holds = "es.service has <database> open, as an ES that started under an owner policy does"
 	const runsWithout = "es.service runs and is not seen to have <database> open, so the check cannot tell whether the new ES would start, " +
 		"and nothing is installed: run the check again, and if it says the same, stop es.service only once the new es policy show says that this ES takes the policy, and check once more"
-	const tooNew = "<database> has format 4, and the new ES reads formats up to 3, so it would not start, and nothing is installed: deploy an ES that reads it"
+	const tooNew = "<database> has format 5, and the new ES reads formats up to 4, so it would not start, and nothing is installed: deploy an ES that reads it"
 	const noPolicy = "<database> has no owner policy, so the new ES would not start, and nothing is installed: " + firstOwnerPolicyAdvice
 	const notADatabase = "<database> is not an installation database, so the new ES would not start, and nothing is installed"
 	for name, tc := range map[string]struct {
@@ -246,8 +246,9 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 		asked bool
 	}{
 		"a running ES from before the record of decisions": {host: olderFormat(1), classification: "blocker", summary: noPolicy, blockers: "owner_policy"},
-		"a running ES from before the owner policy":        {host: olderFormat(2), classification: "blocker", summary: noPolicy, blockers: "owner_policy"},
-		"a stopped ES from before the owner policy": {host: olderFormat(2), state: "inactive/dead", classification: "blocker", summary: noPolicy,
+		"a running ES from before the run records":         {host: olderFormat(2), classification: "blocker", summary: noPolicy, blockers: "owner_policy"},
+		"a running ES from before the owner policy":        {host: olderFormat(3), classification: "blocker", summary: noPolicy, blockers: "owner_policy"},
+		"a stopped ES from before the owner policy": {host: olderFormat(3), state: "inactive/dead", classification: "blocker", summary: noPolicy,
 			blockers: "service_posture owner_policy"},
 		"no installation database": {host: func(t *testing.T, f esBinaryDeploymentFixture) { replaceStateDatabase(t, f, func(string) {}) },
 			classification: "blocker", summary: "<state.dir> has no installation database, so the new ES would not start, and nothing is installed: " +
@@ -474,7 +475,7 @@ func TestRemoteAlphaESBinaryDeploymentAppliesOnceTheOwnerPolicyIsInstalled(t *te
 		})
 	}
 	without := apply(t, func(f esBinaryDeploymentFixture) {
-		replaceStateDatabase(t, f, func(path string) { controlstatetest.Write(t, path, 2) })
+		replaceStateDatabase(t, f, func(path string) { controlstatetest.Write(t, path, 3) })
 	})
 	if without.err == nil || without.summary["overall_classification"] != "blocker" || !strings.Contains(fmt.Sprint(without.summary["blockers"]), firstOwnerPolicyAdvice) ||
 		readIfExists(without.fixture.MutationLogPath) != "<missing>" || readIfExists(without.fixture.LiveESBinaryPath) != "old es live binary\n" {

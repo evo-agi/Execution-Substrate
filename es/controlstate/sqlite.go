@@ -27,11 +27,13 @@ const (
 	applicationID = 0x45535354
 	// schemaVersion is the newest format, which Init makes. Open takes a
 	// database of an older one as it is, and raiseFormat brings it to this one.
-	schemaVersion = 3
-	// decisionFormat and ownerPolicyFormat are the first formats with the
-	// record of admission decisions and with the owner's policy.
+	schemaVersion = 4
+	// decisionFormat, runRecordFormat and ownerPolicyFormat are the first
+	// formats with the record of admission decisions, with the run records and
+	// with the owner's policy.
 	decisionFormat    = 2
-	ownerPolicyFormat = 3
+	runRecordFormat   = 3
+	ownerPolicyFormat = 4
 	// maxTrustFloor is the highest trust sequence floor Init and Restore
 	// set: one below the highest sequence EGS can sign, so that EGS can
 	// still publish above it. A floor is never lowered.
@@ -47,13 +49,16 @@ const (
 // with it, so a database whose rules were changed, a dropped trigger among
 // them, is refused.
 func schemaOf(format int64) []schemaObject {
+	older := slices.Concat([]schemaObject{installationTable, trustFloorTable}, installationRules, floorRules)
 	switch format {
 	case 1:
-		return slices.Concat([]schemaObject{installationTable, trustFloorTable}, installationRules, floorRules)
+		return older
 	case 2:
-		return slices.Concat([]schemaObject{installationTable, trustFloorTable}, installationRules, floorRules, decisionSchema)
+		return slices.Concat(older, decisionSchema)
+	case 3:
+		return slices.Concat(older, decisionSchema, runRecordSchema)
 	case schemaVersion:
-		return slices.Concat([]schemaObject{installationTable, floorTable}, installationRules, floorRules, decisionSchema, ownerPolicySchema)
+		return slices.Concat([]schemaObject{installationTable, floorTable}, installationRules, floorRules, decisionSchema, runRecordSchema, ownerPolicySchema)
 	}
 	return nil
 }
@@ -77,8 +82,8 @@ WHEN NEW.singleton IS NOT OLD.singleton OR NEW.installation_id IS NOT OLD.instal
 BEGIN SELECT RAISE(ABORT, 'the installation ID never changes and the epoch never goes down'); END`},
 }
 
-// trustFloorTable is the table of the floors in formats 1 and 2, which have
-// the trust sequence only.
+// trustFloorTable is the table of the floors before ownerPolicyFormat. It
+// has the trust sequence only.
 var trustFloorTable = schemaObject{"table", "es_floor", `CREATE TABLE es_floor (
     name TEXT PRIMARY KEY CHECK (name IN ('egs_trust_sequence')),
     value INTEGER NOT NULL CHECK (value >= 0),
@@ -87,7 +92,7 @@ var trustFloorTable = schemaObject{"table", "es_floor", `CREATE TABLE es_floor (
     epoch INTEGER NOT NULL CHECK (epoch >= 1)
 ) STRICT`}
 
-// floorTable is the table of the floors since format 3.
+// floorTable is the table of the floors since ownerPolicyFormat.
 var floorTable = schemaObject{"table", "es_floor", `CREATE TABLE es_floor (
     name TEXT PRIMARY KEY CHECK (name IN ('egs_trust_sequence', 'owner_policy_revision')),
     value INTEGER NOT NULL CHECK (value >= 0),
@@ -156,6 +161,8 @@ func upgradeOf(format int64) []string {
 	case 1:
 		return statements(decisionSchema)
 	case 2:
+		return statements(runRecordSchema)
+	case 3:
 		// SQLite cannot change the CHECK of a table, so the floors move to a
 		// new one. Its triggers come after the rows, which are not first
 		// writes.
@@ -212,6 +219,15 @@ type sqliteStore struct {
 	// entriesOf says how many entries of the record each caller has. The table
 	// is what counts: Open reads it, and each stored entry and trim follows.
 	entriesOf map[string]int64
+	// runsMu guards runs. No call holds it while it waits for the disk, so Run
+	// answers while a write hangs. A call that holds both locks took mu first.
+	runsMu sync.RWMutex
+	// runs is each run record as ES knows it to be stored, by run ID: Open
+	// reads them, and each opening and handoff follows once its write has
+	// succeeded. After ErrCommitUnknown the database can hold a write that runs
+	// lacks, until the database is opened again. It is nil before Open has read
+	// them and after Close.
+	runs map[string]RunRecord
 	// maxDecisions, maxDecisionsPerCaller and now are MaxDecisions,
 	// MaxDecisionsPerCaller and the clock; tests set others.
 	maxDecisions          int64
@@ -224,7 +240,9 @@ type sqliteStore struct {
 // another kind or format, one that fails SQLite's quick check or this
 // package's rules, and one that another process holds. It leaves a database of
 // an older format as it is, so that an older ES can go on with it: that
-// database has no owner policy, and in format 1 no record of decisions.
+// database has no owner policy, before runRecordFormat no run records, and
+// before decisionFormat no record of decisions. It takes no entry, no run and no
+// handoff until a write about the owner policy brings it to the current format.
 func Open(ctx context.Context, dir string) (Database, error) {
 	path, err := databasePath(dir)
 	if err != nil {
@@ -579,6 +597,7 @@ func (s *sqliteStore) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.keepRuns(nil)
 	connErr := s.conn.Close()
 	dbErr := s.db.Close()
 	if connErr != nil {
@@ -737,7 +756,8 @@ func (s *sqliteStore) verify(ctx context.Context) error {
 	if err := rows.Err(); err != nil {
 		return mapError(err)
 	}
-	// SQLite adds an automatic index for each TEXT primary key.
+	// SQLite adds an automatic index for each TEXT primary key. es_run needs none:
+	// without a rowid, the table itself is ordered by its key.
 	expected := map[string]schemaObject{"sqlite_autoindex_es_floor_1": {kind: "index", name: "sqlite_autoindex_es_floor_1"}}
 	for _, object := range objects {
 		expected[object.name] = object
@@ -771,6 +791,13 @@ func (s *sqliteStore) verify(ctx context.Context) error {
 		return err
 	}
 	s.entriesOf = entriesOf
+	runs := map[string]RunRecord{}
+	if format >= runRecordFormat {
+		if runs, err = loadRunRecords(ctx, s.conn); err != nil {
+			return err
+		}
+	}
+	s.keepRuns(runs)
 	return nil
 }
 
@@ -868,6 +895,10 @@ func uncancelable(ctx context.Context) (context.Context, error) {
 
 type queryer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+type rowsQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
 func loadInstallation(ctx context.Context, q queryer) (Installation, error) {
@@ -1048,7 +1079,12 @@ func syncFolder(dir string) error {
 }
 
 func isOwnError(err error) bool {
-	for _, own := range []error{ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown, ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed, ErrRecordFull, ErrCallerRoomUsed, ErrDecisionTooLong, ErrNotInRecord} {
+	for _, own := range []error{
+		ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown,
+		ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed,
+		ErrRecordFull, ErrCallerRoomUsed, ErrDecisionTooLong, ErrNotInRecord,
+		ErrNoRunRecord, ErrRunRecorded, ErrHandoffKnown,
+	} {
 		if errors.Is(err, own) {
 			return true
 		}

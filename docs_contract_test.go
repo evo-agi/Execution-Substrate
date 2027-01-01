@@ -11909,6 +11909,8 @@ func TestRemoteSupportedHostAlphaAGSServiceHardeningSliceIsDocumented(t *testing
 		"`not_claimed.new_remote_happy_path_proof`",
 		"`/usr/local/lib/execution-substrate/bin/ags`",
 		"`/etc/execution-substrate/ags.json`",
+		"signing key in the secret store, named by `signer.key_name` in `/etc/execution-substrate/ags.json`",
+		"files that AGS logs in to the secret store with: `vault-ca.pem`, `ags.pem` and `ags-key.pem` in `/etc/execution-substrate/secret-store`",
 		"AGS bind `https://<box LAN address>:8444`",
 		"`/etc/execution-substrate/tls/ags-server-cert.pem`",
 		"`/etc/execution-substrate/tls/ags-server-key.pem`",
@@ -12179,11 +12181,14 @@ func TestRemoteSupportedHostAlphaEGSServiceHardeningSliceIsDocumented(t *testing
 			"`scripts/remote_alpha_harden_egs_service.sh` reads them when a host's " +
 			"pre-hardening `egs.json` still names the shared TLS directory, copies them into " +
 			"`/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated paths.",
-		"After that step, and on any later run, EGS reads only the dedicated paths under `/etc/execution-substrate/egs-tls`.",
+		"After that step, and on any later run, EGS reads its server cert, its server key and its client CA only from `/etc/execution-substrate/egs-tls`.",
+		"signing key in the secret store, named by `signer.key_name` in `/etc/execution-substrate/egs.json`",
+		"files that EGS logs in to the secret store with: `vault-ca.pem`, `egs.pem` and `egs-key.pem` in `/etc/execution-substrate/secret-store`",
 		"AGS keeps reading `/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't remove it.",
 		"keeps EGS config, the pre-hardening source TLS material, and the inline signer material in that config root-owned",
 	}
 	forbidden := []string{
+		"signer material location",
 		"current source server cert `/etc/execution-substrate/tls/egs-server-cert.pem`",
 		"current source server key `/etc/execution-substrate/tls/egs-server-key.pem`",
 		"current source client CA / runtime root CA `/etc/execution-substrate/tls/runtime-ca.pem`",
@@ -12201,7 +12206,7 @@ func TestRemoteSupportedHostAlphaEGSServiceHardeningSliceIsDocumented(t *testing
 		"`scripts/remote_alpha_harden_egs_service.sh` reads them when a host's " +
 		"pre-hardening `egs.json` still names the shared TLS directory, copies them into " +
 		"`/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated paths. " +
-		"After that step, and on any later run, EGS reads only the dedicated paths under " +
+		"After that step, and on any later run, EGS reads its server cert, its server key and its client CA only from " +
 		"`/etc/execution-substrate/egs-tls`. AGS keeps reading " +
 		"`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't remove it."
 	assertContainsAll(t, ".docs/system_overview/configuration.md EGS shared TLS", configuration, egsSharedTLS)
@@ -12674,8 +12679,8 @@ func TestPrivateReplayProgressSynchronizationInventoryDocsContract(t *testing.T)
 			}
 		}
 	}
-	if len(want) != 58 {
-		t.Fatalf("expected 58 exact structural fields, got %d", len(want))
+	if len(want) != 62 {
+		t.Fatalf("expected 62 exact structural fields, got %d", len(want))
 	}
 	admission := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
 	section := docSection(t, admission, "### 7.4 Exact synchronized mutable-state inventory", "### 7.5 Rejected A3 topology inventory")
@@ -12763,7 +12768,7 @@ func checkPrivateReplayProgressSynchronizationInventory(section string, want map
 			return fmt.Errorf("missing exact field %q", field)
 		}
 	}
-	if counts["Lock"] != 9 || counts["Atomic"] != 4 || counts["Reference"] != 45 {
+	if counts["Lock"] != 11 || counts["Atomic"] != 4 || counts["Reference"] != 47 {
 		return fmt.Errorf("synchronization category counts differ: %v", counts)
 	}
 	for field, roles := range permitRoles {
@@ -12774,7 +12779,7 @@ func checkPrivateReplayProgressSynchronizationInventory(section string, want map
 	text := compactText(section)
 	for _, rule := range []string{
 		"non-test production source under `./es/...` and `./cmd/es/...`",
-		"58 structurally synchronization-bearing fields: nine direct lock fields, four `atomic.Bool` fields, and 45 transitive reference, request or wrapper fields",
+		"62 structurally synchronization-bearing fields: eleven direct lock fields, four `atomic.Bool` fields, and 47 transitive reference, request or wrapper fields",
 		"private replay path remains runtime-unwired",
 		"SQLite owns committed claim, progress, key and grant/use state",
 		"no package-level synchronization authority",
@@ -13455,7 +13460,7 @@ func TestRunSubmitterDocsContract(t *testing.T) {
 	contract := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
 	for _, required := range []string{
 		"**Run submitter (current contract invariant)**",
-		"`status`, `logs`, `result` and `cancel` answer only the run's submitter. Any other allowed caller gets exactly the answer for a `run_id` that names no run: `404 execution_not_found` with the message `execution was not found`.",
+		"`status`, `logs`, `result` and `cancel` answer only the run's submitter. Any other allowed caller gets exactly the answer for a `run_id` that names no run, but for the one exception at the end of the next point. As a rule that is `404 execution_not_found` with the message `execution was not found`.",
 		"its job meta under `execution_substrate.run_submitter`.",
 		"`:submit` refuses, before any staging or Nomad effect, a request whose context carries no authenticated caller.",
 		"A job without that meta belongs to a run that an ES from before this rule submitted, before the rule took effect or during a rollback to such an ES (see the bullet on rolling ES back, below). It has no recorded submitter and answers `execution_not_found` to every caller, the caller that submitted it included. A result with only a `result.commit.v1` record was retained by such an ES and is never served: while Nomad holds a job that names the caller as its submitter, that caller gets `result_unavailable` (section 9), and every other answer is `execution_not_found`. ES migrates, repairs and deletes nothing: the operator can still read them on the host.",
@@ -13467,7 +13472,7 @@ func TestRunSubmitterDocsContract(t *testing.T) {
 		"Rolling ES back to a build from before this rule undoes it until ES is upgraded again: the older ES answers every run to every allowed caller, and it reads only `result.commit.v1` records, so a result retained under `result.commit.v2` answers `result_unavailable` on it. The older ES neither changes nor replaces a v2 record, so after the upgrade those results answer their submitters again. What the older ES did stays after the upgrade: the runs it submitted have no run submitter, and the results it retained have only a `result.commit.v1` record, so they answer as the bullet on a job without that meta says, to their submitter too.",
 		"Only ES's Nomad token, and the host's root-only Nomad management token, may write jobs in ES's Nomad namespace, so that value is ES's own record; the workload can read it, as it can the rest of its job meta (`NOMAD_META_` environment variables).",
 		"For that caller ES reads no allocation, logs or result bytes, retains nothing and sends no stop request.",
-		"For `result`, ES does open the run's retained folder and authenticate its record, when one exists, before that answer.",
+		"When such a run has no run record, ES looks up the run's own job, and for `result` opens the run's retained folder before and authenticates its record, when one exists.",
 	} {
 		if !strings.Contains(contract, required) {
 			t.Errorf("lifecycle contract missing run submitter rule %q", required)
@@ -13501,19 +13506,20 @@ func TestRunSubmitterDocsSentences(t *testing.T) {
 		".docs/execution_lifecycle/contracts.md": {
 			"Every run ES submits records its run submitter: the authenticated caller of the `:submit` that created it, as its canonical SPIFFE ID.",
 			"A keyed run's submitter is the caller its claim is bound to.",
-			"ES keeps no run store for this.",
-			"It records the submitter in the two places the lifecycle routes already read.",
+			"The other two places are the job and the retained result.",
 			"The Nomad job ES registers carries the submitter's SPIFFE ID in its job meta under `execution_substrate.run_submitter`.",
 			"The retained-result record `result.commit.v2` carries the SHA-256 of the submitter's SPIFFE ID under its HMAC (section 9), so `result` keeps answering the submitter, and only the submitter, after Nomad has removed the job.",
+			"ES serves a retained result only when both this record and the run record, where there is one, name the caller.",
 			"Through the API that cannot happen.",
 			"To stop another caller's run, such as a revoked caller's, the operator stops its Nomad job on the host (runbook \"Governed Execution ES Revoke An Artifact Or Signer\", step 5).",
 			"The term is run submitter, not run owner, so that a later rule can add a run owner distinct from the submitter, for example when a proxy submits for someone else.",
 			"No such owner exists today: access follows the submitter only.",
-			"Limits: the answers are the same, their timing is not claimed to be.",
+			"Limits: the timing of these answers is not claimed to be the same.",
 			"A name issued again to another holder would get the name's earlier runs, so a revoked name is never issued again.",
 			"The same caller is the run submitter of the run a `:submit` creates (section 4, run submitter).",
-			"Right after the job lookup, ES compares the job's run submitter with the authenticated caller (section 4, run submitter).",
-			"A run the caller did not submit answers `execution_not_found`, before any allocation read.",
+			"Before the job lookup, ES reads its run record (section 4, run submitter).",
+			"That record decides who may ask. For a run that has none, the job's run submitter decides, right after the lookup.",
+			"A run the caller did not submit gets the answer that section 4 gives it, before any allocation read.",
 			"| Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |",
 			"| Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |",
 			"| Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |",
@@ -13521,31 +13527,33 @@ func TestRunSubmitterDocsSentences(t *testing.T) {
 			"`run_id` validation, internal execution-locator resolution and the run submitter check follow the same rules as `status`.",
 			"`run_id` validation, internal execution-locator resolution and the run submitter check follow the same rules as `status`.",
 			"`result` answers only the run's submitter (section 4, run submitter).",
-			"ES serves a retained bundle when its authenticated record names the caller as submitter, without asking Nomad.",
-			"Otherwise it answers as it would for a `run_id` with no retained bundle: it needs the runtime, looks the job up and checks the job's run submitter, so a caller that is not the submitter gets `execution_not_found`, or `execution_runtime_unavailable` while Nomad cannot answer, exactly as for a `run_id` that names no run.",
-			"Only a caller that the record or the live job shows to be the submitter ever gets `result_unavailable` or `result_not_found`.",
-			"A record that is invalid, or a final with only a `result.commit.v1` record, therefore answers `result_unavailable` only while Nomad still holds the job and the job names the caller, and `execution_not_found` once Nomad has removed it.",
+			"ES serves a retained bundle when its authenticated record names the caller as submitter, and the run record, where there is one, names no other.",
+			"It then asks Nomad nothing.",
+			"Otherwise it answers as it would for a `run_id` with no retained bundle: it needs the runtime, looks the job up and checks the run submitter, so a caller that is not the submitter gets the answer that section 4 gives it.",
+			"But for a staging root or a results root that fails its checks (below), only a caller that one of these records or the live job shows to be the submitter ever gets `result_unavailable` or `result_not_found`.",
+			"A retained-result record that is invalid, or a final with only a `result.commit.v1` record, therefore answers `result_unavailable` only while Nomad still holds the job and the caller is the run submitter, and `execution_not_found` once Nomad has removed it.",
 			"For such a pair ES asks Nomad only for the job: it reads no allocation and neither retains nor repairs the pair.",
-			"A results root that fails its checks before ES opens the run's own folder answers `result_unavailable` at once and without Nomad, alike for every caller and every `run_id`, so a topology failure never falls through to Nomad.",
+			"A staging root or a results root that fails its checks before ES opens the run's own folder answers `result_unavailable`, alike for every caller and every `run_id`, so a topology failure never falls through to Nomad.",
+			"ES reads the run record before all of this (section 4): a run whose record says that it was never taken answers its submitter `execution_not_found`, also while one of them fails its checks.",
 			"The private record is `<results_root>/<run_id>/result.commit.v2`, mode `0600`, separate from `ownership-normalization.json`.",
 			"It is at most 1024 bytes (513 with the longest identifiers) and has exactly eleven LF-terminated ASCII lines, with no extra bytes:",
 			"```text es-retained-result-commit-v2 store_id=<identifier> key_id=<identifier> run_id=run-<16 lowercase hex digits> submitter_sha256=<64 lowercase hex digits> root=<16 lowercase hex device>:<16 lowercase hex inode>:d run_dir=<16 lowercase hex device>:<16 lowercase hex inode>:d final=<16 lowercase hex device>:<16 lowercase hex inode>:f length=<16 lowercase hex digits> sha256=<64 lowercase hex digits> mac=<64 lowercase hex digits> ```",
-			"`submitter_sha256` is the SHA-256 of the run submitter's canonical SPIFFE ID (section 4, run submitter), taken from the job's run submitter after the caller was checked against it; retention happens only after that check.",
+			"`submitter_sha256` is the SHA-256 of the run submitter's canonical SPIFFE ID (section 4, run submitter), taken from the caller after it was checked against the run record or, without one, the job's run submitter; retention happens only after that check.",
 			"Version 1 of the record, `result.commit.v1` with first line `es-retained-result-commit-v1`, at most 512 bytes, had no submitter line.",
 			"ES no longer reads or writes it: a final with only a v1 record is a final without a valid record.",
 			"ES confirms the job exists and that the caller submitted it, then issues a stop request to Nomad.",
-			"The run submitter check (section 4) reads the job this lookup names;",
-			"ES keeps no other record of who submitted a run while it runs.",
-			"`execution_not_found` is a lifecycle observation absence on the current Nomad-backed lookup for the supplied `run_id`, or the same answer to a caller that is not the run's submitter (section 4, run submitter), or the answer for a run that Nomad no longer shows and that is not known to have ended (section 12).",
+			"The run submitter check (section 4) reads ES's run record, and the job that this lookup names only for a run that has none.",
+			"It does not imply a run record exists behind every `run_id`: a run that an ES from before the run record submitted has none.",
+			"`execution_not_found` is a lifecycle observation absence on the current Nomad-backed lookup for the supplied `run_id`, or the same answer to a caller that is not the run's submitter (section 4, run submitter), or the answer for a run that Nomad no longer shows and that is not known to have ended (section 12), or for a run whose run record says that it was never taken (section 4).",
 		},
 		".docs/execution_lifecycle/implementation.md": {
-			"| `es/admission/submit.go` | Post-freeze `Submit` orchestration, execution-locator creation, run projection, retained staging custody, typed Nomad job assembly (including the run submitter's job meta), one Nomad submission, and unchanged receipt construction | Pre-freeze source resolution, lifecycle projection after submission, an ES run store | This is where ES crosses from the frozen private plan into the current real execution handoff |",
-			"| `es/admission/lifecycle.go` | `Status`, `Logs`, `Cancel`, internal execution-locator resolution, Nomad lookup helpers, the run submitter check, projected-allocation policy use, and terminal-result retention triggers | Any ES-owned lifecycle store, retry orchestration, allocation aggregation | This is the post-submit lifecycle projection path |",
+			"| `es/admission/submit.go` | Post-freeze `Submit` orchestration, execution-locator creation, run projection, retained staging custody, typed Nomad job assembly (including the run submitter's job meta), one Nomad submission, and unchanged receipt construction | Pre-freeze source resolution, lifecycle projection after submission, a store of run states | This is where ES crosses from the frozen private plan into the current real execution handoff |",
+			"| `es/admission/lifecycle.go` | `Status`, `Logs`, `Cancel`, internal execution-locator resolution, Nomad lookup helpers, the run submitter check after the lookup, projected-allocation policy use, and terminal-result retention triggers | Any ES-owned lifecycle store, retry orchestration, allocation aggregation | This is the post-submit lifecycle projection path |",
 			"The lifecycle handlers, like `decodeAuthorizedExecutionRequest`, put the caller the connection authenticated in the request context (`admission.WithAuthenticatedCaller`), so the service checks it against the run's submitter.",
 			"A missing or different submitter returns the same `404 execution_not_found` error `fetchJob` returns for a job Nomad does not hold, so no allocation, log, stop or retention call follows for a caller that is not the run's submitter.",
-			"Fetch job summary and check the run submitter.",
-			"Fetch job summary and check the run submitter.",
-			"Fetch job summary and check the run submitter.",
+			"Read the run record, fetch job summary and check the run submitter.",
+			"Read the run record, fetch job summary and check the run submitter.",
+			"Read the run record, fetch job summary and check the run submitter.",
 			"The selected R1 refinement hashes the compressed writer output, keeps and rechecks the candidate descriptor, verifies the installed winner, and exclusively publishes a bounded authenticated `result.commit.v2` record, which also binds the SHA-256 of the run submitter's SPIFFE ID and which a reader serves only to that submitter.",
 		},
 		".docs/execution_lifecycle/reliable_submit_operational_handoff.md": {
@@ -13558,8 +13566,8 @@ func TestRunSubmitterDocsSentences(t *testing.T) {
 			"authenticated `result.commit.v2` is private result-byte eligibility evidence plus the binding of the result to its run submitter, which `result` checks against the caller; it is not execution success, lifecycle truth or reliable-submit state; legacy unmarked finals, and finals with only a `result.commit.v1` record, stay unavailable",
 		},
 		".docs/system_overview/contracts.md": {
-			"ES answers status, logs, result and cancel only for the run's submitter, the caller that submitted it; any other caller gets the `execution_not_found` answer of a run that does not exist.",
-			"The submitter is recorded in the Nomad job's meta and in the retained-result record, not in an ES run store (`.docs/execution_lifecycle/contracts.md` section 4, run submitter)",
+			"ES answers status, logs, result and cancel only for the run's submitter, the caller that submitted it; as a rule, any other caller gets the `execution_not_found` answer of a run that does not exist.",
+			"The submitter is recorded in ES's run record, which decides, and in the Nomad job's meta and the retained-result record, which decide for a run without a run record (`.docs/execution_lifecycle/contracts.md` section 4, run submitter)",
 		},
 		".docs/system_overview/remote_supported_host_alpha.md": {
 			"`revoke` does not stop or list the runs the caller already submitted.",
@@ -15505,10 +15513,10 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 	}
 	assertContainsAll(t, "a rotation keeps what the carry-over reads", remote,
 		"A backup of the rotation that moved the host to the store, and every older one, holds private keys: its `ags.json` and `egs.json` have them. Once the rotated host has run its smoke test, delete those two files, and treat any copy of `/etc/execution-substrate` from that time as secret.",
-		"Keep the rest of the folder, of every rotation: the Revoke runbook's step 7 reads its `ars-index.json` and its `es.json`, which hold no private key, to carry over the revocations of the records this rotation retired.",
+		"And the Revoke runbook's step 7 reads its `ars-index.json` and its `es.json`, which hold no private key, to carry over the revocations of the records this rotation retired.",
 		"Without that `ars-index.json` and `es.json`, a revocation of such a record lapses at the move to claims schema v2.",
 		"A backup whose `es.json` trusts the AGS key the repository's example configurations published, as a host's first rotation left it, is the exception: anyone could have sealed its records, so step 7 refuses it; delete that folder whole.",
-		"Once they are deleted, the folder can no longer be rolled back, and `check` and `apply` read only a finished rotation's records (`summary.json`, `rollback-started.json`, `rollback.json`), not its copies.")
+		"Once they are deleted, the folder can no longer be rolled back. `check` and `apply` go on: of a finished rotation they need only the records (`summary.json`, `rollback-started.json`, `rollback.json`), and `es.json` with `manifest.json`, which hold no private key and show which keys the rotation replaced.")
 	assertContainsNone(t, "a rotation keeps what the carry-over reads", remote,
 		"delete the rotation's backup folder, since it holds the old private keys")
 	assertContainsAll(t, "ES and EGS boundaries", boundaries,

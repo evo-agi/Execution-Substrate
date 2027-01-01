@@ -265,7 +265,8 @@ func (f *decisionFixture) policy(rules string) {
 }
 
 // Every refusal gets one entry that names the stage ES stopped at, the exact
-// answer, and what ES had established by then, no more and no less.
+// answer, and what ES had established by then, no more and no less. None makes
+// a run record.
 func TestEveryRefusalIsRecordedWithWhatESKnewWhenItStopped(t *testing.T) {
 	both := []string{OperationPrepare, OperationSubmit}
 	submit := []string{OperationSubmit}
@@ -350,8 +351,8 @@ func TestEveryRefusalIsRecordedWithWhatESKnewWhenItStopped(t *testing.T) {
 	} {
 		for _, operation := range test.operations {
 			t.Run(test.name+"/"+operation, func(t *testing.T) {
-				f := newDecisionFixture(t)
-				test.change(f)
+				f := newRunRecordFixture(t)
+				test.change(f.decisionFixture)
 				runID, refusal := f.run(operation)
 				if refusal == nil || refusal.Status != test.status || refusal.Code != test.code || !strings.HasPrefix(refusal.Message, test.message) {
 					t.Fatalf("answer %+v, want %d %s %q", refusal, test.status, test.code, test.message)
@@ -360,6 +361,7 @@ func TestEveryRefusalIsRecordedWithWhatESKnewWhenItStopped(t *testing.T) {
 				if runID != "" || f.nomad.count() != 0 {
 					t.Fatalf("a refused %s made run %q and %d Nomad jobs", operation, runID, f.nomad.count())
 				}
+				f.requireNoRunRecord()
 				assertDirectoryEmpty(t, f.stagingRoot)
 			})
 		}
@@ -681,7 +683,7 @@ func TestASubmitThatEndsBeforeItsAdmitIsRecordedAsRefused(t *testing.T) {
 		{"the time is over while ES asks Nomad", context.DeadlineExceeded, true, http.StatusServiceUnavailable, codeExecutionRuntimeUnavailable, "execution runtime is unavailable"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			f := newDecisionFixture(t)
+			f := newRunRecordFixture(t)
 			ctx, end := context.WithCancelCause(f.context())
 			defer end(nil)
 			known, stage := knowsRequest, "request"
@@ -701,6 +703,7 @@ func TestASubmitThatEndsBeforeItsAdmitIsRecordedAsRefused(t *testing.T) {
 			if f.nomad.count() != 0 {
 				t.Error("ES sent Nomad the job of a Submit that had ended")
 			}
+			f.requireNoRunRecord()
 			requireEntries(t, f.record, refusedAt(f.entry(OperationSubmit, known), stage, test.status, test.code, test.message))
 			assertDirectoryEmpty(t, f.stagingRoot)
 		})
@@ -1292,6 +1295,9 @@ func TestNewServiceRecordsIntoTheInstallationDatabase(t *testing.T) {
 	}
 	if service.decisions == nil || service.decisions != controlstate.DecisionRecord(service.trustFloor.(controlstate.Database)) {
 		t.Fatalf("NewService set the record %v over the database %v", service.decisions, service.trustFloor)
+	}
+	if service.runs == nil || service.runs != controlstate.RunRecords(service.trustFloor.(controlstate.Database)) {
+		t.Fatalf("NewService set the run records %v over the database %v", service.runs, service.trustFloor)
 	}
 	ctx := WithRequestBody(testCallerContext(), []byte("not a request"))
 	refusal := &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "invalid request body"}

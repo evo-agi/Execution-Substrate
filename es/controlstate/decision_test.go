@@ -582,7 +582,7 @@ func TestOpenRefusesARecordWhoseChainIsBroken(t *testing.T) {
 		{"a first entry that names one before it", 1, replaced("sha256:0", "sha256:1"), "entry 1 of the record of admission decisions names an entry before the first"},
 		{"an entry that names a digest in capitals", 3, func(entry string) string { return strings.Replace(entry, "sha256:", "SHA256:", 1) }, "entry 3 of the record of admission decisions names no entry before it"},
 		{"an entry with another sequence", 3, replaced(`"sequence":3`, `"sequence":4`), "entry 3 of the record of admission decisions does not begin as one"},
-		// Databases of format 2 took entries of the version before.
+		// Databases of formats 2 and 3 took entries of the version before.
 		{"control: an entry of version v1", 3, replaced(`"version":"v2"`, `"version":"v1"`), ""},
 		{"an entry of a later version", 3, replaced(`"version":"v2"`, `"version":"v3"`), "entry 3 of the record of admission decisions does not begin as one"},
 		{"an entry cut short", 3, func(entry string) string { return entry[:120] }, "entry 3 of the record of admission decisions does not begin as one"},
@@ -967,10 +967,10 @@ func TestAfterAnUnknownCommitTheRecordTakesNoEntryUntilReopened(t *testing.T) {
 	}
 	failing = false
 	for range 3 {
-		if _, _, err := store.AppendDecision(ctx, refused("later")); !errors.Is(err, ErrCommitUnknown) || err.Error() != "the outcome of the write is unknown: of an earlier entry, so the record takes no further one until it is opened again" {
+		if _, _, err := store.AppendDecision(ctx, refused("later")); !errors.Is(err, ErrCommitUnknown) || err.Error() != "the outcome of the write is unknown: of an earlier write, so the record takes no further entry until it is opened again" {
 			t.Fatalf("an append after an unknown commit: %v", err)
 		}
-		if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrCommitUnknown) || err.Error() != "the outcome of the write is unknown: of an earlier entry, so the record takes no further one until it is opened again" {
+		if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrCommitUnknown) || err.Error() != "the outcome of the write is unknown: of an earlier write, so the record takes no further entry until it is opened again" {
 			t.Fatalf("a check after an unknown commit: %v", err)
 		}
 	}
@@ -991,18 +991,40 @@ func (e codeError) Error() string { return fmt.Sprintf("result code %d", int(e))
 func (e codeError) Code() int     { return int(e) }
 
 // failures are the errors that a failingStore gives in place of a step of a
-// transaction, while they are set.
+// transaction, while they are set. It calls beforeStep, if set, before each
+// BEGIN, query, statement and commit, and beforeCommit, if set, before each
+// commit, which can wait there as for a slow disk.
 type failures struct {
 	begin, insert, commit error
+	statement             string
+	statementErr          error
+	query                 string
+	queryErr              error
+	rowsErr               error // ends the rows of query after the first one
+	rowsAffectedErr       error
+	beforeCommit          func()
+	beforeStep            func(step string)
 }
 
-// failingStore opens the record in a fresh folder over a driver that fails as
-// the failures say.
+func (f *failures) step(step string) {
+	if f.beforeStep != nil {
+		f.beforeStep(step)
+	}
+}
+
+// failingStore opens a new database in a fresh folder over a driver that fails
+// as the failures say.
 func failingStore(t *testing.T) (*sqliteStore, *failures) {
 	t.Helper()
-	ctx := context.Background()
 	dir := newFolder(t)
 	initAt(t, dir, 0)
+	return failingStoreAt(t, dir)
+}
+
+// failingStoreAt opens the database in dir over such a driver.
+func failingStoreAt(t *testing.T, dir string) (*sqliteStore, *failures) {
+	t.Helper()
+	ctx := context.Background()
 	fail := &failures{}
 	db := sql.OpenDB(failingDriver{filepath.Join(dir, FileName), fail})
 	conn, err := db.Conn(ctx)
@@ -1035,17 +1057,65 @@ type failingConn struct {
 }
 
 func (c failingConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.fail.step(query)
 	if query == appendDecisionSQL && c.fail.insert != nil {
 		return nil, c.fail.insert
 	}
-	return c.Conn.(driver.ExecerContext).ExecContext(ctx, query, args)
+	if c.fail.statementErr != nil && query == c.fail.statement {
+		return nil, c.fail.statementErr
+	}
+	result, err := c.Conn.(driver.ExecerContext).ExecContext(ctx, query, args)
+	if err != nil {
+		return nil, err
+	}
+	if c.fail.rowsAffectedErr != nil && query == setHandoffSQL {
+		return failingResult{Result: result, err: c.fail.rowsAffectedErr}, nil
+	}
+	return result, nil
+}
+
+// failingResult answers RowsAffected with err while it is set.
+type failingResult struct {
+	driver.Result
+	err error
+}
+
+func (r failingResult) RowsAffected() (int64, error) {
+	if r.err != nil {
+		return 0, r.err
+	}
+	return r.Result.RowsAffected()
 }
 
 func (c failingConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+	c.fail.step(query)
+	if c.fail.queryErr != nil && query == c.fail.query {
+		return nil, c.fail.queryErr
+	}
+	rows, err := c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+	if err == nil && c.fail.rowsErr != nil && query == c.fail.query {
+		return &failingRows{Rows: rows, err: c.fail.rowsErr}, nil
+	}
+	return rows, err
+}
+
+// failingRows gives the first row and then err.
+type failingRows struct {
+	driver.Rows
+	err  error
+	read bool
+}
+
+func (r *failingRows) Next(values []driver.Value) error {
+	if r.read {
+		return r.err
+	}
+	r.read = true
+	return r.Rows.Next(values)
 }
 
 func (c failingConn) BeginTx(ctx context.Context, options driver.TxOptions) (driver.Tx, error) {
+	c.fail.step("BEGIN")
 	if c.fail.begin != nil {
 		return nil, c.fail.begin
 	}
@@ -1060,6 +1130,10 @@ type failingTx struct {
 
 // Commit undoes the transaction when it is to fail.
 func (t failingTx) Commit() error {
+	t.fail.step("COMMIT")
+	if t.fail.beforeCommit != nil {
+		t.fail.beforeCommit()
+	}
 	if t.fail.commit == nil {
 		return t.Tx.Commit()
 	}
