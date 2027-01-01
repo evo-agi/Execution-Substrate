@@ -34,7 +34,8 @@ gone, whatever other rules say. They keep these, also without Docker's own walls
   direction. So no other program can wait there in its place, for example while
   the service is down, and collect what the runs send. All it can do is keep the
   service from starting, by listening there first. While nobody listens, a run
-  is refused at once.
+  is refused at once. What goes on from a time without these rules is in
+  section 4.
   The service has to open that address itself, as its account. A socket that
   root opened for it, such as one of a systemd socket unit, answers nobody.
   While its queue of new connections is full, further ones wait.
@@ -117,22 +118,27 @@ can be on its way through the rules at that moment. So two things hold for them:
   the kernel can miss what is on a list.
 - The chain for each hook (input, forward, output) stands there twice, one
   right behind the other. In that moment the kernel has the old chains beside
-  the new ones, and a packet can pass a new chain before its rules count and the
-  old one after its rules stopped counting. The second new chain then drops it.
-  Otherwise the second one finds nothing to drop.
+  the new ones. A packet can pass a new chain before its rules count, and come
+  to the place of the old one after the kernel has taken that out. The second
+  new chain then drops it. Otherwise the second one finds nothing to drop.
 
 `TestEgressLanesHoldWhileNftablesLoadsAsRoot` sends packets and begins
 connections as fast as it can while these commands run again and again, also
-with another program's long rules in between, and nothing gets through. One
-packet could still do so: one that is held up in front of these chains from
-before a load brings the new ones until their rules count.
+with another program's long rules in between, and nothing gets through.
 
-- `apply` and `check` refuse a host where the unit has other commands than on
-  Ubuntu, where somebody else changes them too, or where the rules in
-  `/etc/nftables.conf` and those of the lanes do not load together.
-- When they do not load together at a start of the unit, it loads those in
-  `/etc/nftables.conf` alone, so that the host is not without them. Then the
-  rules of the lanes are missing until `apply` has run, and `check` says so.
+- `apply` and `check` refuse a host where `nftables.service` has other commands
+  than on Ubuntu, or where the rules in `/etc/nftables.conf` and those of the
+  lanes do not load together. They also refuse one where somebody else changes
+  a command of that unit or of the unit of the lanes, or adds one, such as an
+  `ExecStartPost`, because it could take the rules away.
+- When the rules of the lanes do not load at a start of `nftables.service`, it
+  loads those in `/etc/nftables.conf` alone, so that the host is not without
+  them. Then the rules of the lanes are missing until `apply` has run, and
+  `check` says so.
+- When `/etc/nftables.conf` itself has a mistake, a start fails as it would
+  without the lanes, and the host has none of its own rules until somebody
+  repairs that file and starts the unit again. The rules of the lanes stay, and
+  after a start of the host their own unit loads them. `check` names the line.
 
 ## 4. What it relies on
 
@@ -167,3 +173,7 @@ before a load brings the new ones until their rules count.
 - A connection that the service itself opened before `apply` ran for the first
   time, or while the rules were missing, goes on once they are there. So start
   the service after `apply`, and start it again when the rules were missing.
+- While the rules are missing, a run can connect to another program that listens
+  in the place of the service. That connection goes on once the rules are there
+  when its ports are those of an earlier connection to the service. So end the
+  runs too when the rules were missing.

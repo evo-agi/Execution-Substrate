@@ -50,6 +50,7 @@ try:
         "docker": lambda: tool.docker_problem(L),
         "kernel": lambda: tool.kernel_problem(L),
         "host": lambda: tool.host_problem(L) or tool.together_problem(L, L.with_host),
+        "units": lambda: tool.unit_problem(L),
         "network": lambda: tool.network_problem(L, services[0].endpoints[0]),
         "rules.nft": lambda: tool.rules_text(L, services),
         "with-host.nft": lambda: tool.with_host_text(L),
@@ -244,8 +245,6 @@ func TestEgressLanesKnowWhatTheKernelOpensByItself(t *testing.T) {
 	}
 }
 
-// The script that the owner runs finds the tool from any folder, and hands on
-// what it is told.
 // The tool replaces the commands of nftables.service, so it has to know them.
 func TestEgressLanesKnowTheFirewallOfTheHost(t *testing.T) {
 	t.Parallel()
@@ -273,6 +272,66 @@ func TestEgressLanesKnowTheFirewallOfTheHost(t *testing.T) {
 	}
 }
 
+// Each of these can take the rules of the lanes away at the next start, reload
+// or stop of a unit, also when the command stands before or after the unit's own.
+func TestEgressLanesSeeWhatOthersAddToTheUnits(t *testing.T) {
+	t.Parallel()
+	const host, lanes = "nftables.service", "execution-substrate-egress-lanes.service"
+	folder := t.TempDir()
+	systemctl, hostUnit := filepath.Join(folder, "systemctl"), filepath.Join(folder, host)
+	places := map[string]any{"systemctl": systemctl, "unit_dir": folder}
+	writeFile(t, systemctl, []byte(fmt.Sprintf(egressSystemctl, "none", hostUnit)), 0o700)
+	writeFile(t, hostUnit, []byte(egressHostUnit), 0o600)
+	for _, unit := range []string{host, lanes} {
+		if err := os.Mkdir(filepath.Join(folder, unit+".d"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for file, name := range map[string]string{lanes: lanes, host + ".d/execution-substrate-egress-lanes.conf": "execution-substrate-egress-lanes.conf"} {
+		text, stderr, code := egressLanes(t, places, egressLanesSettings, "render", name)
+		if code != 0 {
+			t.Fatalf("%s: %s", name, stderr)
+		}
+		writeFile(t, filepath.Join(folder, file), []byte(text), 0o600)
+	}
+	said := func(name, want string) {
+		t.Helper()
+		if stdout, stderr, code := egressLanes(t, places, egressLanesSettings, "render", "units"); code != 0 || stdout != want {
+			t.Errorf("%s: exit %d, %q%s, want %q", name, code, stdout, stderr, want)
+		}
+	}
+	said("nothing added", "")
+	shown := systemctl + ".shown"
+	for _, unit := range []string{host, lanes} {
+		other := unit + " runs other commands than this tool gives it; take away what changes them (systemctl cat " + unit + ")"
+		addition := filepath.Join(folder, unit+".d/more.conf")
+		// The last one stands for a kind that a later systemd brings along.
+		for _, kind := range []string{"ExecCondition", "ExecStartPre", "ExecStart", "ExecStartPost", "ExecReload", "ExecReloadPost", "ExecStop", "ExecStopPost", "ExecLater"} {
+			writeFile(t, addition, []byte("[Service]\n"+kind+"=/bin/true\n"), 0o600)
+			said(unit+" with one more "+kind, other)
+		}
+		if err := os.Remove(addition); err != nil {
+			t.Fatal(err)
+		}
+		// As systemd 255 shows them.
+		for name, line := range map[string]string{
+			"a path with a space":    "ExecStartPost={ path=/opt/a b/true ; argv[]=/opt/a b/true ; ignore_errors=no ; start_time=[n/a] ; pid=0 }",
+			"a line break in a word": "ExecStartPost={ path=/bin/echo ; argv[]=/bin/echo a\nb ; ignore_errors=no ; start_time=[n/a] ; pid=0 }",
+		} {
+			writeFile(t, shown+"."+unit, []byte(line+"\n"), 0o600)
+			said(unit+" with "+name, other)
+		}
+		writeFile(t, shown+"."+unit, []byte("NeedDaemonReload=yes\n"), 0o600)
+		said(unit+" with an addition that systemd has not read", unit+" has changed since systemd read it; run systemctl daemon-reload")
+		if err := os.Remove(shown + "." + unit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	said("nothing added again", "")
+}
+
+// The script that the owner runs finds the tool from any folder, and hands on
+// what it is told.
 func TestEgressLanesStartScript(t *testing.T) {
 	t.Parallel()
 	for argument, want := range map[string]struct {
@@ -588,13 +647,33 @@ print(got, flush=True)
 `
 
 // egressSystemctl says no once to a question for which there is a file, and
-// shows the commands of nftables.service as systemd does.
+// shows the commands of a unit as systemd does: all of them, or only the kinds
+// that it is asked for.
 const egressSystemctl = `#!/bin/sh
 if [ -e "$0.$1" ]; then rm "$0.$1"; exit 3; fi
 case "$1 $2" in
 restart*) exec /usr/sbin/nft -f '%s' ;;
 *FragmentPath*) echo LoadState=loaded; echo FragmentPath='%s' ;;
-show*) sed -n "s/^\(Exec[A-Za-z]*\)=\(..*\)/\1={ path=x ; argv[]=\2 ; ignore_errors=no ; pid=0 }/p" "$(dirname "$0")"/nftables.service.d/*.conf | tr -d "'" ;;
+show*)
+	for unit; do :; done
+	folder=$(dirname "$0")
+	echo ExecMainPID=0
+	cat "$0.shown.$unit" 2>/dev/null
+	cat "$folder/$unit" "$folder/$unit.d"/*.conf 2>/dev/null | awk -v asked="$2" '
+		/^Exec/ {
+			kind = $0; sub(/=.*/, "", kind)
+			words = substr($0, length(kind) + 2); gsub("\047", "", words)
+			if (words == "") count[kind] = 0; else command[kind, ++count[kind]] = words
+		}
+		END {
+			for (kind in count) for (i = 1; i <= count[kind]; i++) {
+				if (asked ~ /^--property=/ && !index("," substr(asked, 12) ",", "," kind ",")) continue
+				split(command[kind, i], word, " ")
+				start = "={ path=" word[1] " ; argv[]=" command[kind, i]
+				print kind start " ; ignore_errors=no ; pid=0 }"
+				print kind "Ex" start " ; flags= ; pid=0 }"
+			}
+		}' ;;
 esac
 `
 
@@ -1332,7 +1411,7 @@ func (l *egressLab) seesWhatIsWrong() {
 		}, "problem: nftables.service.d/execution-substrate-egress-lanes.conf is missing\n"},
 		{"somebody else changes the commands of nftables", func() {
 			writeFile(t, addition, []byte("[Service]\nExecStart=/bin/true\n"), 0o600)
-		}, "problem: nftables.service does not run the commands of nftables.service.d/execution-substrate-egress-lanes.conf; take away what else changes them\n"},
+		}, "problem: nftables.service runs other commands than this tool gives it; take away what changes them (systemctl cat nftables.service)\n"},
 		{"the host's nftables.service has other commands", func() { writeFile(t, hostUnit, []byte("[Service]\nExecStart=/bin/true\n"), 0o600) },
 			"problem: " + hostUnit + " has other commands than on Ubuntu, which are the only ones this tool can replace; put those back\n"},
 		{"the host's own rules do not load", func() { writeFile(t, hostRules, []byte("flush ruleset\nbroken {\n"), 0o600) },
@@ -1385,7 +1464,7 @@ func (l *egressLab) seesWhatIsWrong() {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, systemctl, []byte("#!/bin/sh\n[ \"$1\" = show ] && echo LoadState=not-found && echo FragmentPath=\nexit 0\n"), 0o700)
+	writeFile(t, systemctl, bytes.Replace(known, []byte("LoadState=loaded"), []byte("LoadState=not-found"), 1), 0o700)
 	if stdout, stderr, code := l.tool("check"); code != 0 {
 		t.Errorf("without nftables.service: exit %d\n%s%s", code, stdout, stderr)
 	}
