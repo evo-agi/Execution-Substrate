@@ -117,13 +117,15 @@ in progress too, and what they have spent stays spent.
   The full reservation is then charged.
 - MAGS serves a run at one address only, the one that its first request came
   from. The first line of the ledger keeps it. A request with the same identity
-  from another address gets `403` with `run_identity_refused`. It counts neither
-  as a request of the run nor against its cap, and leaves no line in the ledger.
-  For the first such request of each run since its start, MAGS writes one line
-  into its own log. When the address of the run itself changes, the same
-  happens: the run has to be started anew. Until MAGS has read
-  the ledger once after its start, it cannot tell the addresses apart. It then
-  refuses, and counts, every request.
+  from another address gets `403` with `run_identity_refused`. MAGS compares the
+  address before it counts a request, so this one takes nothing from the run:
+  none of its requests, nothing of its cap and no line in its ledger. For the
+  first such request of each run since MAGS started, it writes one line with
+  both addresses into its own log. When the address of the run itself changes,
+  the same happens: the run has to be started anew. Until MAGS has read the
+  ledger once after its start, it cannot tell the addresses apart. It then
+  refuses every request and counts none for the run. After 10,000 of them it
+  gives the run up (section 8, `spend_record_unavailable`).
 - When ES gives no answer, a run that ES has called active goes on until its
   last answer is `max_answer_age_seconds` old. Then MAGS refuses it and cuts
   off what is in progress. A run that MAGS does not know is refused at once.
@@ -133,9 +135,8 @@ in progress too, and what they have spent stays spent.
 - MAGS keeps the identity in memory only, and there only its SHA-256 and what a
   waiting question needs. MAGS writes it into no ledger, log, record, error or
   answer, and never sends on the header that it came in.
-- Every process in a run can use its identity, and a run can give it away, for
-  one in the text of a request (`.docs/system_overview/addons.md`, section 9).
-  The budget, not secrecy inside the run, limits what it can do.
+- Every process in a run can use its identity. What it is worth to another run
+  that gets it is in `.docs/system_overview/addons.md`, section 9.
 
 ## 5. What MAGS does with a request
 
@@ -443,7 +444,7 @@ what to do next.
 | `request_too_large` | `413` | The body is over its limit |
 | `too_many_requests` | `429` | Too many requests of the run, or too many questions about unknown identities, at the same time |
 | `vendor_unreachable` | `502` | No verified connection to the vendor, no answer in time, or one that MAGS cannot read |
-| `spend_record_unavailable` | `503`, or `403` when it will not change | The ledger cannot be read or begun, or the reservation cannot be written. It will not change when a ledger is damaged, in a format that MAGS does not know, or of another scope |
+| `spend_record_unavailable` | `503`, or `403` when it will not change | The ledger cannot be read or begun, or the reservation cannot be written. It will not change when a ledger is damaged, in a format that MAGS does not know, or of another scope, or when MAGS could not read or begin it 10,000 times |
 
 A request that is not valid HTTP, whose headers are over their limit, or that
 is sent too slowly gets a plain HTTP error or a closed connection, without a
@@ -457,8 +458,8 @@ body.
 ## 9. What MAGS does not stop
 
 - A run can spend its whole cap, and many runs can each spend theirs.
-- A run that gets the identity of another run can spend that run's cap beside
-  its own, in the cases of `.docs/system_overview/addons.md`, section 9.
+- A run can use the identity of another run as far as
+  `.docs/system_overview/addons.md`, section 9, says.
 - A run can write anything it can read into a request to the model API.
 - Runs that share a vendor key share its limits at the vendor, so a busy run
   can slow another. They also share the vendor's prompt cache: the cache counts
