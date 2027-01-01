@@ -58,7 +58,8 @@ var errFull = errors.New("the ledgers could pass state.max_bytes: remove those o
 // RecordError says that MAGS cannot read, begin or write the record of a run.
 type RecordError struct {
 	// Permanent says that trying again does not help: the record is damaged,
-	// in a format that MAGS does not know, or of another scope.
+	// in a format that MAGS does not know, or of another scope, or MAGS has
+	// tried too often.
 	Permanent bool
 	err       error
 }
@@ -128,7 +129,7 @@ func (s *Store) ledgerPath(runID string) string {
 
 // Begin counts a request for its run, whose budget is most. The first request
 // of a run begins its ledger, which keeps the address of the run. Begin refuses
-// a request from another one with ErrOtherAddress and does not count it. With
+// a request from another one with ErrOtherAddress before it counts it. With
 // ErrTooManyRequests and ErrBudgetEnded it can also return the request, which
 // its caller then refuses. Any other error comes without one. Every request it
 // returns must be closed.

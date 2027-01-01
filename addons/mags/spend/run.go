@@ -30,6 +30,7 @@ type run struct {
 	account   *account
 	damage    *RecordError // why the ledger can never be used again
 	ends      []line       // ends of requests that are not in the ledger yet
+	unread    int          // requests before MAGS could read the ledger
 	begun     int          // requests in total, with or without a line
 	active    int          // requests begun and not closed
 	stranger  bool         // a request came from another address
@@ -145,22 +146,32 @@ func (r *run) begin(from netip.Addr, most money.Amount) (*Request, error) {
 	if r.forgotten {
 		return nil, ErrExpired
 	}
-	if r.begun >= MaxRequests {
-		return nil, ErrBudgetEnded
+	// Whose request it is comes before every count. Otherwise another run that
+	// has the identity of this one could use up its requests. This one would
+	// then hear that its budget has ended, and no log would name the addresses.
+	if r.account == nil {
+		if err := r.load(); err != nil {
+			// These requests count for no run, but they come to an end too.
+			if r.unread++; r.unread >= MaxRequests && r.damage == nil {
+				_ = r.damaged(fmt.Errorf("MAGS could not read or begin it %d times", MaxRequests))
+			}
+			return nil, err
+		}
 	}
-	// A request counts even when the ledger cannot be read, so a run cannot
-	// go on asking forever while the disk fails.
-	r.begun++
-	err := r.load()
-	if r.account != nil && r.account.address != from {
-		r.begun--
+	if r.account.address != from {
 		if !r.stranger {
 			r.stranger = true
 			log.Printf("mags: the identity of %s came from %s, but the run is at %s, so MAGS refuses it there", r.ID, from, r.account.address)
 		}
 		return nil, ErrOtherAddress
 	}
-	if err != nil {
+	if r.begun >= MaxRequests {
+		return nil, ErrBudgetEnded
+	}
+	// A request counts even when the ledger cannot be read, so a run cannot
+	// go on asking forever while the disk fails.
+	r.begun++
+	if err := r.load(); err != nil {
 		return nil, err
 	}
 	r.begun = max(r.begun, r.account.requests+1)
