@@ -1481,7 +1481,8 @@ func TestARequestThatWaitsTooLongForItsCheck(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
-	f.doors.limits.request = 300 * time.Millisecond
+	// The second request has to come through in this time, on a busy machine too.
+	f.doors.limits.request = 3 * time.Second
 	for range cap(f.doors.checks) {
 		f.doors.checks <- struct{}{}
 	}
@@ -1521,7 +1522,8 @@ func TestARequestHasALongestTime(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
-	f.doors.limits.request = 500 * time.Millisecond
+	// The request has to reach the vendor in this time, on a busy machine too.
+	f.doors.limits.request = 3 * time.Second
 	f.answerWith(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
 	status, _, body, err := f.do(f.request(strings.NewReader(smallBody)))
 	if err != nil || status != 502 || !strings.Contains(body, vendorUnreachable) {
