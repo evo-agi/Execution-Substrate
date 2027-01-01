@@ -1670,6 +1670,30 @@ for f in /proc/sys/net/bridge/bridge-nf-call-*; do [ ! -e "$f" ] || echo 0 >"$f"
 			t.Errorf("after the stop: %s", tables)
 		}
 	}
+	// What a restart leaves when one of the two files has a mistake.
+	for _, test := range []struct{ place, want string }{
+		{"rules", "starts: table inet filter"},
+		{"host_rules", "fails: table inet es_egress_lanes table bridge es_egress_lanes"},
+	} {
+		right, err := os.ReadFile(file[test.place])
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.run(host[0], append(host[1:4:4], "/bin/sh", "-c", start)...)
+		writeFile(t, file[test.place], append(right[:len(right):len(right)], "broken {\n"...), 0o600)
+		_ = hostCommand(host[0], append(host[1:4:4], "/bin/sh", "-c", stop)...).Run()
+		got := "starts:"
+		if hostCommand(host[0], append(host[1:4:4], "/bin/sh", "-c", start)...).Run() != nil {
+			got = "fails:"
+		}
+		for table := range strings.Lines(l.run(host[0], append(host[1:4:4], "/usr/sbin/nft", "list", "tables")...)) {
+			got += " " + strings.TrimSpace(table)
+		}
+		if got != test.want {
+			t.Errorf("with a mistake in %s, a restart %s, want %s", file[test.place], got, test.want)
+		}
+		writeFile(t, file[test.place], right, 0o600)
+	}
 	// One after the other, they let packets through. So this test can see it.
 	for i, count := range through(again("/usr/sbin/nft -f "+file["host_rules"], "/usr/sbin/nft -f "+file["rules"])) {
 		if count == "0" {
