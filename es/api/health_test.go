@@ -33,7 +33,7 @@ func TestHealthRequestsShareOneCheck(t *testing.T) {
 			checks++
 			select {
 			case <-time.After(2 * time.Second):
-				return admission.HealthSnapshot{TrustModelLoaded: true, ArtifactRegistryHealthy: true}
+				return admission.HealthSnapshot{TrustModelLoaded: true, ArtifactRegistryHealthy: true, DecisionRecordAvailable: true}
 			case <-ctx.Done():
 				return admission.HealthSnapshot{}
 			}
@@ -43,7 +43,7 @@ func TestHealthRequestsShareOneCheck(t *testing.T) {
 			handler.ServeHTTP(recorder, httptest.NewRequestWithContext(ctx, http.MethodGet, "/health", nil))
 			return recorder.Body.String()
 		}
-		const healthy = `{"status":"healthy","ready":true,"service":"execution","additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"started","trust_model":"loaded"}}}` + "\n"
+		const healthy = `{"status":"healthy","ready":true,"service":"execution","additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"started","trust_model":"loaded","decision_record":"available"}}}` + "\n"
 
 		go ask(t.Context())
 		synctest.Wait()
@@ -77,9 +77,9 @@ func TestHealthRequestsThatWaitForOneAnotherAllGetAnAnswer(t *testing.T) {
 		const writeTimeout = 5 * time.Second
 		handler := NewServer(checkingLifecycleService{check: func(ctx context.Context) admission.HealthSnapshot {
 			<-ctx.Done()
-			return admission.HealthSnapshot{ArtifactRegistryHealthy: true}
+			return admission.HealthSnapshot{ArtifactRegistryHealthy: true, DecisionRecordAvailable: true}
 		}}, "bootstrap-ca", nil, func() bool { return true }).Handler()
-		const want = `{"status":"unhealthy","ready":false,"service":"execution","additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"started","trust_model":"missing"}}}` + "\n"
+		const want = `{"status":"unhealthy","ready":false,"service":"execution","additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"started","trust_model":"missing","decision_record":"available"}}}` + "\n"
 		server := &http.Server{WriteTimeout: writeTimeout}
 		var group sync.WaitGroup
 		for i := range 200 {
@@ -106,7 +106,7 @@ func TestHealthAnswersWhileADependencySaysNothing(t *testing.T) {
 		case <-ctx.Done():
 		case <-t.Context().Done(): // so that a check without an end does not keep the test from ending
 		}
-		return admission.HealthSnapshot{TrustModelLoaded: true}
+		return admission.HealthSnapshot{TrustModelLoaded: true, DecisionRecordAvailable: true}
 	}}, time.Second)
 	client := server.Client()
 	client.Timeout = 10 * time.Second
@@ -115,7 +115,7 @@ func TestHealthAnswersWhileADependencySaysNothing(t *testing.T) {
 		t.Fatalf("no answer: %v", err)
 	}
 	defer response.Body.Close()
-	const want = `{"status":"unhealthy","ready":false,"service":"execution","additional_properties":{"dependencies":{"artifact_registry":"unhealthy"},"readiness":{"server_started":"started","trust_model":"loaded"}}}` + "\n"
+	const want = `{"status":"unhealthy","ready":false,"service":"execution","additional_properties":{"dependencies":{"artifact_registry":"unhealthy"},"readiness":{"server_started":"started","trust_model":"loaded","decision_record":"available"}}}` + "\n"
 	if answer, err := io.ReadAll(response.Body); err != nil || string(answer) != want {
 		t.Fatalf("health answer %s (%v), want %s", answer, err, want)
 	}

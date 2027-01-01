@@ -767,7 +767,7 @@ following bounded slice rules without beginning the later semantic-plan repair:
   again once more. A path in a mount archive has at most 64 names of at most
   255 bytes. A change to this work keeps staging and handoff validation linear
   in the files and folders, and bounds any new cost that grows with depth.
-- A mount target is at most 1,024 bytes long, in names of at most 255 bytes.
+- A mount target is at most 512 bytes long, in names of at most 255 bytes.
   One `argv` element, and one environment key with its equals sign and value,
   is at most 131,071 bytes, the most Linux starts a program with.
 - ES stops staging and checking once a Submit has ended, and then starts no run.
@@ -1012,7 +1012,8 @@ no-key submit compatibility path, Nomad lifecycle authority, and the
 prohibition on a broad ES lifecycle store. The record of ES's admission
 decisions that the
 [Workstream D decision record](workstream_decisions.md#workstream-d-decision-record)
-accepts is not such a store: it says what ES decided, not what a run did. The
+accepts is not such a store: it says what ES decided, not what a run did
+(`.docs/execution_lifecycle/contracts.md`, section 5C). The
 [run record](../execution_lifecycle/run_record.md), accepted and not implemented,
 does say what a run did. It is a narrow exception to that prohibition: it holds
 how a run began and how it ended, and no state in between.
