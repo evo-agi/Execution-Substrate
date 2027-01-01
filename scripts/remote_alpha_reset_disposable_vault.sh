@@ -29,11 +29,53 @@ RAFT_BACKUP_PATH=""
 VAULT_GUARD_SECONDS=180
 # The clock for that: the seconds since the host has started.
 VAULT_GUARD_CLOCK=/proc/uptime
-# Set by name_vault_guard: the name of the service that does it.
+# Set by resolve_vault_unit: the name of the service that does it.
 VAULT_GUARD=""
+# Where the kernel shows the control groups, in which systemd keeps the processes
+# of each unit.
+VAULT_CONTROL_GROUPS=/sys/fs/cgroup
+# A program that root runs to stop Vault: in start_vault, in its guard and in
+# stop_started_vault. Its arguments are the unit and the folder of the control
+# groups. When the names of the unit are changed while Vault runs, systemd can lose
+# Vault: it says that the unit has stopped, but the process runs on. That process
+# must not end, because systemd (255.4) can end with it. So it is suspended, and
+# then it answers nobody. To freeze its control group would not last: systemd thaws
+# the group at the next start of the unit.
+# A process stays in the group with the name that systemd started it under. That
+# group is in a slice, which may be in other slices, and may have groups of its own.
+# When the unit has another name by now, systemd may still know the group. Only what
+# was there before the stop is suspended, not a Vault that somebody has just started.
+# The program prints the processes that it has suspended, and "again" when Vault was
+# started again. It fails when the stop has failed. It has no ${...}, which systemd
+# would replace in the command of a service.
+VAULT_STOP='
+  unit=$1 groups=$2 group=
+  [ "$(systemctl show "$unit" --property=Id --value)" != "$unit" ] || group=$(systemctl show "$unit" --property=ControlGroup --value)
+  look() {
+    for slice in "$1"/*.slice; do [ ! -d "$slice" ] || look "$slice"; done
+    [ ! -d "$1/$unit" ] || find "$1/$unit" -name cgroup.procs -exec cat {} +
+  }
+  processes() {
+    {
+      look "$groups"
+      case "$group" in */*.service) find "$groups$group" -name cgroup.procs -exec cat {} + ;; esac
+    } 2>/dev/null | sort -un
+  }
+  before=" $(echo $(processes)) " left=
+  systemctl stop "$unit" || [ "$(systemctl show "$unit" --property=ActiveState,Job --value)" = inactive ] || exit 1
+  for process in $(processes); do
+    case "$before" in
+      *" $process "*) kill -STOP "$process" && left="$left $process" ;;
+      *) left="$left again" ;;
+    esac
+  done
+  echo $left
+'
 # What a run of this helper locks, so that there is one at a time on the host.
 # Every account can read it, and it is there wherever systemd runs.
 VAULT_RUN_LOCK=/run/systemd/system
+# Set by require_this_hosts_vault: the address where it found this host's Vault.
+VAULT_FOUND=""
 # Set by wait_for_vault_status, for the certificate check of vault_cli.
 VAULT_SERVER_NAME=""
 # Set by wait_for_vault_status, for require_checked_vault: systemd's name of this
@@ -189,16 +231,34 @@ systemctl_property() {
   systemctl show "${unit}" --property="${prop}" --value --no-pager 2>/dev/null || true
 }
 
-# Name the service that stops the Vault unit; see start_vault. Each unit has its
-# own, whatever alias the operator gave, so that a run for another unit does not
-# take it back. Once, before anything changes, because systemd may give no answer
-# later: under a second name keep_vault would not find the guard, and the run
-# would end well although the guard still stops Vault.
-name_vault_guard() {
+# Ask systemd for its own name of the Vault unit, and use only that one from then
+# on. The operator may have given an alias. That can be removed, or name another
+# unit, while the guard of start_vault waits, and the guard would then end while
+# Vault runs, or stop the other unit. A pattern is a name for some commands of
+# systemctl and not for others. Do this before anything changes. Each unit has a
+# guard of its own, so that a run for another unit does not take it back.
+resolve_vault_unit() {
   local id
+  [[ "${SERVICE_NAME}" != *[*?[]* ]] || die "$(unit_name) is a pattern, so nothing was changed; give the name of this host's Vault unit with --service-name <name>"
   id="$(systemctl_property Id)"
   [[ -n "${id}" ]] || die "systemd does not answer about $(unit_name), so nothing was changed; run this helper again"
+  SERVICE_NAME="${id}"
   VAULT_GUARD="remote-alpha-vault-reset-guard-${id}"
+  # systemd also gives a name to a unit that it does not know, as after a typing error.
+  [[ "$(systemctl_property LoadState) $(systemctl_property ActiveState)" != "not-found inactive" ]] || die "systemd knows no unit $(unit_name), so nothing was changed; give the name of this host's Vault unit with --service-name <name>"
+  require_startable_vault_unit "so nothing was changed"
+}
+
+# Go on only when systemd has loaded the Vault unit, because it can start no other,
+# and when the name in use is still systemd's own. The argument says what became of
+# the host.
+require_startable_vault_unit() {
+  local state id
+  state="$(systemctl_property LoadState)"
+  id="$(systemctl_property Id)"
+  [[ -n "${state}" && -n "${id}" ]] || die "systemd does not answer about $(unit_name), $1; run this helper again"
+  [[ "${state}" == "loaded" ]] || die "systemd cannot start $(unit_name) (its load state is ${state}), $1; repair the unit, which is shown by: systemctl status $(unit_name)"
+  [[ "${id}" == "$(unit_name)" ]] || die "$(unit_name) is now another name of ${id}, $1; run this helper again"
 }
 
 service_user_group() {
@@ -469,6 +529,10 @@ replace_raft_directory() {
   if [[ -n "$(vault_status_json || true)" ]]; then
     die "another Vault answers at ${VAULT_ADDR} while $(unit_name) is stopped; nothing was moved and $(unit_name) stays stopped; give the address of this host's Vault with --vault-addr https://<host>:<port>"
   fi
+  # systemd knows the unit from memory while Vault runs. Once it has stopped, systemd
+  # may read the unit's file again, which can be gone, masked or broken by now, or
+  # have another name and this one as a link.
+  require_startable_vault_unit "so nothing was moved and Vault stays stopped"
   info "Moving ${VAULT_RAFT_PATH} to ${backup_path} and recreating it for ${vault_user}:${vault_group}"
   # Every step works through a descriptor of the raft directory's parent,
   # reached from / without following a link, so no name the Vault account
@@ -824,7 +888,10 @@ print_vault_status() {
 }
 
 dry_run() {
-  local active fragment dropins identity raft_path addr cacert problem
+  local id active fragment dropins identity raft_path addr cacert problem
+  # The operator may take the name of the unit from here, so show no alias.
+  id="$(systemctl_property Id)"
+  [[ -z "${id}" || "${SERVICE_NAME}" == *[*?[]* ]] || SERVICE_NAME="${id}"
   ensure_config_path
   active="$(systemctl_property ActiveState)"
   fragment="$(systemctl_property FragmentPath)"
@@ -873,19 +940,26 @@ dry_run() {
 # Wait until this host's Vault answers, for 60 seconds.
 wait_for_vault_status() {
   local deadline=$((SECONDS + 60))
-  local checked
   while VAULT_INVOCATION="$(systemctl_property InvocationID)"; [[ -z "$(vault_status_json || true)" ]]; do
     ((SECONDS < deadline)) || die "Vault CLI did not become reachable at ${VAULT_ADDR}; if Vault runs there, check that its certificate names that address and was signed by the CA in ${VAULT_CACERT}, or give the right one with --vault-cacert <file>"
     sleep 2
   done
-  checked="$(vault_is_this_hosts)" || {
-    [[ "$(systemctl_property ActiveState)" == "active" ]] || die "$(unit_name) has stopped again; run this helper again"
-    die "the Vault that answers at ${VAULT_ADDR} is not $(unit_name) of this host; give the address of this host's Vault with --vault-addr https://<host>:<port>"
-  }
+  require_this_hosts_vault
   # The name may have a second address, where another Vault answers. So the CLI
   # gets the one that was looked at, and the name only to check the certificate.
-  VAULT_ADDR="${checked% *}"
-  VAULT_SERVER_NAME="${checked#* }"
+  VAULT_ADDR="${VAULT_FOUND% *}"
+  VAULT_SERVER_NAME="${VAULT_FOUND#* }"
+}
+
+# Go on only when this host's Vault answers at VAULT_ADDR, and keep what
+# vault_is_this_hosts prints in VAULT_FOUND.
+require_this_hosts_vault() {
+  local status=0
+  VAULT_FOUND="$(vault_is_this_hosts)" || status=$?
+  [[ "${status}" != 0 ]] || return 0
+  [[ "$(systemctl_property ActiveState)" == "active" ]] || die "$(unit_name) has stopped again; run this helper again"
+  [[ "${status}" == 3 ]] || die "could not find out whether the Vault that answers at ${VAULT_ADDR} is $(unit_name) of this host; run this helper again"
+  die "the Vault that answers at ${VAULT_ADDR} is not $(unit_name) of this host; give the address of this host's Vault with --vault-addr https://<host>:<port>"
 }
 
 # Go on only when the Vault that wait_for_vault_status has looked at has run ever
@@ -906,11 +980,30 @@ unseal_vault() {
   return "${status}"
 }
 
+# Go on only when the checked Vault says that it is unsealed. Right after the
+# unseal it may be too busy to answer a look within its 5 seconds, so look again
+# for 60 seconds.
+require_unsealed_vault() {
+  local deadline=$((SECONDS + 60))
+  local status_json sealed
+  while status_json="$(vault_status_json || true)"; [[ -z "${status_json}" ]]; do
+    ((SECONDS < deadline)) || die "Vault status was unavailable after unseal"
+    sleep 2
+  done
+  require_checked_vault "before it said that it is unsealed; run --unseal-only"
+  sealed="$(printf '%s' "${status_json}" | vault_status_field sealed || true)"
+  [[ "${sealed}" == "false" ]] || die "Vault still reports sealed=${sealed:-unknown}"
+  info "Vault sealed=false verified."
+}
+
 # Whether the process of the Vault unit answers at VAULT_ADDR. A Vault
 # elsewhere whose certificate comes from the same CA passes the certificate
 # check. So this connects to the address and looks in the kernel's tables for
 # the other end of the connection: the unit's process must hold it. Print that
-# address with the IP address in place of the name, and then the name.
+# address with the IP address in place of the name, and then the name. Exit 3
+# when another process holds it, and 1 when that cannot be said: when no process
+# has taken the connection, as while Vault is too busy, or when the look itself
+# failed, as sudo does when it gets no password.
 vault_is_this_hosts() {
   sudo python3 -I - "${VAULT_ADDR}" "$(systemctl_property MainPID)" <<'PY'
 import ipaddress
@@ -954,7 +1047,7 @@ def other_ends(here, there):
                 fields = line.split()
                 # A firewall may show Vault another address of the caller, but the same port.
                 if table_endpoint(fields[1]) == there and table_endpoint(fields[2])[1] == here[1]:
-                    yield f"socket:[{fields[9]}]"
+                    yield f"socket:[{fields[9]}]", fields[3]
 
 
 try:
@@ -962,14 +1055,19 @@ try:
         here, there = (endpoint(name[0].partition("%")[0], name[1]) for name in (connection.getsockname(), connection.getpeername()))
         # The process has the connection only once it has accepted it.
         for _ in range(50):
-            if sockets_of_unit().intersection(other_ends(here, there)):
+            ends = dict(other_ends(here, there))
+            if sockets_of_unit().intersection(ends):
                 shown = f"[{there[0]}]" if there[0].version == 6 else there[0]
                 print(f"https://{shown}:{there[1]} {url.hostname}")
                 sys.exit(0)
             time.sleep(0.1)
+        # Until a process takes it, the other end is established (01), or waits for
+        # room (03), and has no socket. After a process has closed it, the state is another.
+        if ends.get("socket:[0]") in ("01", "03"):
+            sys.exit("[ERROR] no process has taken the connection within 5 seconds")
 except OSError as err:
-    print(f"[ERROR] {err}", file=sys.stderr)
-sys.exit(1)
+    sys.exit(f"[ERROR] {err}")
+sys.exit(3)
 PY
 }
 
@@ -1003,7 +1101,13 @@ PY
 # when it was killed. For systemd some signals mean an orderly end, so they are
 # named, and there is no limit to how often. systemctl isolate leaves it alone,
 # whatever the target, because it has no default dependencies either. It asks again
-# when the stop fails, as it does while systemd re-executes itself.
+# when the stop fails, as it does while systemd re-executes itself. But a stop
+# also fails, every time, once the unit was removed. So the guard ends when systemd
+# says that Vault does not run and has no job, such as a start that still waits.
+# Otherwise it would stop a Vault that is installed much later. systemd says the
+# same about an alias that was removed while Vault runs, so the guard gets
+# systemd's own name of the unit; see resolve_vault_unit. It also says so when it
+# has lost Vault; see VAULT_STOP.
 start_vault() {
   trap stop_started_vault EXIT HUP INT QUIT TERM
   info "Starting $(unit_name)"
@@ -1012,22 +1116,29 @@ start_vault() {
   # an earlier run may have left and this one. If its time is over all the same,
   # Vault is stopped here, whatever has become of the helper.
   sudo bash -c '
-    guard=$1 seconds=$2 unit=$3 clock=$4
+    guard=$1 seconds=$2 unit=$3 clock=$4 stop=$5 groups=$6
     trap "" HUP INT QUIT TERM TSTP
     systemctl stop "${guard}" 2>/dev/null
     IFS=. read -r now _ <"${clock}" || exit
     systemd-run --quiet --collect --property=Restart=on-failure --property=StartLimitIntervalSec=0 \
       --property="RestartForceExitStatus=SIGHUP SIGINT SIGPIPE SIGTERM" --property=IgnoreOnIsolate=yes \
       --property=DefaultDependencies=no --unit="${guard}" \
-      sh -c "while IFS=. read -r now rest <\"\$3\" && [ \"\$now\" -lt \"\$1\" ]; do sleep 1; done; until systemctl stop \"\$2\"; do sleep 1; done" \
-      sh "$((now + seconds))" "${unit}" "${clock}" || exit
+      sh -c "while IFS=. read -r now rest <\"\$3\" && [ \"\$now\" -lt \"\$1\" ]; do sleep 1; done; until sh -c \"\$4\" sh \"\$2\" \"\$5\"; do sleep 1; done" \
+      sh "$((now + seconds))" "${unit}" "${clock}" "${stop}" "${groups}" || exit
     trap - HUP INT QUIT TERM
+    # sudo may have waited long for the password, and the name changed meanwhile.
+    id=$(systemctl show "${unit}" --property=Id --value)
+    case "${id}" in
+      "${unit}") ;;
+      "") echo "[ERROR] systemd does not answer about ${unit}, so it was not started" >&2; exit 1 ;;
+      *) echo "[ERROR] ${unit} is now another name of ${id}, so it was not started" >&2; exit 1 ;;
+    esac
     systemctl start "${unit}" || exit
     systemctl is-active --quiet "${guard}" && exit
-    systemctl stop "${unit}"
+    sh -c "${stop}" sh "${unit}" "${groups}" >/dev/null
     echo "[ERROR] ${unit} took more than ${seconds} seconds to start" >&2
     exit 1
-  ' bash "${VAULT_GUARD}" "${VAULT_GUARD_SECONDS}" "$(unit_name)" "${VAULT_GUARD_CLOCK}"
+  ' bash "${VAULT_GUARD}" "${VAULT_GUARD_SECONDS}" "$(unit_name)" "${VAULT_GUARD_CLOCK}" "${VAULT_STOP}" "${VAULT_CONTROL_GROUPS}"
   wait_for_vault_status
 }
 
@@ -1059,15 +1170,17 @@ stop_started_vault() {
   # Another Ctrl-C must not end the stop, nor a message that nobody can read.
   trap '' HUP INT QUIT TERM PIPE
   trap - EXIT
-  # Taken before anything is said: in the bash of macOS, a message that nobody
-  # could read comes out again in the next $(...).
-  local unit
+  local unit left old_data="${RAFT_BACKUP_PATH:+; the old data is in ${RAFT_BACKUP_PATH}}"
   unit="$(unit_name)"
-  # sudo may ask for a password now, so say first what it is for.
-  warn "Stopping ${unit} again: it may not be initialized, and then anyone who reaches it can initialize it" || true
-  sudo systemctl stop "${unit}" || die "${unit} may still run; stop it with: sudo systemctl stop ${unit}"
+  # sudo may ask for a password now, so say first what it is for. In a shell of
+  # its own: in the bash of macOS, a message that nobody could read comes out
+  # again in the next $(...).
+  (warn "Stopping ${unit} again: it may not be initialized, and then anyone who reaches it can initialize it") >&2 || true
+  left="$(sudo sh -c "${VAULT_STOP}" sh "${unit}" "${VAULT_CONTROL_GROUPS}")" && [[ "${left}" != *again* ]] || die "${unit} may still run${old_data}; stop it with: sudo systemctl stop ${unit}"
+  # Nothing is left for the guard.
   sudo systemctl stop "${VAULT_GUARD}" 2>/dev/null || true
-  die "${unit} was stopped again${RAFT_BACKUP_PATH:+; the old data is in ${RAFT_BACKUP_PATH}; run --execute-reset again}"
+  [[ -z "${left}" ]] || die "systemd did not stop process ${left} of ${unit}, so it was suspended and answers nobody${old_data}; do not kill it; run this, also with a new name of the unit, and then restart the host: sudo systemctl disable ${unit}"
+  die "${unit} was stopped again${old_data:+${old_data}; run --execute-reset again}"
 }
 
 run_post_unseal_check_if_requested() {
@@ -1094,7 +1207,7 @@ run_unseal_only() {
   require_command python3
   require_command sudo
   take_run_lock
-  name_vault_guard
+  resolve_vault_unit
 
   ensure_config_path
   addr="$(detect_vault_addr yes)"
@@ -1132,18 +1245,14 @@ run_unseal_only() {
     unseal_vault
   fi
 
-  status_json="$(vault_status_json || true)"
-  [[ -n "${status_json}" ]] || die "Vault status was unavailable after unseal"
-  sealed="$(printf '%s' "${status_json}" | vault_status_field sealed || true)"
-  [[ "${sealed}" == "false" ]] || die "Vault still reports sealed=${sealed:-unknown}"
-  info "Vault sealed=false verified."
+  require_unsealed_vault
 
   run_post_unseal_check_if_requested
   print_mac_refresh_command
 }
 
 run_execute_reset() {
-  local identity vault_user vault_group raft_path backup_path timestamp addr cacert status_json sealed
+  local identity vault_user vault_group raft_path backup_path timestamp addr cacert
   require_tty
   require_command systemctl
   require_command systemd-run
@@ -1152,7 +1261,7 @@ run_execute_reset() {
   require_command sudo
   require_command pgrep
   take_run_lock
-  name_vault_guard
+  resolve_vault_unit
 
   ensure_config_path
   [[ -n "${VAULT_CONFIG_PATH}" ]] || die "could not detect Vault config path from systemd; supply --vault-config-path"
@@ -1169,10 +1278,12 @@ run_execute_reset() {
   addr="$(detect_vault_addr yes)"
   cacert="$(detect_vault_cacert yes || true)"
   vault_env_prefix "${addr}" "${cacert}"
-  # Nothing answers at a wrong address or with a wrong CA file. Say so before
-  # anything changes.
-  if [[ "$(systemctl_property ActiveState)" == "active" && -z "$(vault_status_json || true)" ]]; then
-    die "$(unit_name) runs, but the Vault CLI gets no answer at ${VAULT_ADDR} with the CA in ${VAULT_CACERT}, so nothing was changed; give the right CA file with --vault-cacert <file>, or if Vault hangs, stop it first with: sudo systemctl stop $(unit_name)"
+  # Nothing answers at a wrong address or with a wrong CA file, or another Vault
+  # does. Say so before anything changes: after the move, this host would be left
+  # without a Vault.
+  if [[ "$(systemctl_property ActiveState)" == "active" ]]; then
+    [[ -n "$(vault_status_json || true)" ]] || die "$(unit_name) runs, but the Vault CLI gets no answer at ${VAULT_ADDR} with the CA in ${VAULT_CACERT}, so nothing was changed; give the right CA file with --vault-cacert <file>, or if Vault hangs, stop it first with: sudo systemctl stop $(unit_name)"
+    require_this_hosts_vault
   fi
 
   warn "DESTRUCTIVE DISPOSABLE REMOTE ALPHA VAULT RESET"
@@ -1215,11 +1326,7 @@ run_execute_reset() {
   IFS= read -r _
   unseal_vault
 
-  status_json="$(vault_status_json || true)"
-  [[ -n "${status_json}" ]] || die "Vault status was unavailable after unseal"
-  sealed="$(printf '%s' "${status_json}" | vault_status_field sealed || true)"
-  [[ "${sealed}" == "false" ]] || die "Vault still reports sealed=${sealed:-unknown}"
-  info "Vault sealed=false verified."
+  require_unsealed_vault
   info "Old raft storage backup: ${backup_path}"
 
   run_post_unseal_check_if_requested
