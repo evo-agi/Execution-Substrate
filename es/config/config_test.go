@@ -623,7 +623,7 @@ func TestAdmissionPolicyConfigValidateChecksConfiguredLiteralDenyPolicy(t *testi
 	policy := validConfiguredStaticScriptLiteralDenyPolicyConfig()
 	policy.Entries[0].Literal = ""
 	cfg := AdmissionPolicyConfig{ConfiguredStaticScriptLiteralDeny: &policy}
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "entries[0].literal") {
+	if err := cfg.Validate(nil); err == nil || !strings.Contains(err.Error(), "entries[0].literal") {
 		t.Fatalf("AdmissionPolicyConfig.Validate = %v, want an entries[0].literal refusal", err)
 	}
 }
@@ -738,7 +738,7 @@ func TestConfiguredLiteralPolicyDemoExampleActivatesAdmissionPolicy(t *testing.T
 	if strings.TrimSpace(entry.ID) == "" || strings.TrimSpace(entry.Literal) == "" {
 		t.Fatalf("configured literal policy demo example must use a safe ID and placeholder literal")
 	}
-	if err := cfg.AdmissionPolicy.Validate(); err != nil {
+	if err := cfg.AdmissionPolicy.Validate(nil); err != nil {
 		t.Fatalf("configured literal policy demo admission policy must validate: %v", err)
 	}
 }

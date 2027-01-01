@@ -1,7 +1,6 @@
 package config
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 )
@@ -133,81 +132,38 @@ func TestAgentRuntimeProfileAloneMakesSubmitConfigured(t *testing.T) {
 	}
 }
 
-func agentGrantsConfig(lane string) *WorkloadGrantsConfig {
-	grants := validWorkloadGrantsConfig()
-	grants.Rules[0].RuntimeProfile = WorkloadGrantRuntimeProfileAgent
-	grants.Rules[0].EgressLane = lane
-	return grants
-}
-
-// Until WI-3, ES does not start when a grant gives the agent profile a lane
-// that reaches the workload-zone Vault, whether or not the profile is
-// enabled (contracts.md section 5B).
-func TestStartupRefusesAnAgentProfileGrantOfALaneThatReachesVault(t *testing.T) {
-	refusal := fmt.Sprintf("admission_policy.workload_grants.rules[0] must not give runtime_profile %q an egress_lane with reaches_workload_vault true: remove its egress_lane", WorkloadGrantRuntimeProfileAgent)
-	for name, enabled := range map[string]bool{"profile disabled": false, "profile enabled": true} {
-		t.Run(name, func(t *testing.T) {
-			grants := fmt.Sprintf(`"admission_policy": {"workload_grants": {
-    "egress_lanes": [{"name": "unrestricted", "reaches_workload_vault": true}],
-    "rules": [{"id": "agent", "publisher_principal": "spiffe://execution.internal/operator/local",
-      "caller_principal": "spiffe://execution.internal/operator/local", "signer_key_id": "test-key", "artifact_type": "static-script", "runtime_profile": "agent/v1",
-      "egress_lane": "unrestricted"}]}},
-  "workload_vault_auth"`)
-			raw := strings.Replace(validTestConfigJSON(), `"workload_vault_auth"`, grants, 1)
-			if enabled {
-				raw = strings.Replace(raw, `"workload_vault_auth"`, fmt.Sprintf(`"execution": {
+// ES reads a grant for the agent profile the same way whether or not the profile
+// is enabled: with a lane, and without one.
+func TestAGrantForTheAgentProfileDoesNotNeedTheProfile(t *testing.T) {
+	const enable = `"execution": {
     "staging_root_dir": "/srv/es-stage", "results_root_dir": "/srv/es-results", "base_image": "alpine:3.20",
     "runtime_support_binary": "/usr/local/bin/es-runtime-support", "spire_workload_api_socket_path": "/run/spire/sockets/agent.sock",
     "retained_result_auth": {"store_id": "test_store", "key_id": "test_key", "key_file": "/srv/es-auth/key"},
-    "runtime_profiles": {"agent": {"enabled": true, "image": "agent@sha256:%s", "max_timeout_seconds": 60, "max_cpu": 500, "max_memory_mb": 256, "max_processes": 64}}},
+    "runtime_profiles": {"agent": {"enabled": true, "image": "agent@sha256:` + testAgentImageDigest + `", "max_timeout_seconds": 60, "max_cpu": 500, "max_memory_mb": 256, "max_processes": 64}}},
   "nomad": {"base_url": "https://127.0.0.1:4646", "server_name": "server.global.nomad", "root_ca_file": "/srv/nomad/ca.pem",
-    "server_spki_sha256": "%s", "datacenter": "dc1", "timeout_seconds": 5, "token_file": "/srv/nomad/token"},
-  "workload_vault_auth"`, testAgentImageDigest, testAgentImageDigest), 1)
+    "server_spki_sha256": "` + testAgentImageDigest + `", "datacenter": "dc1", "timeout_seconds": 5, "token_file": "/srv/nomad/token"},
+  `
+	for _, enabled := range []bool{false, true} {
+		for _, lane := range []string{`, "egress_lane": "example-lane"`, ""} {
+			settings := ""
+			if enabled {
+				settings = enable
 			}
-			if _, err := Load(writeTempConfig(t, raw)); err == nil || err.Error() != refusal && !strings.HasSuffix(err.Error(), refusal) {
-				t.Fatalf("Load() = %v, want the refusal %q", err, refusal)
-			}
-			// The lane is what ES refuses: without it, the same file loads.
-			withoutLane := strings.Replace(raw, `"runtime_profile": "agent/v1",
-      "egress_lane": "unrestricted"}`, `"runtime_profile": "agent/v1"}`, 1)
-			if withoutLane == raw {
-				t.Fatal("removing the lane changed nothing")
-			}
-			cfg, err := Load(writeTempConfig(t, withoutLane))
+			settings += `"admission_policy": {"workload_grants": {
+    "egress_lanes": [{"name": "example-lane", "endpoints": [{"type": "service", "address": "10.0.0.1:8080"}]}],
+    "rules": [{"id": "agent", "publisher_principal": "spiffe://execution.internal/operator/local",
+      "caller_principal": "spiffe://execution.internal/operator/local", "signer_key_id": "test-key", "artifact_type": "static-script",
+      "runtime_profile": "agent/v1"` + lane + `}]}},
+  "workload_vault_auth"`
+			cfg, err := Load(writeTempConfig(t, strings.Replace(validTestConfigJSON(), `"workload_vault_auth"`, settings, 1)))
 			if err != nil {
-				t.Fatalf("Load() without the lane = %v, want no error", err)
+				t.Errorf("profile enabled %v, lane %q: %v", enabled, lane, err)
+				continue
 			}
-			if cfg.Execution.RuntimeProfiles.Agent.Enabled != enabled {
-				t.Fatalf("agent profile enabled = %v, want %v", cfg.Execution.RuntimeProfiles.Agent.Enabled, enabled)
+			lanes, err := cfg.EgressLanes()
+			if cfg.Execution.RuntimeProfiles.Agent.Enabled != enabled || err != nil || len(lanes) != 1 || lanes["example-lane"].Name != "example-lane" {
+				t.Errorf("profile enabled %v, lane %q: read as %v with the lanes %v, %v", enabled, lane, cfg.Execution.RuntimeProfiles.Agent.Enabled, lanes, err)
 			}
-		})
-	}
-	if err := configWithWorkloadGrants(agentGrantsConfig("")).Validate(); err != nil {
-		t.Fatalf("a rule for the agent profile without a lane: %v", err)
-	}
-	// Any rule is checked, not only the first.
-	grants := agentGrantsConfig(WorkloadEgressLaneUnrestricted)
-	grants.Rules[0], grants.Rules[1] = grants.Rules[1], grants.Rules[0]
-	if err := configWithWorkloadGrants(grants).Validate(); err == nil || !strings.Contains(err.Error(), "rules[1] must not give runtime_profile") {
-		t.Fatalf("Validate() with the agent rule last = %v, want its refusal", err)
-	}
-}
-
-// The refusal follows what the lane reaches, not what it is called, so it
-// also covers the lanes WI-4 adds.
-func TestAgentProfileLaneRefusalFollowsWhatTheLaneReaches(t *testing.T) {
-	for _, tc := range []struct {
-		profile string
-		reaches bool
-		refused bool
-	}{
-		{WorkloadGrantRuntimeProfileAgent, true, true},
-		{WorkloadGrantRuntimeProfileAgent, false, false},
-		{WorkloadGrantRuntimeProfileDefault, true, false},
-	} {
-		err := validateRuntimeProfileMayUseLane("rules[0]", tc.profile, tc.reaches)
-		if (err != nil) != tc.refused {
-			t.Errorf("profile %s, lane reaches Vault %v: error %v, want refused %v", tc.profile, tc.reaches, err, tc.refused)
 		}
 	}
 }
