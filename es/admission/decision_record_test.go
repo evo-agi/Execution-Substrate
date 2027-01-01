@@ -1318,6 +1318,7 @@ func TestEveryMessageThatIsNotFixedIsKnown(t *testing.T) {
 			`fetchJob: "execution runtime returned status %d" of response.StatusCode`,
 			`fetchProjectedAllocation: "execution runtime returned status %d" of response.StatusCode`,
 			`fetchTaskLogs: "execution logs returned status %d" of response.StatusCode`,
+			`readLookupAnswer: "execution runtime returned status %d" of response.StatusCode`,
 			`stopJob: "execution cancel returned status %d" of response.StatusCode`,
 			// The name of a field, and a limit of ES or of its owner.
 			`aboveRunLimitError: "%s must be at most %d" of field`,
