@@ -4,6 +4,7 @@ package runtimehelper
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -20,21 +21,39 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"execution-substrate/es/internal/ownershipnorm"
 )
 
+// waitingThread returns the number of a thread of this program that does nothing
+// until the test ends.
+func waitingThread(t *testing.T) string {
+	t.Helper()
+	number, ends := make(chan int), make(chan struct{})
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		number <- unix.Gettid()
+		<-ends
+	}()
+	t.Cleanup(func() { close(ends) })
+	return strconv.Itoa(<-number)
+}
+
 // kernelStatus gives waitForSignalsUnderWay a folder in place of /proc. In it
-// the supervisor has one thread, and the kernel holds the two sets of signals.
-// Every signal is in the sets that it must not go by.
-func kernelStatus(t *testing.T) (setPending func(process, thread string)) {
+// the supervisor has one other thread, and the kernel holds the two sets of
+// signals. Every signal is in the sets that it must not go by.
+func kernelStatus(t *testing.T) (number string, setPending func(process, thread string)) {
 	t.Helper()
 	restore := processFolder
 	t.Cleanup(func() { processFolder = restore })
 	processFolder = t.TempDir()
-	thread := filepath.Join(processFolder, "self", "task", strconv.Itoa(os.Getpid()))
+	number = waitingThread(t)
+	thread := filepath.Join(processFolder, "self", "task", number)
 	if err := os.MkdirAll(thread, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	return func(process, pending string) {
+	return number, func(process, pending string) {
 		t.Helper()
 		for path, content := range map[string]string{
 			filepath.Join(processFolder, "self", "status"): "Name:\tes\nSigPnd:\tffffffffffffffff\n" + process + "SigBlk:\tffffffffffffffff\n",
@@ -58,7 +77,7 @@ func TestTheSupervisorWaitsForTheSignalsThatTheKernelHolds(t *testing.T) {
 		return fmt.Sprintf("%s:\t%016x\n", name, uint64(1)<<(sig-1))
 	}
 	nothingFor := func(name string) string { return name + ":\t0000000000000000\n" }
-	setPending := kernelStatus(t)
+	thread, setPending := kernelStatus(t)
 	taken := func() { setPending(nothingFor("ShdPnd"), nothingFor("SigPnd")) }
 	ends := func(within time.Duration) bool {
 		done := make(chan error, 1)
@@ -142,11 +161,63 @@ func TestTheSupervisorWaitsForTheSignalsThatTheKernelHolds(t *testing.T) {
 	}
 	removeThread(ended)
 	setPending(nothingFor("ShdPnd"), pending("SigPnd", syscall.SIGURG))
-	taken = func() { removeThread(strconv.Itoa(os.Getpid())) }
+	taken = func() { removeThread(thread) }
 	if ends(50 * time.Millisecond) {
 		t.Error("the supervisor did not wait for a thread that ends later")
 	}
-	addThread(strconv.Itoa(os.Getpid()), "")
+	addThread(thread, "")
+
+	// One thread can block SIGURG for good.
+	setPending(nothingFor("ShdPnd"), "State:\tR (running)\n"+pending("SigPnd", syscall.SIGURG))
+	taken = func() {
+		setPending(nothingFor("ShdPnd"), "State:\tS (sleeping)\n"+pending("SigPnd", syscall.SIGURG))
+	}
+	if ends(50 * time.Millisecond) {
+		t.Error("the supervisor did not wait for a thread that sleeps later")
+	}
+
+	// It waits for every thread, whichever comes first.
+	for _, first := range []bool{true, false} {
+		second := waitingThread(t)
+		one, other := nothingFor("SigPnd"), pending("SigPnd", syscall.SIGURG)
+		if first {
+			one, other = other, one
+		}
+		setPending(nothingFor("ShdPnd"), one)
+		addThread(second, other+nothingFor("ShdPnd"))
+		taken = func() {
+			removeThread(second)
+			setPending(nothingFor("ShdPnd"), nothingFor("SigPnd"))
+		}
+		if ends(50 * time.Millisecond) {
+			t.Errorf("the supervisor did not wait for both threads, the first one %t", first)
+		}
+	}
+
+	// The thread that runs the code of the wait runs no handler.
+	setPending(nothingFor("ShdPnd"), nothingFor("SigPnd"))
+	over := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		own := filepath.Join(task, strconv.Itoa(unix.Gettid()))
+		err := os.Rename(filepath.Join(task, thread), own)
+		if err == nil {
+			err = os.WriteFile(filepath.Join(own, "status"), []byte("State:\tR (running)\n"+nothingFor("ShdPnd")+pending("SigPnd", syscall.SIGURG)), 0o600)
+		}
+		if err == nil {
+			err = waitForSignalsUnderWay()
+		}
+		over <- errors.Join(err, os.Rename(own, filepath.Join(task, thread)))
+	}()
+	select {
+	case err := <-over:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the supervisor waits for the thread that it runs on")
+	}
 
 	// It cannot rule a stop out here, so there was one.
 	for i, broken := range []func(){
@@ -171,7 +242,7 @@ func TestTheSupervisorWaitsForTheSignalsThatTheKernelHolds(t *testing.T) {
 		func() { processFolder = filepath.Join(processFolder, "missing") },
 	} {
 		broken()
-		if !toldToStopWithin(make(chan os.Signal), 0) {
+		if !toldToStopBefore(make(chan os.Signal)) {
 			t.Errorf("case %d: the supervisor says that there was no stop, and cannot know it", i)
 		}
 	}
@@ -188,31 +259,50 @@ func TestAStopBeforeTheCallCounts(t *testing.T) {
 		if err := syscall.Kill(os.Getpid(), sig); err != nil {
 			t.Fatal(err)
 		}
-		if !toldToStopWithin(stop, 0) {
+		if !toldToStopBefore(stop) {
 			t.Fatalf("round %d: %v came before the call and did not count", round, sig)
 		}
 	}
 }
 
-// A signal that comes during the wait counts too, also when a thread takes it
-// only after that.
-func TestAStopDuringTheWaitCounts(t *testing.T) {
-	setPending := kernelStatus(t)
-	setPending("ShdPnd:\t0\n", "SigPnd:\t0\n")
-	stop := make(chan os.Signal, 1)
-	told := make(chan bool, 1)
-	go func() { told <- toldToStopWithin(stop, 200*time.Millisecond) }()
-	time.Sleep(50 * time.Millisecond)
-	setPending(fmt.Sprintf("ShdPnd:\t%x\n", 1<<(syscall.SIGTERM-1)), "SigPnd:\t0\n")
-	select {
-	case <-told:
-		t.Fatal("the supervisor did not wait for a thread to take the signal")
-	case <-time.After(400 * time.Millisecond):
+// What a workload leaves behind can use up the CPU time that a thread needs to
+// take a stop signal. Here the thread takes it once these processes are killed.
+func TestTheSupervisorKillsWhatIsLeftBeforeItLooksForAStop(t *testing.T) {
+	ended := exec.Command("/bin/sh", "-c", "exit 0")
+	if err := ended.Run(); err != nil {
+		t.Fatal(err)
 	}
-	stop <- syscall.SIGTERM
-	setPending("ShdPnd:\t0\n", "SigPnd:\t0\n")
-	if !<-told {
-		t.Error("the supervisor says that there was no stop")
+	for _, killFails := range []error{nil, errors.New("not killed")} {
+		_, setPending := kernelStatus(t)
+		setPending(fmt.Sprintf("ShdPnd:\t%x\n", 1<<(syscall.SIGTERM-1)), "SigPnd:\t0\n")
+		stop := make(chan os.Signal, 1)
+		replaceSignalWorkload(t, func(sig syscall.Signal) error {
+			if sig == syscall.SIGKILL {
+				stop <- syscall.SIGTERM
+				setPending("ShdPnd:\t0\n", "SigPnd:\t0\n")
+			}
+			return killFails
+		})
+		workload := make(chan error, 1)
+		workload <- nil
+		type runEnd struct {
+			end     ownershipnorm.WorkloadEnd
+			stopped bool
+			outcome error
+		}
+		found := make(chan runEnd, 1)
+		go func() {
+			end, stopped, outcome := waitForWorkloadEnd(supervisorConfig{}, ended.Process, workload, nil, nil, stop, nil)
+			found <- runEnd{end, stopped, outcome}
+		}()
+		select {
+		case got := <-found:
+			if want := (runEnd{ownershipnorm.WorkloadStopped, true, errToldToStop}); got != want {
+				t.Errorf("the run's end is %v, want %v", got, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the supervisor waits for a stop signal that no thread can take")
+		}
 	}
 }
 
@@ -222,7 +312,8 @@ func TestAStopThatAHandlerTookCounts(t *testing.T) {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, stopSignals...)
 	defer signal.Stop(stop)
-	kernelStatus(t)("ShdPnd:\t0\n", "SigPnd:\t0\n")
+	_, setPending := kernelStatus(t)
+	setPending("ShdPnd:\t0\n", "SigPnd:\t0\n")
 	before := runtime.GOMAXPROCS(1)
 	defer runtime.GOMAXPROCS(before)
 	runtime.LockOSThread()
@@ -259,7 +350,7 @@ func TestAStopThatAThreadHoldsCounts(t *testing.T) {
 		if _, err := io.ReadFull(os.Stdin, make([]byte, 1)); err != nil {
 			t.Fatal(err)
 		}
-		fmt.Println("told to stop:", toldToStopWithin(stop, 0))
+		fmt.Println("told to stop:", toldToStopBefore(stop))
 		select {}
 	}
 

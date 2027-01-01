@@ -2567,18 +2567,30 @@ The marker says how the workload ended:
   example `137` when the supervisor was killed after it had written the marker,
   or `1` instead of `0` or `125` when it could not write the record. ES does not
   believe a `0` that only Nomad reports (section 12A).
-- The first cause counts. A run that is cancelled while it finishes after its
-  time limit stays `timed_out`, and gets at most the time a cancel leaves it.
-- A stop counts before the workload's own end: a run that is told to stop at
-  the moment its workload ends, or within a quarter of a second after it, is
-  `stopped`. A host that shuts down tells every process to stop at once, and a
-  workload that ends because of that may not have finished its work.
+- The first cause that the supervisor learns of counts. A run that is cancelled
+  while it finishes after its time limit stays `timed_out`, and gets at most the
+  time a cancel leaves it.
+- A stop counts before the workload's own end: a run whose supervisor gets a
+  stop before it learns that the workload has ended, or within a quarter of a
+  second after it, is `stopped`. A host that shuts down tells every process to
+  stop at once, and a workload that ends because of that may not have finished
+  its work.
+- When no stop has come by then, the supervisor kills what is left of the
+  workload. A stop that it learns of only later can still make the run
+  `stopped`, but nothing of the workload gets time to finish.
+- The supervisor goes by what has reached it. When the workload's processes use
+  up the run's CPU time, a stop, the time limit and the workload's end can reach
+  it late, and in another order than they happened. A workload that ended by
+  itself after its time limit can then be `exited`, and one that ended by itself
+  before a cancel can be `stopped`. After a cancel there can also be too little
+  time left for the hand-back, and the run then ends without a marker.
 - A lost identity counts before the workload's own end too. When a workload with
   an identity has ended by itself, the supervisor asks the identity endpoint
-  (section 14) for a token. If it gets none, the run is `identity_lost`, with any
-  exit code of the workload: a workload that gets no token can end for that
+  (section 14) for a token. If it gets none, the run is `identity_lost`, with
+  any exit code of the workload: a workload that gets no token can end for that
   reason, and with exit code 0. A run that had just finished its work can be
-  `identity_lost` too.
+  `identity_lost` too. When the identity helper has ended, the supervisor first
+  waits a quarter of a second for a stop, and the run is `stopped` if one comes.
 - The exit code alone does not tell the end: a workload can itself exit with
   `124` or `143`.
 - A workload has ended by itself once its first process has. The supervisor

@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -34,11 +35,28 @@ func TestWorkloadEndedByItselfTellsAnExitFromASignal(t *testing.T) {
 	}
 }
 
+// replaceSignalWorkload has the supervisor call signal until the test ends, in
+// place of a signal to every process of the workload user on this host.
+func replaceSignalWorkload(t *testing.T, signal func(syscall.Signal) error) {
+	t.Helper()
+	restore := signalWorkload
+	t.Cleanup(func() { signalWorkload = restore })
+	signalWorkload = signal
+}
+
 // endOfAnEndedWorkload asks waitForWorkloadEnd often, because a select picks any
 // of several ready cases. The workload has ended with exit code 7, and before
-// adds what else the supervisor can learn at that moment.
-func endOfAnEndedWorkload(t *testing.T, askForToken func() error, before func(helper chan error, signal chan os.Signal, timeout chan time.Time), check func(end ownershipnorm.WorkloadEnd, stopped bool, outcome error) error) {
+// adds what else the supervisor can learn at that moment. It returns how often
+// the supervisor killed what is left of the workload.
+func endOfAnEndedWorkload(t *testing.T, askForToken func() error, before func(helper chan error, signal chan os.Signal, timeout chan time.Time), check func(end ownershipnorm.WorkloadEnd, stopped bool, outcome error) error) (kills int) {
 	t.Helper()
+	var killed atomic.Int64
+	replaceSignalWorkload(t, func(sig syscall.Signal) error {
+		if sig == syscall.SIGKILL {
+			killed.Add(1)
+		}
+		return nil
+	})
 	ended := exec.Command("/bin/sh", "-c", "exit 7")
 	workloadErr := ended.Run()
 	failures := make(chan error, 100)
@@ -61,6 +79,7 @@ func endOfAnEndedWorkload(t *testing.T, askForToken func() error, before func(he
 	for err := range failures {
 		t.Fatal(err)
 	}
+	return int(killed.Load())
 }
 
 // The supervisor can learn at the same moment that the workload has ended and
@@ -113,11 +132,9 @@ func TestAWorkloadThatEndsWithoutItsIdentityLostIt(t *testing.T) {
 
 // Whoever stops a whole host tells the workload and the supervisor at once.
 // The supervisor can then learn first that the workload has ended, but that
-// workload had not finished its work.
+// workload had not finished its work. What is left of it then has its time to
+// finish, so nothing is killed before.
 func TestAWorkloadThatEndsWhenTheRunIsToldToStopIsStopped(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("as root this would signal every process of the workload user on this host")
-	}
 	stopAfter := func(wait time.Duration, sig os.Signal) func(chan error, chan os.Signal, chan time.Time) {
 		return func(_ chan error, signal chan os.Signal, _ chan time.Time) {
 			time.AfterFunc(wait, func() { signal <- sig })
@@ -144,7 +161,7 @@ func TestAWorkloadThatEndsWhenTheRunIsToldToStopIsStopped(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			from := time.Now()
-			endOfAnEndedWorkload(t, test.askForToken, test.before, func(end ownershipnorm.WorkloadEnd, stopped bool, outcome error) error {
+			kills := endOfAnEndedWorkload(t, test.askForToken, test.before, func(end ownershipnorm.WorkloadEnd, stopped bool, outcome error) error {
 				var exit *exitError
 				if end != ownershipnorm.WorkloadStopped || !stopped || !errors.As(outcome, &exit) || exit.code != 143 {
 					return fmt.Errorf("the workload's end is %q with outcome %v, stopped %t, want stopped with exit code 143", end, outcome, stopped)
@@ -154,7 +171,36 @@ func TestAWorkloadThatEndsWhenTheRunIsToldToStopIsStopped(t *testing.T) {
 			if took := time.Since(from); took > 4*stopNoticeTime {
 				t.Fatalf("the supervisor went on waiting for a token after the stop, %s in all", took)
 			}
+			if late := name == "while the supervisor waits for a token"; (kills > 0) != late {
+				t.Fatalf("what is left of the workload was killed %d times before it was asked to finish", kills)
+			}
 		})
+	}
+}
+
+// The identity helper can end first when a whole host stops. Without a stop, its
+// end is the cause of the run's.
+func TestAnIdentityHelperThatEndsWhenTheRunIsToldToStop(t *testing.T) {
+	replaceSignalWorkload(t, func(syscall.Signal) error { return nil })
+	for _, told := range []bool{true, false} {
+		program := exec.Command("sleep", "60")
+		if err := program.Start(); err != nil {
+			t.Fatal(err)
+		}
+		workload, helper, signal := make(chan error, 1), make(chan error, 1), make(chan os.Signal, 1)
+		go func() { workload <- program.Wait() }()
+		helper <- errors.New("helper")
+		if told {
+			time.AfterFunc(stopNoticeTime/3, func() { signal <- syscall.SIGTERM })
+		}
+		end, stopped, outcome := waitForWorkloadEnd(supervisorConfig{}, program.Process, workload, func() error { return nil }, helper, signal, nil)
+		var exit *exitError
+		switch {
+		case told && (end != ownershipnorm.WorkloadStopped || !stopped || outcome != errToldToStop):
+			t.Errorf("the run's end is %q with outcome %v, stopped %t, want stopped", end, outcome, stopped)
+		case !told && (end != ownershipnorm.WorkloadIdentityLost || stopped || outcome == nil || errors.As(outcome, &exit)):
+			t.Errorf("the run's end is %q with outcome %v, stopped %t, want identity_lost with the supervisor's exit code 1", end, outcome, stopped)
+		}
 	}
 }
 

@@ -76,6 +76,14 @@ busy)
   : > "$result/ready"
   wait_forever
   ;;
+leaves-busy)
+  # It ends by itself. What it leaves behind uses up the CPU time of the run from
+  # then on, and does not end on SIGTERM.
+  for name in $(seq 140); do sh -c 'trap "" TERM; read -r nothing < left-behind; while :; do :; done' & done
+  : > "$result/ready"
+  : > left-behind
+  exit 0
+  ;;
 stubborn)
   trap 'echo asked > "$result/asked"' TERM
   : > "$result/ready"
@@ -233,6 +241,8 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 		// end is what the marker says, "" for no marker.
 		end   string
 		asked bool
+		// orStopped says that the run can also be stopped with exit code 143.
+		orStopped bool
 		// stopSignal is the stop signal that the image names.
 		stopSignal string
 		// noLogCopy gives the run Nomad's log folder, but no copy of its log
@@ -242,6 +252,8 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 		// cpus limits the CPU time of the run, which then can have more
 		// processes than the others.
 		cpus string
+		// environment is set in the image, for the supervisor too.
+		environment string
 		// archiveNeverComes gives the run a pipe that nothing writes to, so the
 		// supervisor never gets past unpacking it.
 		archiveNeverComes bool
@@ -367,6 +379,18 @@ kill -TERM "$supervisor"`)
 			},
 			exitCode: 143, end: "stopped", atMost: 2 * time.Minute})
 	}
+	// Once the workload has ended by itself, a stop does not cost the run its
+	// result. With this setting of the Go runtime, which an image can name, one
+	// thread of the supervisor takes no SIGURG.
+	for round := range 6 {
+		tests = append(tests, runEnd{name: "told to stop after its own end, the run has no CPU time left " + strconv.Itoa(round), mode: "leaves-busy", cpus: "0.2",
+			options: []string{"--time-to-finish-seconds", "1"}, environment: "GODEBUG=asyncpreemptoff=" + strconv.Itoa(round%2),
+			act: func(t *testing.T, container string) {
+				time.Sleep(time.Second)
+				docker(t, "stop", "--time", "50", container)
+			},
+			exitCode: 0, end: "exited", orStopped: true, atMost: time.Minute})
+	}
 	// The thread that signals the workload has the workload's rights for a
 	// moment. With the workload's real user ID too, most such runs would never
 	// end.
@@ -435,6 +459,9 @@ kill -TERM "$supervisor"`)
 			if test.cpus != "" {
 				arguments = append(arguments, "--cpus", test.cpus, "--cpu-shares", "2", "--pids-limit", "200")
 			}
+			if test.environment != "" {
+				arguments = append(arguments, "--env", test.environment)
+			}
 			if test.stopSignal != "" {
 				arguments = append(arguments, "--stop-signal", test.stopSignal)
 			}
@@ -492,6 +519,9 @@ kill -TERM "$supervisor"`)
 			exitCode := docker(t, "wait", container)
 			took := time.Since(from)
 			logs := docker(t, "logs", container)
+			if test.orStopped && exitCode == "143" {
+				test.exitCode, test.end = 143, "stopped"
+			}
 			if exitCode != strconv.Itoa(test.exitCode) {
 				t.Fatalf("exit code %s, want %d\n%s", exitCode, test.exitCode, logs)
 			}

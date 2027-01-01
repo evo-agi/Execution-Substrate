@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,8 +23,11 @@ import (
 // there in three steps: the kernel keeps it until a thread takes it, that
 // thread's handler gives it to the Go runtime, and a goroutine of os/signal
 // sends it on. Each step needs CPU time, and the workload's processes can use
-// up the run's. So no wait of a fixed length is enough.
+// up the run's. So no wait of a fixed length is enough. A signal that Docker's
+// init process has not passed on yet has not reached this process.
 func waitForSignalsUnderWay() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	self := filepath.Join(processFolder, "self")
 	for {
 		process, err := readSignalStatus(self)
@@ -44,13 +48,18 @@ func waitForSignalsUnderWay() error {
 	// before the handler has ended. The Go runtime blocks all other signals of
 	// the thread until then, so a thread that takes one that it gets now is past
 	// that handler. The runtime itself sends SIGURG to its threads at any time,
-	// and nothing else comes of it.
+	// and nothing else comes of it. One thread can block it for good, with
+	// GODEBUG=asyncpreemptoff=1, so a thread that sleeps later is waited for no
+	// longer either. The thread that runs this is past its handlers.
 	entries, err := os.ReadDir(filepath.Join(self, "task"))
 	if err != nil {
 		return fmt.Errorf("list the supervisor's threads: %w", err)
 	}
 	var awake []string
 	for _, entry := range entries {
+		if entry.Name() == strconv.Itoa(unix.Gettid()) {
+			continue
+		}
 		folder := filepath.Join(self, "task", entry.Name())
 		thread, err := readSignalStatus(folder)
 		if threadIsGone(err) || err == nil && thread.sleeps {
@@ -71,7 +80,7 @@ func waitForSignalsUnderWay() error {
 	for _, folder := range awake {
 		for {
 			thread, err := readSignalStatus(folder)
-			if threadIsGone(err) || err == nil && !thread.forThread.has(unix.SIGURG) {
+			if threadIsGone(err) || err == nil && (thread.sleeps || !thread.forThread.has(unix.SIGURG)) {
 				break
 			}
 			if err != nil {

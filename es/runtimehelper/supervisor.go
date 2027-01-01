@@ -70,6 +70,7 @@ const (
 
 var (
 	writeMarkerFile = writeNewFile
+	signalWorkload  = signalWorkloadProcesses
 
 	// stopSignals are the signals that tell the supervisor to stop the run.
 	// Docker sends the stop signal that the image names, SIGTERM if it names
@@ -220,28 +221,34 @@ func unlessToldToStop(signalCh <-chan os.Signal, step func() error) error {
 	}
 }
 
-// toldToStopWithin says whether the supervisor was told to stop before the call
-// or is within wait. Whoever stops a whole host signals the supervisor and the
-// workload at once, and the supervisor can learn of the workload's end first.
-// That workload has not finished its work, so its end is not one by itself.
+// toldToStopWithin says whether a stop signal is there or comes within wait.
+// Whoever stops a whole host signals the supervisor and the workload at once,
+// and the supervisor can learn of the workload's end first. That workload has
+// not finished its work, so its end is not one by itself.
 func toldToStopWithin(signalCh <-chan os.Signal, wait time.Duration) bool {
 	select {
 	case <-signalCh:
 		return true
 	case <-time.After(wait):
 	}
-	// A supervisor that got little CPU time can have a stop signal that is not in
-	// signalCh yet.
-	if err := waitForSignalsUnderWay(); err != nil {
-		fmt.Fprintf(os.Stderr, "count the run as told to stop, because that cannot be ruled out: %v\n", err)
-		return true
-	}
+	// Both can be ready when the supervisor got no CPU time for a while.
 	select {
 	case <-signalCh:
 		return true
 	default:
 		return false
 	}
+}
+
+// toldToStopBefore says whether the supervisor was told to stop before the call.
+// The signal can still be on its way to signalCh. When the supervisor cannot
+// tell, it was told to stop.
+func toldToStopBefore(signalCh <-chan os.Signal) bool {
+	if err := waitForSignalsUnderWay(); err != nil {
+		fmt.Fprintf(os.Stderr, "count the run as told to stop, because that cannot be ruled out: %v\n", err)
+		return true
+	}
+	return toldToStopWithin(signalCh, 0)
 }
 
 // waitForWorkloadEnd waits until the workload's first process has ended by
@@ -267,6 +274,10 @@ func waitForWorkloadEnd(
 	case workloadErr = <-workloadErrCh:
 		firstProcessEnded = true
 	case helperErr := <-helperErrCh:
+		// Whoever stops a whole host stops the helper too.
+		if stopped = toldToStopWithin(signalCh, stopNoticeTime); stopped {
+			break
+		}
 		end = ownershipnorm.WorkloadIdentityLost
 		outcome = fmt.Errorf("runtime identity helper exited unexpectedly")
 		if helperErr != nil {
@@ -289,6 +300,17 @@ func waitForWorkloadEnd(
 	}
 	if firstProcessEnded {
 		stopped = toldToStopWithin(signalCh, stopNoticeTime)
+		if !stopped {
+			// The workload ended by itself, as far as the supervisor knows, and
+			// what is left of it has no more time. Its processes can use up the
+			// CPU time that the supervisor needs to learn of an earlier stop. So
+			// they are killed before it looks for one. When that fails,
+			// handBackRun fails too and says why.
+			_ = signalWorkload(syscall.SIGKILL)
+			if toldToStopBefore(signalCh) {
+				return ownershipnorm.WorkloadStopped, true, errToldToStop
+			}
+		}
 		if !stopped && askForToken != nil {
 			// The workload can have ended because it got no token, and the
 			// helper ends only later. Once a request got none, no later one
@@ -363,7 +385,7 @@ func askWorkloadToFinish(workload *os.Process) {
 	if status, err := readProcessStatus(workload.Pid); err == nil && !status.ofWorkloadUser {
 		_ = workload.Signal(syscall.SIGTERM)
 	}
-	if err := signalWorkloadProcesses(syscall.SIGTERM); err != nil {
+	if err := signalWorkload(syscall.SIGTERM); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 	}
 }
@@ -382,7 +404,7 @@ func handBackRun(cfg supervisorConfig, end ownershipnorm.WorkloadEnd) error {
 // none is left. While one is left, it could change a file that root is handing
 // back, or a result that ES already keeps.
 func endWorkloadProcesses() error {
-	if err := signalWorkloadProcesses(syscall.SIGKILL); err != nil {
+	if err := signalWorkload(syscall.SIGKILL); err != nil {
 		return err
 	}
 	deadline := time.Now().Add(workloadGoneTimeout)
