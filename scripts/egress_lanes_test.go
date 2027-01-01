@@ -977,6 +977,11 @@ fcntl.ioctl(socket.socket(), 0x8916, struct.pack("16sH2s4s8x", b"eth0", socket.A
 	if stdout, stderr, code := l.tool("remove"); code != 0 {
 		t.Fatalf("remove: exit %d\n%s%s", code, stdout, stderr)
 	}
+	for _, place := range []string{"rules", "with_host"} {
+		if _, err := os.Stat(l.places[place].(string)); !os.IsNotExist(err) {
+			t.Errorf("remove leaves %s: %v", l.places[place], err)
+		}
+	}
 	l.places["open"] = true
 	l.apply()
 	l.start()
@@ -1155,7 +1160,11 @@ func (l *egressLab) seesWhatIsWrong() {
 	t.Helper()
 	table, unit := l.places["table"].(string), filepath.Join(l.places["unit_dir"].(string), "execution-substrate-egress-lanes.service")
 	settings, hostRules := l.places["settings"].(string), l.places["host_rules"].(string)
-	addition := filepath.Join(l.places["unit_dir"].(string), "nftables.service.d/more.conf")
+	hostUnit, addition := filepath.Join(l.places["unit_dir"].(string), "nftables.service"), filepath.Join(l.places["unit_dir"].(string), "nftables.service.d/more.conf")
+	ubuntu, err := os.ReadFile(hostUnit)
+	if err != nil {
+		t.Fatal(err)
+	}
 	original, err := os.ReadFile(settings)
 	if err != nil {
 		t.Fatal(err)
@@ -1169,6 +1178,7 @@ func (l *egressLab) seesWhatIsWrong() {
 		{"the rules between runs are gone", func() { l.run("/usr/sbin/nft", "flush", "table", "bridge", table) }, "problem: the kernel does not hold the rules of the lanes\n"},
 		{"one more rule", func() { l.run("/usr/sbin/nft", "insert", "rule", "inet", table, "input", "accept") }, "problem: the kernel does not hold the rules of the lanes\n"},
 		{"another file of rules", func() { writeFile(t, l.rules, []byte("x"), 0o600) }, "problem: " + l.rules + " differs from the settings\n"},
+		{"no file for the rules of the host and of the lanes", func() { _ = os.Remove(l.places["with_host"].(string)) }, "problem: " + l.places["with_host"].(string) + " is missing\n"},
 		{"no unit", func() { _ = os.Remove(unit) }, "problem: execution-substrate-egress-lanes.service is missing\n"},
 		{"another unit", func() { writeFile(t, unit, []byte("x"), 0o600) }, "problem: execution-substrate-egress-lanes.service differs from what this tool writes\n"},
 		{"the unit is off at the next start", func() { writeFile(t, l.places["systemctl"].(string)+".is-enabled", nil, 0o600) }, "problem: execution-substrate-egress-lanes.service is not enabled\n"},
@@ -1179,6 +1189,8 @@ func (l *egressLab) seesWhatIsWrong() {
 		{"somebody else changes the commands of nftables", func() {
 			writeFile(t, addition, []byte("[Service]\nExecStart=/bin/true\n"), 0o600)
 		}, "problem: nftables.service does not run the commands of nftables.service.d/execution-substrate-egress-lanes.conf; take away what else changes them\n"},
+		{"the host's nftables.service has other commands", func() { writeFile(t, hostUnit, []byte("[Service]\nExecStart=/bin/true\n"), 0o600) },
+			"problem: " + hostUnit + " has other commands than on Ubuntu, which are the only ones this tool can replace; put those back\n"},
 		{"the host's own rules do not load", func() { writeFile(t, hostRules, []byte("flush ruleset\nbroken {\n"), 0o600) },
 			"problem: the rules in " + hostRules + " and those of the lanes do not load together; repair the file that nft names (" + hostRules + ":2:8-8: Error: syntax error, unexpected '{', expecting string or last)\n"},
 		{"another resolver", func() {
@@ -1191,10 +1203,28 @@ func (l *egressLab) seesWhatIsWrong() {
 			t.Errorf("%s: exit %d\n%s%swant %s", test.name, code, stdout, stderr, test.want)
 		}
 		// What this tool has not written it cannot repair.
+		if problem := strings.TrimPrefix(test.want, "problem: "); strings.HasPrefix(test.name, "the host's ") {
+			if stdout, stderr, code := l.tool("apply"); code != 1 || stdout != "" || stderr != "egress_lanes: "+problem {
+				t.Errorf("apply, when %s: exit %d\n%s%s", test.name, code, stdout, stderr)
+			}
+		}
 		_ = os.Remove(addition)
+		writeFile(t, hostUnit, ubuntu, 0o600)
 		writeFile(t, hostRules, []byte(egressHostRules), 0o600)
 		l.apply()
 	}
+
+	// On a host without nftables.service nothing else loads rules.
+	systemctl := l.places["systemctl"].(string)
+	known, err := os.ReadFile(systemctl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, systemctl, []byte("#!/bin/sh\n[ \"$1\" = show ] && echo LoadState=not-found && echo FragmentPath=\nexit 0\n"), 0o700)
+	if stdout, stderr, code := l.tool("check"); code != 0 {
+		t.Errorf("without nftables.service: exit %d\n%s%s", code, stdout, stderr)
+	}
+	writeFile(t, systemctl, known, 0o700)
 
 	// A network that a run uses stays as it is, and so does everything else.
 	writeFile(t, settings, bytes.ReplaceAll(original, []byte(l.lanes[0]+".0/24"), []byte(l.lanes[0]+".0/25")), 0o600)
