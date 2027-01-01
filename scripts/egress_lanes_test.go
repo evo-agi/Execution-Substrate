@@ -298,15 +298,25 @@ func TestEgressLanesSeeWhatOthersAddToTheUnits(t *testing.T) {
 	const host, lanes = "nftables.service", "execution-substrate-egress-lanes.service"
 	folder := t.TempDir()
 	systemctl, hostUnit := filepath.Join(folder, "systemctl"), filepath.Join(folder, host)
-	places := map[string]any{"systemctl": systemctl, "unit_dir": folder}
+	places := map[string]any{"systemctl": systemctl, "unit_dir": folder, "uid": os.Getuid(), "tool": filepath.Join(folder, "tool.py")}
 	writeFile(t, systemctl, []byte(fmt.Sprintf(egressSystemctl, "none", hostUnit)), 0o700)
+	tool, err := os.ReadFile(filepath.Join(executionSubstrateRepoRoot, "scripts/internal/egress_lanes.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, places["tool"].(string), tool, 0o600)
+	writeFile(t, systemctl+".user", []byte("User=es-account\n"), 0o600)
 	writeFile(t, hostUnit, []byte(egressHostUnit), 0o600)
 	for _, unit := range []string{host, lanes} {
 		if err := os.Mkdir(filepath.Join(folder, unit+".d"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for file, name := range map[string]string{lanes: lanes, host + ".d/execution-substrate-egress-lanes.conf": "execution-substrate-egress-lanes.conf"} {
+	for file, name := range map[string]string{
+		lanes: lanes, host + ".d/execution-substrate-egress-lanes.conf": "execution-substrate-egress-lanes.conf",
+		"execution-substrate-egress-lanes-state.socket":   "execution-substrate-egress-lanes-state.socket",
+		"execution-substrate-egress-lanes-state@.service": "execution-substrate-egress-lanes-state@.service",
+	} {
 		text, stderr, code := egressLanes(t, places, egressLanesSettings, "render", name)
 		if code != 0 {
 			t.Fatalf("%s: %s", name, stderr)
@@ -1208,6 +1218,9 @@ fcntl.ioctl(socket.socket(), 0x8916, struct.pack("16sH2s4s8x", b"eth0", socket.A
 	writeFile(t, l.places["systemctl"].(string)+".restart", nil, 0o600)
 	if stdout, stderr, code := l.tool("apply"); code != 1 || l.hasNetwork(0) {
 		t.Errorf("apply, when the rules do not load: exit %d\n%s%s", code, stdout, stderr)
+	}
+	if err := os.Remove(l.places["systemctl"].(string) + ".restart"); err != nil {
+		t.Fatal(err)
 	}
 	l.apply()
 	l.start()

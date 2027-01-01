@@ -35,7 +35,7 @@ gone, whatever other rules say. They keep these, also without Docker's own walls
   the service is down, and collect what the runs send. All it can do is keep the
   service from starting, by listening there first. While nobody listens, a run
   is refused at once. What goes on from a time without these rules is in
-  section 4.
+  section 5.
   The service has to open that address itself, as its account. A socket that
   root opened for it, such as one of a systemd socket unit, answers nobody.
   While its queue of new connections is full, further ones wait.
