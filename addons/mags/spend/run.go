@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"maps"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -30,8 +32,7 @@ type run struct {
 	account   *account
 	damage    *RecordError // why the ledger can never be used again
 	ends      []line       // ends of requests that are not in the ledger yet
-	unread    int          // requests before MAGS could read the ledger
-	begun     int          // requests in total, with or without a line
+	failures  int          // requests that MAGS refused because of the ledger
 	active    int          // requests begun and not closed
 	stranger  bool         // a request came from another address
 }
@@ -114,8 +115,35 @@ func (r *run) read() error {
 	if err != nil {
 		return &RecordError{err: fmt.Errorf("open the ledger of %s: %w", r.ID, err)}
 	}
+	if r.account == nil && len(sums.open) > 0 {
+		log.Printf("mags: the budget of %s ends: MAGS stopped before it could record the end of %d request(s)", r.ID, len(sums.open))
+		r.ends = unrecordedEnds(sums)
+	}
 	r.ledger, r.account = ledger, sums
 	return nil
+}
+
+// unrecordedEnds are the ends of the requests that were open when an earlier
+// MAGS stopped. Nobody knows whether the answer would have ended the budget, so
+// each of them does.
+func unrecordedEnds(sums *account) []line {
+	var ends []line
+	for _, number := range slices.Sorted(maps.Keys(sums.open)) {
+		reserved := sums.open[number]
+		ends = append(ends, line{Event: eventEnded, Request: number, ChargedUSD: &reserved, EndsBudget: "end not recorded"})
+	}
+	return ends
+}
+
+// failed counts a request that MAGS refuses because it cannot read or write the
+// ledger now. While the disk fails, nobody can keep MAGS at that forever: after
+// MaxRequests of them it gives the ledger up. That is no end of the budget, and
+// the run does not hear that it is.
+func (r *run) failed(err error) error {
+	if r.failures++; r.failures >= MaxRequests && r.damage == nil {
+		_ = r.damaged(fmt.Errorf("MAGS could not read or write it %d times", MaxRequests))
+	}
+	return err
 }
 
 func (r *run) damaged(reason error) error {
@@ -151,11 +179,7 @@ func (r *run) begin(from netip.Addr, most money.Amount) (*Request, error) {
 	// then hear that its budget has ended, and no log would name the addresses.
 	if r.account == nil {
 		if err := r.load(); err != nil {
-			// These requests count for no run, but they come to an end too.
-			if r.unread++; r.unread >= MaxRequests && r.damage == nil {
-				_ = r.damaged(fmt.Errorf("MAGS could not read or begin it %d times", MaxRequests))
-			}
-			return nil, err
+			return nil, r.failed(err)
 		}
 	}
 	if r.account.address != from {
@@ -165,17 +189,10 @@ func (r *run) begin(from netip.Addr, most money.Amount) (*Request, error) {
 		}
 		return nil, ErrOtherAddress
 	}
-	if r.begun >= MaxRequests {
-		return nil, ErrBudgetEnded
-	}
-	// A request counts even when the ledger cannot be read, so a run cannot
-	// go on asking forever while the disk fails.
-	r.begun++
 	if err := r.load(); err != nil {
-		return nil, err
+		return nil, r.failed(err)
 	}
-	r.begun = max(r.begun, r.account.requests+1)
-	if r.begun > MaxRequests {
+	if r.account.full() {
 		return nil, ErrBudgetEnded
 	}
 	r.active++
@@ -241,6 +258,9 @@ func (q *Request) Refuse(asked Asked, status int, refusal string) {
 		log.Printf("mags: a refused request leaves no line: %v", err)
 		return
 	}
+	if r.account.full() {
+		return // Others took the last lines since this request began.
+	}
 	refused := q.firstLine(eventRefused, asked)
 	refused.DurationMS, refused.Status, refused.Refusal = q.duration(), status, refusal
 	if err := r.write(refused); err != nil {
@@ -255,9 +275,9 @@ func (q *Request) Reserve(asked Asked, amount money.Amount) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := r.load(); err != nil {
-		return err
+		return r.failed(err)
 	}
-	if r.account.ended {
+	if r.account.ended || r.account.full() {
 		return ErrBudgetEnded
 	}
 	if amount > q.most-r.account.committed() {
@@ -266,7 +286,7 @@ func (q *Request) Reserve(asked Asked, amount money.Amount) error {
 	reserved := q.firstLine(eventReserved, asked)
 	reserved.ReservedUSD = &amount
 	if err := r.write(reserved); err != nil {
-		return err
+		return r.failed(err)
 	}
 	q.number = reserved.Request
 	return nil
@@ -288,8 +308,8 @@ type Outcome struct {
 }
 
 // End replaces the reservation by the charge. When the line cannot be written
-// now, MAGS writes it before it decides anything else about the run. Only a
-// crash before that leaves the reservation in its place.
+// now, MAGS writes it before it decides anything else about the run. If it gets
+// lost before that, the budget ends with the next start (unrecordedEnds).
 func (q *Request) End(outcome Outcome) {
 	r := q.run
 	r.mu.Lock()

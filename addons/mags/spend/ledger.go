@@ -32,8 +32,8 @@ const (
 	// MaxLineBytes is the most that one line of a ledger takes, its newline
 	// included.
 	MaxLineBytes = 2 << 10
-	// MaxRequests is how many requests one run may make, refused ones
-	// included.
+	// MaxRequests is how many requests of one run can have a line, refused
+	// ones included.
 	MaxRequests = 10_000
 	// MaxLedgerBytes is the most that the ledger of one run can take: its
 	// first line, and two lines for each request.
@@ -136,6 +136,9 @@ func (a *account) committed() money.Amount {
 	}
 	return total
 }
+
+// full reports whether no further request can have a line.
+func (a *account) full() bool { return a.requests >= MaxRequests }
 
 // apply adds one line to the account and refuses a line that no ledger of
 // MAGS holds at this place.
