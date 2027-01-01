@@ -982,7 +982,8 @@ func (e codeError) Error() string { return fmt.Sprintf("result code %d", int(e))
 func (e codeError) Code() int     { return int(e) }
 
 // failures are the errors that a failingStore gives in place of a step of a
-// transaction, while they are set.
+// transaction, while they are set. It calls beforeCommit, if set, before each
+// commit, which can wait there as for a slow disk.
 type failures struct {
 	begin, insert, commit error
 	statement             string
@@ -990,6 +991,7 @@ type failures struct {
 	query                 string
 	queryErr              error
 	rowsAffectedErr       error
+	beforeCommit          func()
 }
 
 // failingStore opens the record in a fresh folder over a driver that fails as
@@ -1087,6 +1089,9 @@ type failingTx struct {
 
 // Commit undoes the transaction when it is to fail.
 func (t failingTx) Commit() error {
+	if t.fail.beforeCommit != nil {
+		t.fail.beforeCommit()
+	}
 	if t.fail.commit == nil {
 		return t.Tx.Commit()
 	}

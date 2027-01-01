@@ -1453,6 +1453,7 @@ func TestResultWithRunRecordAndNoKeptResultUsesNomadAnswer(t *testing.T) {
 			nomad.jobMode = test.jobMode
 			service.nomadClient = nomad.client(t)
 			bundle, err := service.Result(testCallerContext(), locator.RunID)
+			settleRunHandoffs(t, service)
 			if len(bundle.Payload) != 0 {
 				t.Fatalf("refusal returned kept result bytes %q", bundle.Payload)
 			}
@@ -1511,7 +1512,17 @@ func TestResultThatIsNotKeptFollowsTheRecordAboutItsSubmitter(t *testing.T) {
 			nomad := newAccessNomad()
 			nomad.jobSubmitter = testOtherCaller
 			service, locator := newAccessRouteFixtureWithoutKeptResult(t, records, nomad)
-			bundle, err := service.Result(testCallerContext(), locator.RunID)
+			// The caller that only the job names gets the answer for an unknown run.
+			bundle, err := service.Result(callerContext(context.Background(), testOtherCaller), locator.RunID)
+			settleRunHandoffs(t, service)
+			if len(bundle.Payload) != 0 {
+				t.Fatalf("the caller that only the job names got the result %q", bundle.Payload)
+			}
+			assertAccessError(t, err, executionNotFoundError())
+			if record, _ := records.stored(locator.RunID); record.Handoff != handoff {
+				t.Fatalf("stored handoff %s after another caller asked, want it still %s", record.Handoff, handoff)
+			}
+			bundle, err = service.Result(testCallerContext(), locator.RunID)
 			settleRunHandoffs(t, service)
 			if len(bundle.Payload) != 0 {
 				t.Fatalf("a run that is not over returned the result %q", bundle.Payload)

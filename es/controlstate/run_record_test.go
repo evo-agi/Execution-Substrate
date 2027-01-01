@@ -15,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 func runOpening(admit Decision) RunOpening {
@@ -671,7 +673,9 @@ func TestTheDatabaseHoldsTheRulesOfRunRecords(t *testing.T) {
 		{"a handoff time changed from confirmed", rawRunSet("handoff_at = 999"), "changes only its handoff"},
 		{"a field changed from confirmed", rawRunSet("submitter = 'x'"), "changes only its handoff"},
 		{"the same handoff written again from confirmed", rawRunSet("handoff = 'confirmed', handoff_at = 123456"), "changes only its handoff"},
+		{"a confirmed handoff taken back", rawRunSet("handoff = 'not_confirmed', handoff_at = NULL"), "changes only its handoff"},
 		{"an INSERT OR REPLACE over a confirmed run", rawRunReplace(rawRunID), "has one record"},
+		{"a deleted confirmed run", fmt.Sprintf(`DELETE FROM es_run WHERE run_id = '%s'`, rawRunID), "never deleted"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			requireRawRefused(t, dir, row.name, row.statement, row.want)
@@ -686,6 +690,11 @@ func TestTheDatabaseHoldsTheRulesOfRunRecords(t *testing.T) {
 	for _, row := range []struct{ name, statement, want string }{
 		{"a handoff changed from never taken", rawRunSetFor(rawRunID2, "handoff = 'confirmed'"), "changes only its handoff"},
 		{"a handoff time changed from never taken", rawRunSetFor(rawRunID2, "handoff_at = 999"), "changes only its handoff"},
+		{"a field changed from never taken", rawRunSetFor(rawRunID2, "submitter = 'x'"), "changes only its handoff"},
+		{"the same handoff written again from never taken", rawRunSetHandoffAt(rawRunID2, "never_taken", 234567), "changes only its handoff"},
+		{"a never-taken handoff taken back", rawRunSetFor(rawRunID2, "handoff = 'not_confirmed', handoff_at = NULL"), "changes only its handoff"},
+		{"an INSERT OR REPLACE over a never-taken run", rawRunReplace(rawRunID2), "has one record"},
+		{"a deleted never-taken run", fmt.Sprintf(`DELETE FROM es_run WHERE run_id = '%s'`, rawRunID2), "never deleted"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			requireRawRefused(t, dir, row.name, row.statement, row.want)
@@ -1668,6 +1677,27 @@ func TestADatabaseWhoseRunRecordsCannotBeReadIsNotOpened(t *testing.T) {
 	if err := store.verify(ctx, schemaVersion, schema); err != nil {
 		t.Fatalf("control: opening with the run records: %v", err)
 	}
+
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	if err := rawExec(t, dir, rawRunInsertFrom(rawRunID, 1, 1, "not_confirmed", "NULL")); err != nil {
+		t.Fatal(err)
+	}
+	if err := openAt(t, dir).Close(); err != nil {
+		t.Fatal(err)
+	}
+	// SQLite counts the characters of a text only up to its first zero byte, so
+	// the table takes this run ID of 129 characters, and ES does not.
+	longID := "CAST(x'72" + strings.Repeat("00", 128) + "' AS TEXT)"
+	if err := rawExec(t, dir, rawRunInsertFragments(longID, quoted(rawSubmitter), quoted(rawRuntime),
+		quoted(rawReference), "1", "2", "x'"+rawHashHex+"'", rawOpenedAtText, "'not_confirmed'", "NULL")); err != nil {
+		t.Fatalf("control: the table refuses the run ID: %v", err)
+	}
+	opened, err := Open(ctx, dir)
+	t.Logf("opening beside a run record that ES cannot read: %v", err)
+	if opened != nil || !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "a run ID that breaks its rules") {
+		t.Fatalf("opening beside a run record that ES cannot read: %v, want ErrCorrupt naming the run ID", err)
+	}
 }
 
 // Every run record function answers ErrClosed after Close and refuses a
@@ -1887,48 +1917,134 @@ func TestRunAnswersWhileAWriteWaitsForTheDisk(t *testing.T) {
 			return err
 		}, map[string]RunHandoff{first.Run.ID: HandoffNotConfirmed}},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			dir := newFolder(t)
-			initAt(t, dir, 0)
-			store := openAt(t, dir).(*sqliteStore)
-			admitRunTo(t, store, first, runOpening(first))
-			waits, goOn := make(chan struct{}), make(chan struct{})
-			store.now = func() time.Time {
-				close(waits)
-				<-goOn
-				return time.Now()
+		for _, inCommit := range []bool{false, true} {
+			name := test.name + " before it writes"
+			if inCommit {
+				name = test.name + " in its commit"
 			}
-			written := make(chan error, 1)
-			go func() { written <- test.write(store) }()
-			<-waits
-			answered := make(chan struct{})
-			go func() {
-				defer close(answered)
-				if record, err := store.Run(ctx, first.Run.ID); err != nil || record.Handoff != HandoffNotConfirmed {
-					t.Errorf("the first run while the write waits: %+v, %v", record, err)
+			t.Run(name, func(t *testing.T) {
+				store, fail := failingStore(t)
+				admitRunTo(t, store, first, runOpening(first))
+				waits, goOn := make(chan struct{}), make(chan struct{})
+				wait := func() {
+					close(waits)
+					<-goOn
 				}
-				for _, id := range []string{second.Run.ID, "run-0000000000000003"} {
-					if record, err := store.Run(ctx, id); !errors.Is(err, ErrNoRunRecord) || record != (RunRecord{}) {
-						t.Errorf("run %s while the write waits: %+v, %v, want ErrNoRunRecord", id, record, err)
+				if inCommit {
+					fail.beforeCommit = wait
+				} else {
+					store.now = func() time.Time {
+						wait()
+						return time.Now()
 					}
 				}
-			}()
-			select {
-			case <-answered:
-			case <-time.After(20 * time.Second):
-				t.Error("Run did not answer within 20 s while a write waited")
-			}
-			close(goOn)
-			<-answered
-			if err := <-written; err != nil {
-				t.Fatal(err)
-			}
-			for id, handoff := range test.after {
-				if record := runRecordOf(t, store, id); record.Handoff != handoff {
-					t.Errorf("run %s after the write: %+v, want %s", id, record, handoff)
+				written := make(chan error, 1)
+				go func() { written <- test.write(store) }()
+				<-waits
+				answered := make(chan struct{})
+				go func() {
+					defer close(answered)
+					if record, err := store.Run(ctx, first.Run.ID); err != nil || record.Handoff != HandoffNotConfirmed {
+						t.Errorf("the first run while the write waits: %+v, %v", record, err)
+					}
+					for _, id := range []string{second.Run.ID, "run-0000000000000003"} {
+						if record, err := store.Run(ctx, id); !errors.Is(err, ErrNoRunRecord) || record != (RunRecord{}) {
+							t.Errorf("run %s while the write waits: %+v, %v, want ErrNoRunRecord", id, record, err)
+						}
+					}
+				}()
+				select {
+				case <-answered:
+				case <-time.After(20 * time.Second):
+					t.Error("Run did not answer within 20 s while a write waited")
 				}
-			}
-		})
+				close(goOn)
+				<-answered
+				if err := <-written; err != nil {
+					t.Fatal(err)
+				}
+				for id, handoff := range test.after {
+					if record := runRecordOf(t, store, id); record.Handoff != handoff {
+						t.Errorf("run %s after the write: %+v, want %s", id, record, handoff)
+					}
+				}
+			})
+		}
+	}
+}
+
+// ES answers about a run from memory. An opening and a handoff reach the memory
+// once ES knows that they are stored: not while the commit waits for the disk,
+// and not when it fails, whatever the disk holds then.
+func TestTheMemoryTakesAChangeOnceItIsStored(t *testing.T) {
+	ctx := context.Background()
+	first, second := admitted("run-0000000000000001"), admitted("run-0000000000000002")
+	handoff := func(word RunHandoff) func(Database) error {
+		return func(store Database) error { return store.SetHandoff(ctx, first.Run.ID, word) }
+	}
+	for _, change := range []struct {
+		name          string
+		write         func(Database) error
+		runID         string
+		before, after RunHandoff // before is empty for a run without a record
+	}{
+		{"an opening", func(store Database) error {
+			_, _, err := store.AdmitRun(ctx, second, runOpening(second))
+			return err
+		}, second.Run.ID, "", HandoffNotConfirmed},
+		{"a confirmed handoff", handoff(HandoffConfirmed), first.Run.ID, HandoffNotConfirmed, HandoffConfirmed},
+		{"a never-taken handoff", handoff(HandoffNeverTaken), first.Run.ID, HandoffNotConfirmed, HandoffNeverTaken},
+	} {
+		for _, commit := range []struct {
+			name  string
+			fails error
+		}{
+			{"is stored", nil},
+			{"finds the disk full", codeError(sqlite3.SQLITE_FULL)},
+			{"fails its sync", codeError(sqlite3.SQLITE_IOERR_FSYNC)},
+		} {
+			t.Run(change.name+" "+commit.name, func(t *testing.T) {
+				store, fail := failingStore(t)
+				admitRunTo(t, store, first, runOpening(first))
+				requireInMemory := func(when string, want RunHandoff) {
+					record, err := store.Run(ctx, change.runID)
+					if want == "" && !errors.Is(err, ErrNoRunRecord) || want != "" && err != nil || record.Handoff != want {
+						t.Errorf("%s the memory holds %+v (%v), want the handoff %q", when, record, err, want)
+					}
+				}
+				commits := 0
+				fail.commit = commit.fails
+				fail.beforeCommit = func() {
+					commits++
+					looked := make(chan struct{})
+					go func() {
+						defer close(looked)
+						requireInMemory("while the commit waits", change.before)
+					}()
+					select {
+					case <-looked:
+					case <-time.After(20 * time.Second):
+						t.Error("Run did not answer within 20 s while the commit waited")
+					}
+				}
+				err := change.write(store)
+				if commits != 1 {
+					t.Fatalf("control: the write made %d commits, want one", commits)
+				}
+				if commit.fails != nil {
+					if err == nil {
+						t.Fatal("a write whose commit failed reports no error")
+					}
+					requireInMemory("after the failed commit", change.before)
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireInMemory("after the commit", change.after)
+				requireRunsAsStored(t, store)
+			})
+		}
 	}
 }
 
