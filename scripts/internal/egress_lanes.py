@@ -9,11 +9,12 @@ section 4. Two walls keep it on a host with Docker:
   the network  One Docker network for each endpoint. It has no way out, and
                Docker lets no container on it reach another. Lanes with the same
                endpoint share it.
-  the rules    One nftables table for all lanes, before the rules of everybody
-               else. It lets a run reach only its endpoint, keeps every other
-               program away from there, and limits what the service there can
-               reach. A unit loads it before Docker and Nomad start, and
-               nftables.service loads it again whenever it empties all tables.
+  the rules    Two nftables tables for all lanes, before the rules of everybody
+               else. They let a run reach only its endpoint, keep every other
+               program away from there, and limit what the service there can
+               reach. A unit loads them before Docker and Nomad start, and
+               nftables.service, which empties all tables of the host, brings
+               them back in the same step.
 
   apply   Bring the host to what the settings say. Safe to repeat. A network
           that a run still uses is not changed.
@@ -45,6 +46,7 @@ import ipaddress
 import json
 import os
 import pwd
+import re
 import stat
 import subprocess
 import sys
@@ -68,6 +70,8 @@ class Layout:
 
     settings: str = "/etc/execution-substrate/egress-lanes.json"
     rules: str = "/etc/execution-substrate/egress-lanes.nft"
+    with_host: str = "/etc/execution-substrate/egress-lanes-with-host.nft"
+    host_rules: str = "/etc/nftables.conf"
     unit: str = "execution-substrate-egress-lanes.service"
     dropin: str = "nftables.service.d/execution-substrate-egress-lanes.conf"
     unit_dir: str = "/etc/systemd/system"
@@ -399,12 +403,13 @@ LIST = 'for family in inet bridge; do "$1" -s list table "$family" "$2" || exit;
 
 def rules_problem(L: Layout, text: str) -> str:
     """Compares what the kernel holds with what it makes of the text."""
-    try:
-        with open(L.rules, encoding="utf-8") as f:
-            if f.read() != text:
-                return f"{L.rules} differs from the settings"
-    except FileNotFoundError:
-        return f"{L.rules} is missing"
+    for path, wanted in ((L.rules, text), (L.with_host, with_host_text(L))):
+        try:
+            with open(path, encoding="utf-8") as f:
+                if f.read() != wanted:
+                    return f"{path} differs from the settings"
+        except FileNotFoundError:
+            return f"{path} is missing"
     held = run(["/bin/sh", "-c", LIST, "sh", L.nft, L.table], ok=(0, 1))
     # In a network namespace of its own, which ends with the command.
     wanted = run([L.unshare, "--net", "/bin/sh", "-c", f'"$1" -f "$3" && {LIST}', "sh", L.nft, L.table, L.rules])
@@ -432,15 +437,60 @@ WantedBy=sysinit.target
 """
 
 
-def dropin_text(L: Layout) -> str:
-    return f"""# Written by scripts/egress_lanes.sh.
-# nftables.service empties the tables of everybody when it starts, reloads or
-# stops. The rules of the lanes come back at once.
-[Service]
-ExecStartPost={L.nft} -f {L.rules}
-ExecReload={L.nft} -f {L.rules}
-ExecStopPost={L.nft} -f {L.rules}
+def with_host_text(L: Layout) -> str:
+    # Without the empty line, a file that ends in the middle of a line breaks the next.
+    return f"""# Written by scripts/egress_lanes.sh. The kernel takes both files or neither.
+include "{L.host_rules}"
+
+include "{L.rules}"
 """
+
+
+def host_commands(L: Layout) -> dict[str, list[str]]:
+    """What nftables.service does on a host with lanes, in place of its own commands."""
+    return {
+        # A fault in the rules of the lanes must not leave the host without its own.
+        "ExecStart": ["/bin/sh", "-c", f"{L.nft} -f {L.with_host} || {L.nft} -f {L.host_rules}"],
+        "ExecReload": [L.nft, "-f", L.with_host],
+        "ExecStop": [L.nft, f'flush ruleset; include "{L.rules}"'],
+    }
+
+
+def dropin_text(L: Layout) -> str:
+    lines = [
+        "# Written by scripts/egress_lanes.sh.",
+        "# nftables.service empties the tables of everybody when it starts, reloads or",
+        "# stops. With these commands the rules of the lanes are never away.",
+        "[Service]",
+    ]
+    for name, argv in host_commands(L).items():
+        lines += [f"{name}=", f"{name}=" + " ".join(f"'{part}'" if " " in part else part for part in argv)]
+    return "\n".join(lines) + "\n"
+
+
+def host_unit(L: Layout) -> str:
+    """The file of nftables.service, or nothing when no such unit can start here."""
+    shown = run([L.systemctl, "show", "--property=FragmentPath,LoadState", "nftables.service"]).stdout.splitlines()
+    return next(line for line in shown if line.startswith("FragmentPath=")).partition("=")[2] if "LoadState=loaded" in shown else ""
+
+
+def host_problem(L: Layout) -> str:
+    """Says why the commands of this tool cannot take the place of the unit's own."""
+    if not (unit := host_unit(L)):
+        return ""
+    with open(unit, encoding="utf-8") as f:
+        found = sorted(line.strip() for line in f if line.startswith("Exec"))
+    known = [f"ExecReload={L.nft} -f {L.host_rules}", f"ExecStart={L.nft} -f {L.host_rules}", f"ExecStop={L.nft} flush ruleset"]
+    return "" if found == known else f"{unit} has other commands than on Ubuntu, which are the only ones this tool can replace; put those back"
+
+
+def together_problem(L: Layout, path: str) -> str:
+    """Says why nftables.service cannot load the rules of the host and of the lanes in one step."""
+    tried = run([L.nft, "-c", "-f", path], ok=(0, 1)) if host_unit(L) else None
+    if not tried or not tried.returncode:
+        return ""
+    reason = next((line for line in tried.stderr.splitlines() if "Error:" in line), "nft gives no reason")
+    return f"the rules in {L.host_rules} and those of the lanes do not load together; repair the file that nft names ({reason})"
 
 
 def unit_problem(L: Layout) -> str:
@@ -454,6 +504,13 @@ def unit_problem(L: Layout) -> str:
     for word in ("is-enabled", "is-active"):
         if run([L.systemctl, word, "--quiet", L.unit], ok=(0, 1, 3, 4)).returncode:
             return f"{L.unit} is not {word[3:]}"
+    if not host_unit(L):
+        return ""
+    # Another addition to the unit can change the commands again.
+    shown = run([L.systemctl, "show", "--property=ExecStart,ExecReload,ExecStop", "nftables.service"]).stdout
+    found = re.findall(r"^(\w+)=\{ path=\S+ ; argv\[\]=(.*) ; ignore_errors=", shown, re.M)
+    if sorted(found) != sorted((name, " ".join(argv)) for name, argv in host_commands(L).items()):
+        return f"nftables.service does not run the commands of {L.dropin}; take away what else changes them"
     return ""
 
 
@@ -477,7 +534,10 @@ def write_file(path: str, text: str, accept=lambda path: None) -> None:
 
 def problems(L: Layout, services: tuple[Service, ...]) -> list[str]:
     endpoints = [e for s in services for e in s.endpoints]
-    found = [docker_problem(L), kernel_problem(L), unit_problem(L), rules_problem(L, rules_text(L, services)), *(network_problem(L, e) for e in endpoints)]
+    found = [
+        docker_problem(L), kernel_problem(L), host_problem(L), unit_problem(L),
+        rules_problem(L, rules_text(L, services)) or together_problem(L, L.with_host), *(network_problem(L, e) for e in endpoints),
+    ]
     names = {network_name(L, e) for e in endpoints}
     found += [f"the network {n['Name']} is not in the settings" for n in networks(L) if n["Name"] not in names]
     return [problem for problem in found if problem]
@@ -499,7 +559,7 @@ def apply(L: Layout) -> None:
     services = parse(L, read_trusted(L, L.settings))
     endpoints = {network_name(L, e): e for s in services for e in s.endpoints}
     text = rules_text(L, services)
-    if problem := docker_problem(L) or kernel_problem(L):
+    if problem := docker_problem(L) or kernel_problem(L) or host_problem(L):
         raise Failure(problem)
     # The rules come first, and the new ones cover the networks to come. A
     # network that goes loses its runs before it loses its rules.
@@ -507,6 +567,9 @@ def apply(L: Layout) -> None:
         if found["Name"] not in endpoints or network_problem(L, endpoints[found["Name"]]):
             remove_network(L, found["Name"])
     write_file(L.rules, text, lambda path: run([L.nft, "-c", "-f", path]))
+    write_file(L.with_host, with_host_text(L))
+    if problem := together_problem(L, L.with_host):
+        raise Failure(problem)
     os.makedirs(os.path.dirname(f"{L.unit_dir}/{L.dropin}"), mode=0o755, exist_ok=True)
     write_file(f"{L.unit_dir}/{L.unit}", unit_text(L))
     write_file(f"{L.unit_dir}/{L.dropin}", dropin_text(L))
@@ -524,12 +587,16 @@ def remove(L: Layout) -> None:
         remove_network(L, found["Name"])
     if os.path.exists(f"{L.unit_dir}/{L.unit}"):
         run([L.systemctl, "disable", "--now", "--quiet", L.unit])
-    for path in (f"{L.unit_dir}/{L.dropin}", f"{L.unit_dir}/{L.unit}", L.rules):
+    # The files of the rules go last: until then nftables.service needs them.
+    for path in (f"{L.unit_dir}/{L.dropin}", f"{L.unit_dir}/{L.unit}"):
         with contextlib.suppress(FileNotFoundError):
             os.unlink(path)
     with contextlib.suppress(OSError):  # others may have settings there too
         os.rmdir(os.path.dirname(f"{L.unit_dir}/{L.dropin}"))
     run([L.systemctl, "daemon-reload"])
+    for path in (L.with_host, L.rules):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
     for family in ("inet", "bridge"):
         run([L.nft, f"table {family} {L.table}; delete table {family} {L.table}"])
     print("removed: the networks, the rules and the unit")

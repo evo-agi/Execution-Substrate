@@ -17,9 +17,10 @@ That alone is not enough. On such a network a run reaches every port that the
 host serves at the endpoint's address, and every program of the host reaches the
 endpoint.
 
-**The rules.** One nftables table, `es_egress_lanes`, comes before the rules of
-Docker and of every other firewall. A packet that it drops is gone, whatever the
-others say. It keeps these, also without Docker's own walls:
+**The rules.** Two nftables tables, both called `es_egress_lanes`, come before
+the rules of Docker. The one of the family `bridge` keeps the runs of a network
+apart, and the one of the family `inet` does the rest. A packet that they drop is
+gone, whatever other rules say. They keep these, also without Docker's own walls:
 
 - From the bridge of an endpoint, only connections to that endpoint come in.
   Every other IP packet that arrives there is dropped, and none is forwarded
@@ -43,12 +44,12 @@ others say. It keeps these, also without Docker's own walls:
 
 `TestEgressLanesHoldAsRoot` tries this with real connections, with both walls
 and with the rules alone. It does not try a socket that root opened, a full
-queue of the service, or ARP. The same tries on the Remote Alpha box, against
-everything that it serves, come with WI-4e.
+queue of the service, or what the host answers by ARP. The same tries on the
+Remote Alpha box, against everything that it serves, come with WI-4e.
 
 A table can drop what another one accepts, but not the other way round. A host
 firewall that drops what comes in from unknown bridges has to let these bridges
-through, and may leave the decision to this table.
+through, and may leave the decision to these tables.
 
 ## 2. Settings
 
@@ -92,9 +93,21 @@ through, and may leave the decision to this table.
 - `remove` takes the networks, the rules and the unit away again.
 
 The unit `execution-substrate-egress-lanes.service` loads the rules when the
-host starts, before Docker and Nomad. `nftables.service` empties every table of
-the host when it starts, reloads or stops. So `apply` gives that unit an
-addition that loads the rules of the lanes again right after.
+host starts, before Docker and Nomad.
+
+`nftables.service` empties every table of the host when it starts, reloads or
+stops. So `apply` gives that unit an addition with other commands. Each of them
+brings the rules of the lanes back in the same step in which it empties the
+tables, and the kernel takes such a step as a whole or not at all.
+`TestEgressLanesHoldWhileNftablesLoadsAsRoot` opens connections all the time
+while these commands run, and none gets through.
+
+- `apply` and `check` refuse a host where the unit has other commands than on
+  Ubuntu, where somebody else changes them too, or where the rules in
+  `/etc/nftables.conf` and those of the lanes do not load together.
+- When they do not load together at a start of the unit, it loads those in
+  `/etc/nftables.conf` alone, so that the host is not without them. Then the
+  rules of the lanes are missing until `apply` has run, and `check` says so.
 
 ## 4. What it relies on
 
@@ -104,23 +117,9 @@ addition that loads the rules of the lanes again right after.
 - Docker is version 26 or newer. Some older releases ask the host's resolver for
   a run on a closed network (CVE-2024-29018). No rule here can see that, because
   Docker itself asks. `apply` and `check` refuse an older one.
-- Nobody starts, stops, reloads or restarts `nftables.service` while a run is
-  going. On Ubuntu, an update of the package `nftables` restarts it where it is
-  on. Between the moment when it empties all tables and the one when the rules
-  of the lanes are back, `check` says that they are missing, and a run reaches
-  more, not less. This is the exception to item 4 of the contract's section 4.
-  - A run can reach the other runs on its network, the other ports of the host
-    at its endpoint and at the host's other addresses, and the endpoints of
-    other lanes. It still has no way to another machine or to a run on another
-    network.
-  - Programs of the host and containers on no lane can reach the endpoint. A
-    program of the host can answer there, and gets what a run sends in that
-    moment.
-  - Once the rules are back, a connection that began in that moment carries
-    nothing more, also one to the service. Older ones to the service go on.
-  - The rules of Docker were emptied too, and come back only when Docker starts
-    again. Until then the rules of the lanes hold alone, `check` does not say
-    so, and `apply` can make no network.
+- `nftables.service` empties the tables of Docker too. They come back only when
+  Docker starts again. Until then the rules of the lanes hold alone, `check` does
+  not say so, and `apply` can make no network.
 - Two settings of the kernel are as Linux ships them, because what they open
   passes no rule. `apply` and `check` refuse a host where one of them differs.
   TCP Fast Open is off for servers (`net.ipv4.tcp_fastopen`). With it, the first
@@ -140,3 +139,7 @@ addition that loads the rules of the lanes again right after.
 - Who is root on the host can take everything here away, for example with
   `nft flush ruleset`. `check` finds that. It is the check that the contract
   asks for before each run (section 4, item 7).
+- The rules stop what begins while they are there. A connection that began before
+  `apply` ran for the first time, or while the rules were missing, can go on. So
+  start the service after `apply`. When rules were missing, end the runs and start
+  the service again.

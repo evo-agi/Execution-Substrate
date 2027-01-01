@@ -179,6 +179,7 @@ skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallSSHDDropInWi
 # The closed networks of egress lanes, with a real Docker and nftables, which
 # only a Linux host has.
 skips-itself execution-substrate/scripts TestEgressLanesHoldAsRoot
+skips-itself execution-substrate/scripts TestEgressLanesHoldWhileNftablesLoadsAsRoot
 
 # The host firewall's --probe, which runs only on the box, keeps its drop
 # counters in a bash associative array. The runner's /bin/bash is 3.2, which
