@@ -12,6 +12,7 @@ import (
 // service accepts a mount there (.docs/system_overview/configuration.md,
 // "Paths a service trusts"). So of all that the launchers mount for the
 // configs that setup writes, nothing is the proof folder or lies beside it.
+// AGS and EGS also get the three files that they reach the secret store with.
 func TestSupportedLocalSetupKeepsWhatTheLaunchersMountBelowTheProofFolder(t *testing.T) {
 	skipUnlessSupportedLocalHost(t)
 	s := newSigningKeyRenderSetup(t)
@@ -38,8 +39,10 @@ control_plane_mount_specs ` + service + ` "$SUPPORTED_LOCAL_PROOF_DIR/` + servic
 			t.Fatalf("the mounts of %s: %v\n%s", service, err, output)
 		}
 		below := 0
+		mounted := map[string]bool{}
 		for _, spec := range strings.Split(strings.TrimSpace(output), "\n") {
 			path, _, _ := strings.Cut(spec, ":")
+			mounted[path] = true
 			switch {
 			case strings.HasPrefix(path, s.proof+"/"):
 				below++
@@ -49,6 +52,14 @@ control_plane_mount_specs ` + service + ` "$SUPPORTED_LOCAL_PROOF_DIR/` + servic
 		}
 		if below == 0 {
 			t.Errorf("the launcher of %s mounts nothing below the proof folder:\n%s", service, output)
+		}
+		if service != "ags" && service != "egs" {
+			continue
+		}
+		for _, file := range []string{"ca.pem", service + ".pem", service + ".key"} {
+			if path := filepath.Join(store, file); !mounted[path] {
+				t.Errorf("the launcher of %s does not mount %s, which the service needs to reach the secret store:\n%s", service, path, output)
+			}
 		}
 	}
 }
