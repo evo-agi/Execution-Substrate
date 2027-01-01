@@ -1084,7 +1084,7 @@ func TestPrivateReplayProgressFormatVectors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolved, inapplicable, err := sqliteWitnessMasks(record.plan.Witness())
+	resolved, inapplicable, err := witnessMasks(record.plan.Witness())
 	if err != nil {
 		t.Fatal(err)
 	}

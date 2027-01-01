@@ -291,7 +291,7 @@ func newOperationalRecord(claim ClaimID, plan BoundPlan, d replayClaimDescriptor
 	if !claim.Valid() || !plan.Valid() || !d.validForScope(3) {
 		return durableClaimRecord{}, errInvalidDurableRecord
 	}
-	resolved, inapplicable, err := sqliteWitnessMasks(plan.Witness())
+	resolved, inapplicable, err := witnessMasks(plan.Witness())
 	if err != nil {
 		return durableClaimRecord{}, err
 	}
@@ -562,7 +562,7 @@ func (p OperationalProjection) Bindings() (original, intent, stage, marker, obse
 }
 
 func operationalIdentity(record durableClaimRecord, header []byte) ([32]byte, error) {
-	resolved, inapplicable, err := sqliteWitnessMasks(record.plan.Witness())
+	resolved, inapplicable, err := witnessMasks(record.plan.Witness())
 	if record.progressRowID <= 0 || err != nil {
 		return [32]byte{}, errClaimStoreUnavailable
 	}

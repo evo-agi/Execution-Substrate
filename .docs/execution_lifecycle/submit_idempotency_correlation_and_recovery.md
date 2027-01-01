@@ -62,10 +62,10 @@ unauthorized, unavailable-correlation, same-caller run-reference disclosure
 policy, and Coordinator-progression eligibility. The private persistence source
 in the same package adds a backend-neutral claim-store port, durable semantic
 service, durable-record codec, shared conformance suite, and SQLite
-implementation. The port covers claim establish/load/CAS, fresh load, progress
-writes, replay-key use, operational admission, operational writer turns,
-operational expiry and replay-object allocation; SQLite remains its only
-implementation. It is not wired to current submit. It implements no public DTO,
+implementation. The port's operations are listed in
+`.docs/execution_lifecycle/implementation.md` under `Current keyed-recovery
+absence`; SQLite remains its only implementation. It is not wired to current
+submit. It implements no public DTO,
 producer declaration field, staging behavior, Nomad behavior, recovery route,
 runtime configuration, or runtime integration.
 

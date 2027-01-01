@@ -28,6 +28,7 @@ func openProvisionedOperationalSQLite(ctx context.Context, path string) (*sqlite
 		return nil, errClaimStoreUnavailable
 	}
 	db.SetMaxOpenConns(sqliteDefaultMaxOpenConns)
+	db.SetConnMaxIdleTime(sqliteIdleConnTimeout)
 	s := &sqliteClaimStore{db: db, path: path, dsn: u.String(), provisioned: file}
 	conn, err := s.checkedConn(ctx)
 	if err != nil {

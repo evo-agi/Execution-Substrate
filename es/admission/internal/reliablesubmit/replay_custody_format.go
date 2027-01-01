@@ -331,7 +331,7 @@ func (format replayFormat) checkPayloadAssociations(fields []replayField, claim 
 		subtle.ConstantTimeCompare(binding[2:], plan.binding.ref.value) != 1 {
 		return errReplayFormat
 	}
-	resolved, inapplicable, err := sqliteWitnessMasks(plan.Witness())
+	resolved, inapplicable, err := witnessMasks(plan.Witness())
 	if err != nil {
 		return errReplayFormat
 	}
@@ -480,7 +480,7 @@ func EncodePrivateReplayAssessment(plan BoundPlan, materialIdentityObject []byte
 	if _, err := parseReplayObject(materialIdentityObject, 5, &replayDecodeBudget{}, 1, 1); err != nil {
 		return nil, err
 	}
-	resolved, inapplicable, err := sqliteWitnessMasks(plan.Witness())
+	resolved, inapplicable, err := witnessMasks(plan.Witness())
 	if err != nil {
 		return nil, errReplayFormat
 	}

@@ -310,7 +310,7 @@ func fixtureReplayPayload(t *testing.T, record durableClaimRecord, keys PrivateR
 	t.Helper()
 	emptySequence := []byte{0, 0}
 	zeroDescriptor := make([]byte, 41)
-	resolved, inapplicable, err := sqliteWitnessMasks(record.plan.Witness())
+	resolved, inapplicable, err := witnessMasks(record.plan.Witness())
 	if err != nil {
 		t.Fatal(err)
 	}

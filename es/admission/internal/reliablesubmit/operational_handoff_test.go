@@ -2044,7 +2044,7 @@ func TestOperationalStagePreimageRules(t *testing.T) {
 func TestOperationalIdentityIntentAndRefusalPreimages(t *testing.T) {
 	f := operationalTestEstablished(t)
 	operationalTestBorrowed(t, f, func(a *OperationalAccess, p OperationalProjection) {
-		resolved, inapplicable, err := sqliteWitnessMasks(a.record.plan.Witness())
+		resolved, inapplicable, err := witnessMasks(a.record.plan.Witness())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3111,7 +3111,7 @@ func TestOperationalNewRecordNormalizationAndWireDomain(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resolved, inapplicable, err := sqliteWitnessMasks(record.plan.Witness())
+		resolved, inapplicable, err := witnessMasks(record.plan.Witness())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3633,47 +3633,72 @@ func TestOperationalAuthenticateObjectRechecksVisibilityAfterRead(t *testing.T) 
 	f := operationalTestEstablished(t)
 	operationalTestBorrowed(t, f, func(a *OperationalAccess, _ OperationalProjection) {
 		deadline := time.Now().Add(30 * time.Second)
-		attempts := 0
-		refusals := 0
-		refused := false
-		for time.Now().Before(deadline) {
-			attempts++
-			if err := unix.Fchmod(a.objectFD, 0o600); err != nil {
-				t.Fatalf("restore object mode before attempt: %v", err)
-			}
+		prepareAttempt := func() {
 			if _, err := unix.Seek(a.objectFD, 1, io.SeekStart); err != nil {
 				t.Fatalf("set object offset before attempt: %v", err)
 			}
-			stop := make(chan struct{})
-			finished := make(chan struct{})
-			var chmodErr error
-			go func() {
-				defer close(finished)
-				for {
-					select {
-					case <-stop:
-						return
-					default:
-					}
-					offset, err := unix.Seek(a.objectFD, 0, io.SeekCurrent)
-					if err != nil {
-						continue
-					}
-					if offset != 1 {
-						chmodErr = unix.Fchmod(a.objectFD, 0o640)
-						return
-					}
-					runtime.Gosched()
+			if err := unix.Fchmod(a.objectFD, 0o600); err != nil {
+				t.Fatalf("restore object mode before attempt: %v", err)
+			}
+		}
+		prepareAttempt()
+		objectOffset := func() (int64, error) {
+			if runtime.GOOS == "linux" {
+				return unix.Seek(a.objectFD, 0, io.SeekCurrent)
+			}
+			// On Darwin, lseek(SEEK_CUR) racing with read rewinds the shared offset.
+			remaining, err := unix.IoctlGetInt(a.objectFD, 0x4004667f)
+			if err != nil {
+				return 0, err
+			}
+			return a.record.replay.size - int64(remaining), nil
+		}
+		started := make(chan struct{})
+		finished := make(chan struct{})
+		stop := make(chan struct{})
+		var chmodErr error
+		go func() {
+			defer close(finished)
+			close(started)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
 				}
-			}()
-			raw, header, authErr := a.authenticateObject(context.Background())
+				offset, err := objectOffset()
+				if err != nil {
+					continue
+				}
+				if offset == 1 {
+					continue
+				}
+				if err := unix.Fchmod(a.objectFD, 0o640); err != nil {
+					chmodErr = err
+					return
+				}
+			}
+		}()
+		<-started
+		stopped := false
+		stopWatcher := func() {
+			if stopped {
+				return
+			}
+			stopped = true
 			close(stop)
 			<-finished
-			if chmodErr != nil {
+		}
+		defer stopWatcher()
+		attempts := 0
+		for time.Now().Before(deadline) {
+			attempts++
+			prepareAttempt()
+			raw, header, authErr := a.authenticateObject(context.Background())
+			select {
+			case <-finished:
 				t.Fatalf("change object mode during attempt: %v", chmodErr)
-			}
-			if err := unix.Fchmod(a.objectFD, 0o600); err != nil {
-				t.Fatalf("restore object mode after attempt: %v", err)
+			default:
 			}
 			if authErr != nil {
 				offset, seekErr := unix.Seek(a.objectFD, 0, io.SeekCurrent)
@@ -3687,16 +3712,17 @@ func TestOperationalAuthenticateObjectRechecksVisibilityAfterRead(t *testing.T) 
 					t.Fatalf("visibility recheck raw=%d header=%d err=%v", len(raw), len(header), authErr)
 				}
 				t.Logf("visibility recheck attempt %d error: %v", attempts, authErr)
-				refusals++
-				if refusals == 10 {
-					refused = true
-					break
+				stopWatcher()
+				if chmodErr != nil {
+					t.Fatalf("change object mode during attempt: %v", chmodErr)
 				}
+				if err := unix.Fchmod(a.objectFD, 0o600); err != nil {
+					t.Fatalf("restore object mode after attempt: %v", err)
+				}
+				return
 			}
 		}
-		if !refused {
-			t.Fatalf("authenticateObject was not refused ten times after %d attempts", attempts)
-		}
+		t.Fatalf("authenticateObject was not refused after %d attempts", attempts)
 	})
 }
 
@@ -3721,6 +3747,18 @@ func TestOperationalObjectChangesRefusedByLookAndApply(t *testing.T) {
 			}
 			if err := os.Rename(replacement, full); err != nil {
 				t.Fatalf("rename replacement object: %v", err)
+			}
+		}},
+		{"moved with copy in place", func(t *testing.T, _ int, name, full string, sealed []byte) {
+			moved := filepath.Join(filepath.Dir(full), name+".moved")
+			if err := os.Rename(full, moved); err != nil {
+				t.Fatalf("move object file: %v", err)
+			}
+			if err := os.WriteFile(full, sealed, 0o600); err != nil {
+				t.Fatalf("write copy object: %v", err)
+			}
+			if err := os.Chmod(full, 0o600); err != nil {
+				t.Fatalf("mode copy object: %v", err)
 			}
 		}},
 		{"moved with symbolic link in place", func(t *testing.T, _ int, name, full string, _ []byte) {

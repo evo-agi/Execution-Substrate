@@ -92,7 +92,7 @@ func newReplayDurableClaimRecord(claim ClaimID, plan BoundPlan, descriptor repla
 		len(plan.binding.ref.value) > 256 {
 		return durableClaimRecord{}, errInvalidDurableRecord
 	}
-	resolved, inapplicable, err := sqliteWitnessMasks(plan.Witness())
+	resolved, inapplicable, err := witnessMasks(plan.Witness())
 	if err != nil {
 		return durableClaimRecord{}, errInvalidDurableRecord
 	}
@@ -157,7 +157,7 @@ func newProgressInitialClaim(claim ClaimID, plan BoundPlan, tag durablePhaseTag,
 		(tag != durablePhasePendingBeforeAssignment && tag != durablePhaseAmbiguousBeforeAssignment) {
 		return durableClaimRecord{}, errInvalidDurableRecord
 	}
-	resolved, inapplicable, err := sqliteWitnessMasks(plan.Witness())
+	resolved, inapplicable, err := witnessMasks(plan.Witness())
 	if err != nil {
 		return durableClaimRecord{}, errInvalidDurableRecord
 	}

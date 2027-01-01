@@ -1245,6 +1245,7 @@ func TestOperationalAdmissionEstablishTurnIsTheAuthority(t *testing.T) {
 
 type operationalAdmissionStatement struct {
 	owner, verb, text string
+	inFunction        bool
 }
 
 // operationalAdmissionStatements lists every production string literal that
@@ -1266,7 +1267,7 @@ func operationalAdmissionStatements(t *testing.T, sources map[string]string) []o
 		if err != nil {
 			t.Fatal(err)
 		}
-		collect := func(owner string, node ast.Node) {
+		collect := func(owner string, node ast.Node, inFunction bool) {
 			ast.Inspect(node, func(n ast.Node) bool {
 				lit, ok := n.(*ast.BasicLit)
 				if !ok || lit.Kind != token.STRING {
@@ -1280,20 +1281,20 @@ func operationalAdmissionStatements(t *testing.T, sources map[string]string) []o
 					return true
 				}
 				verb := strings.ToUpper(strings.Fields(text)[0])
-				out = append(out, operationalAdmissionStatement{owner: owner, verb: verb, text: text})
+				out = append(out, operationalAdmissionStatement{owner: owner, verb: verb, text: text, inFunction: inFunction})
 				return true
 			})
 		}
 		for _, decl := range file.Decls {
 			switch d := decl.(type) {
 			case *ast.FuncDecl:
-				collect(d.Name.Name, d)
+				collect(d.Name.Name, d, true)
 			case *ast.GenDecl:
 				for _, spec := range d.Specs {
 					if value, ok := spec.(*ast.ValueSpec); ok && len(value.Names) > 0 {
-						collect(value.Names[0].Name, value)
+						collect(value.Names[0].Name, value, false)
 					} else {
-						collect("", spec)
+						collect("", spec, false)
 					}
 				}
 			}
@@ -1350,6 +1351,9 @@ func operationalAdmissionWriterViolations(statements []operationalAdmissionState
 			}
 		case want[s.owner] != "":
 			seen[s.owner]++
+			if !s.inFunction {
+				violations = append(violations, s.owner+" is not a function declaration: "+s.text)
+			}
 			if !strings.HasPrefix(s.text, want[s.owner]) || has("REPLACE", "DELETE", "DROP", "ALTER") {
 				violations = append(violations, s.owner+" holds an unexpected statement: "+s.text)
 			}
@@ -1416,13 +1420,8 @@ func operationalAdmissionWriterCallViolations(t *testing.T, sources map[string]s
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, decl := range file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Body == nil {
-				continue
-			}
-			owner := fn.Name.Name
-			ast.Inspect(fn.Body, func(node ast.Node) bool {
+		count := func(owner string, node ast.Node) {
+			ast.Inspect(node, func(node ast.Node) bool {
 				selector, ok := node.(*ast.SelectorExpr)
 				if !ok {
 					return true
@@ -1436,6 +1435,20 @@ func operationalAdmissionWriterCallViolations(t *testing.T, sources map[string]s
 				got[selector.Sel.Name][owner]++
 				return true
 			})
+		}
+		for _, decl := range file.Decls {
+			switch typed := decl.(type) {
+			case *ast.FuncDecl:
+				if typed.Body != nil {
+					count(typed.Name.Name, typed.Body)
+				}
+			case *ast.GenDecl:
+				for _, spec := range typed.Specs {
+					if value, ok := spec.(*ast.ValueSpec); ok && len(value.Names) > 0 {
+						count("package-level variable "+value.Names[0].Name, value)
+					}
+				}
+			}
 		}
 	}
 	var violations []string
@@ -1521,6 +1534,20 @@ func TestOperationalAdmissionTableWriters(t *testing.T) {
 		if len(operationalAdmissionWriterCallViolations(t, mutated)) == 0 {
 			t.Fatal("the call inventory accepted an extra admission operation")
 		}
+		packageVariable := "package reliablesubmit\n" +
+			"var reenableAdmission = func(c *OperationalCustody, ctx context.Context, token OperationalAdmissionToken) error {\n" +
+			"\t_, err := c.operationalAdmissionWrite(ctx, " +
+			"func(writer operationalAdmissionWriter, row operationalAdmissionRow, now int64) (operationalAdmissionRow, bool, error) {\n" +
+			"\t\treturn row, false, writer.advanceOperationalAdmission(ctx, 2, [32]byte{}, OperationalTrustFloor{}, now, 1)\n" +
+			"\t})\n\treturn err\n}\n"
+		packageMutated := map[string]string{"zz_control.go": packageVariable}
+		for k, v := range sources {
+			packageMutated[k] = v
+		}
+		if violations := operationalAdmissionWriterCallViolations(t, packageMutated); !strings.Contains(
+			strings.Join(violations, "\n"), "package-level variable reenableAdmission") {
+			t.Fatalf("the call inventory accepted an admission operation in a package-level variable: %v", violations)
+		}
 		missing := map[string]string{}
 		for k, v := range sources {
 			missing[k] = v
@@ -1543,6 +1570,27 @@ func TestOperationalAdmissionTableWriters(t *testing.T) {
 		}
 		if len(operationalAdmissionWriterViolations(without)) == 0 {
 			t.Fatal("the inventory accepted a missing writer")
+		}
+	})
+	t.Run("StoreFunctionAsVariable", func(t *testing.T) {
+		changed := append([]operationalAdmissionStatement(nil), statements...)
+		for i := range changed {
+			if changed[i].owner == "insertOperationalAdmission" {
+				changed[i].inFunction = false
+			}
+		}
+		violations := operationalAdmissionWriterViolations(changed)
+		if !strings.Contains(strings.Join(violations, "\n"), "insertOperationalAdmission is not a function declaration") {
+			t.Fatalf("the statement inventory accepted a package-level variable store operation: %v", violations)
+		}
+	})
+	t.Run("PackageVariableStatement", func(t *testing.T) {
+		source := "package reliablesubmit\n" +
+			"var insertOperationalAdmission = func(db interface{ Exec(string) }) {\n" +
+			"\tdb.Exec(`INSERT INTO reliable_submit_operational_admission VALUES (1)`)\n}\n"
+		parsed := operationalAdmissionStatements(t, map[string]string{"zz_probe.go": source})
+		if len(parsed) != 1 || parsed[0].owner != "insertOperationalAdmission" || parsed[0].inFunction {
+			t.Fatalf("the statement inventory did not mark a package-level variable operation: %v", parsed)
 		}
 	})
 }

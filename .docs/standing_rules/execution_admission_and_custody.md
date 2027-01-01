@@ -48,10 +48,10 @@ admission-local pure Go model and tests in
 `es/admission/internal/reliablesubmit`. The current source-bearing persistence
 tranche extends that same private package with a backend-neutral claim-store
 port, durable semantic service, private durable-record codec, shared backend
-conformance tests, and a same-package SQLite implementation. That port carries
-claims, replay-key use, progress writes, operational admission, operational
-writer turns, operational expiry and replay-object allocation; SQLite remains
-its only implementation. The package remains
+conformance tests, and a same-package SQLite implementation. That port's
+operations are listed in `.docs/execution_lifecycle/implementation.md` under
+`Current keyed-recovery absence`; SQLite remains its only implementation. The
+package remains
 transport-neutral, unwired from submit, and unavailable through public runtime
 surfaces. It models opaque caller/key, effective-plan binding, phase, replay,
 disclosure, durable uniqueness, revision/CAS, and provider-effect ordering
