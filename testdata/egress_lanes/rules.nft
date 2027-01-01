@@ -24,6 +24,24 @@ table inet es_egress_lanes {
 		ip daddr 10.231.1.1 tcp dport 8081 drop
 		ip daddr 10.231.2.1 tcp dport 8082 drop
 	}
+	chain input_again {
+		type filter hook input priority filter - 19; policy accept;
+		iifname "esl0ae70001" ip saddr 10.231.0.0/24 ip daddr 10.231.0.1 tcp dport 8080 tcp flags & (fin | syn | rst | ack) == syn accept
+		iifname "esl0ae70001" ip saddr 10.231.0.0/24 ip daddr 10.231.0.1 tcp dport 8080 ct mark 1 accept
+		iifname "esl0ae70101" ip saddr 10.231.1.0/24 ip daddr 10.231.1.1 tcp dport 8081 tcp flags & (fin | syn | rst | ack) == syn accept
+		iifname "esl0ae70101" ip saddr 10.231.1.0/24 ip daddr 10.231.1.1 tcp dport 8081 ct mark 1 accept
+		iifname "esl0ae70201" ip saddr 10.231.2.0/24 ip daddr 10.231.2.1 tcp dport 8082 tcp flags & (fin | syn | rst | ack) == syn accept
+		iifname "esl0ae70201" ip saddr 10.231.2.0/24 ip daddr 10.231.2.1 tcp dport 8082 ct mark 300000 accept
+		iifname "esl0ae70001" limit rate 10/minute burst 20 packets log prefix "egress lane refused: "
+		iifname "esl0ae70001" counter drop
+		iifname "esl0ae70101" limit rate 10/minute burst 20 packets log prefix "egress lane refused: "
+		iifname "esl0ae70101" counter drop
+		iifname "esl0ae70201" limit rate 10/minute burst 20 packets log prefix "egress lane refused: "
+		iifname "esl0ae70201" counter drop
+		ip daddr 10.231.0.1 tcp dport 8080 drop
+		ip daddr 10.231.1.1 tcp dport 8081 drop
+		ip daddr 10.231.2.1 tcp dport 8082 drop
+	}
 	chain forward {
 		type filter hook forward priority filter - 20; policy accept;
 		iifname "esl0ae70001" limit rate 10/minute burst 20 packets log prefix "egress lane refused: "
@@ -36,8 +54,37 @@ table inet es_egress_lanes {
 		oifname "esl0ae70101" drop
 		oifname "esl0ae70201" drop
 	}
+	chain forward_again {
+		type filter hook forward priority filter - 19; policy accept;
+		iifname "esl0ae70001" limit rate 10/minute burst 20 packets log prefix "egress lane refused: "
+		iifname "esl0ae70001" counter drop
+		iifname "esl0ae70101" limit rate 10/minute burst 20 packets log prefix "egress lane refused: "
+		iifname "esl0ae70101" counter drop
+		iifname "esl0ae70201" limit rate 10/minute burst 20 packets log prefix "egress lane refused: "
+		iifname "esl0ae70201" counter drop
+		oifname "esl0ae70001" drop
+		oifname "esl0ae70101" drop
+		oifname "esl0ae70201" drop
+	}
 	chain output {
 		type filter hook output priority filter - 20; policy accept;
+		ip saddr 10.231.0.1 tcp sport 8080 tcp flags & (syn | ack) == (syn | ack) meta skuid 1 ct mark set 1 accept
+		ip saddr 10.231.0.1 tcp sport 8080 tcp flags rst accept
+		ip saddr 10.231.0.1 tcp sport 8080 tcp flags & syn == 0 ct mark 1 accept
+		ip saddr 10.231.0.1 tcp sport 8080 drop
+		ip saddr 10.231.1.1 tcp sport 8081 tcp flags & (syn | ack) == (syn | ack) meta skuid 1 ct mark set 1 accept
+		ip saddr 10.231.1.1 tcp sport 8081 tcp flags rst accept
+		ip saddr 10.231.1.1 tcp sport 8081 tcp flags & syn == 0 ct mark 1 accept
+		ip saddr 10.231.1.1 tcp sport 8081 drop
+		ip saddr 10.231.2.1 tcp sport 8082 tcp flags & (syn | ack) == (syn | ack) meta skuid 300000 ct mark set 300000 accept
+		ip saddr 10.231.2.1 tcp sport 8082 tcp flags rst accept
+		ip saddr 10.231.2.1 tcp sport 8082 tcp flags & syn == 0 ct mark 300000 accept
+		ip saddr 10.231.2.1 tcp sport 8082 drop
+		meta skuid 1 goto service_1
+		meta skuid 300000 goto service_300000
+	}
+	chain output_again {
+		type filter hook output priority filter - 19; policy accept;
 		ip saddr 10.231.0.1 tcp sport 8080 tcp flags & (syn | ack) == (syn | ack) meta skuid 1 ct mark set 1 accept
 		ip saddr 10.231.0.1 tcp sport 8080 tcp flags rst accept
 		ip saddr 10.231.0.1 tcp sport 8080 tcp flags & syn == 0 ct mark 1 accept
@@ -105,6 +152,15 @@ table inet es_egress_lanes {
 table bridge es_egress_lanes {
 	chain forward {
 		type filter hook forward priority filter - 20; policy accept;
+		meta ibrname "esl0ae70001" limit rate 10/minute burst 20 packets log prefix "egress lane refused: "
+		meta ibrname "esl0ae70001" counter drop
+		meta ibrname "esl0ae70101" limit rate 10/minute burst 20 packets log prefix "egress lane refused: "
+		meta ibrname "esl0ae70101" counter drop
+		meta ibrname "esl0ae70201" limit rate 10/minute burst 20 packets log prefix "egress lane refused: "
+		meta ibrname "esl0ae70201" counter drop
+	}
+	chain forward_again {
+		type filter hook forward priority filter - 19; policy accept;
 		meta ibrname "esl0ae70001" limit rate 10/minute burst 20 packets log prefix "egress lane refused: "
 		meta ibrname "esl0ae70001" counter drop
 		meta ibrname "esl0ae70101" limit rate 10/minute burst 20 packets log prefix "egress lane refused: "

@@ -115,17 +115,17 @@ can be on its way through the rules at that moment. So two things hold for them:
 
 - No rule that drops something looks it up in a list, because in that moment
   the kernel can miss what is on a list.
-- Each chain that meets packets stands there twice, one right behind the other.
-  In that moment the kernel has the old chains beside the new ones, and a packet
-  can pass a new one before its rules count and the old one after its rules
-  stopped counting. The second new chain then drops it. Only such packets meet
-  a rule of the second one that drops them.
+- The chain for each hook (input, forward, output) stands there twice, one
+  right behind the other. In that moment the kernel has the old chains beside
+  the new ones, and a packet can pass a new chain before its rules count and the
+  old one after its rules stopped counting. The second new chain then drops it.
+  Otherwise the second one finds nothing to drop.
 
 `TestEgressLanesHoldWhileNftablesLoadsAsRoot` sends packets and begins
 connections as fast as it can while these commands run again and again, also
-with another program's long rules in between, and nothing gets through. What
-stays possible is a packet that the kernel holds up between two chains for as
-long as it takes to load all the rules.
+with another program's long rules in between, and nothing gets through. One
+packet could still do so: one that is held up in front of these chains from
+before a load brings the new ones until their rules count.
 
 - `apply` and `check` refuse a host where the unit has other commands than on
   Ubuntu, where somebody else changes them too, or where the rules in
