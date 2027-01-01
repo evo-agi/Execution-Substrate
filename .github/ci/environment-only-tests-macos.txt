@@ -193,6 +193,7 @@ skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstr
 # start a real Vault through a stand-in for systemctl that finds the process
 # in /proc, which macOS does not have, so they skip themselves. go.yml runs
 # them, those whose names end with AsRoot as root.
+skips-itself execution-substrate/scripts TestVaultSetupAsksAgainAboutATokenThatVaultStillHas
 skips-itself execution-substrate/scripts TestVaultSetupChecksOwnersAsRoot
 skips-itself execution-substrate/scripts TestVaultSetupEndsWhatADeletionLeft
 skips-itself execution-substrate/scripts TestVaultSetupFindsAndRepairs

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -761,6 +762,38 @@ func TestVaultSetupGoesOnWhileOthersHaveAnswersWrapped(t *testing.T) {
 	h.addons = nil
 	h.run(t, "configure --remove-addon mags", pastesKey).requireGood(t)
 	gone("after --remove-addon", "sk-ant-api03-")
+}
+
+// Vault can refuse a question about a token that it still has. Then the script
+// asks again, a few times, and never about one that has gone or that is new.
+func TestVaultSetupAsksAgainAboutATokenThatVaultStillHas(t *testing.T) {
+	t.Parallel()
+	needsLinuxHost(t)
+	command := exec.Command("/usr/bin/python3", "-I", "-c", `
+import collections, importlib.util, sys
+spec = importlib.util.spec_from_file_location("vault_setup", sys.argv[1])
+sys.modules["vault_setup"] = tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+tool.time.sleep = lambda _: None
+asked = collections.Counter()
+class Vault:
+    def request(self, method, path, body):
+        token = body["accessor"]
+        asked[token] += 1
+        good = {"good": 1, "slow": 3}.get(token, 99)
+        return (200, {"token": token}) if asked[token] >= good else (400, {})
+    def call(self, method, path):
+        return {"data": {"accessor": "own"}}
+    def names(self, path):
+        return ["own", "new", "refused", "slow"]
+print(*tool.ask_about_tokens(Vault(), "lookup-accessor", ["gone", "slow", "good", "refused"]), sorted(asked.items()))
+`, filepath.Join(executionSubstrateRepoRoot, "scripts/internal/vault_setup.py"))
+	command.Dir = t.TempDir()
+	output, err := command.CombinedOutput()
+	const want = "[{'token': 'good'}, {'token': 'slow'}] 1 [('gone', 1), ('good', 1), ('refused', 5), ('slow', 3)]\n"
+	if err != nil || string(output) != want {
+		t.Errorf("%v: %s\nwant %s", err, output, want)
+	}
 }
 
 // Ctrl-C and a lost terminal at the question for a secret store nothing.
