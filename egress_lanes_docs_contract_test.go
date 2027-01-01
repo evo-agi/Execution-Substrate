@@ -420,6 +420,7 @@ var egressLanesOnAHostText = []string{
 	"- `ready` is `true` only when the rules, the units and that network are in place. Otherwise `problem` says in one line what is wrong. A fault of one network leaves the other endpoints ready. Every other fault leaves none ready.",
 	"- When there is nothing to compare, `endpoints` is empty and the outer `problem` says why: the settings cannot be read, or `apply` or `remove` is at work.",
 	"- No answer, another form of answer, and an endpoint that is not in it all mean that the lane is not in place.",
+	"- Whoever asks sends nothing. With bytes that nobody has read, the connection can end with an error after the answer.",
 	"The program behind the socket is a copy of the tool that belongs to root, `/usr/local/libexec/execution-substrate/egress_lanes.py`. `apply` writes it, and `check` says when it differs from the tool that runs.",
 	"## 5. What it relies on",
 	"- A run has neither `NET_ADMIN` nor `NET_RAW`. ES gives neither to any run. With `NET_ADMIN` a run could take the address of another run on its network. What it can reach would stay the same.",

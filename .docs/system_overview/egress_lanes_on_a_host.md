@@ -170,6 +170,8 @@ writes one JSON object and ends:
   says why: the settings cannot be read, or `apply` or `remove` is at work.
 - No answer, another form of answer, and an endpoint that is not in it all mean
   that the lane is not in place.
+- Whoever asks sends nothing. With bytes that nobody has read, the connection can
+  end with an error after the answer.
 
 The program behind the socket is a copy of the tool that belongs to root,
 `/usr/local/libexec/execution-substrate/egress_lanes.py`. `apply` writes it, and

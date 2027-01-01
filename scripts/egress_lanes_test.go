@@ -1823,17 +1823,21 @@ for f in /proc/sys/net/bridge/bridge-nf-call-*; do [ ! -e "$f" ] || echo 0 >"$f"
 	}
 }
 
-// egressQuestion asks at the socket, as ES does, and sends something that
-// nobody reads.
+// egressQuestion asks at the socket, as ES does. With one more argument it says
+// something that nobody reads.
 const egressQuestion = `
 import socket, sys
 with socket.socket(socket.AF_UNIX) as s:
     s.settimeout(20)
     try: s.connect(sys.argv[1])
     except PermissionError: sys.exit(print("refused"))
-    s.sendall(b"no question")
     answer = b""
-    while part := s.recv(65536): answer += part
+    # What nobody reads makes an error of the end of the answer.
+    if sys.argv[2:]: s.sendall(b"a question")
+    try:
+        while part := s.recv(65536): answer += part
+    except ConnectionResetError:
+        if not sys.argv[2:]: raise
 print(answer.decode(), end="")
 `
 
@@ -1873,9 +1877,9 @@ func TestEgressLanesAnswerOverTheSocketAsRoot(t *testing.T) {
 	}
 	l.run("systemctl", "daemon-reload")
 	l.run("systemctl", "start", places["ask_unit"].(string))
-	ask := func(account string) string {
-		output, err := hostCommand("setpriv", "--reuid", account, "--regid", account, "--clear-groups",
-			"/usr/bin/python3", "-I", "-S", "-c", egressQuestion, places["socket"].(string)).CombinedOutput()
+	ask := func(account string, more ...string) string {
+		output, err := hostCommand("setpriv", append([]string{"--reuid", account, "--regid", account, "--clear-groups",
+			"/usr/bin/python3", "-I", "-S", "-c", egressQuestion, places["socket"].(string)}, more...)...).CombinedOutput()
 		return strings.TrimSpace(fmt.Sprint(string(output), err))
 	}
 	const answer = "0 ['check', '--json'] \n<nil>"
@@ -1883,6 +1887,9 @@ func TestEgressLanesAnswerOverTheSocketAsRoot(t *testing.T) {
 		if got := ask(account); got != want {
 			t.Errorf("the account %s asks: %q, want %q", account, got, want)
 		}
+	}
+	if got := ask("daemon", "says something"); got != answer {
+		t.Errorf("somebody who says something: %q, want %q", got, answer)
 	}
 	// So many questions at once get their answers too, and the next one as well.
 	var asked sync.WaitGroup
