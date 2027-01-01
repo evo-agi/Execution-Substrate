@@ -1,7 +1,6 @@
 package admission
 
 import (
-	"context"
 	"encoding/binary"
 	"path/filepath"
 	"strings"
@@ -17,7 +16,7 @@ import (
 // hangs under that one folder would then show that the run is there. The kernel
 // reports each open here, of the folder and of every file in it.
 func TestAnotherCallerMakesESOpenNoKeptResult(t *testing.T) {
-	for _, handoff := range []controlstate.RunHandoff{controlstate.HandoffConfirmed, controlstate.HandoffNotConfirmed} {
+	for _, handoff := range everyHandoff {
 		t.Run(string(handoff), func(t *testing.T) {
 			records := newAccessRunRecords()
 			records.put(accessRecord(accessRunID, testGrantCaller, handoff))
@@ -50,13 +49,16 @@ func TestAnotherCallerMakesESOpenNoKeptResult(t *testing.T) {
 				}
 			}
 
-			for _, route := range lifecycleRoutes {
-				_, refusal := callSettled(t, route, service, callerContext(context.Background(), testOtherCaller), locator.RunID)
-				assertAccessError(t, refusal, executionNotFoundError())
-				if names := opened(); len(names) != 0 {
-					t.Errorf("%s of another caller opened %q in the folder of the kept result", route.name, names)
+			for who, caller := range notTheSubmitter {
+				for _, route := range lifecycleRoutes {
+					_, refusal := callSettled(t, route, service, contextOf(caller), locator.RunID)
+					assertAccessError(t, refusal, executionNotFoundError())
+					if names := opened(); len(names) != 0 {
+						t.Errorf("%s of %s opened %q in the folder of the kept result", route.name, who, names)
+					}
 				}
 			}
+			records.put(accessRecord(accessRunID, testGrantCaller, controlstate.HandoffConfirmed))
 			bundle, refusal := service.Result(testCallerContext(), locator.RunID)
 			settleRunHandoffs(t, service)
 			if refusal != nil || string(bundle.Payload) != accessKeptResult {

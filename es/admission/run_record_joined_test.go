@@ -688,8 +688,9 @@ func TestRunRecordJoinedLostDatabaseUsesJobMetaAgain(t *testing.T) {
 	if !status.Success || status.RunID != runID {
 		t.Fatalf("submitter status after database loss = %+v, want success for %s", status, runID)
 	}
-	secondCtx := callerContext(context.Background(), testOtherCaller)
-	assertJoinedRunRecordMatchesUnknown(t, restarted, secondCtx, runID, executionNotFoundError())
+	for _, caller := range notTheSubmitter {
+		assertJoinedRunRecordMatchesUnknown(t, restarted, contextOf(caller), runID, executionNotFoundError())
+	}
 }
 
 // A request that keeps the installation database to itself, as one does while

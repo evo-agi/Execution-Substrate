@@ -1238,9 +1238,10 @@ func TestRunRecordUnreadableAnswerIsSameForEveryCallerAndRunID(t *testing.T) {
 		"ErrCorrupt": controlstate.ErrCorrupt,
 	}
 	callers := map[string]context.Context{
-		"the submitter":  testCallerContext(),
-		"another caller": callerContext(context.Background(), testOtherCaller),
-		"no caller":      context.Background(),
+		"the submitter": testCallerContext(),
+	}
+	for name, caller := range notTheSubmitter {
+		callers[name] = contextOf(caller)
 	}
 	for name, readErr := range errorsToReturn {
 		t.Run(name, func(t *testing.T) {
