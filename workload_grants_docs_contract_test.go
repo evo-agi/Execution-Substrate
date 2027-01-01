@@ -377,7 +377,7 @@ var f1StatusSentences = []struct {
 		[]string{"identity grants (WI-3)"}},
 	{".docs/system_overview/remote_supported_host_alpha.md", "It lands with WI-3, with a box run and scripted rollback.",
 		[]string{"identity grants (WI-3)"}},
-	{egressLanesDoc, "Nothing on this page is implemented.",
+	{egressLanesDoc, "ES puts no run on a lane yet, and does none of what sections 4 (item 7), 5 and 6 ask of it.",
 		[]string{"lanes in ES (WI-4d)"}},
 	{addonsDoc, "The settings of section 3 and the health question of section 4 are not yet implemented, so ES knows no add-on and refuses every caller of that route.",
 		[]string{"add-on settings and health question (WI-4d)"}},

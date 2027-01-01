@@ -5,16 +5,20 @@ lane is, what a runtime must guarantee before it runs anything on one, and what
 the owner configures. It names no runtime, scheduler or firewall product, so
 that more than one runtime can meet it.
 
-Two pages belong to it:
+Three pages belong to it:
 
 - `.docs/system_overview/addons.md` says what ES and an add-on ask each other.
 - `.docs/system_overview/model_access_governance.md` is the contract of MAGS,
   the Model Access Governance Service. It is the first add-on, and the way from
   a run to a model API.
+- `.docs/system_overview/egress_lanes_on_a_host.md` says how a host keeps
+  section 4, items 1 to 6, with the products that run there.
 
 ## 1. Status
 
-Nothing on this page is implemented. The owner decided its main lines: a run
+`scripts/egress_lanes.sh` makes the closed networks and the rules of section 4
+on a host and checks them. ES puts no run on a lane yet, and does none of what
+sections 4 (item 7), 5 and 6 ask of it. The owner decided the main lines: a run
 reaches only what its lane lists, the first lanes reach only a model API,
 vendor keys stay out of the run, and each run has a hard spending cap. The rest
 is the design that the implementing changes build and test.
@@ -71,18 +75,21 @@ host. Each has a test that tries to break it from inside a run.
    to the lane's interface and, as a user that may, with added addresses and
    routes.
 3. **Runs stay apart.** A run cannot reach another run, on its own lane or on
-   any other. A runtime that cannot separate two runs on one lane gives each
-   run its own copy of the lane. A run has one address on its lane from its
-   start to its end, no other run has it meanwhile, and a run cannot send from
-   an address that is not its own.
+   any other. A runtime that cannot separate two runs on one lane gives each run
+   its own copy of the lane. A run has one address on its lane from its start to
+   its end, no other run has it meanwhile, and a run cannot send from an address
+   that is not its own. Lanes with the same endpoint are one network to the
+   runtime, and the same holds between all their runs.
 4. **From the first instruction to the last.** The lane is in force before the
    run's first process starts and until its last one has ended. When part of
    the lane fails, the run reaches less, never more.
-5. **Only its lanes reach an endpoint.** Nobody can connect to an endpoint
-   but the runs on the lanes that name it: no other run, and no other program of
-   the host. So the service there knows from the address where a connection came
-   in what the owner allows it, without trusting anything the run sends. The
-   test also tries it from outside every lane, as a program of the host.
+5. **Only its lanes reach an endpoint, and only its service answers there.**
+   Nobody can connect to an endpoint but the runs on the lanes that name it: no
+   other run, and no other program of the host. So the service there knows from
+   the address where a connection came in what the owner allows it, without
+   trusting anything the run sends. And no other program of the host can answer
+   in the place of the service, also while that is down, and get what a run
+   sends. The test tries both from outside every lane, as a program of the host.
 6. **A second wall.** Rules on the host, separate from the code of the service
    at the endpoint and from the lane itself, let a lane reach only its
    endpoint. They also let that service reach only what it needs. For MAGS
@@ -215,8 +222,6 @@ can run on them.
 
 These are settled by the change that needs them:
 
-- whether the runs of a lane share it or each get a copy (section 4, item 3),
-  and how two lanes with the same endpoint are set up;
 - how the add-on and the scope of a run get into the decision record, which has
   the lane already (`.docs/execution_lifecycle/contracts.md`, section 5C), and
   how all three get into the run record, beside the run's submitter;
