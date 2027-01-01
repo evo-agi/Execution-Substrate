@@ -599,15 +599,16 @@ Where ES stops and Nomad takes over:
 
 - `resolveExecutionLocator` trims and validates `run_id` against `^run-[0-9a-f]{16}$`.
 - `resolveExecutionLocator` resolves the current internal locator whose scheduler lookup is `exec-<run_id>`.
-- `accessRunRecord` (`es/admission/run_record_access.go`) reads the run record. It ends the request when ES cannot read the record, and for the submitter of a run whose record says that it was never taken. When the run has a record and the caller is not its submitter, or the request has no caller, it draws a run ID that names no run, and the route goes on with that one, so that every later step is the one of a run that does not exist.
-- `fetchRunJob` asks Nomad for the job (`fetchJob`). When that gives no error and the handoff of the submitter's run was not confirmed, it stores the handoff as confirmed. Neither function checks that Nomad's answer names the job. `result` serves a retained bundle before this step.
+- `accessRunRecord` (`es/admission/run_record_access.go`) reads the run record. It ends the request when ES cannot read the record, and for the submitter of a run whose record says that it was never taken. When the run has a record that does not name the caller, as for a request without a caller, it draws a run ID that names no run, and the route goes on with that one, so that every later step is the one of a run that does not exist.
+- `fetchRunJob` asks Nomad for the job (`fetchJob`). When that gives no error and the handoff of the submitter's run was not confirmed, it calls `runHandoffs.store` to store the handoff as confirmed. Neither function checks that Nomad's answer names the job. `result` serves a retained bundle before this step.
 - For a run without a run record, `runSubmitterError` (`es/admission/run_submitter.go`) compares the job's
   `execution_substrate.run_submitter` meta with the caller in the request
-  context, byte for byte, right after `fetchJob`. With a run record, the record
-  decides at the same place and the job's meta is not compared. A missing or different
-  submitter returns the same `404 execution_not_found` error `fetchJob`
-  returns for a job Nomad does not hold, so no allocation, log, stop or
-  retention call follows for a caller that is not the run's submitter.
+  context, byte for byte, right after `fetchJob`. With a run record,
+  `accessRunRecord` has decided before `fetchJob`, and for the submitter the
+  job's meta is not compared. A missing or different submitter returns the same
+  `404 execution_not_found` error `fetchJob` returns for a job Nomad does not
+  hold, so no allocation, log, stop or retention call follows for a caller that
+  is not the run's submitter.
 - `observeRun` reads the job's allocations, with one request and after `fetchJob`, applies the explicit current projected-allocation policy (`projectAllocations`), and says whether the run is over and with which exit code ([contracts](contracts.md) section 12).
 - Once the job is `dead` and Nomad is done with every allocation (`nomadAllocation.done`), `observeRun` reads the run's `platform` folder (`readRunFolder`). It tries up to five times, because ES refuses its folders while the host's mounts change, and Docker changes them whenever a container starts or ends. The supervisor's `run-ended.json` (`es/internal/runend`) decides that the run is over, with which exit code, and which allocation did the work. Without it, Nomad must show how every allocation ended (`nomadTaskState.endSeen`), and a `run-started` file whose start Nomad does not show, or a folder that is gone, keeps the run from being over: ES answers `404 execution_not_found` when Nomad shows no allocation or only refused starts, and `running` otherwise.
 - The status path derives the public `lifecycle_projection` fact from implementation-private Nomad lifecycle observation inputs, without exposing Nomad job IDs, allocation IDs, or backend revision structure.
@@ -648,7 +649,7 @@ Cancel path:
 
 **Implementation invariants**
 
-- ES consults its run record only for who may ask and for whether Nomad took the run. What a run does is read from Nomad.
+- ES consults its run record only for who may ask and for the handoff. What a run does is read from Nomad.
 - `projectAllocations` is the only allocation-selection logic in the current implementation.
 - Post-submit lifecycle reads are read-through from Nomad rather than reconstructed from staging directories or ES memory. How a run ended is the one exception: the supervisor's end record in the run's staging folder goes before what Nomad says ([contracts](contracts.md) section 12).
 - The lifecycle projection revision is a same-run status read token only; callers may compare it for the same run, and no lifecycle write path accepts it as a precondition.

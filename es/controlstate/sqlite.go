@@ -746,16 +746,11 @@ func (s *sqliteStore) verifyLocked(ctx context.Context, format int64, objects []
 	if err := rows.Err(); err != nil {
 		return mapError(err)
 	}
-	// SQLite adds an automatic index for each TEXT primary key.
-	expected := map[string]schemaObject{}
+	// SQLite adds an automatic index for each TEXT primary key. es_run needs none:
+	// without a rowid, the table itself is ordered by its key.
+	expected := map[string]schemaObject{"sqlite_autoindex_es_floor_1": {kind: "index", name: "sqlite_autoindex_es_floor_1"}}
 	for _, object := range objects {
 		expected[object.name] = object
-		switch object.name {
-		case "es_floor":
-			expected["sqlite_autoindex_es_floor_1"] = schemaObject{kind: "index", name: "sqlite_autoindex_es_floor_1"}
-		case "es_run":
-			expected["sqlite_autoindex_es_run_1"] = schemaObject{kind: "index", name: "sqlite_autoindex_es_run_1"}
-		}
 	}
 	if len(stored) != len(expected) {
 		return fmt.Errorf("%w: the schema has %d objects, not %d", ErrCorrupt, len(stored), len(expected))

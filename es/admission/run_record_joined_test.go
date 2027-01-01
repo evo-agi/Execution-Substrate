@@ -554,31 +554,39 @@ func TestRunRecordJoinedRegistrationRefusalConfirmsWhenJobShows(t *testing.T) {
 	})
 }
 
+// afterAdmitRun is the run records of a database, and calls then once it has
+// stored an admit.
+type afterAdmitRun struct {
+	controlstate.RunRecords
+	then func()
+}
+
+func (r afterAdmitRun) AdmitRun(
+	ctx context.Context,
+	admit controlstate.Decision,
+	opening controlstate.RunOpening,
+) (controlstate.StoredDecision, controlstate.DecisionRoom, error) {
+	stored, room, err := r.RunRecords.AdmitRun(ctx, admit, opening)
+	if err == nil {
+		r.then()
+	}
+	return stored, room, err
+}
+
 func TestRunRecordJoinedStopsBeforeNomadStoresNeverTaken(t *testing.T) {
 	standIn := newJoinedRunRecordNomad()
 	stateDir := newTestStateDir(t)
 	fixture := newJoinedRunRecordFixtureAt(t, stateDir, standIn)
-	stagingRoot := fixture.stagingRoot
-	info, err := os.Stat(stagingRoot)
-	if err != nil {
-		t.Fatalf("stat staging root: %v", err)
-	}
-	originalMode := info.Mode().Perm()
-	if originalMode&0o200 == 0 {
-		t.Fatalf("control: staging root mode %04o has no user write bit", originalMode)
-	}
-	blockedMode := originalMode &^ 0o200
-	if blockedMode == originalMode {
-		t.Fatalf("control: removing the user write bit left mode %04o unchanged", originalMode)
-	}
-	t.Cleanup(func() {
-		if chmodErr := os.Chmod(stagingRoot, originalMode); chmodErr != nil {
-			t.Errorf("restore staging root mode: %v", chmodErr)
+	// A file takes the place of the staging root right after the admit is stored.
+	// That stops the submit for every user, root too.
+	fixture.service.runs = afterAdmitRun{RunRecords: fixture.database, then: func() {
+		if err := os.Remove(fixture.stagingRoot); err != nil {
+			t.Errorf("remove the staging root: %v", err)
 		}
-	})
-	if err := os.Chmod(stagingRoot, blockedMode); err != nil {
-		t.Fatalf("remove user write bit from staging root: %v", err)
-	}
+		if err := os.WriteFile(fixture.stagingRoot, []byte("not a directory"), 0o600); err != nil {
+			t.Errorf("put a file in the place of the staging root: %v", err)
+		}
+	}}
 	wantRefusal := &Error{
 		Status:  http.StatusInternalServerError,
 		Code:    codeSubmissionFailed,
@@ -604,16 +612,6 @@ func TestRunRecordJoinedStopsBeforeNomadStoresNeverTaken(t *testing.T) {
 			t.Fatalf("run record = %+v, want the opening of run %s", record, runID)
 		}
 	})
-	if err := os.Chmod(stagingRoot, originalMode); err != nil {
-		t.Fatalf("restore staging root mode: %v", err)
-	}
-	restored, err := os.Stat(stagingRoot)
-	if err != nil {
-		t.Fatalf("stat restored staging root: %v", err)
-	}
-	if restored.Mode().Perm() != originalMode {
-		t.Fatalf("restored staging root mode = %04o, want %04o", restored.Mode().Perm(), originalMode)
-	}
 	standIn.addJob(runID, testGrantCaller)
 	if !standIn.jobExists(runID) {
 		t.Fatal("control: the stand-in does not show the job of the never taken run")

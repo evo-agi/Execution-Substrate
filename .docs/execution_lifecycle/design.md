@@ -280,7 +280,7 @@ This is intentionally not a general output platform. It does not create callback
 - The status `lifecycle_projection.revision` is an opaque same-run read-coordination token derived from Nomad observation, not a write precondition, ordering token, Nomad identifier or index, or an ES lifecycle-state version.
 - `outcome_evidence` is read-only response evidence. It does not add scheduler identifiers, result-content interpretation, log completeness guarantees, cancellation completion truth, or write coordination.
 - `:submit` returns a bounded submission receipt rather than a durable run model.
-- ES does not own lifecycle persistence, lifecycle reconciliation, or a parallel run registry. Its [run record](run_record.md) says who submitted a run and whether Nomad took it, and holds no state of the run.
+- ES does not own lifecycle persistence, lifecycle reconciliation, or a parallel run registry. Its [run record](run_record.md) says who submitted a run and what ES knows of its handoff, and holds no state of the run.
 - Runtime identity or runtime credential failures remain workload/runtime failures rather than creating a new ES lifecycle phase.
 - `authority_handoff` is read-only handoff evidence and does not become lifecycle state, write coordination, or a live credential claim.
 - Docker is the task runtime under Nomad for the current submitted execution slice.

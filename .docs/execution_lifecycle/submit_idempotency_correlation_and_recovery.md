@@ -101,7 +101,7 @@ ES currently assigns a random public `run_id` and then uses the current internal
 
 Current `run_id` creation happens before execution-package staging. Execution-package staging happens before Nomad registration. Current submit returns a bounded `202` `SubmitResult` only after ES has confirmed a Nomad registration response. The current successful receipt contains `run_id`, and status, logs, cancel, and result lookup currently require `run_id`.
 
-Current ES has no broad durable run registry and no ES-owned lifecycle store. Its [run record](run_record.md) holds who submitted a run and whether Nomad took it. Status is projected from Nomad. Retained results are ES-owned opaque bundles keyed by `run_id`, not lifecycle truth.
+Current ES has no broad durable run registry and no ES-owned lifecycle store. Its [run record](run_record.md) holds who submitted a run and what ES knows of its handoff. Status is projected from Nomad. Retained results are ES-owned opaque bundles keyed by `run_id`, not lifecycle truth.
 
 On every post-claim return, current submit closes held descriptors and retains
 the visible staged root. This includes an uncertain Nomad response and is not

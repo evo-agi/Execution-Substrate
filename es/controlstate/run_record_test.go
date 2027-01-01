@@ -751,6 +751,79 @@ func TestTheDatabaseHoldsTheRulesOfRunRecords(t *testing.T) {
 	})
 }
 
+// An OR REPLACE removes the row whose key it takes, and SQLite fires no DELETE
+// trigger for that. No such statement removes or changes a stored run record,
+// whichever key it names: the run ID, or a hidden rowid, which a table has under
+// three names unless it is made without one.
+func TestNoReplaceRemovesARunRecord(t *testing.T) {
+	const other = "run-00000000000000ff"
+	type replace struct{ name, statement string }
+	statements := func(victim string) []replace {
+		list := []replace{
+			{"INSERT OR REPLACE of the run ID", rawRunReplace(victim)},
+			{"REPLACE of the run ID", strings.Replace(rawRunInsertFrom(victim, 1, 1, "not_confirmed", "NULL"), "INSERT INTO", "REPLACE INTO", 1)},
+			{"UPDATE OR REPLACE of another run's ID", fmt.Sprintf(`UPDATE OR REPLACE es_run SET run_id = '%s' WHERE run_id = '%s'`, victim, other)},
+			{"an upsert over the run", rawRunInsertFrom(victim, 1, 1, "not_confirmed", "NULL") + ` ON CONFLICT (run_id) DO UPDATE SET submitter = 'x'`},
+		}
+		for _, rowid := range []string{"rowid", "oid", "_rowid_"} {
+			list = append(list,
+				replace{"INSERT OR REPLACE of the " + rowid, fmt.Sprintf(`INSERT OR REPLACE INTO es_run (%[1]s, run_id, submitter, runtime, reference,
+    decision_epoch, decision_sequence, decision_hash, opened_at, handoff)
+SELECT %[1]s, 'run-00000000000000ee', submitter, runtime, reference,
+    decision_epoch, decision_sequence, decision_hash, opened_at, 'not_confirmed' FROM es_run WHERE run_id = '%[2]s'`, rowid, victim)},
+				replace{"UPDATE OR REPLACE of another run's " + rowid, fmt.Sprintf(
+					`UPDATE OR REPLACE es_run SET %[1]s = (SELECT %[1]s FROM es_run WHERE run_id = '%[2]s') WHERE run_id = '%[3]s'`, rowid, victim, other)})
+		}
+		return list
+	}
+	for _, victim := range []struct{ name, handoff string }{
+		{"not confirmed", ""},
+		{"confirmed", "confirmed"},
+		{"never taken", "never_taken"},
+	} {
+		t.Run(victim.name, func(t *testing.T) {
+			dir := newFolder(t)
+			initAt(t, dir, 0)
+			for _, statement := range []string{
+				rawRunInsertFrom(rawRunID, 1, 1, "not_confirmed", "NULL"),
+				rawRunInsertFrom(other, 1, 2, "not_confirmed", "NULL"),
+			} {
+				if err := rawExec(t, dir, statement); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if victim.handoff != "" {
+				if err := rawExec(t, dir, rawRunSetHandoffAt(rawRunID, victim.handoff, 123456)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stored := func() map[string]RunRecord {
+				t.Helper()
+				store := openAt(t, dir).(*sqliteStore)
+				records := maps.Clone(store.runs)
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				return records
+			}
+			before := stored()
+			if len(before) != 2 {
+				t.Fatalf("control: the database holds %d runs, want 2", len(before))
+			}
+			for _, row := range statements(rawRunID) {
+				err := rawExec(t, dir, row.statement)
+				t.Logf("%s: %v", row.name, err)
+				if err == nil {
+					t.Errorf("%s: the database accepted %s", row.name, row.statement)
+				}
+				if after := stored(); !maps.Equal(after, before) {
+					t.Fatalf("%s: the database holds %+v, want %+v", row.name, after, before)
+				}
+			}
+		})
+	}
+}
+
 // AdmitRun stores the decision entry and the run's opening, and the row names
 // the stored entry and its time in UTC.
 func TestAdmitRunStoresTheEntryAndTheOpeningTogether(t *testing.T) {

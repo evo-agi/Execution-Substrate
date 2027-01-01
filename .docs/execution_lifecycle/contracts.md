@@ -267,11 +267,14 @@ These labels are intentionally different. A contract may be live today, relied o
   run that an ES from before the run record submitted has none, and neither has
   one whose record was lost with the installation database. For such a run the
   other two places decide.
-- A run whose run record says that it was never taken answers its submitter
-  `404 execution_not_found` on these four routes too, and ES asks Nomad nothing
-  about it. The record says so once ES has stored that it did not try to send
-  the run to Nomad. As long as the record does not say so, the submitter may ask
-  about the run, whether its handoff is confirmed or not.
+- A run whose run record says that it was never taken does not exist for its
+  submitter either: these four routes answer `404 execution_not_found`, and ES
+  asks Nomad nothing about it. But an ES without submit configured answers
+  `status`, `logs` and `cancel` with `503 execution_runtime_unavailable`, as it
+  does for every `run_id`. The record says that a run was never taken once ES
+  has stored that it did not try to send the run to Nomad. As long as the record
+  does not say so, the submitter may ask about the run, whether its handoff is
+  confirmed or not.
 - ES holds the run records in memory. It reads them from its installation
   database when it starts, and does not start when it cannot. From then on it
   takes over each change once it knows that the change is stored. So these four
@@ -1292,9 +1295,9 @@ one record can then have entries of more than one.
   up, nothing was stored. ES answers as above, tries the disk again with the
   next request, and goes on without a restart once the disk takes entries again.
 - When ES cannot tell whether the disk holds an entry, as after a disk error at
-  the last sync of a write, the record takes no further entry, and ES answers
-  every `:prepare` and `:submit` as above, until it is restarted: check the disk,
-  then restart ES.
+  the last sync of a write, the record takes no further entry, ES stores no
+  further handoff of a run, and ES answers every `:prepare` and `:submit` as
+  above, until it is restarted: check the disk, then restart ES.
 - When the record is full, ES refuses every decision in the same way until the
   owner trims it. When one caller has no room left, ES refuses the requests of
   that caller in the same way until a trim has removed entries of it, and decides
@@ -2163,7 +2166,7 @@ not change this public target contract or create a RunRef/effect permit.
 - Before the job lookup, ES reads its run record (section 4, run submitter).
   That record decides who may ask. For a run that has none, the job's run
   submitter decides, right after the lookup. A run the caller did not submit
-  answers `execution_not_found`, before any allocation read.
+  gets the answer that section 4 gives it, before any allocation read.
 - Status is read from Nomad job and allocation state.
 
 ### Response contract
@@ -2576,20 +2579,20 @@ with a test that uses a result with such a setting.
   asks Nomad nothing. Otherwise it answers as it would for a
   `run_id` with no retained bundle: it needs the runtime, looks the job up
   and checks the run submitter, so a caller that is not the submitter gets the
-  answer that section 4 gives it. But for a results root that fails its checks
-  (below), only a caller that one of these records or the live job shows to be
-  the submitter ever gets `result_unavailable` or `result_not_found`. A
-  retained-result record that is invalid, or a final with only a
-  `result.commit.v1` record, therefore answers `result_unavailable` only while
-  Nomad still holds the job and the caller is the run submitter, and
+  answer that section 4 gives it. But for a staging root or a results root that
+  fails its checks (below), only a caller that one of these records or the live
+  job shows to be the submitter ever gets `result_unavailable` or
+  `result_not_found`. A retained-result record that is invalid, or a final with
+  only a `result.commit.v1` record, therefore answers `result_unavailable` only
+  while Nomad still holds the job and the caller is the run submitter, and
   `execution_not_found` once Nomad has removed it. For such a pair ES asks Nomad
   only for the job: it reads no allocation and neither retains nor repairs the
-  pair. A results root that fails its checks before ES opens the run's own
-  folder answers `result_unavailable`, alike for every caller and every
-  `run_id`, so a topology failure never falls through to Nomad. ES reads the run
-  record before all of this (section 4): a run whose record says that it was
-  never taken answers its submitter `execution_not_found`, also while the
-  results root fails its checks.
+  pair. A staging root or a results root that fails its checks before ES opens
+  the run's own folder answers `result_unavailable`, alike for every caller and
+  every `run_id`, so a topology failure never falls through to Nomad. ES reads
+  the run record before all of this (section 4): a run whose record says that it
+  was never taken answers its submitter `execution_not_found`, also while one of
+  them fails its checks.
 - Retained result bundles are stored outside `execution.staging_root_dir` under `execution.results_root_dir`.
 - Retained bundles are keyed by `run_id`.
 - The only public retained-result lookup reference documented today is the `run_id` in `GET /v1/executions/{run_id}/result`.
@@ -2904,7 +2907,7 @@ Successful response is `200` JSON with these fields:
 
 **Current contract invariant**
 
-- This internal locator policy is currently authoritative for lifecycle lookup because ES does not own a lifecycle store: its [run record](run_record.md) says who submitted a run and whether Nomad took it, and holds no state of the run.
+- This internal locator policy is currently authoritative for lifecycle lookup because ES does not own a lifecycle store: its [run record](run_record.md) says who submitted a run and what ES knows of its handoff, and holds no state of the run.
 - The status projection revision is produced after this lookup from implementation-private Nomad observation inputs, and it does not make the locator mapping public contract.
 
 **What this contract does not imply**
