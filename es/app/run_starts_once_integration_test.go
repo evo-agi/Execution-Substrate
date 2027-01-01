@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -228,6 +229,7 @@ exit 7
 			waitForPath(t, filepath.Join(stack.rootDir, "es-stage", runID, "run", "result", "started"))
 
 			if !test.atStart {
+				waitUntilTaskStarted(t, stack.nomad, allocation.ID)
 				test.lose(proxy)
 			}
 			task := waitUntilRunEnded(t, stack.nomad, jobID, 1)[0].TaskStates["task"]
@@ -808,6 +810,23 @@ func waitUntilRunEnded(t *testing.T, nomad *nomadHarness, jobID string, want int
 	}
 	t.Fatalf("the run did not end with %d allocations: %+v", want, allocations)
 	return nil
+}
+
+// waitUntilTaskStarted waits until Nomad says that the run's task started. The
+// workload can run before that: after Docker started the container, Nomad still
+// starts the process that collects the container's output.
+func waitUntilTaskStarted(t *testing.T, nomad *nomadHarness, allocationID string) {
+	t.Helper()
+
+	var task nomadTaskState
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		allocation, _ := nomad.tryFetchAllocation(allocationID)
+		task = allocation.TaskStates["task"]
+		if slices.ContainsFunc(task.Events, func(event nomadTaskEvent) bool { return event.Type == "Started" }) {
+			return
+		}
+	}
+	t.Fatalf("Nomad never said that the task started: %+v", task)
 }
 
 // jobAllocations returns the details of the job's allocations, or none while
