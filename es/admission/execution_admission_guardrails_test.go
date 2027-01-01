@@ -2529,6 +2529,8 @@ func TestExecutionSubstrateProductionHasNoA3LeaseRegistryOrPoisonDesign(t *testi
 		"execution-substrate/es/admission:liveSender.self:*admission.liveSender",
 		"execution-substrate/es/app:App.mu:sync.RWMutex",
 		"execution-substrate/es/controlstate:sqliteStore.mu:sync.Mutex",
+		"execution-substrate/es/internal/runidentity:Reader.mu:sync.Mutex",
+		"execution-substrate/es/internal/runwatch:Watch.mu:sync.Mutex",
 		"execution-substrate/es/runtimehelper:helperServer.mu:sync.RWMutex",
 	}
 	packageStateSet := make(map[string]bool)
@@ -2602,13 +2604,20 @@ func TestExecutionSubstrateProductionHasNoA3LeaseRegistryOrPoisonDesign(t *testi
 	if !reflect.DeepEqual(synchronizationFields, wantSynchronizationFields) {
 		t.Fatalf("production synchronization-field inventory changed: got %v want %v", synchronizationFields, wantSynchronizationFields)
 	}
-	wantHeldStageReferences := []string{
+	wantMapsBesideSynchronization := []string{
 		"execution-substrate/es/admission:handoffOwner.stage:*admission.stagingCustody",
 		"execution-substrate/es/admission:liveSender.owner:*admission.handoffOwner",
 		"execution-substrate/es/admission:liveSender.self:*admission.liveSender",
+		// The lookup of a run keeps Nomad's public keys and its last answer
+		// about what runs, and knows who waits for the next one. None of it
+		// outlives the process, holds a path or decides about an admission.
+		"execution-substrate/es/internal/runidentity:Reader.algorithms:map[jose.SignatureAlgorithm]func(key any) bool",
+		"execution-substrate/es/internal/runidentity:Reader.newest:runidentity.keys",
+		"execution-substrate/es/internal/runwatch:Watch.newest:runwatch.Running",
+		"execution-substrate/es/internal/runwatch:Watch.waiting:map[*runwatch.waiter]struct{}",
 	}
-	if !reflect.DeepEqual(mapsBesideSynchronization, wantHeldStageReferences) {
-		t.Fatalf("structural map references beside synchronization changed: got %v want %v", mapsBesideSynchronization, wantHeldStageReferences)
+	if !reflect.DeepEqual(mapsBesideSynchronization, wantMapsBesideSynchronization) {
+		t.Fatalf("structural map references beside synchronization changed: got %v want %v", mapsBesideSynchronization, wantMapsBesideSynchronization)
 	}
 }
 
