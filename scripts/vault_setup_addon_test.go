@@ -882,6 +882,7 @@ func TestVaultSetupAsksAgainAboutATokenThatVaultStillHas(t *testing.T) {
 	const want = `[{'token': 'good'}, {'token': 'slow'}] 1 [('empty', 1), ('gone', 1), ('good', 1), ('refused', 5), ('slow', 3)]
 (1, [])
 (2, ['secrets/data/mags/agent-runs'])
+(1, ['sys/health'])
 the own token is gone
 `
 	if got := vaultSetupSays(t, `
@@ -910,6 +911,8 @@ print(*tool.ask_about_tokens(vault, "revoke-accessor", ["gone", "slow", "good", 
 print(tool.new_tokens(Vault("refused", "empty")))
 wrapped = {"data": {"accessor": "wrapped", "policies": ["response-wrapping"], "path": "secrets/data/mags/agent-runs"}}
 print(tool.new_tokens(Vault("refused", "empty", "wrapped", "stranger", wrapped=wrapped, stranger={"data": {"policies": ["root"]}})))
+wrapped = {"data": {"accessor": "stuck", "policies": ["response-wrapping"], "path": "sys/health"}}
+print(tool.new_tokens(Vault("stuck", stuck=wrapped)))
 vault = Vault("old")
 vault.own = False
 try:
