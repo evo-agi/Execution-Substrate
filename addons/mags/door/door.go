@@ -206,7 +206,8 @@ func (d *Door) refusedByStore(err error, reservation money.Amount) *refusal {
 	case errors.Is(err, spend.ErrExpired), errors.Is(err, spend.ErrOtherAddress):
 		return d.refusedRun(err)
 	case errors.As(err, &record) && record.Permanent:
-		// spend has logged it, once.
+		// The log of spend says so once for a damaged ledger. A run that comes
+		// back with another scope has no line there.
 		no = refuse(http.StatusForbidden, spendRecordUnavailable, "the spend record of this run cannot be used; start a new run")
 	default:
 		log.Printf("mags: %v", err)

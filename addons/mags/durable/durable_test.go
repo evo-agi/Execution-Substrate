@@ -211,9 +211,9 @@ func TestOneHolderOfAFolder(t *testing.T) {
 	again.Close()
 }
 
+// Without t.Parallel: for a moment the process that becomes df holds every file
+// of this one, so also the lock of a test that runs beside it.
 func TestHasSpace(t *testing.T) {
-	t.Parallel()
-
 	folder := t.TempDir()
 	// What another program of the machine says is left, in blocks of 1 KiB.
 	output, err := exec.Command("df", "-Pk", folder).Output()
@@ -246,9 +246,23 @@ func TestHasSpace(t *testing.T) {
 
 // A disk can have many bytes left and no place for the name of a file.
 func TestADiskWithoutPlaceForAFile(t *testing.T) {
-	t.Parallel()
-
-	for left, want := range map[uint64]bool{0: false, 1: true} {
+	folder := t.TempDir()
+	most := 0
+	onSync(t, func(string) error {
+		files, err := os.ReadDir(folder)
+		most = max(most, len(files))
+		return err
+	})
+	for range 2 {
+		if err := ReplaceFile(filepath.Join(folder, "file"), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A file that is written and then replaced takes this many places.
+	if most != 2 {
+		t.Errorf("%d files at once", most)
+	}
+	for left, want := range map[uint64]bool{0: false, 1: false, 2: true} {
 		if got := hasSpace(&syscall.Statfs_t{Files: 100, Ffree: left, Bavail: 1 << 40}, 1); got != want {
 			t.Errorf("%d of 100 files left: %v", left, got)
 		}

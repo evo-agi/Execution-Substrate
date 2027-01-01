@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -80,16 +81,11 @@ func writeConfig(t *testing.T, change func(*config.Config)) string {
 	return file("mags.json", document)
 }
 
-// The program itself: it listens, and ends without an error when it is told to
-// stop. The test runs it as a process of its own.
-func TestTheProgramRunsUntilItIsStopped(t *testing.T) {
-	t.Parallel()
-
-	if path := os.Getenv("MAGS_TEST_CONFIG"); path != "" {
-		os.Exit(run([]string{"-config", path}, os.Stderr, now))
-	}
-	path := writeConfig(t, nil)
-	program := exec.Command(os.Args[0], "-test.run=^TestTheProgramRunsUntilItIsStopped$")
+// runProgram runs the program as a process of its own and tells it to stop once
+// it has written all of wants. It returns everything that it wrote.
+func runProgram(t *testing.T, test, path string, wants ...string) string {
+	t.Helper()
+	program := exec.Command(os.Args[0], "-test.run=^"+test+"$")
 	program.Env = append(os.Environ(), "MAGS_TEST_CONFIG="+path)
 	output, err := program.StderrPipe()
 	if err != nil {
@@ -101,16 +97,54 @@ func TestTheProgramRunsUntilItIsStopped(t *testing.T) {
 	watchdog := time.AfterFunc(30*time.Second, func() { program.Process.Kill() })
 	defer watchdog.Stop()
 	var text strings.Builder
+	stopped := false
 	for lines := bufio.NewScanner(output); lines.Scan(); {
 		fmt.Fprintln(&text, lines.Text())
-		if strings.Contains(lines.Text(), "scope agents listening on "+net.JoinHostPort(scopeAddress(), "")) {
+		missing := slices.ContainsFunc(wants, func(want string) bool { return !strings.Contains(text.String(), want) })
+		if !stopped && !missing {
+			stopped = true
 			if err := program.Process.Signal(syscall.SIGTERM); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
-	if err := program.Wait(); err != nil || !strings.Contains(text.String(), "model-access-governance listening on 127.0.0.1:") {
-		t.Fatalf("%v: %s", err, text.String())
+	if err := program.Wait(); err != nil {
+		t.Fatalf("%v, without all of %q: %s", err, wants, text.String())
+	}
+	return text.String()
+}
+
+// beTheProgram ends the test as the program, in a process of runProgram.
+func beTheProgram() {
+	if path := os.Getenv("MAGS_TEST_CONFIG"); path != "" {
+		os.Exit(run([]string{"-config", path}, os.Stderr, now))
+	}
+}
+
+// The program itself: it listens, and ends without an error when it is told to
+// stop.
+func TestTheProgramRunsUntilItIsStopped(t *testing.T) {
+	t.Parallel()
+	beTheProgram()
+
+	runProgram(t, "TestTheProgramRunsUntilItIsStopped", writeConfig(t, nil),
+		"model-access-governance listening on 127.0.0.1:", "scope agents listening on "+net.JoinHostPort(scopeAddress(), ""))
+}
+
+// net/http writes into the log what a server sends without being asked. The
+// secret store can send a vendor key that way.
+func TestTheLogQuotesNoServer(t *testing.T) {
+	t.Parallel()
+	beTheProgram()
+
+	const key = "sk-ant-api00-stand-in-key-for-tests"
+	store := secretstoretest.NewServer(t, "mags")
+	store.Memory.PutSecret("agent-runs", key)
+	store.SetRepeats()
+	path := writeConfig(t, func(c *config.Config) { c.SecretStore = store.Config() })
+	text := runProgram(t, "TestTheLogQuotesNoServer", path, "scope agents listening on ", "Unsolicited response received on idle HTTP channel (its text is left out)")
+	if strings.Contains(text, key) {
+		t.Errorf("the vendor key is in the log: %s", text)
 	}
 }
 
