@@ -36,7 +36,7 @@ func TestPrepareRefusesARecordSealedOverTheRecordItself(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service := fixture.service()
 	prepare := func(record evidence.ArtifactEvidence) *Error {
-		_, err := service.prepareArtifactFromDiscovery(fixture.prepareRequest(), fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, record))
+		_, err := service.prepareArtifactFromDiscovery(t.Context(), fixture.prepareRequest(), fixture.trustModel, discoveredArtifactWithEvidence(t, fixture.discovery, record))
 		return err
 	}
 	if err := prepare(fixture.evidence); err != nil {
