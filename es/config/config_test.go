@@ -2028,6 +2028,9 @@ func TestTrustedPathsMustStayOutsideTheFoldersRunsReach(t *testing.T) {
 		"dependencies.execution_governance.client_cert_file": func(c *Config, v string) { c.Dependencies.ExecutionGovernance.ClientCertFile = v },
 		"dependencies.execution_governance.client_key_file":  func(c *Config, v string) { c.Dependencies.ExecutionGovernance.ClientKeyFile = v },
 		"dependencies.execution_governance.root_ca_file":     func(c *Config, v string) { c.Dependencies.ExecutionGovernance.RootCAFile = v },
+		"addons[0].client_cert_file":                         func(c *Config, v string) { c.Addons[0].ClientCertFile = v },
+		"addons[0].client_key_file":                          func(c *Config, v string) { c.Addons[0].ClientKeyFile = v },
+		"addons[0].root_ca_file":                             func(c *Config, v string) { c.Addons[0].RootCAFile = v },
 		"nomad.root_ca_file":                                 func(c *Config, v string) { c.Nomad.RootCAFile = v },
 		"nomad.token_file":                                   func(c *Config, v string) { c.Nomad.TokenFile = v },
 		"execution.retained_result_auth.key_file":            func(c *Config, v string) { c.Execution.RetainedResultAuth.KeyFile = v },
@@ -2036,6 +2039,7 @@ func TestTrustedPathsMustStayOutsideTheFoldersRunsReach(t *testing.T) {
 		"environment variable SSL_CERT_FILE":                 func(c *Config, v string) { c.SystemCABundleFile = v },
 	}
 	base := validSubmitTestConfig()
+	base.Addons = []AddonConfig{validTestAddon()}
 	base.SystemCABundleFile = "/srv/es-own/ca.pem"
 	names := map[string]bool{"state.dir": true}
 	for _, path := range base.TrustedPaths() {
@@ -2053,6 +2057,7 @@ func TestTrustedPathsMustStayOutsideTheFoldersRunsReach(t *testing.T) {
 			t.Errorf("%s is not a trusted path", name)
 		}
 		control := validSubmitTestConfig()
+		control.Addons = []AddonConfig{validTestAddon()}
 		setPath(&control, "/srv/es-own/path")
 		if err := control.Validate(); err != nil {
 			t.Errorf("control: %s outside every folder runs reach: %v", name, err)
@@ -2065,6 +2070,7 @@ func TestTrustedPathsMustStayOutsideTheFoldersRunsReach(t *testing.T) {
 			want := name + " must be outside " + folder.name + ", and " + folder.name + " outside it: runs can reach that folder"
 			for _, path := range []string{folder.path + "/own/path", folder.path, "/srv/reached"} {
 				cfg := validSubmitTestConfig()
+				cfg.Addons = []AddonConfig{validTestAddon()}
 				switch folder.name {
 				case "execution.staging_root_dir":
 					cfg.Execution.StagingRootDir = folder.path

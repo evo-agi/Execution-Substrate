@@ -46,6 +46,9 @@ type service struct {
 	// noField are the trusted paths that are not the value of a field in the
 	// config file, each with what it comes from.
 	noField map[string]string
+	// listTrusted are fields of an entry of a list in the config whose
+	// per-entry paths TrustedPaths names, each with what names it.
+	listTrusted map[string]string
 	// notOnHost are trusted paths that the launcher does not check on the
 	// host, and onlyOnHost paths that it checks and that TrustedPaths
 	// leaves out.
@@ -81,6 +84,11 @@ var services = []service{
 		},
 		noField: map[string]string{
 			caFileOfES: "SystemCABundleFile",
+		},
+		listTrusted: map[string]string{
+			"addons.client_cert_file": "TrustedPaths names each entry's addons[i].client_cert_file",
+			"addons.client_key_file":  "TrustedPaths names each entry's addons[i].client_key_file",
+			"addons.root_ca_file":     "TrustedPaths names each entry's addons[i].root_ca_file",
 		},
 		notOnHost:  []string{"execution.runtime_support_binary", caFileOfES},
 		onlyOnHost: []string{"state.dir"},
@@ -558,6 +566,9 @@ import (
 // this host. documentDigest is no field of es.json: it is the digest of the
 // file that Load read.
 var noPath = strings.Fields(`
+	addons.health_url
+	addons.name
+	addons.spiffe_id
 	admission_policy.configured_static_script_literal_deny.entries.id
 	admission_policy.configured_static_script_literal_deny.entries.input_class
 	admission_policy.configured_static_script_literal_deny.entries.literal
@@ -636,7 +647,8 @@ func TestEveryFieldOfAConfigIsATrustedPathOrListed(t *testing.T) {
 			lists := 0
 			value, isTrusted := trusted[field]
 			_, isOther := s.notTrusted[field]
-			for _, listed := range []bool{isTrusted, isOther, slices.Contains(noPath, field)} {
+			_, isListTrusted := s.listTrusted[field]
+			for _, listed := range []bool{isTrusted, isOther, isListTrusted, slices.Contains(noPath, field)} {
 				if listed {
 					lists++
 				}
@@ -666,6 +678,11 @@ func TestEveryFieldOfAConfigIsATrustedPathOrListed(t *testing.T) {
 		for field := range s.notTrusted {
 			if !fields[field] {
 				t.Errorf("%s: %s is no field of the config; remove it from notTrusted", s.name, field)
+			}
+		}
+		for field := range s.listTrusted {
+			if !fields[field] {
+				t.Errorf("%s: %s is no field of the config; remove it from listTrusted", s.name, field)
 			}
 		}
 		for field := range h.paths {

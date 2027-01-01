@@ -107,7 +107,7 @@ func TestPathsAServiceTrustsAreDocumented(t *testing.T) {
 // each service's own and no other.
 func TestPathsAServiceTrustsTableMatchesTheServices(t *testing.T) {
 	section := markedDocSection(t, "configuration.md", mustRead(t, ".docs/system_overview/configuration.md"), "### Paths a service trusts", "## Workload-Zone Vault Runtime Config")
-	code := regexp.MustCompile("(the folder of |the file that )?`([A-Za-z_.]+)`")
+	code := regexp.MustCompile("(the folder of |the file that )?`([A-Za-z_.]+(?:\\[[a-z]+\\][A-Za-z_.]*)?)`")
 	fields := func(cell string) []string {
 		var names []string
 		group := ""
@@ -146,7 +146,7 @@ func TestPathsAServiceTrustsTableMatchesTheServices(t *testing.T) {
 	for _, name := range registry {
 		governance = append(governance, strings.Replace(name, "artifact_registry", "execution_governance", 1))
 	}
-	if !strings.Contains(section, "| ES | the same three, and the same three of `dependencies.execution_governance` |") {
+	if !strings.Contains(section, "| ES | the same three, the same three of `dependencies.execution_governance`, and `addons[i].client_cert_file`, `addons[i].client_key_file` and `addons[i].root_ca_file` for every entry |") {
 		t.Error("the row of ES does not point to the three files of AGS")
 	}
 	join := func(lists ...[]string) []string {
@@ -158,7 +158,23 @@ func TestPathsAServiceTrustsTableMatchesTheServices(t *testing.T) {
 	}
 	all := rows["all four"][0]
 	es := rows["ES with submit configured"]
-	esPrepare := esconfig.Config{SystemCABundleFile: "/x"}
+	var addons []string
+	for _, name := range rows["ES"][0] {
+		if strings.HasPrefix(name, "addons[i].") {
+			addons = append(addons, strings.Replace(name, "addons[i].", "addons[0].", 1))
+		}
+	}
+	if len(addons) != 3 {
+		t.Fatalf("the row of ES names the add-on files %v, want the three files of each entry", addons)
+	}
+	esPrepare := esconfig.Config{
+		SystemCABundleFile: "/x",
+		Addons: []esconfig.AddonConfig{{
+			ClientCertFile: "/x",
+			ClientKeyFile:  "/x",
+			RootCAFile:     "/x",
+		}},
+	}
 	esSubmit := esPrepare
 	esSubmit.Execution.StagingRootDir = "/x"
 	for _, service := range []struct {
@@ -169,8 +185,8 @@ func TestPathsAServiceTrustsTableMatchesTheServices(t *testing.T) {
 		{"ARS", arsconfig.Config{}.TrustedPaths(), join(all, rows["ARS"][0]), rows["ARS"][1]},
 		{"EGS", egsconfig.Config{}.TrustedPaths(), join(all, store), rows["AGS and EGS"][1]},
 		{"AGS", agsconfig.Config{}.TrustedPaths(), join(all, store, registry), rows["AGS"][1]},
-		{"ES", esPrepare.TrustedPaths(), join(all, registry, governance), nil},
-		{"ES with submit configured", esSubmit.TrustedPaths(), join(all, registry, governance, es[0]), es[1]},
+		{"ES", esPrepare.TrustedPaths(), join(all, registry, governance, addons), nil},
+		{"ES with submit configured", esSubmit.TrustedPaths(), join(all, registry, governance, addons, es[0]), es[1]},
 	} {
 		var files, folders []string
 		for _, path := range service.paths {

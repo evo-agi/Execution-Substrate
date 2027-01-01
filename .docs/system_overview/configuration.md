@@ -63,7 +63,7 @@ can write.
 | ARS | `storage.index_file` | `storage.root_dir`, `storage.runtime_dir`, the folder of `storage.index_file` |
 | AGS and EGS | `secret_store.client_cert_file`, `client_key_file` and `root_ca_file` | |
 | AGS | `dependencies.artifact_registry.client_cert_file`, `client_key_file` and `root_ca_file` | |
-| ES | the same three, and the same three of `dependencies.execution_governance` | `state.dir`, which has stricter rules of its own (ES, "state") |
+| ES | the same three, the same three of `dependencies.execution_governance`, and `addons[i].client_cert_file`, `addons[i].client_key_file` and `addons[i].root_ca_file` for every entry | `state.dir`, which has stricter rules of its own (ES, "state") |
 | ES with submit configured | `nomad.root_ca_file`, `nomad.token_file`, `execution.retained_result_auth.key_file`, `execution.runtime_support_binary`, the file that `SSL_CERT_FILE` names | `execution.staging_root_dir`, `execution.results_root_dir` |
 
 - Certificates and CAs are not secret, but who replaces a CA decides whom the
@@ -578,6 +578,7 @@ turns into `operator/local`.
 - `authorization`
 - `dependencies`
 - optional `admission_policy`
+- optional `addons`
 - `verification`
 - `workload_vault_auth`
 - `state`
@@ -747,6 +748,12 @@ turns into `operator/local`.
 - the caller allowlist is deployment-configured rather than hard-coded in ES; section "Callers the repository's configs allow" above lists the callers each repo-owned config, script and runbook puts in it
 - no repo-owned config adds a caller other than the operator; prefer a narrow allowlist such as `["operator/local", "service/release-bot"]` over a broad `service/` prefix
 - a named person or agent gets an exact `user/<name>` entry, never a bare `user` prefix; on the Remote Alpha box only `scripts/remote_alpha_user_identity.sh` adds and removes these entries (`.docs/system_overview/remote_supported_host_alpha.md`, section "Remote Alpha User Caller Identities")
+- optional `addons`: the add-ons ES knows (`.docs/system_overview/addons.md`, section 3), a list that may be empty or left out, with the same result whether or not submit is configured
+  - each entry has a `name` of 1 to 63 lower-case letters, digits and hyphens with no hyphen at either end, an `https` `health_url` with a host and a path other than `/` and no user, query or fragment, a `spiffe_id` that `callerauth.ParseSPIFFEID` accepts, `client_cert_file`, `client_key_file`, `root_ca_file`, and a `timeout_seconds` greater than 0 and at most 3600
+  - startup refuses a malformed or missing field, two entries with the same `name` or `spiffe_id`, and a `spiffe_id` that `authorization.allowed_spiffe_path_prefixes` admits: an add-on faces runs and must never be able to submit, read or cancel one; each refusal names the field with its place and says what to do
+  - the three files of each entry join "Paths a service trusts", also when submit is not configured, and `validatePlacement` keeps them out of the folders that runs reach
+  - `admission.NewService` reads the files of every entry and keeps one client for each by name, so ES does not start with a certificate it cannot read; ES's own `GET /health` does not depend on any add-on
+  - `.examples/config/es.json` does not include the group
 - optional `security.namespace_issuers`: a list of `{"path_prefix": "<namespace>", "issuer_certificate_sha256": "<64 lower-case hex>"}` bindings that tie a caller namespace and one client CA to each other, so that CA vouches for no path outside the namespace and no other CA vouches for a path in it (`contracts.md` section 3A); startup refuses a malformed entry, a `workload` namespace, one CA bound twice, and equal or nested namespaces; on the Remote Alpha box the user identity helper writes `user` bound to the user CA with every `allow` and removes it with `revoke --remove-ca`
 - `.examples/config/es.configured_literal_policy_demo.json` is a separate
   non-default full ES config template for the harmless configured-literal

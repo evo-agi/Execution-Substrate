@@ -35,6 +35,7 @@ type Config struct {
 	TLS               TLSConfig               `json:"tls"`
 	Security          SecurityConfig          `json:"security"`
 	Authorization     AuthorizationConfig     `json:"authorization"`
+	Addons            []AddonConfig           `json:"addons,omitempty"`
 	Dependencies      DependenciesConfig      `json:"dependencies"`
 	AdmissionPolicy   *AdmissionPolicyConfig  `json:"admission_policy,omitempty"`
 	RuntimeConfig     RuntimeConfigConfig     `json:"runtime_config"`
@@ -360,6 +361,9 @@ func (c Config) Validate() error {
 	if err := c.Authorization.Validate("authorization"); err != nil {
 		return err
 	}
+	if err := c.validateAddons(); err != nil {
+		return err
+	}
 
 	if err := c.Dependencies.ArtifactRegistry.Validate("dependencies.artifact_registry"); err != nil {
 		return err
@@ -450,6 +454,14 @@ func (c Config) TrustedPaths() []pathtrust.Path {
 		{Name: "dependencies.execution_governance.client_cert_file", Value: c.Dependencies.ExecutionGovernance.ClientCertFile},
 		{Name: "dependencies.execution_governance.client_key_file", Value: c.Dependencies.ExecutionGovernance.ClientKeyFile},
 		{Name: "dependencies.execution_governance.root_ca_file", Value: c.Dependencies.ExecutionGovernance.RootCAFile},
+	}
+	for i, addon := range c.Addons {
+		field := fmt.Sprintf("addons[%d]", i)
+		paths = append(paths,
+			pathtrust.Path{Name: field + ".client_cert_file", Value: addon.ClientCertFile},
+			pathtrust.Path{Name: field + ".client_key_file", Value: addon.ClientKeyFile},
+			pathtrust.Path{Name: field + ".root_ca_file", Value: addon.RootCAFile},
+		)
 	}
 	if !c.SubmitConfigured() {
 		return paths
