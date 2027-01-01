@@ -5626,8 +5626,8 @@ is new or not and whatever the caller's umask is.
 A wide umask of the caller's does not let a group or others write to what these
 four tools make. They leave the right to read to the caller's umask, because
 the summary folder that they create must stay readable for the accounts that
-read it. Each of the four removes the summary of an earlier run when it starts,
-so a run that stops early leaves none that says it passed. It knows such a
+read it. Each of the four removes the summary of an earlier run near its start,
+so a run that stops later leaves none that says it passed. It knows such a
 summary by its `schema_version`. When `--summary-path` names any other file,
 such as a config, that file stays, and the tool stops before it changes
 anything. Give another path then, or move that file away. At its end each tool
@@ -5645,8 +5645,8 @@ is stopped. They start it afterwards, also when they refuse a file or get
 the service, such as one that unseals Vault, and a start not. Before it, they
 let systemd forget the service's earlier starts (`systemctl reset-failed`), so
 its start limit does not keep it stopped. What else ends the tool in that
-moment can leave the service stopped: `SIGKILL`, Ctrl-\, or a host that goes
-down. Ctrl-Z leaves it stopped until the tool goes on (`fg`). And bash 5.2
+moment can leave the service stopped, such as `SIGKILL`, Ctrl-\, or a host that
+goes down. Ctrl-Z leaves it stopped until the tool goes on (`fg`). And bash 5.2
 hangs, in any script, when a Ctrl-C comes in the instant in which it starts to
 wait for a command. That is rare; when a tool does not go on after a Ctrl-C,
 end its `bash` process, not `sudo`, with `SIGKILL`, and wait until none of its
@@ -5669,14 +5669,16 @@ A unit that needs the service can end by itself when the service does. It then
 stays down when systemd does not restart it (`Restart=`): start it after the
 run. When systemd does, it starts the service with it, and that cancels a stop
 that still runs. So both tools also refuse, at the same two moments, while a
-unit runs that needs the service, itself or through other units, and that
-systemd restarts less than a second after its end (`RestartSec=`; without one,
+unit runs that needs the service, itself or through other units, and whose
+`Restart=` is not `no`, with a `RestartSec=` of less than a second (without one,
 100 ms). They name the units and their delays; the plan of the Vault migration
 has them as the blocker `restarting_units`. Stop them, run the tool, and start
-them again, or give them a longer `RestartSec=`. When the service needs longer
-to end than such a unit's delay, its stop can still be canceled. The tool then
-restarts the service and fails; stop the unit that started it, and run the tool
-again.
+them again, or give them a longer `RestartSec=`. They do not see a unit that
+systemd starts again for another reason, such as `RestartForceExitStatus=` or
+`Upholds=`: the service can then run again before its files have changed hands.
+When the service needs longer to end than such a unit's delay, its stop can
+still be canceled. The tool then restarts the service and fails; stop the unit
+that started it, and run the tool again.
 
 The checks at the end of a run fail for a service that you stopped for it, such
 as ES. Start that service then, and look at its health yourself.
@@ -5712,13 +5714,14 @@ say `user_exists` `false` and `status` `missing`, although the user may exist. A
 failure that changes nothing, such as a temporary file that cannot be removed,
 does not stop a helper either.
 
-The ARS helper stops ARS for a moment while ARS's state changes hands. A step
-that fails in that time does not keep ARS stopped: the helper starts it again,
-goes on to the checks, and fails at the end. ARS stays stopped only when that
-start fails, or when the helper is killed in that time (SIGKILL).
+The ARS helper stops ARS for a moment while ARS's state changes hands. When a
+step fails in that time, the helper starts ARS again, goes on to the checks, and
+fails at the end. ARS stays stopped when that start fails, or when the helper
+itself ends in that time, for example by SIGKILL, or with status 254 because its
+shell can start no new process.
 
 A restart or a check that fails does not end the run: the other checks follow,
-the summary says what they found, and the helper ends with status 1. Only the
+the summary says what they found, and the helper fails at the end. Only the
 helper's output, and not the summary, names a wrong umask of ARS or EGS. The
 same is true when AGS, ARS or EGS runs well after a stop, a restart or a change
 of ARS's state that failed. The summary then says that the run failed, and no
@@ -5761,11 +5764,11 @@ themselves what the earlier steps have set:
   exception, because they do not notice when they cannot look:
   `passwordless_sudo_for_ds` is `false` also when `sudo` itself fails, and
   `ds_not_in_docker_group` is `true` also when the search through the groups of
-  `ds` fails. A helper whose `result.ok` is `false` exits with status 1, and the
-  exit status does not come from the saved file. The ES preparation names each
-  failed check in `plan.blockers`. What the two checks of `ds` find does not
-  change `result.ok` there: it is a warning in `plan.warnings`, and
-  `result.status` is then `warn` instead of `pass`.
+  `ds` fails. A helper whose `result.ok` is `false` fails, and its exit status
+  does not come from the saved file. The ES preparation names each failed check
+  in `plan.blockers`. What the two checks of `ds` find does not change
+  `result.ok` there: it is a warning in `plan.warnings`, and `result.status` is
+  then `warn` instead of `pass`.
 - A temporary folder that the helper cannot remove at its end gets a warning
   with its path, and changes neither `result` nor the exit status.
 

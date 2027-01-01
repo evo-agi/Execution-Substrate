@@ -2181,7 +2181,7 @@ For that ES prep summary:
 - `result.status`, `result.ok`, and `result.non_mutating` must summarize the
   machine-readable outcome without implying that check-only performed any live
   mutation. `result.ok` must be `true` only when `plan.blockers` is empty, and
-  the helper exits with status 1 when it is `false`.
+  the helper fails when it is `false`.
 
 That summary must not persist TLS private-key PEM bodies, client-cert private
 keys, JWT-SVIDs, Vault tokens, API keys, private keys, secret payloads, or raw
