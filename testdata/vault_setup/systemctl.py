@@ -101,7 +101,8 @@ def main(action, unit):
                             if name not in unit["unknown_settings"]}
     elif action == "show" and "--" in sys.argv:
         shown = unit.get("others", {}).get(sys.argv[-1], {})
-        print(*(shown.get(name, "") for option, name in zip(sys.argv, sys.argv[1:]) if option == "-p"), sep="\n")
+        print(*((shown.get(name, "") if "--value" in sys.argv else f"{name}={shown.get(name, '')}")
+                for option, name in zip(sys.argv, sys.argv[1:]) if option == "-p"), sep="\n")
     elif action == "show":
         # systemd looks again for drop-ins only in the folders that it knows.
         read = [unit["dropins"], unit["written"]] == [dropins_now(unit["folders"]), written([unit["file"], *unit["dropins"]])]
@@ -116,7 +117,7 @@ def main(action, unit):
             "User": unit["user"],
             "MainPID": unit["pid"] if active else 0,
             "Names": " ".join(unit["names"]),
-            "FragmentPath": unit["file"],
+            "FragmentPath": os.path.realpath(unit["file"]) if os.path.islink(unit["file"]) else unit["file"],
             "DropInPaths": " ".join(unit["dropins"]),
             "NeedDaemonReload": "no" if read else "yes",
             "ExecMainStartTimestamp": unit["started"],

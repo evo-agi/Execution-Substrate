@@ -746,7 +746,24 @@ def systemd_says(L: Layout, names: tuple[str, ...], *unit: str) -> dict[str, str
     return dict(line.split("=", 1) for line in shown.stdout.decode("utf-8", "replace").splitlines() if "=" in line)
 
 
+def require_no_link(L: Layout) -> None:
+    """See that the unit file is no link. What systemd says of the unit would be
+    about the file that the link leads to, and the advice for anything else
+    would change the link, which systemctl disable needs as it was."""
+    searched = systemd_says(L, ("UnitPath",)).get("UnitPath", "").split()
+    # The first file with the unit's name counts.
+    file = next((path for path in (f"{folder}/{L.unit}" for folder in searched) if os.path.lexists(path)), "")
+    if not os.path.islink(file):
+        return
+    if os.path.realpath(file) == "/dev/null":
+        raise Failure(f"{file} is a link to /dev/null, which switches {L.unit} off. Find out who did that, remove the link, and run systemctl daemon-reload")
+    raise Failure(f"{file} is a link, so systemctl enable can enable another unit instead, and can have done so before. Read the file that it leads to, "
+                  f"run systemctl stop {L.unit} and systemctl disable {L.unit} while the link is there, see with pgrep -a vault that Vault has ended, "
+                  "then put the file itself in its place")
+
+
 def read_unit(L: Layout) -> Unit:
+    require_no_link(L)
     systemd = systemd_says(L, ("UnitPath", "UnitsLoadTimestamp", "UnitsLoadStartTimestamp"))
     values = systemd_says(L, ("LoadState", "ActiveState", "UnitFileState", "User", "ExecStart", "Names", "FragmentPath", "DropInPaths", "NeedDaemonReload",
                               "MainPID", "ExecMainStartTimestamp", *UNIT_SETTINGS), L.unit)
@@ -958,38 +975,39 @@ def unit_folders(L: Layout, unit: Unit, what: str) -> list[str]:
 def second_unit_problem(L: Layout, unit: Unit) -> str:
     """Which other unit starts with the host and runs this Vault, or ''. It has
     nothing of what this script sets, and at the next boot it can be the one
-    that gets the port. Paths are compared as they are written."""
+    that gets the port."""
+    program, config = os.path.realpath(unit.binary), {os.path.realpath(path) for path in (L.config, L.server_dir)}
     # The host starts the target, and with it Vault's unit, which this script
     # enables. Then come all that a unit here asks for, triggers, or starts when
     # it ends.
     names = ["default.target", L.unit]
     for name in names:
         answers = []
-        for settings in (["ExecStart"], ["Requires", "Requisite", "Wants", "BindsTo", "Upholds", "Triggers", "OnSuccess", "OnFailure"]):
-            shown = run([L.systemctl, "show", *(word for setting in settings for word in ("-p", setting)), "--value", "--", name], check=False)
+        for form, settings in ((["--value"], ["Requires", "Requisite", "Wants", "BindsTo", "Upholds", "Triggers", "OnSuccess", "OnFailure"]),
+                               ([], ["WorkingDirectory", "ExecCondition", "ExecStartPre", "ExecStart", "ExecStartPost", "ExecReload", "ExecStopPre", "ExecStop", "ExecStopPost"])):
+            shown = run([L.systemctl, "show", *(word for setting in settings for word in ("-p", setting)), *form, "--", name], check=False)
             if shown.returncode:
                 return f"cannot ask systemd about {shlex.quote(name)}"
-            answers.append(shown.stdout.decode("utf-8", "replace"))
-        # Whole words, because a longer path is another program or another file.
-        words = {word.rstrip("/") for word in re.split(r"[^\w./-]+", answers[0])}
-        # Vault takes a folder with config files too.
-        if name != L.unit and unit.binary in words and words.intersection((L.config, L.server_dir)):
-            return (f"{shlex.quote(name)} starts with the host too, and runs the same program with the same config file as {L.unit}, but without what "
-                    f"this script sets. Look what it is for, and run systemctl disable --now {shlex.quote(name)}")
+            answers.append(os.fsdecode(shown.stdout))
+        needs, commands = answers
+        folder = re.search(r"^WorkingDirectory=!?(/.*)$", commands, re.MULTILINE)
+        words = set(re.split(r"[^\w./+~@%-]+", re.sub(r"^WorkingDirectory=.*$", "", commands, flags=re.MULTILINE))) - {""}
+        if name != L.unit and "server" in words:
+            # A path can be written in many ways, and lead through links.
+            places = {os.path.realpath(os.path.join(folder.group(1) if folder else "/", word)) for word in words}
+            # systemd and a shell find a program by its name alone. Vault takes a
+            # folder with config files too.
+            if (program in places or any(os.path.basename(word) == os.path.basename(unit.binary) for word in words)) and places & config:
+                return (f"{shlex.quote(name)} starts with the host too, and runs the same program with the same config file as {L.unit}, but without what "
+                        f"this script sets. Look what it is for, and run systemctl disable --now {shlex.quote(name)}")
         # systemctl shows a list as words of a shell.
-        names += dict.fromkeys(other for other in shlex.split(answers[1]) if other not in names)
+        names += dict.fromkeys(other for other in shlex.split(needs) if other not in names)
     return ""
 
 
 def foreign_problem(L: Layout, unit: Unit) -> str:
     """What somebody else has to do with how the unit starts Vault, or ''.
     This script neither repairs that nor writes it into its own files."""
-    # This comes first, because the advice for anything else would change the
-    # link, and systemctl disable needs it as it was.
-    file = next((path for path in (f"{folder}/{L.unit}" for folder in unit.searched) if os.path.lexists(path)), "")
-    if os.path.islink(file) and os.path.realpath(file) != "/dev/null":  # which switches the unit off
-        return (f"{file} is a link, so systemctl enable can enable another unit instead, and can have done so before. Read the file that it "
-                f"leads to, run systemctl disable {L.unit} while the link is there, then put the file itself in its place")
     others = [path for path in unit.dropins if path != L.dropin and not says_only_the_account(path)]
     if others:
         return (f"{', '.join(others)} changes {L.unit} too, so Vault may do something else than this script set up. "
@@ -1171,6 +1189,9 @@ def require_readable(paths: list[str]) -> None:
 
 def read_unit_anew(L: Layout) -> Unit:
     """The unit as the next start takes it: systemd reads all its files first."""
+    # Once systemd has read a link, a Vault that runs can belong to the other
+    # unit, or to none that systemctl stop would end.
+    require_no_link(L)
     run([L.systemctl, "daemon-reload"])
     return read_unit(L)
 
