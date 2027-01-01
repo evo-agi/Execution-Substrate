@@ -3,6 +3,7 @@ package admission
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,7 +20,8 @@ var opaqueLifecycleProjectionRevisionPattern = regexp.MustCompile(`^[0-9a-f]{64}
 
 func TestStatusReturnsSubmittedWhenNoAllocationExistsYet(t *testing.T) {
 	service := Service{
-		cfg: minimalLifecycleConfig(t),
+		cfg:                  minimalLifecycleConfig(t),
+		lifecycleRevisionKey: testLifecycleRevisionKey(),
 		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/v1/job/exec-run-0123456789abcdef":
@@ -39,7 +41,7 @@ func TestStatusReturnsSubmittedWhenNoAllocationExistsYet(t *testing.T) {
 	if result.Status != "submitted" || result.Terminal || !result.Success || result.RunID != "run-0123456789abcdef" || result.ExitCode != nil {
 		t.Fatalf("expected submitted non-terminal result, got %+v", result)
 	}
-	expectedProjection := lifecycleProjectionFromNomad(11)
+	expectedProjection := service.lifecycleProjectionFromNomad(11)
 	if result.LifecycleProjection.Source != "nomad" || result.LifecycleProjection != expectedProjection {
 		t.Fatalf("expected job-derived lifecycle projection %+v, got %+v", expectedProjection, result.LifecycleProjection)
 	}
@@ -56,7 +58,8 @@ func TestStatusReturnsSubmittedWhenNoAllocationExistsYet(t *testing.T) {
 
 func TestStatusReturnsTerminalWithExitCodeFromProjectedAllocation(t *testing.T) {
 	service := Service{
-		cfg: minimalLifecycleConfig(t),
+		cfg:                  minimalLifecycleConfig(t),
+		lifecycleRevisionKey: testLifecycleRevisionKey(),
 		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/v1/job/exec-run-0123456789abcdef":
@@ -76,7 +79,7 @@ func TestStatusReturnsTerminalWithExitCodeFromProjectedAllocation(t *testing.T) 
 	if result.Status != "terminal" || !result.Terminal || result.ExitCode == nil || *result.ExitCode != 7 || !result.Success || result.RunID != "run-0123456789abcdef" {
 		t.Fatalf("expected terminal status with exit code, got %+v", result)
 	}
-	expectedProjection := lifecycleProjectionFromNomad(10, 25)
+	expectedProjection := service.lifecycleProjectionFromNomad(10, 25)
 	if result.LifecycleProjection.Source != "nomad" || result.LifecycleProjection != expectedProjection {
 		t.Fatalf("expected allocation-derived lifecycle projection %+v, got %+v", expectedProjection, result.LifecycleProjection)
 	}
@@ -141,27 +144,69 @@ func TestStatusProjectsNomadLifecycleState(t *testing.T) {
 }
 
 func TestLifecycleProjectionFromNomadIsOpaqueStableAndChangeDetecting(t *testing.T) {
-	projection := lifecycleProjectionFromNomad(7, 3, 19, 12)
+	service := Service{lifecycleRevisionKey: testLifecycleRevisionKey()}
+	projection := service.lifecycleProjectionFromNomad(7, 3, 19, 12)
 	if projection.Source != lifecycleProjectionSourceNomad {
 		t.Fatalf("expected nomad projection source, got %q", projection.Source)
 	}
 	assertOpaqueLifecycleProjectionRevision(t, projection.Revision)
 
-	if same := lifecycleProjectionFromNomad(7, 3, 19, 12); projection != same {
+	if same := service.lifecycleProjectionFromNomad(7, 3, 19, 12); projection != same {
 		t.Fatalf("expected stable lifecycle projection for identical observation, got %+v and %+v", projection, same)
 	}
-	if changed := lifecycleProjectionFromNomad(7, 3, 20, 12); projection.Revision == changed.Revision {
+	if changed := service.lifecycleProjectionFromNomad(7, 3, 20, 12); projection.Revision == changed.Revision {
 		t.Fatalf("expected lifecycle projection revision to change when observation changes: %+v vs %+v", projection, changed)
 	}
-	if changedShape := lifecycleProjectionFromNomad(19); projection.Revision == changedShape.Revision {
+	if changedShape := service.lifecycleProjectionFromNomad(19); projection.Revision == changedShape.Revision {
 		t.Fatalf("expected lifecycle projection revision to distinguish different observation inputs: %+v vs %+v", projection, changedShape)
 	}
-	if ambiguous := lifecycleProjectionFromNomad(12, 3); projection.Revision == lifecycleProjectionFromNomad(1, 23).Revision || projection.Revision == ambiguous.Revision {
+	ambiguous := service.lifecycleProjectionFromNomad(12, 3)
+	if projection.Revision == service.lifecycleProjectionFromNomad(1, 23).Revision || projection.Revision == ambiguous.Revision {
 		t.Fatalf("lifecycle projection revision collides on ambiguous index boundaries")
 	}
-	if lifecycleProjectionFromNomad(1, 23).Revision == lifecycleProjectionFromNomad(12, 3).Revision {
+	if service.lifecycleProjectionFromNomad(1, 23).Revision == service.lifecycleProjectionFromNomad(12, 3).Revision {
 		t.Fatalf("lifecycle projection revision concatenates index sequences ambiguously")
 	}
+}
+
+func TestLifecycleProjectionRevisionIsHMACWithKnownKey(t *testing.T) {
+	var key [32]byte
+	copy(key[:], "0123456789abcdef0123456789abcdef")
+	const wantRevision = "ec1a1b14aa72ed1ff810838b7d11c645e4656d2dd624a9ff4530524f156d3440"
+	service := Service{lifecycleRevisionKey: key}
+	for name, projection := range map[string]LifecycleProjection{
+		"function": lifecycleProjectionFromNomad(key, 42, 314),
+		"service":  service.lifecycleProjectionFromNomad(42, 314),
+	} {
+		if projection.Source != lifecycleProjectionSourceNomad || projection.Revision != wantRevision {
+			t.Fatalf("%s projection = %+v, want source %q and revision %s", name, projection, lifecycleProjectionSourceNomad, wantRevision)
+		}
+	}
+	const text = "nomad-lifecycle-projection/v1\n42\n314\n"
+	plainRevision := fmt.Sprintf("%x", sha256.Sum256([]byte(text)))
+	if wantRevision == plainRevision || service.lifecycleProjectionFromNomad(42, 314).Revision == plainRevision {
+		t.Fatal("lifecycle projection revision must not be the plain SHA-256 of the observation text")
+	}
+	otherKey := key
+	otherKey[0] ^= 0xff
+	otherService := Service{lifecycleRevisionKey: otherKey}
+	if otherService.lifecycleProjectionFromNomad(42, 314) == service.lifecycleProjectionFromNomad(42, 314) {
+		t.Fatal("two services with different keys gave the same lifecycle projection revision")
+	}
+	if service.lifecycleProjectionFromNomad(42, 314) != service.lifecycleProjectionFromNomad(42, 314) {
+		t.Fatal("one service gave two lifecycle projection revisions for the same indexes")
+	}
+	if service.lifecycleProjectionFromNomad(43, 314) == service.lifecycleProjectionFromNomad(42, 314) {
+		t.Fatal("another index gave the same lifecycle projection revision")
+	}
+}
+
+func testLifecycleRevisionKey() [32]byte {
+	var key [32]byte
+	for index := range key {
+		key[index] = byte(index + 1)
+	}
+	return key
 }
 
 func TestLogsReturnsTaskStdoutFromNomad(t *testing.T) {

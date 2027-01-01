@@ -279,6 +279,22 @@ route, stays with each service and is described in that service's section.
   `.docs/execution_lifecycle/contracts.md` for ES). Go's HTTP server may then
   read and discard up to 524,289 bytes of the unread body (all of a declared
   body under 256 KiB), as it does for any refused request.
+- ES refuses a cross-site browser request whose method is not `GET`, `HEAD`
+  or `OPTIONS` with `403` JSON `error` `cross-origin request denied` and code
+  `cross_origin_request_denied`, using Go's `http.CrossOriginProtection`
+  around its mux with no trusted origin and no bypass pattern. The refusal
+  comes before ES looks at the caller or reads a body, so such a request gets
+  neither the caller refusal above nor a body size refusal. The request log
+  writes its usual `inbound_request_complete` line for it, with its method,
+  the path as `LogText` cleans and cuts it, its trace and request IDs, its
+  status (`client_error` for a `403`) and its duration, as for every other
+  request; a cross-site `GET`, `HEAD` or `OPTIONS` always passes and writes
+  the same line. The two headers, the query and the body are neither recorded
+  nor logged, and the refusal writes no entry in the admission decision
+  record. A request without `Origin` and `Sec-Fetch-Site`, as every client
+  sends today, is answered as before; `GET`, `HEAD` and `OPTIONS` always
+  pass, so every ES route that changes something is `POST`. ES still has no
+  browser client and holds no client certificate for a browser.
 - ARS, AGS, and ES check and match their path-prefix allowlists with the one
   shared package `internal/callerallowlist`. A configured prefix must be the
   path of a SPIFFE ID that this section accepts, without its leading slash,
@@ -829,7 +845,7 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
 - Maintenance Agent summaries remain scheduler/notifier/local-evidence outputs
   only and do not define ES route semantics.
 - Nomad remains authoritative for submitted execution lifecycle; ES exposes a bounded projection and must not synthesize a parallel lifecycle authority.
-- ES status exposes a bounded `lifecycle_projection` read-coordination fact derived from Nomad observation. Its `revision` is an opaque same-run read-coordination token for status reads; callers may compare equality/change for the same run only. It is not parseable or orderable scheduler state, a scheduler ID, a write precondition, or an ES-owned lifecycle record. It is not a Control Plane workflow version or revision, result-reference id, or Nomad allocation id, and not proof of global freshness outside the documented same-run status read model.
+- ES status exposes a bounded `lifecycle_projection` read-coordination fact derived from Nomad observation. Its `revision` is an opaque same-run read-coordination token for status reads; callers may compare equality/change for the same run only, and only between answers of the same ES process. It is not parseable or orderable scheduler state, a scheduler ID, a write precondition, or an ES-owned lifecycle record. It is not a Control Plane workflow version or revision, result-reference id, or Nomad allocation id, and not proof of global freshness outside the documented same-run status read model.
 - `lifecycle_projection` remains a Nomad-backed projection with `source=nomad`
   and an opaque read-coordination revision; it is not a Nomad scheduler id, ES
   lifecycle store, or write guard.
@@ -1001,6 +1017,7 @@ Current successful response shapes:
 `Current invariant`
 
 - ES requires authenticated SPIFFE caller identity and rejects bootstrap-PKI callers under the caller authentication contract in section 3A.
+- ES refuses cross-site browser requests with `403` `cross_origin_request_denied` under the rule in section 3A.
 - ES authorizes execution and lifecycle callers by configured SPIFFE path prefixes from `authorization.allowed_spiffe_path_prefixes`.
 - ES prefix matching is exact-or-subpath: the authenticated caller path must
   equal a configured prefix or start with that prefix followed by `/`.
@@ -1164,7 +1181,7 @@ Current successful response shapes:
   - ES resolves status, logs, result readiness when no retained bundle exists, and cancel through Nomad
   - ES answers status, logs, result and cancel only for the run's submitter, the caller that submitted it; any other caller gets the `execution_not_found` answer of a run that does not exist. The submitter is recorded in the Nomad job's meta and in the retained-result record, not in an ES run store (`.docs/execution_lifecycle/contracts.md` section 4, run submitter)
   - ES derives the minimal public lifecycle `status` value from Nomad-backed state as `submitted`, `running`, or `terminal`
-  - ES includes `lifecycle_projection.source = "nomad"` and an opaque `lifecycle_projection.revision` in status responses so consumers can compare status observations without inferring Nomad IDs or ES-owned run persistence
+  - ES includes `lifecycle_projection.source = "nomad"` and an opaque `lifecycle_projection.revision` in status responses so consumers can compare status observations made by the same ES process without inferring Nomad IDs or ES-owned run persistence
   - ES includes additive `outcome_evidence` on status and cancel JSON responses and successful logs/result headers to label the bounded observation or retained output source without exposing scheduler IDs, staging paths, or payload contents
   - ES may include `authority_handoff` in status from submitted runtime handoff metadata/environment, but that fact remains read-only runtime handoff evidence and is not lifecycle state
   - logs are stdout-only for task `task`
@@ -1295,6 +1312,20 @@ Its signed `trust_model` shape:
 - The sequenced trust bytes of a v2 trust model are its canonical bytes without
   the `nonce` key. Two answers of the same lists at the same sequence have
   equal sequenced trust bytes, whatever nonce they answer.
+- EGS measures each trust model answer, `GET /v2/trust-model` and
+  `GET /v1/trust-model`, with the real JSON encoder over the normalized lists,
+  publication metadata and configured signing key ID, and the longest nonce,
+  signature and payload digest that can occur, trailing newline included. It
+  refuses to start when the longer answer would be longer than 262,144 bytes (256 KiB,
+  `MaxTrustModelResponseBytes`), naming how long the answer would be, the
+  limit and that ES reads no longer one. At its start it writes one warning
+  line when the answer would be longer than three quarters of the limit,
+  196,608 bytes, naming both numbers and how many entries are revoked
+  artifacts, and none at or below three quarters. A trust model with 1,000
+  revoked artifacts, 200 revoked signers and 200 publishers' allowed signer
+  keys of the longest names that the configuration takes (256 bytes each),
+  together with the trusted keys of an ordinary installation, fits in the
+  limit.
 - ES refuses a v2 trust model whose format differs, whose nonce is not the
   one it sent, whose sequence is out of range, whose lists the v1 payload
   rules refuse, or whose signature does not verify under

@@ -197,6 +197,7 @@ These labels are intentionally different. A contract may be live today, relied o
 
 **Observed current contract**
 
+- ES refuses cross-site browser requests with `403` `cross_origin_request_denied` under the rule in `.docs/system_overview/contracts.md` section 3A.
 - All lifecycle/execution endpoints require an authenticated caller identity.
 - The authenticated caller identity is defined once for all services by the
   caller authentication contract in
@@ -679,6 +680,7 @@ Successful response is `200` JSON with these contract fields:
 | --- | --- | --- |
 | Malformed request body, invalid request fields, or request/fact mismatch | `400` | `invalid_request` |
 | Request body longer than 256 KiB | `413` | `request_too_large` |
+| Cross-site browser request on a route that changes something, refused before caller authentication and body reading | `403` | `cross_origin_request_denied` |
 | Missing authenticated caller | `401` | plain text |
 | Disallowed or bootstrap caller | `403` | plain text |
 | Aggregate artifact evidence is structurally invalid or fails signature verification | `403` | `artifact_evidence_invalid` |
@@ -1121,8 +1123,10 @@ accepts this record and sets its conditions.
   `Expect` header, `431` for headers that are too long and `501` for an unknown
   transfer encoding.
 - A request that section 4 refuses, with `401` or `403` in plain text, gets
-  none, so a caller that ES does not serve cannot fill the record. No other
-  route writes to it.
+  none, so a caller that ES does not serve cannot fill the record. A
+  cross-site browser request that ES refuses before caller authentication with
+  `403 cross_origin_request_denied` also gets none, because ES decides no
+  admission on it. No other route writes to it.
 - ES stores the admit of a `:submit` after the checks of every stage that stands
   before `staging` in the table below, once the run has its run ID, and before
   it creates anything for the run in the staging folder or sends Nomad the job.
@@ -1918,6 +1922,7 @@ Successful response is `202` JSON with these fields:
 | --- | --- | --- |
 | Malformed or invalid request body | `400` | `invalid_request` |
 | Request body longer than 256 KiB | `413` | `request_too_large` |
+| Cross-site browser request on a route that changes something, refused before caller authentication and body reading | `403` | `cross_origin_request_denied` |
 | Missing authenticated caller | `401` | plain text |
 | Disallowed or bootstrap caller | `403` | plain text |
 | Prepare-time validation or trust errors | same as `:prepare` | propagated |
@@ -2003,6 +2008,7 @@ unchanged.
   accepted; limit plus one, fixed-length truncation or surplus, malformed or
   trailing JSON, and missing EvalID fail with the fixed submission message.
   Non-success response bodies are not read or exposed.
+- ES registers a job only when no job with that ID exists (`EnforceIndex=true`, `JobModifyIndex=0`), and answers Nomad's refusal like every other failed registration, without a word about the other job, which it neither stops nor removes.
 - It uses the explicit payload reference carried by the ARS discovery record and cross-checks that reference against aggregate evidence rather than treating `artifact_digest` as the payload locator.
 - ES submits only to a Nomad that enforces access control (ACLs). After the
   execution plan is resolved and before a run is assigned or anything is
@@ -2155,8 +2161,8 @@ Successful response is `200` JSON with these current fields:
 - Status is a Nomad-backed projection.
 - `lifecycle_projection.source` is `nomad` in the current contract because Nomad is the submitted-execution lifecycle authority.
 - No alternate successful `lifecycle_projection.source` value is currently documented. Any future projection source must be recorded in `PLANS.md` and this lifecycle contract before it appears in public status JSON.
-- `lifecycle_projection.revision` is an opaque same-run read-coordination token produced by ES from implementation-private lifecycle observation inputs while serving the status request.
-- Callers may compare `lifecycle_projection.revision` values for the same `run_id` to detect that ES observed a different lifecycle projection.
+- `lifecycle_projection.revision` is an opaque same-run read-coordination token produced by ES from implementation-private lifecycle observation inputs while serving the status request. It is HMAC-SHA-256 over those inputs with 32 random bytes that each ES process draws from `crypto/rand` at start and keeps only in memory; the key is never stored, logged or shown.
+- Callers may compare `lifecycle_projection.revision` values for the same `run_id` only when the same ES process gave both: equal revisions say that ES observed the same lifecycle projection, and a changed revision says that ES observed a different lifecycle projection. After a restart of ES the revision of an unchanged run is another value, so a changed revision says to look again, not that something happened.
 - Callers must not parse or order `lifecycle_projection.revision`, infer scheduler or backend state from it, treat it as a Nomad job/allocation identifier or index, or use it as a write precondition for `logs`, `result`, or `cancel`.
 - `lifecycle_projection` remains a Nomad-backed projection with `source=nomad`
   and an opaque read-coordination revision; it is not a Nomad scheduler id, ES
@@ -2829,6 +2835,7 @@ Successful response is `200` JSON with these fields:
 | --- | --- | --- |
 | Missing authenticated caller | `401` | plain text |
 | Disallowed or bootstrap caller | `403` | plain text |
+| Cross-site browser request on a route that changes something, refused before caller authentication and body reading | `403` | `cross_origin_request_denied` |
 | Invalid `run_id` | `400` | `invalid_run_id` |
 | Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |
 | Nomad unavailable or unusable runtime response | `503` | `execution_runtime_unavailable` |
@@ -2936,6 +2943,7 @@ Successful response is `200` JSON with these fields:
 | Successful cancel | `cancel` | `200` | JSON | `ExecutionCancelResult` |
 | Invalid request body, request validation failure, or request/fact mismatch | `:prepare`, `:submit` | `400` | JSON | `invalid_request` |
 | Request body longer than 256 KiB | `:prepare`, `:submit` | `413` | JSON | `request_too_large` |
+| Cross-site browser request on a route that changes something | `:prepare`, `:submit`, `cancel` | `403` | JSON | `cross_origin_request_denied`; before caller authentication and body reading |
 | Unsupported, disabled, or invalid runtime profile selection | `:prepare`, `:submit` | `400` | JSON | `unsupported_runtime_profile` |
 | `timeout_seconds` or `resources` above the owner's maximum for the runtime profile | `:prepare`, `:submit` | `403` | JSON | `resource_limit_exceeded` |
 | Unauthorized caller | all lifecycle/execution endpoints | `401` | plain text | authenticated caller identity required |

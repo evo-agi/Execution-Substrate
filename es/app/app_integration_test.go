@@ -508,6 +508,8 @@ type stackOptions struct {
 	// EGSPort, when set, is the port EGS binds, so that a test can start a
 	// new EGS at the address ES asks (restartEGS).
 	EGSPort int
+	// EGSConfig, when set, edits EGS's configuration before EGS starts.
+	EGSConfig func(*egsconfig.Config)
 }
 
 type testStack struct {
@@ -760,6 +762,9 @@ func startDependencyStack(t *testing.T, opts stackOptions) *testStack {
 			UpdateRevision: 7,
 			Version:        "1.0.0",
 		},
+	}
+	if opts.EGSConfig != nil {
+		opts.EGSConfig(&egsCfg)
 	}
 	egsService, err := egsapp.New(egsCfg)
 	if err != nil {

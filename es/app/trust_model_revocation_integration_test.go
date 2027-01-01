@@ -15,8 +15,135 @@ import (
 
 	egsapp "execution-substrate/egs/app"
 	egsconfig "execution-substrate/egs/config"
+	egscontract "execution-substrate/egs/contract"
 	esapp "execution-substrate/es/app"
 )
+
+// trustPolicyWithAnswerAt returns trust with an extra allowed signer whose
+// length makes the longer trust model answer body exactly target bytes.
+func trustPolicyWithAnswerAt(t *testing.T, trust egscontract.RuntimeTrustPolicy,
+	publication egscontract.PublicationMetadata, keyID string, target int64) egscontract.RuntimeTrustPolicy {
+	t.Helper()
+	padded := trust
+	padded.SignerPolicy.AllowedSigners = append(append([]string(nil), trust.SignerPolicy.AllowedSigners...), "x")
+	padded.SignerPolicy.RevokedSigners = append([]string(nil), trust.SignerPolicy.RevokedSigners...)
+	padded.ArtifactPolicy.RevokedArtifacts = append([]string(nil), trust.ArtifactPolicy.RevokedArtifacts...)
+	v1Bytes, v2Bytes := egscontract.TrustModelResponseLengths(padded, publication, keyID)
+	base := max(v1Bytes, v2Bytes)
+	if target <= base {
+		t.Fatalf("target %d is not above the %d-byte base answer", target, base)
+	}
+	filler := strings.Repeat("x", int(target-base)+1)
+	padded.SignerPolicy.AllowedSigners[len(padded.SignerPolicy.AllowedSigners)-1] = filler
+	v1Bytes, v2Bytes = egscontract.TrustModelResponseLengths(padded, publication, keyID)
+	if got := max(v1Bytes, v2Bytes); got != target {
+		t.Fatalf("measured answer is %d bytes, want %d", got, target)
+	}
+	return padded
+}
+
+// The stated revocation load: 1,000 revoked artifacts, 200 revoked signers
+// and 200 publishers of 256-byte names, the longest es/config takes, with the
+// trusted keys of an ordinary installation.
+func statedRevocationTrustPolicy(ordinaryTrustedKey string) egscontract.RuntimeTrustPolicy {
+	revokedArtifacts := make([]string, 0, 1000)
+	for index := range 1000 {
+		revokedArtifacts = append(revokedArtifacts, fmt.Sprintf("sha256:%064x", index))
+	}
+	revokedSigners := make([]string, 0, 200)
+	allowedSigners := make([]string, 0, 202)
+	for index := range 200 {
+		revokedSigners = append(revokedSigners, fmt.Sprintf("s%0255d", index))
+		allowedSigners = append(allowedSigners, fmt.Sprintf("p%0255d", index))
+	}
+	allowedSigners = append(allowedSigners, ordinaryTrustedKey, "ags-0123456789abcdef")
+	return egscontract.RuntimeTrustPolicy{
+		SignerPolicy: egscontract.SignerPolicy{
+			AllowedSigners: allowedSigners,
+			RevokedSigners: revokedSigners,
+		},
+		ArtifactPolicy: egscontract.ArtifactPolicy{
+			RevokedArtifacts: revokedArtifacts,
+		},
+	}
+}
+
+// EGS starts and answers the stated revocation load, and ES reads its answer
+// at startup and at an admission.
+func TestESReadsTheStatedRevocationLoad(t *testing.T) {
+	var policy egscontract.RuntimeTrustPolicy
+	stack := startStack(t, stackOptions{EGSConfig: func(cfg *egsconfig.Config) {
+		policy = statedRevocationTrustPolicy(cfg.RuntimeTrust.SignerPolicy.AllowedSigners[0])
+		cfg.RuntimeTrust = policy
+	}})
+	v1Bytes, v2Bytes := egscontract.TrustModelResponseLengths(policy, stack.egsConfig.Publication, stack.egsConfig.Signer.KeyID)
+	length := max(v1Bytes, v2Bytes)
+	if length > egscontract.MaxTrustModelResponseBytes*3/4 {
+		t.Fatalf("the stated load measures %d bytes, over three quarters of the %d-byte limit", length, egscontract.MaxTrustModelResponseBytes)
+	}
+	clientTLS := stack.fixture.clientTLSConfigForServer(t, stack.fixture.egsServerName, "service/execution", false)
+	response := doJSONRequest(t, stack.egs.Addr(), http.MethodGet, "/v1/trust-model", clientTLS, nil)
+	v1Body := mustReadBody(t, response.Body)
+	if closeErr := response.Body.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if int64(len(v1Body)) != v1Bytes {
+		t.Fatalf("v1 body is %d bytes, measured %d", len(v1Body), v1Bytes)
+	}
+	const nonce = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+	response = doJSONRequest(t, stack.egs.Addr(), http.MethodGet, egscontract.NoncedTrustModelPath+"?nonce="+nonce, clientTLS, nil)
+	v2Body := mustReadBody(t, response.Body)
+	if closeErr := response.Body.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if int64(len(v2Body)) != v2Bytes {
+		t.Fatalf("v2 body is %d bytes, measured %d", len(v2Body), v2Bytes)
+	}
+	if !strings.HasPrefix(string(v2Body), `{"trust_model":{"format":"`+egscontract.NoncedTrustModelFormat+`"`) {
+		t.Fatalf("v2 raw body has another shape: %.200s", v2Body)
+	}
+	if !esReady(t, stack) {
+		t.Fatal("ES is not ready after reading the stated load")
+	}
+	assertPrepareSuccess(t, stack)
+}
+
+// EGS starts and answers a trust model exactly at MaxTrustModelResponseBytes,
+// and ES reads it at startup and at an admission; one byte over is refused
+// by EGS and by ES.
+func TestESReadsATrustModelAnswerExactlyAtTheLimit(t *testing.T) {
+	stack := startStack(t, stackOptions{EGSConfig: func(cfg *egsconfig.Config) {
+		cfg.RuntimeTrust = trustPolicyWithAnswerAt(t, cfg.RuntimeTrust, cfg.Publication, cfg.Signer.KeyID,
+			egscontract.MaxTrustModelResponseBytes)
+	}})
+	v1Bytes, v2Bytes := egscontract.TrustModelResponseLengths(stack.egsConfig.RuntimeTrust,
+		stack.egsConfig.Publication, stack.egsConfig.Signer.KeyID)
+	if max(v1Bytes, v2Bytes) != egscontract.MaxTrustModelResponseBytes {
+		t.Fatalf("measured answers are %d and %d bytes, want the longer at %d", v1Bytes, v2Bytes, egscontract.MaxTrustModelResponseBytes)
+	}
+	clientTLS := stack.fixture.clientTLSConfigForServer(t, stack.fixture.egsServerName, "service/execution", false)
+	response := doJSONRequest(t, stack.egs.Addr(), http.MethodGet, "/v1/trust-model", clientTLS, nil)
+	v1Body := mustReadBody(t, response.Body)
+	if closeErr := response.Body.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if int64(len(v1Body)) != v1Bytes || int64(len(v1Body)) != egscontract.MaxTrustModelResponseBytes {
+		t.Fatalf("v1 body is %d bytes, measured %d, limit %d", len(v1Body), v1Bytes, egscontract.MaxTrustModelResponseBytes)
+	}
+	const nonce = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+	response = doJSONRequest(t, stack.egs.Addr(), http.MethodGet, egscontract.NoncedTrustModelPath+"?nonce="+nonce, clientTLS, nil)
+	v2Body := mustReadBody(t, response.Body)
+	if closeErr := response.Body.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if int64(len(v2Body)) != v2Bytes || int64(len(v2Body)) > egscontract.MaxTrustModelResponseBytes {
+		t.Fatalf("v2 body is %d bytes, measured %d, limit %d", len(v2Body), v2Bytes, egscontract.MaxTrustModelResponseBytes)
+	}
+	if !esReady(t, stack) {
+		t.Fatal("ES is not ready after reading the answer at the limit")
+	}
+	assertPrepareSuccess(t, stack)
+}
 
 // ES asks EGS for the trust model at each admission, so a revocation an
 // operator adds to EGS's configuration applies once EGS restarts, while the

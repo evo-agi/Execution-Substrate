@@ -436,6 +436,12 @@ AGS no longer exposes a legacy-signing compatibility control. The current publis
   before it installs anything
   (`.docs/system_overview/remote_supported_host_alpha.md`, "Remote ES Binary
   Deployment Surface").
+- The lists have a limit: EGS refuses to start with a trust model whose signed
+  answer would be longer than the 256 KiB that ES reads, and warns once at its
+  start when it would be longer than three quarters of that. 1,000 revoked
+  artifacts, 200 revoked signers and 200 publishers' allowed signer keys fit,
+  each with the longest name this configuration takes
+  (`.docs/system_overview/contracts.md`, section 8).
 - `publication.version` and `publication.update_revision` configure
   EGS-owned publication metadata. They are not trust-contract/schema/API
   versioning for the current EGS v1 surface. The v1 response serves both

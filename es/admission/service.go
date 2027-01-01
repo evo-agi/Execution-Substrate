@@ -458,6 +458,10 @@ type Service struct {
 	provenanceVerifier       *ed25519Verifier
 	nomadClient              *nomadClient
 	admissionPolicyEvaluator AdmissionPolicyEvaluator
+	// lifecycleRevisionKey is the HMAC key of this process's
+	// lifecycle_projection.revision values. NewService draws its 32 bytes
+	// from crypto/rand at start. It is never stored, logged or shown.
+	lifecycleRevisionKey [32]byte
 	// operationalRelease names this ES build in the admission digest
 	// (operationalReleaseOf): its build information and the SHA-256 of its
 	// executable. NewService sets it once, at start-up. Empty means the build
@@ -596,6 +600,10 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	var lifecycleRevisionKey [32]byte
+	if _, err := io.ReadFull(rand.Reader, lifecycleRevisionKey[:]); err != nil {
+		return nil, fmt.Errorf("draw lifecycle revision key: %w", err)
+	}
 
 	workloadZoneVaultConfigRef := cfg.RuntimeConfig.WorkloadZoneVaultConfigRef.Normalized()
 	arsClient, err := newDependencyClient(cfg.Dependencies.ArtifactRegistry, "artifact-registry")
@@ -678,6 +686,7 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		provenanceVerifier:         provenanceVerifier,
 		nomadClient:                nomadClient,
 		admissionPolicyEvaluator:   admissionPolicyEvaluatorFromConfig(cfg.AdmissionPolicy),
+		lifecycleRevisionKey:       lifecycleRevisionKey,
 		operationalRelease:         operationalReleaseOf(debug.ReadBuildInfo, runningExecutableSHA256),
 		trustFloor:                 trustFloor,
 		decisions:                  trustFloor,
@@ -796,7 +805,7 @@ func (s *Service) fetchVerifiedNoncedTrustModel(ctx context.Context) (_ egscontr
 		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("fetch trust model v2: unexpected status %d", response.StatusCode)
 	}
 	var payload signedNoncedTrustModelResponse
-	if err := decodeBoundedJSONResponse(response, &payload); err != nil {
+	if err := decodeBoundedJSONResponseWithLimit(response, egscontract.MaxTrustModelResponseBytes, &payload); err != nil {
 		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("decode trust model v2: %w", err)
 	}
 	if payload.TrustModel.Nonce != nonce {
@@ -1714,7 +1723,11 @@ func decodeJSON(reader io.Reader, target any) error {
 }
 
 func decodeBoundedJSONResponse(response *http.Response, target any) error {
-	payload, err := readBoundedResponseBody(response, maxDependencyJSONResponseBytes)
+	return decodeBoundedJSONResponseWithLimit(response, maxDependencyJSONResponseBytes, target)
+}
+
+func decodeBoundedJSONResponseWithLimit(response *http.Response, limit int64, target any) error {
+	payload, err := readBoundedResponseBody(response, limit)
 	if err != nil {
 		return err
 	}

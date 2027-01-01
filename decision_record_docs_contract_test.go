@@ -29,7 +29,9 @@ var decisionRecordContract = []string{
 		"\"Without a record there is no admission\" and \"Limits\" below say when an entry is missing all the same.",
 	"- A request that Go's HTTP server answers itself, before ES's own code sees it, gets none: ES decides nothing on it. " +
 		"Examples are `417` for an unknown `Expect` header, `431` for headers that are too long and `501` for an unknown transfer encoding.",
-	"- A request that section 4 refuses, with `401` or `403` in plain text, gets none, so a caller that ES does not serve cannot fill the record. No other route writes to it.",
+	"- A request that section 4 refuses, with `401` or `403` in plain text, gets none, so a caller that ES does not serve cannot fill the record. " +
+		"A cross-site browser request that ES refuses before caller authentication with `403 cross_origin_request_denied` also gets none, because ES decides no admission on it. " +
+		"No other route writes to it.",
 	"- ES stores the admit of a `:submit` after the checks of every stage that stands before `staging` in the table below, once the run has its run ID, and before it creates anything for the run in the staging folder or sends Nomad the job.",
 	"- A run that ES admitted can still stop before Nomad has confirmed its job. " +
 		"ES then tries once to store a second entry with the same `run.id`: outcome `refuse` when ES did not try to send Nomad the job, and `unknown` when it tried and Nomad did not confirm the job, also when ES could not reach Nomad.",

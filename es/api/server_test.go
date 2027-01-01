@@ -1367,6 +1367,28 @@ func TestConfiguredAdmissionPolicyPrepareAndSubmitErrorsUseRedactedEnvelope(t *t
 	assertConfiguredPolicyErrorEnvelopeForAPI(t, submitRecorder.Body.String(), rawFixture)
 }
 
+func TestSubmitFailedRegistrationUsesFixedRawBody(t *testing.T) {
+	body := `{"schema_version":"v1","invocation":{"schema_version":"v1",` +
+		`"artifact_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",` +
+		`"derivation_spec_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",` +
+		`"output_id":"runtime"},"mode":"async"}`
+	service := fakeLifecycleService{submitErr: &admission.Error{
+		Status:  http.StatusServiceUnavailable,
+		Code:    "submission_failed",
+		Message: "execution submission failed",
+	}}
+	server := NewServer(service, "bootstrap", []string{"operator/local"}, func() bool { return true })
+	recorder := httptest.NewRecorder()
+	server.Handler().ServeHTTP(recorder, authorizedLifecycleRequestWithBody(http.MethodPost, "/v1/executions:submit", body))
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("failed registration HTTP status = %d, want %d", recorder.Code, http.StatusServiceUnavailable)
+	}
+	const want = `{"success":false,"error":"execution submission failed","code":"submission_failed"}` + "\n"
+	if got := recorder.Body.String(); got != want {
+		t.Fatalf("failed registration raw HTTP body = %q, want %q", got, want)
+	}
+}
+
 func TestExecutionCallerAuthorizationMatchesExactOrSubpathOnly(t *testing.T) {
 	server := NewServer(fakeLifecycleService{}, "bootstrap", []string{"service/release-bot"}, func() bool { return true })
 

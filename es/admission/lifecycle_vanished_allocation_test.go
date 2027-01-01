@@ -67,6 +67,12 @@ func (recorder *testVanishedAllocationRequestRecorder) testVanishedAllocationReq
 	return append([]string(nil), recorder.paths...)
 }
 
+func (recorder *testVanishedAllocationRequestRecorder) resetVanishedAllocationRequests() {
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	recorder.paths = nil
+}
+
 // testVanishedAllocationNomadHandler answers for a job of which Nomad lists no
 // allocation, as it does before it has placed one and after it has removed it.
 func testVanishedAllocationNomadHandler(
@@ -349,11 +355,16 @@ func testVanishedAllocationCallerContext(t *testing.T) context.Context {
 	return admission.WithAuthenticatedCaller(context.Background(), caller)
 }
 
-func testVanishedAllocationProjection(index uint64) admission.LifecycleProjection {
-	hasher := sha256.New()
-	_, _ = hasher.Write([]byte("nomad-lifecycle-projection/v1\n"))
-	_, _ = hasher.Write([]byte(strconv.FormatUint(index, 10) + "\n"))
-	return admission.LifecycleProjection{Source: "nomad", Revision: hex.EncodeToString(hasher.Sum(nil))}
+func assertVanishedAllocationOpaqueRevision(t *testing.T, revision string) {
+	t.Helper()
+	if len(revision) != 64 {
+		t.Fatalf("vanished allocation lifecycle projection revision = %q, want 64 lower-case hex characters", revision)
+	}
+	for _, c := range []byte(revision) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			t.Fatalf("vanished allocation lifecycle projection revision = %q, want 64 lower-case hex characters", revision)
+		}
+	}
 }
 
 func assertVanishedAllocationError(
@@ -478,19 +489,24 @@ func TestStatusLogsResultVanishedAllocation(t *testing.T) {
 						wantStatus = "terminal"
 						wantTerminal = true
 					}
-					wantProjection := testVanishedAllocationProjection(testVanishedAllocationJobModifyIndex)
 					if !result.Success || result.RunID != testVanishedAllocationRunID || result.Status != wantStatus {
 						t.Fatalf("vanished allocation status = %+v, want status %q", result, wantStatus)
 					}
 					if result.Terminal != wantTerminal || result.ExitCode != nil || result.AuthorityHandoff != nil {
 						t.Fatalf("vanished allocation terminal fields = %+v, want terminal=%t", result, wantTerminal)
 					}
-					if result.LifecycleProjection != wantProjection {
-						t.Fatalf("vanished allocation projection = %+v, want %+v", result.LifecycleProjection, wantProjection)
+					if result.LifecycleProjection.Source != "nomad" {
+						t.Fatalf("vanished allocation projection source = %q, want nomad", result.LifecycleProjection.Source)
+					}
+					assertVanishedAllocationOpaqueRevision(t, result.LifecycleProjection.Revision)
+					plainText := "nomad-lifecycle-projection/v1\n" + strconv.Itoa(testVanishedAllocationJobModifyIndex) + "\n"
+					plainSum := sha256.Sum256([]byte(plainText))
+					if result.LifecycleProjection.Revision == hex.EncodeToString(plainSum[:]) {
+						t.Fatal("vanished allocation lifecycle projection revision is the plain SHA-256 of the observation text")
 					}
 					evidence := result.OutcomeEvidence
 					if evidence.Source != "nomad" || evidence.Observation != "nomad_job_projection" ||
-						evidence.LifecycleProjection == nil || *evidence.LifecycleProjection != wantProjection ||
+						evidence.LifecycleProjection == nil || *evidence.LifecycleProjection != result.LifecycleProjection ||
 						evidence.ProviderTerminalObserved == nil || *evidence.ProviderTerminalObserved != wantTerminal {
 						t.Fatalf("vanished allocation status evidence = %+v, want terminal=%t", evidence, wantTerminal)
 					}
@@ -574,6 +590,13 @@ func TestStatusVanishedAllocationHTTPRawBody(t *testing.T) {
 	recorder := &testVanishedAllocationRequestRecorder{}
 	handler := testVanishedAllocationNomadHandler(t, "running", http.StatusOK, recorder)
 	service, _, _ := newVanishedAllocationService(t, handler)
+	first, statusErr := service.Status(testVanishedAllocationCallerContext(t), testVanishedAllocationRunID)
+	if statusErr != nil || !first.Success {
+		t.Fatalf("vanished allocation setup status = %+v, err=%+v", first, statusErr)
+	}
+	revision := first.LifecycleProjection.Revision
+	assertVanishedAllocationOpaqueRevision(t, revision)
+	recorder.resetVanishedAllocationRequests()
 	server := esapi.NewServer(service, "bootstrap", []string{testVanishedAllocationCallerPath}, func() bool { return true })
 	credential := callerauthtest.IssueCredential(t, callerauthtest.RuntimeIssuer, callerauthtest.LeafProfile{},
 		testVanishedAllocationCaller)
@@ -582,7 +605,6 @@ func TestStatusVanishedAllocationHTTPRawBody(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("vanished allocation HTTP status = %d body=%q", response.Code, response.Body.String())
 	}
-	revision := testVanishedAllocationProjection(testVanishedAllocationJobModifyIndex).Revision
 	wantBody := `{"success":true,"run_id":"` + testVanishedAllocationRunID + `","status":"submitted",` +
 		`"lifecycle_projection":{"source":"nomad","revision":"` + revision + `"},` +
 		`"outcome_evidence":{"source":"nomad","observation":"nomad_job_projection",` +
