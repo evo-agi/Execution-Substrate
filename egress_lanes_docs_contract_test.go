@@ -100,7 +100,7 @@ var addonsText = []string{
 	"An add-on is an optional service that gives runs something, such as a way to a model API. This page is the contract between ES and any add-on: how the owner names one, what ES asks it before a run, and what it may ask ES about a run.",
 	"The contract is general. ES's code names no add-on, and an add-on's code does not name ES: each knows the other only through its own configuration. MAGS, the Model Access Governance Service, is the first add-on (`.docs/system_overview/model_access_governance.md`).",
 	"## 1. Status",
-	"Nothing on this page is implemented. The implementing changes are in `.docs/system_overview/runtime_identity_handoff.md`, section 11.10.",
+	"ES has the settings `addons` of section 3 and can ask an add-on whether it is ready as section 4 describes. Nothing asks an add-on when a run starts yet: that comes with the lanes. The remaining implementing changes are in `.docs/system_overview/runtime_identity_handoff.md`, section 11.10.",
 	"## 2. What passes between them",
 	"There are two calls, and no others:",
 	"| Call | Who asks | When |",

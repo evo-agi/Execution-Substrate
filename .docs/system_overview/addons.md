@@ -11,7 +11,9 @@ Model Access Governance Service, is the first add-on
 
 ## 1. Status
 
-Nothing on this page is implemented. The implementing changes are in
+ES has the settings `addons` of section 3 and can ask an add-on whether it is
+ready as section 4 describes. Nothing asks an add-on when a run starts yet:
+that comes with the lanes. The remaining implementing changes are in
 `.docs/system_overview/runtime_identity_handoff.md`, section 11.10.
 
 ## 2. What passes between them

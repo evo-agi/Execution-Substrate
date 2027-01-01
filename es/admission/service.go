@@ -35,6 +35,7 @@ import (
 	"execution-substrate/es/admission/internal/admissionstate"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
+	"execution-substrate/es/internal/addon"
 	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/observability"
@@ -453,6 +454,7 @@ type Service struct {
 	workloadZoneVaultConfigRef runtimeconfig.WorkloadZoneVaultConfigRef
 	arsClient                  *dependencyClient
 	egsClient                  *dependencyClient
+	addonClients               map[string]*addon.Client
 
 	trustModelVerifier       *ed25519Verifier
 	provenanceVerifier       *ed25519Verifier
@@ -596,6 +598,14 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	addonClients := make(map[string]*addon.Client, len(cfg.Addons))
+	for _, addonSettings := range cfg.Addons {
+		client, err := addon.New(addonSettings)
+		if err != nil {
+			return nil, fmt.Errorf("build add-on client %q: %w", addonSettings.Name, err)
+		}
+		addonClients[addonSettings.Name] = client
+	}
 
 	workloadZoneVaultConfigRef := cfg.RuntimeConfig.WorkloadZoneVaultConfigRef.Normalized()
 	arsClient, err := newDependencyClient(cfg.Dependencies.ArtifactRegistry, "artifact-registry")
@@ -674,6 +684,7 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		workloadZoneVaultConfigRef: workloadZoneVaultConfigRef,
 		arsClient:                  arsClient,
 		egsClient:                  egsClient,
+		addonClients:               addonClients,
 		trustModelVerifier:         trustModelVerifier,
 		provenanceVerifier:         provenanceVerifier,
 		nomadClient:                nomadClient,

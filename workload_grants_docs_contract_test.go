@@ -327,9 +327,11 @@ var f1PartMarkers = map[string][]string{
 		"anthropic-messages",
 		"max_run_spend_usd",
 	},
-	"lanes and add-ons in ES (WI-4d)": {
-		"/v1/executions:lookup",
+	"add-ons in ES (WI-4d)": {
 		"health_url",
+	},
+	"lanes in ES (WI-4d)": {
+		"/v1/executions:lookup",
 		"addon_unavailable",
 	},
 }
@@ -376,9 +378,9 @@ var f1StatusSentences = []struct {
 	{".docs/system_overview/remote_supported_host_alpha.md", "It lands with WI-3, with a box run and scripted rollback.",
 		[]string{"identity grants (WI-3)"}},
 	{egressLanesDoc, "Nothing on this page is implemented.",
-		[]string{"lanes and add-ons in ES (WI-4d)"}},
-	{addonsDoc, "Nothing on this page is implemented.",
-		[]string{"lanes and add-ons in ES (WI-4d)", "MAGS (WI-4b)"}},
+		[]string{"lanes in ES (WI-4d)"}},
+	{addonsDoc, "Nothing asks an add-on when a run starts yet: that comes with the lanes.",
+		[]string{"lanes in ES (WI-4d)"}},
 	{modelAccessGovernanceDoc, "Nothing on this page is implemented.",
 		[]string{"MAGS (WI-4b)"}},
 	{namedWorkloadIdentitiesDoc, "Nothing on this page is implemented.",

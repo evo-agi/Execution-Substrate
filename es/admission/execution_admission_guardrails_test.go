@@ -2603,6 +2603,12 @@ func TestExecutionSubstrateProductionHasNoA3LeaseRegistryOrPoisonDesign(t *testi
 		t.Fatalf("production synchronization-field inventory changed: got %v want %v", synchronizationFields, wantSynchronizationFields)
 	}
 	wantHeldStageReferences := []string{
+		// NewService fills addonClients and nothing changes it afterwards.
+		// This map is what brings the two references to Service,
+		// Service.trustModelOwner and handoffOwner.service, onto this list.
+		"execution-substrate/es/admission:Service.addonClients:map[string]*addon.Client",
+		"execution-substrate/es/admission:Service.trustModelOwner:*admission.Service",
+		"execution-substrate/es/admission:handoffOwner.service:*admission.Service",
 		"execution-substrate/es/admission:handoffOwner.stage:*admission.stagingCustody",
 		"execution-substrate/es/admission:liveSender.owner:*admission.handoffOwner",
 		"execution-substrate/es/admission:liveSender.self:*admission.liveSender",
