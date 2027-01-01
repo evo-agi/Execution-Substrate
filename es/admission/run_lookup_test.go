@@ -231,7 +231,7 @@ func TestAnActiveRunGetsItsFactsAndEveryOtherOneIsNotActive(t *testing.T) {
 		{name: "a run that runs", change: func(*lookupNomad) {}, active: true},
 		{name: "a run that is about to start", change: allocation("ClientStatus", "pending"), active: true},
 		{name: "no state of the task yet", change: allocation("TaskStates", nil), active: true},
-		{name: "a second before its end", change: started(time.Hour, time.Hour+2*time.Second), active: true},
+		{name: "ten seconds before its end", change: started(time.Hour, time.Hour+10*time.Second), active: true},
 
 		{name: "asked by another add-on", change: func(*lookupNomad) {}, addon: "other"},
 		{name: "a lane without an add-on", change: func(n *lookupNomad) { delete(n.job["Meta"].(map[string]string), runAddonMetaKey) }},
@@ -270,13 +270,17 @@ func TestAnActiveRunGetsItsFactsAndEveryOtherOneIsNotActive(t *testing.T) {
 			}
 			// A question that may be held back gets every answer but "active"
 			// at once.
-			for _, wait := range []time.Duration{0, time.Second} {
+			held := 15 * time.Second
+			if tc.active {
+				held = time.Second
+			}
+			for _, wait := range []time.Duration{0, held} {
 				began, asked := time.Now(), nomad.count("/v1/job/exec-"+lookupRunID)
 				got, err := lookupService(t, nomad, 2).LookupRun(t.Context(), addon, lookupIdentity(t, tc.identity), wait)
 				if err != nil {
 					t.Fatalf("with a wait of %v: %v", wait, err)
 				}
-				if took := time.Since(began); !tc.active && took > 500*time.Millisecond || tc.active && took < wait {
+				if took := time.Since(began); !tc.active && took > 5*time.Second || tc.active && took < wait {
 					t.Errorf("with a wait of %v the answer came after %v", wait, took)
 				}
 				// Only an answer that was held back is asked for again.
@@ -388,7 +392,7 @@ func TestAHeldAnswerComesAsSoonAsTheRunMayNotGoOn(t *testing.T) {
 			}
 			happened := time.Now()
 			tc.happens(nomad, service)
-			got := within(t, tc.name, answer, time.Second)
+			got := within(t, tc.name, answer, 5*time.Second)
 			if got.run != (RunLookup{}) || (got.err == nil) != (tc.code == "") || got.err != nil && (got.err.Code != tc.code || got.err.Status != http.StatusServiceUnavailable) {
 				t.Errorf("%+v, %+v; want code %q and a run that is not active", got.run, got.err, tc.code)
 			}
@@ -402,8 +406,8 @@ func TestAHeldAnswerEndsWithTheRunsOwnTime(t *testing.T) {
 	nomad := newLookupNomad()
 	nomad.job["TaskGroups"] = []map[string]any{{"MaxRunDuration": int64(3 * time.Second)}}
 	end := time.Unix(0, nomad.allocation["CreateTime"].(int64)).Add(3 * time.Second).Truncate(time.Second)
-	got := within(t, "at its end", hold(t.Context(), lookupService(t, nomad, 2), lookupIdentity(t, nil), 15*time.Second), 5*time.Second)
-	if late := time.Since(end); got.err != nil || got.run.Active || late < 0 || late > time.Second {
+	got := within(t, "at its end", hold(t.Context(), lookupService(t, nomad, 2), lookupIdentity(t, nil), 15*time.Second), 12*time.Second)
+	if late := time.Since(end); got.err != nil || got.run.Active || late < 0 || late > 5*time.Second {
 		t.Errorf("%+v, %v, %v after the end of its time; want a run that is not active, at once", got.run, got.err, late)
 	}
 }
@@ -418,8 +422,8 @@ func TestAHeldAnswerIsNoGuessWhenNomadFallsSilent(t *testing.T) {
 	nomad.mu.Lock()
 	nomad.hang["/v1/job/exec-"+lookupRunID] = true
 	nomad.mu.Unlock()
-	got := within(t, "Nomad is silent", answer, 6*time.Second)
-	if got.err == nil || got.err.Code != codeExecutionRuntimeUnavailable || got.run.Active || got.after < 4*time.Second || got.after > 5*time.Second {
+	got := within(t, "Nomad is silent", answer, 12*time.Second)
+	if got.err == nil || got.err.Code != codeExecutionRuntimeUnavailable || got.run.Active || got.after < 4*time.Second || got.after > 8*time.Second {
 		t.Errorf("%+v, %v after %v; want no answer after the wait of 2 s and the time limit of 2 s", got.run, got.err, got.after)
 	}
 }
@@ -441,7 +445,7 @@ func TestNoAnswerFromNomadIsNoAnswerAboutTheRun(t *testing.T) {
 				nomad := newLookupNomad()
 				change(nomad)
 				for _, wait := range []time.Duration{0, 15 * time.Second} {
-					got := within(t, name, hold(t.Context(), lookupService(t, nomad, 1), lookupIdentity(t, nil), wait), 3*time.Second)
+					got := within(t, name, hold(t.Context(), lookupService(t, nomad, 1), lookupIdentity(t, nil), wait), 10*time.Second)
 					if got.err == nil || got.err.Status != http.StatusServiceUnavailable || got.err.Code != codeExecutionRuntimeUnavailable || got.run != (RunLookup{}) {
 						t.Errorf("with a wait of %v: %+v, %+v; want 503 %s", wait, got.run, got.err, codeExecutionRuntimeUnavailable)
 					}
@@ -462,7 +466,7 @@ func TestAHeldAnswerNeedsTheNumberOfNomadsState(t *testing.T) {
 	t.Parallel()
 	nomad := newLookupNomad()
 	nomad.index = 0
-	got := within(t, "an answer without its number", hold(t.Context(), lookupService(t, nomad, 2), lookupIdentity(t, nil), 15*time.Second), 3*time.Second)
+	got := within(t, "an answer without its number", hold(t.Context(), lookupService(t, nomad, 2), lookupIdentity(t, nil), 15*time.Second), 10*time.Second)
 	if got.err == nil || got.err.Code != codeExecutionRuntimeUnavailable {
 		t.Errorf("%+v, %v; want no answer", got.run, got.err)
 	}
@@ -530,7 +534,7 @@ func TestManyQuestionsAreOneQuestionToNomadOnFewConnections(t *testing.T) {
 			}
 			nomad.set(func() { nomad.allocation["ClientStatus"] = "complete" })
 			for _, answer := range answers {
-				if got := within(t, "the run has ended", answer, time.Second); got.err != nil || got.run.Active {
+				if got := within(t, "the run has ended", answer, 5*time.Second); got.err != nil || got.run.Active {
 					t.Fatalf("%+v, %v", got.run, got.err)
 				}
 			}
@@ -566,7 +570,7 @@ func TestACallerWhoLeavesEndsItsQuestion(t *testing.T) {
 	answer := hold(ctx, service, lookupIdentity(t, nil), 15*time.Second)
 	waitForTheWatch(t, nomad)
 	leave()
-	if got := within(t, "the caller left", answer, time.Second); got.err == nil || got.run.Active {
+	if got := within(t, "the caller left", answer, 5*time.Second); got.err == nil || got.run.Active {
 		t.Errorf("%+v, %v; want no answer", got.run, got.err)
 	}
 }

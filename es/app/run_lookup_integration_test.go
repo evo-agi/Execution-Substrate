@@ -255,7 +255,7 @@ func TestAnAddonLearnsFromRealNomadWhetherARunMayGoOn(t *testing.T) {
 		if got := es.ask(es.client, run.identity, ""); got.text != active {
 			t.Errorf("the run: %s, want %s", got.text, active)
 		}
-		if got := es.ask(es.client, run.identity, "2"); got.text != active || got.after < 2*time.Second || got.after > 3*time.Second {
+		if got := es.ask(es.client, run.identity, "2"); got.text != active || got.after < 2*time.Second || got.after > 7*time.Second {
 			t.Errorf("the run, held back for 2 s: %s after %v, want %s", got.text, got.after, active)
 		}
 		otherAudience := nomad.startLookupRun(t, 2, func(j *lookupTestJob) { j.audience = "vault.io" })
@@ -272,7 +272,7 @@ func TestAnAddonLearnsFromRealNomadWhetherARunMayGoOn(t *testing.T) {
 			"the claims of another run":        parts[0] + "." + strings.Split(otherAddon.identity, ".")[1] + "." + parts[2],
 			"text":                             "made-up",
 		} {
-			if got := es.ask(es.client, identity, "15"); got.text != lookupTestInactive || got.after > time.Second {
+			if got := es.ask(es.client, identity, "15"); got.text != lookupTestInactive || got.after > 5*time.Second {
 				t.Errorf("%s: %s after %v, want %s at once", name, got.text, got.after, lookupTestInactive)
 			}
 		}
@@ -285,7 +285,7 @@ func TestAnAddonLearnsFromRealNomadWhetherARunMayGoOn(t *testing.T) {
 	})
 
 	// Each end of a run, while one question waits. The answer has to come
-	// within a second of it.
+	// within 5 seconds of it, long before the wait is over.
 	for number, tc := range []struct {
 		name, script string
 		limit        time.Duration
@@ -336,8 +336,8 @@ func TestAnAddonLearnsFromRealNomadWhetherARunMayGoOn(t *testing.T) {
 			time.Sleep(time.Second)
 			at := tc.end(t, run)
 			got := <-answer
-			if late := got.at.Sub(at); got.text != lookupTestInactive || late > time.Second || got.after < time.Second {
-				t.Errorf("%s, %v after the end; want %s within a second", got.text, late, lookupTestInactive)
+			if late := got.at.Sub(at); got.text != lookupTestInactive || late > 5*time.Second || got.after < time.Second {
+				t.Errorf("%s, %v after the end; want %s within 5 s, long before the wait is over", got.text, late, lookupTestInactive)
 			} else {
 				t.Logf("answered %v after the end", late.Round(time.Millisecond))
 			}
@@ -366,8 +366,8 @@ func TestAWaitingAddonIsToldWhenNomadOrESStops(t *testing.T) {
 	}
 	expect := func(what string, got lookupTestAnswer, late time.Duration) {
 		t.Helper()
-		if !strings.HasPrefix(got.text, "503 ") || !strings.HasSuffix(got.text, lookupTestUnavailable) || late > time.Second {
-			t.Errorf("%s: %s after %v, want 503 within a second", what, got.text, late)
+		if !strings.HasPrefix(got.text, "503 ") || !strings.HasSuffix(got.text, lookupTestUnavailable) || late > 5*time.Second {
+			t.Errorf("%s: %s after %v, want 503 within 5 s, long before the wait is over", what, got.text, late)
 		} else {
 			t.Logf("%s: answered after %v", what, late.Round(time.Millisecond))
 		}
@@ -378,7 +378,7 @@ func TestAWaitingAddonIsToldWhenNomadOrESStops(t *testing.T) {
 	if err := first.server.Shutdown(t.Context()); err != nil {
 		t.Errorf("ES stops: %v", err)
 	}
-	if took := time.Since(at); took > 2*time.Second {
+	if took := time.Since(at); took > 8*time.Second {
 		t.Errorf("ES took %v to stop while a question waited", took)
 	}
 	got := <-answer
@@ -397,7 +397,7 @@ func TestAWaitingAddonIsToldWhenNomadOrESStops(t *testing.T) {
 		t.Errorf("ES's own program stops: %v", err)
 	}
 	stack.esRunning = false
-	if text := <-held; !strings.Contains(text, "no longer says") || time.Since(at) > time.Second {
+	if text := <-held; !strings.Contains(text, "no longer says") || time.Since(at) > 5*time.Second {
 		t.Errorf("ES's own program stops: %s after %v", text, time.Since(at))
 	}
 

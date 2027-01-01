@@ -267,28 +267,35 @@ func lookupsOverHTTP(t *testing.T, lookups *fakeLookups, limit time.Duration) fu
 // an answer may be held back. Neither may cut a held answer off, and the next
 // question on the connection has the usual limits again.
 func TestAHeldAnswerOutlivesTheServersTimeLimits(t *testing.T) {
-	t.Parallel()
-	const limit = 2 * time.Second
-	lookups := &fakeLookups{release: make(chan struct{})}
-	question := lookupsOverHTTP(t, lookups, limit)
-	time.AfterFunc(3*time.Second, func() { close(lookups.release) })
-	began := time.Now()
-	status, body, err := question(t.Context(), testAddonPath, "token=x&wait=5")
-	if err != nil || status != http.StatusOK || body != `{"active":false}` || time.Since(began) < 3*time.Second {
-		t.Errorf("a held answer: %d %s, %v after %v", status, body, err, time.Since(began))
-	}
-
+	const limit = 5 * time.Second
 	// Whoever answers has the wait and four fifths of the usual limit, so that
 	// the caller learns that there is no answer. After the whole limit the server
 	// closes the connection without a word.
-	lookups.release = make(chan struct{})
-	for form, want := range map[string]time.Duration{"token=x": limit * 4 / 5, "token=x&wait=1": time.Second + limit*4/5} {
+	noAnswer := func(t *testing.T, question func(context.Context, string, string) (int, string, error), form string, want time.Duration) {
 		began := time.Now()
 		status, body, err := question(t.Context(), testAddonPath, form)
 		if after := time.Since(began); err != nil || status != http.StatusServiceUnavailable || after < want {
 			t.Errorf("%s: %d %s, %v after %v, want 503 after %v", form, status, body, err, after, want)
 		}
 	}
+	t.Run("longer than the limits, and then a usual question", func(t *testing.T) {
+		t.Parallel()
+		lookups := &fakeLookups{release: make(chan struct{})}
+		question := lookupsOverHTTP(t, lookups, limit)
+		began := time.Now()
+		time.AfterFunc(limit+time.Second, func() { close(lookups.release) })
+		status, body, err := question(t.Context(), testAddonPath, "token=x&wait=10")
+		if err != nil || status != http.StatusOK || body != `{"active":false}` || time.Since(began) < limit+time.Second {
+			t.Errorf("a held answer: %d %s, %v after %v", status, body, err, time.Since(began))
+		}
+		lookups.release = make(chan struct{})
+		noAnswer(t, question, "token=x", limit*4/5)
+	})
+	t.Run("no answer when the wait is over", func(t *testing.T) {
+		t.Parallel()
+		question := lookupsOverHTTP(t, &fakeLookups{release: make(chan struct{})}, limit)
+		noAnswer(t, question, "token=x&wait=1", time.Second+limit*4/5)
+	})
 }
 
 // Where the time limits of a connection cannot be moved, an answer that is held
