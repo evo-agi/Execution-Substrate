@@ -53,6 +53,8 @@ import sys
 
 SCHEMA = {"name": "execution-substrate.egress-lanes", "version": "v1"}
 LABEL = "execution-substrate.egress-lanes"
+# So each line about a refused packet begins in the log of the kernel.
+REFUSED = "egress lane refused: "
 # Where a service at an endpoint must not go: every address that is not public.
 NOT_PUBLIC_V4 = (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
@@ -324,10 +326,16 @@ def resolvers(L: Layout) -> list[str]:
         raise Failure(f"{L.resolvers} names no resolver that a rule can use: {e}") from None
 
 
+def refuse(run: str) -> list[str]:
+    """Drops what a run sends, and keeps a record of it for the host."""
+    return [f'{run} limit rate 10/minute burst 20 packets log prefix "{REFUSED}"', f"{run} counter drop"]
+
+
 def rules_text(L: Layout, services: tuple[Service, ...]) -> str:
+    # Each value that is dropped has a rule of its own. A rule for a set of them
+    # can miss one in the moment in which the kernel goes over to new rules.
     endpoints = [e for s in services for e in s.endpoints]
-    bridges = "{ " + ", ".join(sorted(f'"{bridge_name(L, e)}"' for e in endpoints)) + " }"
-    all_endpoints = "{ " + ", ".join(sorted(f"{e.address} . {e.port}" for e in endpoints)) + " }"
+    bridges = [f'"{bridge_name(L, e)}"' for e in endpoints]
     # The answer with which the service opens a connection to its endpoint gives
     # the connection a mark, the number of the service's account. Without it, only
     # the first packet of a run comes in, and a refusal goes out, which holds no
@@ -357,14 +365,14 @@ def rules_text(L: Layout, services: tuple[Service, ...]) -> str:
         "\tchain input {",
         "\t\ttype filter hook input priority filter - 20; policy accept;",
         *(f"\t\t{rule}" for rule in incoming),
-        f"\t\tiifname {bridges} drop",
+        *(f"\t\t{rule}" for bridge in bridges for rule in refuse(f"iifname {bridge}")),
         # Also from the host itself, whose programs are no runs.
-        f"\t\tip daddr . tcp dport {all_endpoints} drop",
+        *(f"\t\tip daddr {e.address} tcp dport {e.port} drop" for e in endpoints),
         "\t}",
         "\tchain forward {",
         "\t\ttype filter hook forward priority filter - 20; policy accept;",
-        f"\t\tiifname {bridges} drop",
-        f"\t\toifname {bridges} drop",
+        *(f"\t\t{rule}" for bridge in bridges for rule in refuse(f"iifname {bridge}")),
+        *(f"\t\toifname {bridge} drop" for bridge in bridges),
         "\t}",
         "\tchain output {",
         "\t\ttype filter hook output priority filter - 20; policy accept;",
@@ -380,9 +388,9 @@ def rules_text(L: Layout, services: tuple[Service, ...]) -> str:
         if s.local_ports:
             lines.append(f"\t\tip daddr 127.0.0.1 tcp dport {{ {', '.join(map(str, s.local_ports))} }} accept")
         lines += [
-            f"\t\tip daddr {{ {', '.join(NOT_PUBLIC_V4)} }} drop",
+            *(f"\t\tip daddr {network} drop" for network in NOT_PUBLIC_V4),
             f"\t\tip6 daddr != {PUBLIC_V6} drop",
-            f"\t\tip6 daddr {{ {', '.join(NOT_PUBLIC_V6)} }} drop",
+            *(f"\t\tip6 daddr {network} drop" for network in NOT_PUBLIC_V6),
             "\t\ttcp dport 443 accept",
             "\t\tdrop",
             "\t}",
@@ -391,7 +399,7 @@ def rules_text(L: Layout, services: tuple[Service, ...]) -> str:
         "}", "", f"table bridge {L.table} {{",
         "\tchain forward {",
         "\t\ttype filter hook forward priority filter - 20; policy accept;",
-        f"\t\tmeta ibrname {bridges} drop",
+        *(f"\t\t{rule}" for bridge in bridges for rule in refuse(f"meta ibrname {bridge}")),
         "\t}",
         "}", "",
     ]

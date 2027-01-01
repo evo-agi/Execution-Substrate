@@ -42,6 +42,18 @@ gone, whatever other rules say. They keep these, also without Docker's own walls
   resolvers, to port 443 of public addresses, and to the ports at `127.0.0.1`
   that its settings name.
 
+What a run sends to anything but its endpoint leaves a record on the host: a
+line that begins with `egress lane refused:` in the log of the kernel
+(`journalctl -k`), with the sender and where it wanted to go, and a count in the
+rule that dropped it (`nft list ruleset`). For each endpoint and each of the
+three places where such rules stand, the log takes 20 lines at once and then 10
+a minute, so that a run cannot fill it. The count has every packet, and it
+begins anew when the rules are loaded. A try to reach another run shows as the
+question for its hardware address. But most tries leave nothing, because they
+never get to the host: a run has no route out of its network, so its own kernel
+refuses every address elsewhere, and Docker answers what it looks up. Only the
+run itself can report those.
+
 `TestEgressLanesHoldAsRoot` tries this with real connections, with both walls
 and with the rules alone. It does not try a socket that root opened, a full
 queue of the service, or what the host answers by ARP. The same tries on the
@@ -98,9 +110,11 @@ host starts, before Docker and Nomad.
 `nftables.service` empties every table of the host when it starts, reloads or
 stops. So `apply` gives that unit an addition with other commands. Each of them
 brings the rules of the lanes back in the same step in which it empties the
-tables, and the kernel takes such a step as a whole or not at all.
-`TestEgressLanesHoldWhileNftablesLoadsAsRoot` opens connections all the time
-while these commands run, and none gets through.
+tables, and the kernel takes such a step as a whole or not at all. No rule that
+drops something looks it up in a list, because in that moment the kernel can
+miss what is on a list. `TestEgressLanesHoldWhileNftablesLoadsAsRoot` begins
+connections as fast as it can while these commands run again and again, and no
+packet gets through.
 
 - `apply` and `check` refuse a host where the unit has other commands than on
   Ubuntu, where somebody else changes them too, or where the rules in
