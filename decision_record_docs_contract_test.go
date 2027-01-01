@@ -124,7 +124,7 @@ var decisionRecordContract = []string{
 		"For a `:submit` that is before anything is staged or sent to Nomad. " +
 		"The message is `ES could not record its decision, so it admitted nothing: send the request again, and tell the operator if this repeats`.",
 	"- That holds for a refusal too, and not for the second entry of an admitted run: when ES cannot store that one, it only logs the failure, because the answer about the run says more.",
-	"- How the handoff of a run went is stored in the same database, beside the answer ([run record](run_record.md), section 5). When ES cannot store it, ES logs that, and the answer about the run and the run stay as they are. " +
+	"- How the handoff of a run went is stored in the same database, beside the answer ([run record](run_record.md), section 5). When ES cannot store it, ES logs that, and the answer to the submit and the run stay as they are. " +
 		"In the rules below, a handoff that ES could not store counts like an entry that it could not store. A handoff takes no room in the record, and one that ES stores ends nothing that an earlier failure began.",
 	"- When the disk refuses to write an entry, as when it is full or a quota is used up, nothing was stored. " +
 		"ES answers as above, tries the disk again with the next request, and goes on without a restart once the disk takes entries again.",
@@ -159,6 +159,8 @@ var decisionRecordContract = []string{
 	"- A disk that hangs holds the request, past `http.write_timeout_seconds` too. " +
 		"When the disk goes on, ES goes on with it, but starts no run for a `:submit` that has ended by then (section 6). " +
 		"If ES had admitted that run, the second entry has the outcome `refuse`.",
+	"- While a disk that hangs holds the write of a run's handoff, `GET /health`, every `:prepare` and every `:submit` can wait with it, also after Nomad has taken the job. " +
+		"The run ID of a run that Nomad has confirmed does not wait for that write, and neither do `status`, `logs`, `result` and `cancel`.",
 	"- A caller that section 4 accepts can use up its own room in the record with requests, and ten such callers together can fill the record for everyone. " +
 		"A caller is one SPIFFE ID, so whoever can issue client certificates below an allowed path prefix can be all ten. " +
 		"Many requests of one caller also slow the others down, because ES stores one entry at a time.",
@@ -290,7 +292,7 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 		"It also finds three maps. `sqliteStore.entriesOf` says how many entries each caller has in the record of admission decisions. "+
 			"The stored record is what counts: `sqliteStore.verify` counts it anew each time the database is opened, and ES holds the database's lock while it is open. "+
 			"The map says only whether the record has room for one more entry of a caller, and is no claim, lease or run state. "+
-			"`sqliteStore.runs` holds the run records, so that who may ask about a run is known without waiting for the disk. "+
+			"`sqliteStore.runs` holds the run records, so that what a run record says is known without waiting for the disk. "+
 			"The stored rows are what counts here too: `sqliteStore.verifyLocked` reads them each time the database is opened, and a write reaches the map only once it is stored. "+
 			"`runHandoffs.waiting` names the runs whose handoff is being stored, so that each has one write at a time. "+
 			"It decides nothing about a run, and what it held is gone when ES stops. "+

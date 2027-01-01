@@ -62,9 +62,8 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 	}
 	// No retained record shows that the caller submitted the run, so answer
 	// as for a run_id without a retained bundle. Unless the run record named
-	// the caller, that lasts until the live job shows it: a caller that is not
-	// the run's submitter gets exactly the answer for a run that does not
-	// exist (contracts section 4, run submitter). An invalid pair of this run
+	// the caller, that lasts until the live job shows it (contracts section 4,
+	// run submitter). An invalid pair of this run
 	// is answered only to its submitter, after the job lookup and nothing
 	// else: ES neither retains nor repairs it.
 	if err := s.lifecycleRuntimeUnavailableError(); err != nil {

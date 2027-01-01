@@ -1082,10 +1082,11 @@ func TestSubmitStoresConfirmedHandoffWhenCallerLeavesAfterNomadAccepted(t *testi
 	})
 }
 
-// A disk that hangs holds the write of a handoff for as long as it hangs. The
-// caller gets its answer all the same: the run ID once Nomad has the job, or the
-// refusal. The handoff is stored once the disk goes on, also when the caller has
-// left by then.
+// The write of a handoff does not hold up the answer to its submit by itself,
+// however long it takes, and it is done once the disk goes on, also when the
+// caller has left by then. The stand-in stores handoffs apart from the record of
+// admission decisions. In ES both are in one database, so a refusal, which has an
+// entry of its own, can wait there for the handoff.
 func TestSubmitAnswersWhileTheHandoffWaitsForTheDisk(t *testing.T) {
 	for _, test := range []struct {
 		name    string
