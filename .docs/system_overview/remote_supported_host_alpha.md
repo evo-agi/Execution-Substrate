@@ -8803,9 +8803,9 @@ a current ES; the deployment's config check stops it otherwise. An ES that
 still gives runs that identity does not start on the result, so do not restart
 ES between this command and the deployment. Copying the folder that `state.dir`
 names takes a restart (step 3 of the ES binary deployment), so make that copy
-before this command. To go back to such an ES, put the settings of that
-identity back first (`put-back-identity-settings --backup-dir <dir>`), then the
-old binaries.
+before this command. To go back to such an ES, where that is possible (below),
+put the settings of that identity back first
+(`put-back-identity-settings --backup-dir <dir>`), then the old binaries.
 
 `drop-retired-settings` takes out that block, also when it is disabled, every
 grant whose `runtime_profile` is `control-plane-normal-shell/v1`, and those
@@ -8840,41 +8840,38 @@ any of these settings, and an `es.json` that `drop-retired-settings` refuses. It
 keeps the file's owner, group and mode, and it restarts nothing. It makes no
 backup: `drop-retired-settings` takes the settings out again.
 
-Going back to that older ES gives more than the current ES does:
+This way back is only for an ES built from `eb7fb11d` (ES PR #381) or later. An
+older one does not start beside the AGS and EGS of now, because they sign
+another way since ([contracts.md](contracts.md), section 3, "Signed
+statements"). These steps are not enough for it, so keep the current ES. Do not
+put an older `egs.json` back to make it start: that can lift every revocation
+made since.
+
+Going back to such an ES gives more than the current ES does:
 
 - Every run on `static-script/default` has the shared identity again, whoever
-  submits it. One whose network reaches the workload-zone Vault can log in
-  there and read whatever any other such run can.
-- An ES from before the run submitter rule
-  (`.docs/execution_lifecycle/contracts.md` section 4) answers every run to
-  every allowed caller, so each of them can see and stop the others' runs.
-- It lacks every other limit that a later ES added. For example, an ES that
-  does not ask EGS at each request reads the revoked artifacts only when it
-  starts, so a later revocation takes effect only once ES restarts too.
+  submits it, and with it a login for the workload-zone Vault that reads
+  whatever any other such run can. That holds for a run without a network too:
+  it cannot reach that Vault itself, but it can pass the login on.
+- It lacks every other limit that a later ES added.
 
-So take every caller who may not have that out of `es.json` first. Whoever was
-let in since always goes out. The command refuses while `es.json` has an
-allowlist entry, a workload grant or an egress lane that the older file does
-not have exactly so, and names up to five of them. One that was only made
-narrower counts too. The command sees only `es.json`. A caller that got its
-certificate since, under an entry that both files have, does not show there:
-take that entry out too. Take a user name out with the user identity helper's
-`revoke`, and the rest by hand. Where one of them has to stay, keep the current
-ES. To keep the current ES after this command, run `drop-retired-settings`
-again.
+So take every caller who may not read those secrets out of `es.json` first,
+also one without a network grant. Whoever was let in since always goes out. The
+command refuses while `es.json` has an allowlist entry, a workload grant or an
+egress lane that the older file does not have exactly so, and names up to five
+of them. One that was only made narrower counts too. The command sees only
+`es.json`. A caller that got its certificate since, under an entry that both
+files have, does not show there: take that entry out too. Take a user name out
+with the user identity helper's `revoke`, and the rest by hand. Where one of
+them has to stay, keep the current ES. To keep the current ES after this
+command, run `drop-retired-settings` again.
 
 An older ES refuses a setting that it does not know, and does not start. Do not
 take only that setting out of `es.json`: it can be a limit, and the older ES
-would then run without it. Take out with it whatever it limits, such as a
-caller, a grant or a client CA, and put nothing in its place. Apart from the
-shared identity, the changed file may allow nobody more than the current one
-does; where that is not possible, keep the current ES. One case is an ES from
-before `security.namespace_issuers`: without that setting it accepts a
-certificate for the operator that the user CA signed. For such an ES, first
-revoke every user name and run `revoke --remove-ca` ("ES upgrade rollback
-interaction" above), and only then `put-back-identity-settings`.
-`revoke --remove-ca` takes the user CA out of ES's client CA file, and then its
-binding out of `es.json`.
+would then run without it. Take out with it whatever it limits, such as a grant
+for `agent/v1` with the settings of that profile, and put nothing in its place.
+Apart from the shared identity, the changed file may allow nobody more than the
+current one does; where that is not possible, keep the current ES.
 
 `migrate-config`, the step of `apply` that writes the grants, changes nothing
 in an `es.json` that already reaches Nomad over HTTPS: it refuses one that

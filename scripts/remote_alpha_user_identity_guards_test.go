@@ -2189,10 +2189,10 @@ func TestUserIdentityESUpgradeRestoreKeepsTheBinding(t *testing.T) {
 	})
 
 	// An older ES gives every run an identity, so a user let in since goes out
-	// before the settings that it needs come back. An ES from before the
-	// binding also refuses the binding, and without it would trust the user CA
-	// for the operator, so for that one the user CA goes too.
-	t.Run("going back to an ES from before the binding", func(t *testing.T) {
+	// before the settings that it needs come back. They bring nothing of the
+	// older file with them: the binding stays, and a user CA that is gone stays
+	// gone.
+	t.Run("the settings of the shared identity come back", func(t *testing.T) {
 		t.Parallel()
 		b := newUserIdentityBox(t)
 		hostRoot(t, b)
