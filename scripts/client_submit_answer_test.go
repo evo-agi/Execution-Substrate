@@ -1257,6 +1257,16 @@ func TestSubmitHTTPAnswerAdvice(t *testing.T) {
 			message60:   "trust model is unavailable",
 		},
 		{
+			name:        "503 decision_record_unavailable keeps its ordinary retry",
+			status:      http.StatusServiceUnavailable,
+			body:        `{"success":false,"error":"ES could not record its decision","code":"decision_record_unavailable"}`,
+			category:    readinessCategory,
+			categoryKey: "readiness",
+			code:        "decision_record_unavailable",
+			message40:   "ES could not record its decision",
+			message60:   "ES could not record its decision",
+		},
+		{
 			name:        "503 workload_zone_vault_unavailable keeps its ordinary retry",
 			status:      http.StatusServiceUnavailable,
 			body:        `{"success":false,"error":"artifact registry workload-zone vault blob is unavailable","code":"workload_zone_vault_unavailable"}`,
