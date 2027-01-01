@@ -43,12 +43,13 @@ func runUpgradeESPython(t *testing.T, args ...string) (string, string, int) {
 
 // preHTTPSExample is the submit example as the box's es.json has it before
 // this upgrade: Nomad at its plain-HTTP loopback address, the retired runtime
-// profile's config, and none of the Nomad TLS keys or workload grants current
-// ES requires.
+// profile's config, the settings of the retired shared workload identity, and
+// none of the Nomad TLS keys or workload grants current ES requires.
 func preHTTPSExample(t *testing.T) map[string]any {
 	t.Helper()
 	doc := exampleESConfig(t)
 	addRetiredRuntimeProfile(doc)
+	addWorkloadIdentitySettings(doc)
 	delete(doc, "admission_policy")
 	nomad := doc["nomad"].(map[string]any)
 	if nomad["base_url"] != "https://127.0.0.1:4646" {
@@ -70,6 +71,15 @@ func addRetiredRuntimeProfile(doc map[string]any) {
 		"codex_cli_path": "/usr/local/bin/codex", "credential_vault_secret_path": "proof-secrets/data/codex-runtime-profile",
 		"credential_vault_secret_field": "codex_token",
 	}}
+}
+
+// addWorkloadIdentitySettings gives an es.json the settings of an ES that gave
+// every run one shared workload identity, as the box's has them. Current ES
+// gives no run an identity and refuses each of them.
+func addWorkloadIdentitySettings(doc map[string]any) {
+	doc["runtime_config"] = map[string]any{"workload_zone_vault_config_ref": map[string]any{"digest": "sha256:" + strings.Repeat("a", 64)}}
+	doc["workload_vault_auth"] = map[string]any{"default_mode": "vault_identity_jwt"}
+	doc["execution"].(map[string]any)["spire_workload_api_socket_path"] = "/run/spire/sockets/agent.sock"
 }
 
 // retiredProfileGrant is the workload grant earlier upgrades wrote beside
@@ -116,7 +126,7 @@ func TestRemoteAlphaUpgradeESMigratedConfigIsAcceptedByES(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("migrate-config exited %d: %s", code, stderr)
 	}
-	if strings.TrimSpace(stdout) != `{"changes": ["nomad.base_url", "nomad.server_name", "nomad.root_ca_file", "nomad.server_spki_sha256", "execution.runtime_profiles.control_plane_normal_shell (removed)", "admission_policy.workload_grants"]}` {
+	if strings.TrimSpace(stdout) != `{"changes": ["nomad.base_url", "nomad.server_name", "nomad.root_ca_file", "nomad.server_spki_sha256", "execution.runtime_profiles.control_plane_normal_shell (removed)", "runtime_config (removed)", "workload_vault_auth (removed)", "execution.spire_workload_api_socket_path (removed)", "admission_policy.workload_grants"]}` {
 		t.Fatalf("migrate-config reported %q", stdout)
 	}
 	accepts := exec.Command(helper, newPath)
@@ -145,9 +155,10 @@ func TestRemoteAlphaUpgradeESMigratedConfigIsAcceptedByES(t *testing.T) {
 	if err := json.Unmarshal(data, &migrated); err != nil {
 		t.Fatal(err)
 	}
-	// The workload grants follow workload_vault_auth, as in the examples.
-	if !bytes.Contains(data, []byte("\"workload_vault_auth\": {\n    \"default_mode\": \"vault_identity_jwt\"\n  },\n  \"admission_policy\": {")) {
-		t.Fatalf("migrated es.json does not carry admission_policy right after workload_vault_auth:\n%s", data)
+	// The workload grants follow verification, as in the examples.
+	_, afterVerification, _ := bytes.Cut(data, []byte("\n  \"verification\": {"))
+	if _, next, _ := bytes.Cut(afterVerification, []byte("\n  \"")); !bytes.HasPrefix(next, []byte("admission_policy\": {")) {
+		t.Fatalf("migrated es.json does not carry admission_policy right after verification:\n%s", data)
 	}
 	// Nothing else changed.
 	nomad := migrated["nomad"].(map[string]any)
@@ -160,10 +171,11 @@ func TestRemoteAlphaUpgradeESMigratedConfigIsAcceptedByES(t *testing.T) {
 		t.Fatal("the migrated es.json still has execution.runtime_profiles")
 	}
 	addRetiredRuntimeProfile(migrated)
+	addWorkloadIdentitySettings(migrated)
 	want, _ := json.Marshal(preHTTPSExample(t))
 	got, _ := json.Marshal(migrated)
 	if !bytes.Equal(want, got) {
-		t.Fatalf("migrate-config changed more than Nomad's address and TLS keys, the retired runtime profile and the workload grants:\nwant %s\ngot  %s", want, got)
+		t.Fatalf("migrate-config changed more than Nomad's address and TLS keys, the retired runtime profile, the workload identity settings and the workload grants:\nwant %s\ngot  %s", want, got)
 	}
 	if st, err := os.Stat(newPath); err != nil || st.Mode().Perm() != 0o600 {
 		t.Fatalf("migrated file mode: %v %v", st.Mode(), err)
@@ -373,7 +385,7 @@ func TestRemoteAlphaUpgradeESMigrateConfigRefusesWhatItWasNotWrittenFor(t *testi
 			paths = append(paths, prefix)
 		}
 	}
-	delete(doc["execution"].(map[string]any), "runtime_profiles")
+	deleteSettingsCurrentESRefuses(doc)
 	walk("", doc)
 	if err := os.WriteFile(expectedPaths, []byte(strings.Join(paths, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -395,8 +407,8 @@ func TestRemoteAlphaUpgradeESMigrateConfigRefusesWhatItWasNotWrittenFor(t *testi
 	}
 	nomad := func(d map[string]any) map[string]any { return d["nomad"].(map[string]any) }
 	run("expected shape", func(map[string]any) {}, upgradeTestPin, 0, "")
-	// The retired profile's keys do not count: they are taken out anyway.
-	run("without the retired profile", func(d map[string]any) { delete(d["execution"].(map[string]any), "runtime_profiles") }, upgradeTestPin, 0, "")
+	// The keys of the retired settings do not count: they are taken out anyway.
+	run("without the retired settings", deleteSettingsCurrentESRefuses, upgradeTestPin, 0, "")
 	run("unexpected key", func(d map[string]any) { d["http"].(map[string]any)["extra"] = 1 }, upgradeTestPin, 1, "unexpected ['http.extra']")
 	run("missing key", func(d map[string]any) { delete(nomad(d), "datacenter") }, upgradeTestPin, 1, "missing ['nomad.datacenter']")
 	run("no nomad", func(d map[string]any) { delete(d, "nomad") }, upgradeTestPin, 1, "no nomad.base_url")

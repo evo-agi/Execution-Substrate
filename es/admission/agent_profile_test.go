@@ -2,12 +2,9 @@ package admission
 
 import (
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -18,16 +15,6 @@ import (
 	"testing"
 
 	esconfig "execution-substrate/es/config"
-	"execution-substrate/internal/contracts/runtimeconfig"
-)
-
-// The values of the workload-zone Vault config that agentRun serves. A run on
-// the agent profile must carry none of them.
-const (
-	agentTestVaultAddress  = "https://agent-must-not-see-vault.internal:8200"
-	agentTestVaultMount    = "agent-must-not-see-mount"
-	agentTestVaultRole     = "agent-must-not-see-role"
-	agentTestVaultAudience = "agent-must-not-see-audience"
 )
 
 func agentTestImage() string {
@@ -150,8 +137,10 @@ func TestAgentProfileIsRefusedWhereItDoesNotApply(t *testing.T) {
 	}
 }
 
-// agentRun is one submission on the agent profile against a workload-zone
-// Vault config with a CA bundle, which every other run gets a copy of.
+// agentRun is one submission on the agent profile, with the run's own artifact
+// mounted at each of newAgentRun's mount targets. A test that clears the
+// request's annotations gets the same submission on the default profile. ES may
+// ask ARS for the artifact's own blobs only.
 type agentRun struct {
 	service     *Service
 	fixture     preparedArtifactFixture
@@ -160,9 +149,12 @@ type agentRun struct {
 	submitted   [][]byte
 }
 
-func newAgentRun(t *testing.T, networkAccess bool) *agentRun {
+func newAgentRun(t *testing.T, networkAccess bool, mountTargets ...string) *agentRun {
 	t.Helper()
 	fixture := newPreparedArtifactFixture(t)
+	if len(mountTargets) != 0 {
+		fixture = fixture.withMountTargets(t, mountTargets...)
+	}
 	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
@@ -172,29 +164,12 @@ func newAgentRun(t *testing.T, networkAccess bool) *agentRun {
 	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
 	service.cfg.Execution.RuntimeProfiles.Agent = agentTestProfileConfig()
 
-	certificates := httptest.NewTLSServer(http.NotFoundHandler())
-	certificate := certificates.TLS.Certificates[0].Certificate[0]
-	certificates.Close()
-	vaultConfig, err := json.Marshal(runtimeconfig.WorkloadZoneVaultConfigBlob{VaultConfig: runtimeconfig.WorkloadZoneVaultConfig{
-		Address:     agentTestVaultAddress,
-		AuthMount:   agentTestVaultMount,
-		AuthRole:    agentTestVaultRole,
-		JWTAudience: agentTestVaultAudience,
-		CABundlePEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate})),
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	service.cfg.RuntimeConfig.WorkloadZoneVaultConfigRef.Digest = digestBytes(vaultConfig)
-	service.workloadZoneVaultConfigRef = service.cfg.RuntimeConfig.WorkloadZoneVaultConfigRef
 	service.arsClient = newResolvedPlanDependencyClient(t, http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
 		case "/v1/artifacts/" + fixture.discovery.Artifact.ArtifactDigest + "/discovery":
 			writeJSONResponse(t, w, http.StatusOK, fixture.discovery)
 		case "/v1/blobs/" + fixture.discovery.Evidence.Digest + ":json":
 			writeJSONResponse(t, w, http.StatusOK, fixture.evidence)
-		case "/v1/blobs/" + digestBytes(vaultConfig) + ":json":
-			_, _ = w.Write(vaultConfig)
 		case "/v1/blobs/" + fixture.discovery.Payload.Digest + ":bytes":
 			_, _ = w.Write(payload)
 		default:
@@ -204,6 +179,13 @@ func newAgentRun(t *testing.T, networkAccess bool) *agentRun {
 	run := &agentRun{service: service, fixture: fixture, stagingRoot: stagingRoot, request: fixture.prepareRequest()}
 	run.request.Invocation.Argv = []string{"--task", "one"}
 	run.request.Invocation.Annotations = agentProfileAnnotation()
+	for _, target := range mountTargets {
+		run.request.Invocation.Mounts = append(run.request.Invocation.Mounts, RuntimeMount{
+			Source:     MountSource{ArtifactDigest: fixture.discovery.Artifact.ArtifactDigest},
+			TargetPath: target,
+			ReadOnly:   true,
+		})
+	}
 	service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		if request.Method != http.MethodPost || request.URL.Path != "/v1/jobs" {
 			t.Errorf("unexpected Nomad request %s %s", request.Method, request.URL.Path)
@@ -362,107 +344,6 @@ func TestAgentProfileLiteralNomadJob(t *testing.T) {
 	}
 }
 
-// Everything ES hands a run is in its Nomad job and its staging tree. For a
-// run on the agent profile neither may hold a value of the workload-zone
-// Vault config, its digest or CA, an identity endpoint or the SPIRE socket.
-func TestAgentRunIsHandedNothingOfIdentityOrVault(t *testing.T) {
-	// The CA bundle of the ES host is unreadable, which fails every run that
-	// is handed one.
-	t.Setenv("SSL_CERT_FILE", filepath.Join(physicalTestTempDir(t), "missing.pem"))
-	run := newAgentRun(t, false)
-	result, _ := run.submit(t)
-
-	forbidden := []string{
-		agentTestVaultAddress, agentTestVaultMount, agentTestVaultRole, agentTestVaultAudience,
-		run.service.workloadZoneVaultConfigRef.Digest,
-		"BEGIN CERTIFICATE", "SSL_CERT_FILE", "VAULT", "vault", "EXEC_WORKLOAD",
-		"spire", "SPIRE", "unix://", "/execution/identity", runtimeIdentityWorkspaceRoot,
-	}
-	for _, value := range forbidden {
-		if strings.Contains(string(run.submitted[0]), value) {
-			t.Errorf("the agent job holds %q", value)
-		}
-	}
-
-	var files []string
-	root := filepath.Join(run.stagingRoot, result.RunID)
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.Type().IsRegular() {
-			relative, err := filepath.Rel(root, path)
-			if err != nil {
-				return err
-			}
-			files = append(files, relative)
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"payload/artifact.tar.gz", "run/platform/es-runtime-support"}; !slices.Equal(files, want) {
-		t.Errorf("the agent run's staging tree holds %q, want %q", files, want)
-	}
-}
-
-func TestAgentRunWithoutAnIdentityReportsThat(t *testing.T) {
-	const want = `{"authority_path":"none","runtime_profile":{"name":"agent/v1"},"identity_handoff":{"mode":"none"},` +
-		`"evidence":{"source":"submitted_runtime_spec","runtime_profile":"es_selected_runtime_profile","identity_handoff":"submitted_runtime_environment"}}`
-	run := newAgentRun(t, false)
-	result, _ := run.submit(t)
-	encoded, err := json.Marshal(result.AuthorityHandoff)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(encoded) != want {
-		t.Fatalf("submit reports %s, want %s", encoded, want)
-	}
-
-	// Status recovers it from the job Nomad holds.
-	var submitted struct{ Job nomadJobSummary }
-	if err := json.Unmarshal(run.submitted[0], &submitted); err != nil {
-		t.Fatal(err)
-	}
-	recovered, ok := authorityHandoffFromNomadJob(submitted.Job)
-	if !ok {
-		t.Fatal("status recovers no handoff from the submitted job")
-	}
-	encoded, err = json.Marshal(recovered)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(encoded) != want {
-		t.Fatalf("status reports %s, want %s", encoded, want)
-	}
-}
-
-// A job that says it has no identity and carries part of one contradicts
-// itself, so ES reports no handoff.
-func TestAgentHandoffIsNotRecoveredFromAContradictoryJob(t *testing.T) {
-	if _, ok := executionAuthorityHandoffFromSubmittedRuntimeSpec(runtimeProfileAgent, "", map[string]string{"HOME": "/execution/run/home"}); !ok {
-		t.Fatal("no handoff for a job without an identity")
-	}
-	for _, digest := range []string{testWorkloadZoneVaultConfigDigest, "x"} {
-		if handoff, ok := executionAuthorityHandoffFromSubmittedRuntimeSpec(runtimeProfileAgent, digest, nil); ok {
-			t.Errorf("a job with the workload-zone Vault config digest %q reports %+v", digest, handoff)
-		}
-	}
-	for _, key := range []string{
-		"EXEC_WORKLOAD_IDENTITY_ENDPOINT",
-		"VAULT_ADDR", "VAULT_CACERT", "SSL_CERT_FILE",
-		"EXEC_WORKLOAD_VAULT_AUTH_MODE", "EXEC_WORKLOAD_VAULT_AUTH_MOUNT", "EXEC_WORKLOAD_VAULT_AUTH_ROLE", "EXEC_WORKLOAD_VAULT_JWT_AUDIENCE",
-	} {
-		// An empty value is still a variable the run has.
-		for _, value := range []string{"x", ""} {
-			if handoff, ok := executionAuthorityHandoffFromSubmittedRuntimeSpec(runtimeProfileAgent, "", map[string]string{key: value}); ok {
-				t.Errorf("a job with %s=%q reports %+v", key, value, handoff)
-			}
-		}
-	}
-}
-
 // :prepare and :submit give the same refusals, and a refused :submit reaches
 // neither the staging root nor Nomad.
 func TestAgentProfileRefusalsOnPrepareAndSubmit(t *testing.T) {
@@ -506,48 +387,25 @@ func TestAgentProfileRefusalsOnPrepareAndSubmit(t *testing.T) {
 	}
 }
 
-// The network mode of a run without an identity does not depend on the
-// checks before it: the projection itself keeps such a run off the network.
-func TestRunWithoutAnIdentityIsNeverProjectedOntoANetwork(t *testing.T) {
-	for _, withoutIdentity := range []bool{true, false} {
-		plan := newResolvedExecutionPlan(resolvedPlanFacts{
-			networkAccess: true,
-			authority:     resolvedAuthorityPlan{withoutIdentity: withoutIdentity},
-			jobEnvelope:   defaultResolvedJobEnvelope(),
-		})
+// The network mode of a run on the agent profile does not depend on the checks
+// before it: the projection itself keeps such a run off the network.
+func TestRunOnTheAgentProfileIsNeverProjectedOntoANetwork(t *testing.T) {
+	for _, agent := range []bool{true, false} {
+		plan := newResolvedExecutionPlan(resolvedPlanFacts{networkAccess: true, jobEnvelope: defaultResolvedJobEnvelope()})
+		plan.jobEnvelope.agentContainer.selected = agent
 		locator, err := resolveExecutionLocator("run-0123456789abcdef")
 		if err != nil {
 			t.Fatal(err)
 		}
 		run := newResolvedRunProjection(plan, hostMaterializationContext{}, grantCaller(testGrantCaller), locator)
-		if want := map[bool]string{true: "none", false: "bridge"}[withoutIdentity]; run.networkMode != want {
-			t.Errorf("without an identity = %t: network mode %q, want %q", withoutIdentity, run.networkMode, want)
+		if want := map[bool]string{true: "none", false: "bridge"}[agent]; run.networkMode != want {
+			t.Errorf("agent profile = %t: network mode %q, want %q", agent, run.networkMode, want)
 		}
 	}
 }
 
-// The plan of a run without an identity holds nothing that admission read of
-// the workload-zone Vault, so no later step can pass some of it on.
-func TestPlanOfARunWithoutAnIdentityHoldsNothingOfTheVault(t *testing.T) {
-	run := newAgentRun(t, false)
-	resolved, err := run.service.resolveExecutionForSubmit(testCallerContext(), run.request)
-	if err != nil {
-		t.Fatalf("resolve: %+v", err)
-	}
-	if want := (resolvedAuthorityPlan{runtimeProfileName: "agent/v1", withoutIdentity: true}); !reflect.DeepEqual(resolved.plan.authority, want) {
-		t.Error("the authority plan holds more than the profile's name and that the run has no identity")
-	}
-	if resolved.plan.runtimeIdentityTmpfsSize != 0 {
-		t.Errorf("the plan has a runtime identity folder of %d bytes", resolved.plan.runtimeIdentityTmpfsSize)
-	}
-	if material := resolved.material.trust; len(material.vaultCACertBytes) > 0 || len(material.workloadTLSBundleBytes) > 0 {
-		t.Error("the plan's material holds the workload-zone Vault's certificates")
-	}
-}
-
-// The private keyed submit path records no agent container and no run
-// without an identity, so it must refuse the profile, each of its checks on
-// its own.
+// The private keyed submit path records no agent container, so it must refuse
+// the profile, each of its checks on its own.
 func TestReliableBindingRefusesTheAgentProfile(t *testing.T) {
 	run := newAgentRun(t, false)
 	resolved, err := run.service.resolveExecutionForSubmit(testCallerContext(), run.request)
@@ -556,9 +414,6 @@ func TestReliableBindingRefusesTheAgentProfile(t *testing.T) {
 	}
 	if bindingProfileValid(resolved) {
 		t.Error("the profile check accepts the agent profile")
-	}
-	if bindingAuthorityValid(resolved) {
-		t.Error("the authority check accepts a run without an identity")
 	}
 	if bindingJobEnvelopeValid(resolved) {
 		t.Error("the envelope check accepts the agent profile")
@@ -582,10 +437,5 @@ func TestReliableBindingRefusesTheAgentProfile(t *testing.T) {
 	withAgentContainer.plan.jobEnvelope.agentContainer = resolvedAgentContainer{processLimit: 1}
 	if bindingJobEnvelopeValid(withAgentContainer) {
 		t.Error("the envelope check accepts an agent container on the default profile")
-	}
-	withoutIdentity := resolved
-	withoutIdentity.plan.authority.withoutIdentity = true
-	if bindingAuthorityValid(withoutIdentity) {
-		t.Error("the authority check accepts a default run without an identity")
 	}
 }

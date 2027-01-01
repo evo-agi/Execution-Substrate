@@ -306,14 +306,6 @@ func TestRemoteAlphaUpgradeESRulesMigrateConfigRefusesBadInputsAndGrants(t *test
 				pin:  upgradeTestPin,
 				says: "es.json has no verification.provenance.key_id",
 			},
-			{
-				name: "missing workload_vault_auth anchor",
-				edit: func(doc map[string]any) {
-					delete(doc, "workload_vault_auth")
-				},
-				pin:  upgradeTestPin,
-				says: "expected key 'workload_vault_auth' is missing",
-			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

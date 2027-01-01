@@ -61,6 +61,8 @@ func TestAGSAnswersWhileTheSecretStoreSaysNothing(t *testing.T) {
 		startService(t, service.Start, service.Addr, callerTLS)
 		services = append(services, running{c.name, time.Duration(c.write) * time.Second, service.Addr()})
 	}
+	// ARS makes its folder of blobs with the first one.
+	writeBlobBytes(t, stack.rootDir, []byte("stored before"))
 	blobs := countBlobs(t, stack.rootDir)
 	stack.fixture.agsStore.SetSilent()
 

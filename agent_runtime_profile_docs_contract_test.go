@@ -10,7 +10,7 @@ import "testing"
 func TestAgentRuntimeProfileContractIsDocumented(t *testing.T) {
 	contracts := mustRead(t, ".docs/execution_lifecycle/contracts.md")
 	assertContainsAll(t, "agent runtime profile", compactDocSection(t, contracts, "### Agent runtime profile", "### Tranche A resource and filesystem custody contract"),
-		"`agent/v1` runs one agent, a program its owner does not fully trust, on a machine the owner controls. It is an overlay on the current `static-script` package path: the artifact, the supervisor, the staging tree, the workload user `10000:10000` and `/execution/run/result` are those of every run. What differs is the container and what the run is given. A run on `static-script/default` keeps the Nomad job it had before this profile existed, byte for byte.",
+		"`agent/v1` runs one agent, a program its owner does not fully trust, on a machine the owner controls. It is an overlay on the current `static-script` package path: the artifact, the supervisor, the staging tree, the workload user `10000:10000` and `/execution/run/result` are those of every run. What differs is the container and its limits. Of the settings under \"Container\" below, ES gives the job of a run on `static-script/default` only `no-new-privileges` and a memory limit.",
 		"Selection. A request selects the profile with the runtime-profile annotation. ES refuses it with `400 unsupported_runtime_profile` when `execution.runtime_profiles.agent.enabled` is not true or the artifact is not `static-script`. Until WI-4 an artifact whose signed evidence has `network_access=true` is refused with `403 network_access_not_granted` (section 5B), so an agent run has Docker network mode `none`.",
 		"Image. ES runs the image `execution.runtime_profiles.agent.image` names and no other. It must be written `<name>@sha256:<64 lowercase hex digits>`, without a tag. ES startup refuses any other form, because a tag names whatever was last pushed under it. The digest fixes the image's content; it says nothing about who built it.",
 		"Owner limits. The owner sets four maxima in ES configuration, all required when the profile is enabled:",
@@ -32,25 +32,19 @@ func TestAgentRuntimeProfileContractIsDocumented(t *testing.T) {
 		"- Docker's own log at most 2 files of 256 MiB, and Nomad's at most 10 files of 10 MB for each of stdout and stderr. Docker's are that large because Docker drops its older file whether or not Nomad has copied it (section 8). They can take 512 MiB of the host's disk until the container is removed;",
 		"- a Nomad limit on the run's whole time of its `timeout_seconds` plus 600 seconds, after which Nomad kills it without the supervisor's help. Nomad counts from the time it creates the allocation, so pulling the image and staging count toward the 600 seconds. Status then reports exit code `137`, unless the supervisor had recorded by then how the run ended (section 12A);",
 		"- a constraint to Nomad 2.1.1 or later. An older Nomad could ignore a field it does not know, such as that limit; under the constraint it never starts the run.",
-		"What the run is not given. A run on this profile has no workload identity:",
-		"- its environment, its Nomad job, its mounts and its staging tree hold no `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, no `VAULT_ADDR`, `VAULT_CACERT` or `SSL_CERT_FILE`, none of the `EXEC_WORKLOAD_VAULT_*` values, no runtime-identity tmpfs, no SPIRE socket or its folder, no workload-zone Vault CA and no digest of the workload-zone Vault config;",
-		"- the supervisor starts no identity helper. ES tells it so with the argument `--no-identity`, never by leaving a variable out, and with that argument the supervisor refuses to start a workload when an identity or workload-zone Vault variable is present, for example from the image;",
-		"- before it starts the workload, the supervisor closes the folders Nomad mounts into every container, `/alloc`, `/local` and `/secrets`, to every user but root and their owner, the user Nomad runs as. Nomad's own API socket is in `/secrets` and is open to every user of the container otherwise. If the supervisor cannot close one, or one belongs to the workload user, the run fails before the workload starts.",
+		"Nomad's folders. Before it starts the workload, the supervisor closes the folders Nomad mounts into every container, `/alloc`, `/local` and `/secrets`, to every user but root and their owner, the user Nomad runs as. Nomad's own API socket is in `/secrets` and is open to every user of the container otherwise. If the supervisor cannot close one, or one belongs to the workload user, the run fails before the workload starts. ES names these folders to the supervisor for this profile only.",
 		"Nomad adds variables of its own to the environment, named `NOMAD_*`. They name the run, its limits and its job's metadata, which includes the run submitter, and hold no credential.",
 		"Home and temporary folders. `HOME` is `/execution/run/home` and `TMPDIR` is `/execution/run/tmp`. The supervisor creates both, empty, for `10000:10000` only. They are on the run's staging disk, so programs built there can be started. After a workload that ends by itself, the supervisor takes both folders back to the platform state owner, closed to everyone else; after one that is stopped, at its time limit for example, they stay as the workload left them. What is in them is neither read, normalized nor retained as a result, and stays in the staging tree like everything else there.",
 		"Not covered. The profile puts no limit on the disk the run's folders use, and a run that ends at its time limit keeps no result, as on every profile. The private keyed submit path refuses the profile: its contract covers `static-script/default` only.",
 	)
 	assertContainsAll(t, "agent runtime profile outside its own section", compactText(contracts),
-		"| `agent/v1` | `Bounded slice rule` | Accepted only as an explicit opt-in annotation when submit is configured, `execution.runtime_profiles.agent.enabled=true` and the artifact is `static-script`. The run gets the agent container of section 6 (agent runtime profile): an image pinned by digest, a read-only root file system, the owner's caps on time, CPU, memory and processes, and no workload identity, workload-zone Vault settings or SPIRE socket. Until WI-4 it gets no network either: an artifact whose signed evidence has `network_access=true` is refused with `403 network_access_not_granted` (section 5B). | Not the default runtime model, not a sandbox for hostile code beyond the container boundary, not an identity, credential or egress decision, and not evidence that the image holds a particular agent. |",
+		"| `agent/v1` | `Bounded slice rule` | Accepted only as an explicit opt-in annotation when submit is configured, `execution.runtime_profiles.agent.enabled=true` and the artifact is `static-script`. The run gets the agent container of section 6 (agent runtime profile): an image pinned by digest, a read-only root file system, and the owner's caps on time, CPU, memory and processes. Until WI-4 it gets no network: an artifact whose signed evidence has `network_access=true` is refused with `403 network_access_not_granted` (section 5B). | Not the default runtime model, not a sandbox for hostile code beyond the container boundary, not an identity, credential or egress decision, and not evidence that the image holds a particular agent. |",
 		"| `execution.runtime_profiles.agent.*` | `Bounded slice rule` | ES deployment/admin config that enables the agent profile, names its image by digest, and sets the owner's maxima for time, CPU, memory and processes (section 6, agent runtime profile). | Not a public runtime-profile name, not request grammar, and not a capacity reservation. |",
-		"`authority_handoff` may expose only the documented non-secret runtime profile, workload identity endpoint, workload-Vault metadata, and runtime-config digest; for an `agent/v1` run it exposes the runtime profile and the absence of an identity (section 7).",
 		"`agent/v1` opts in to the agent runtime profile (section 6).",
 		"- `timeout_seconds` must be non-negative and at most 2,147,483,647, on every runtime profile.",
 		"Each is at most 2,147,483,647, on every runtime profile.",
 		"- On `agent/v1`, `timeout_seconds` and `resources` are also held to the owner's maxima, and a value left out means the maximum (section 6, agent runtime profile). `static-script/default` has no owner maxima: `timeout_seconds` of zero means no time limit there.",
 		"| `timeout_seconds` or `resources` above the owner's maximum for the runtime profile (section 6, agent runtime profile) | `403` | `resource_limit_exceeded` |",
-		"Until it lands, sections 5 and 6 describe current behavior for it: every run receives the shared workload identity, except a run on the agent runtime profile, `agent/v1`, which receives none (section 6, agent runtime profile).",
-		"Until WI-3, the credential condition and the identity do not apply: such a configuration admits every run that requests no network, and every run receives the shared workload identity, except a run on `agent/v1`, which receives none.",
 		"- ES startup also refuses rules that could never match a run, and values that differ from a matching one only in what cannot be seen: a `signer_key_id` other than `verification.provenance.key_id`, the only key ES admits artifact evidence from; a `runtime_profile` other than `static-script/default` and `agent/v1`; an `artifact_type` or `signer_key_id` longer than 256 bytes, not valid UTF-8, or with control, format or other unprintable characters; a lane without `reaches_workload_vault`; and two lanes with the same name.",
 		"The grant policies match only the profile names ES supports.",
 		"section 4B lists what ES accepts. `agent/v1` selects the agent runtime profile, whose requirements, limits and container are in \"Agent runtime profile\" below.",
@@ -61,17 +55,16 @@ func TestAgentRuntimeProfileContractIsDocumented(t *testing.T) {
 		"| Successful logs | `logs` | `200` | `text/plain` | stdout only; `Execution-Substrate-Logs-Complete` says whether it is complete |",
 		"| `timeout_seconds` or `resources` above the owner's maximum for the runtime profile | `:prepare`, `:submit` | `403` | JSON | `resource_limit_exceeded` |",
 		"| Logs of a run that has ended not complete, or not known to be | `logs` | `409` | JSON | `logs_incomplete` |",
-		"- A run on `agent/v1` gets no runtime identity handoff at all: none of the environment, mounts, helper or trust files this section describes (section 6, agent runtime profile). The rest of this section is about every other run.",
-		"- `agent/v1` is a bounded runtime-profile slice rule layered on the current `static-script` package/runtime path, without an identity and, until WI-4, without a network.",
+		"- `agent/v1` is a bounded runtime-profile slice rule layered on the current `static-script` package/runtime path and, until WI-4, without a network.",
 	)
 }
 
-// Until WI-3 an agent run may go without a named identity only because it is
+// Until WI-3f an agent run may go without a named identity only because it is
 // cut off from the workload-zone Vault. The refusal at startup is what keeps
 // it cut off (es/config, validateRuntimeProfileMayUseLane).
 func TestAgentRuntimeProfileStartupRefusalIsDocumented(t *testing.T) {
 	assertContainsAll(t, "agent profile startup refusal", compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/contracts.md"), "## 5B.", "## 6."),
-		"- Until WI-3, ES startup refuses every rule whose `runtime_profile` is `agent/v1` and whose `egress_lane` names a lane with `reaches_workload_vault=true`, whether or not `execution.runtime_profiles.agent.enabled` is set. An agent run may go before named workload identities only because it is cut off from the workload-zone Vault: it has no identity, no Vault settings, no SPIRE socket and no route to Vault. This refusal is what keeps the last of these true. Before WI-4 the only lane is `unrestricted`, which reaches Vault, so a rule for `agent/v1` can grant no lane at all. A rule that names `agent/v1` without an `egress_lane` is accepted and grants nothing. WI-3 replaces the refusal with the identity a rule grants, and changes this text with it.",
+		"- Until WI-3f, ES startup refuses every rule whose `runtime_profile` is `agent/v1` and whose `egress_lane` names a lane with `reaches_workload_vault=true`, whether or not `execution.runtime_profiles.agent.enabled` is set. An agent run may go before named workload identities only because it is cut off from the workload-zone Vault: it has no identity and no route to Vault. This refusal keeps it without the route, and so does the refusal of its network under \"Evaluation\" below. Before WI-4 the only lane is `unrestricted`, which reaches Vault, so a rule for `agent/v1` can grant no lane at all. A rule that names `agent/v1` without an `egress_lane` is accepted and grants nothing. WI-3f replaces the refusal with the identity a rule grants, and changes this text with it.",
 		"- The runtime-profile check also applies the owner's limits of `agent/v1` (section 6, agent runtime profile), so a request above one is refused with `403 resource_limit_exceeded` before any grant decision. Until WI-4 it also refuses a run on `agent/v1` whose signed `network_access` is true with `403 network_access_not_granted`, whatever the grants say. This does not depend on the startup refusal above: each of the two alone keeps an agent run off a network that reaches Vault.",
 	)
 }
@@ -130,13 +123,25 @@ func TestCompleteAndIncompleteLogsAreDocumented(t *testing.T) {
 	)
 }
 
-func TestHandoffOfARunWithoutAnIdentityIsDocumented(t *testing.T) {
-	assertContainsAll(t, "handoff of a run without an identity", compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md")),
-		"For a run without an identity, today every run on `agent/v1` and no other, the plan says so in one flag, and the handoff then has the shape of section 7 for such a run.",
-		"A run without an identity, today every run on `agent/v1` and no other, has this shape, and the fields it does not list are absent, not empty: - `authority_path`, which is `none` - `runtime_profile` - `name` - `identity_handoff` - `mode`, which is `none` - `evidence` - `source` - `runtime_profile` - `identity_handoff`",
-		"ES recovers it for `status` from the submitted job when the job names a profile without an identity. When such a job also carries an identity endpoint, a workload-zone Vault value or a workload-zone Vault config digest, the two contradict each other, and ES reports no `authority_handoff` rather than choosing one.",
-		"- The current `authority_path` is `workload_identity_endpoint/workload_vault`, and `none` for a run without an identity.",
-		"- The current identity handoff mode is `workload_identity_endpoint`, and `none` for a run without an identity.",
+// No run has a workload identity. The code behind each sentence has its own
+// tests: TestNoRunIsHandedAnIdentityOrAVault and the handoff tests in
+// es/admission, the supervisor's in es/runtimehelper, and
+// TestLoadRefusesTheSettingsOnlyAWorkloadIdentityNeeds in es/config.
+func TestRunsWithoutAnIdentityAreDocumented(t *testing.T) {
+	contracts := mustRead(t, ".docs/execution_lifecycle/contracts.md")
+	assertContainsAll(t, "handoff of a run without an identity", compactDocSection(t, contracts, "### Authority handoff read surface", "### Error contract"),
+		"Current shape: - `authority_path`, which is `none` - `runtime_profile` - `name` - `identity_handoff` - `mode`, which is `none` - `evidence` - `source` - `runtime_profile` - `identity_handoff` It says that the run has no workload identity, as no run has one (section 14). There are no other fields.",
+		"ES recovers it for `status` from the submitted job. An ES from before runs lost their shared identity gave every run on the default profile an identity endpoint and workload-zone Vault values, and recorded a digest of the workload-zone Vault config in the job. ES reports no `authority_handoff` for a job that holds any of these, because `none` would be false for that run.",
+		"- The current `authority_path` is `none`.",
+		"- The current identity handoff mode is `none`.",
+	)
+	assertContainsAll(t, "runs without an identity", compactDocSection(t, contracts, "## 14. Runtime identity and lifecycle edge", "## 15."),
+		"- No run has a workload identity, whatever its runtime profile. ES puts none of these into a run's environment, Nomad job, mounts or staging tree: `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, `VAULT_ADDR`, `VAULT_CACERT` or `SSL_CERT_FILE`, a variable whose name starts with `EXEC_WORKLOAD_VAULT_` or `EXEC_CODEX_`, a memory-backed folder for identity tokens, the SPIRE socket or its folder, a CA certificate for the workload-zone Vault, or a digest of its configuration.",
+		"- The supervisor starts no identity helper. ES tells it so with the argument `--no-identity`, never by leaving a variable out. With that argument the supervisor refuses to start a workload when `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, or a variable whose name starts with `EXEC_WORKLOAD_VAULT_` or `VAULT_`, is present, for example from the image. It does not refuse other variables of the image, such as an `SSL_CERT_FILE` for the image's own certificates.",
+		"- ES configuration has no setting for an identity. ES startup refuses `runtime_config`, `workload_vault_auth`, `execution.spire_workload_api_socket_path` and `execution.runtime_identity_tmpfs_size` as unknown keys.",
+		"- `authority_handoff` reports the absence of an identity (section 7).",
+		"- A run gets an identity again only when a workload grant names one (section 5B). `.docs/system_overview/named_workload_identities.md` says how that is built; its step WI-3e brings it to ES. The platform-owned helper that would serve the endpoint stays in `es/runtimehelper`, with its tests, for that step.",
+		"- Caller runtime mounts must not overlap `/run/es-runtime-identity`, which stays reserved for the endpoint of a run with an identity.",
 	)
 }
 
@@ -148,9 +153,9 @@ func TestAgentRuntimeProfileIsDocumentedOnThePagesItChanges(t *testing.T) {
 		text []string
 	}{
 		{".docs/execution_lifecycle/design.md", []string{
-			"- `agent/v1` is one explicit opt-in runtime-profile overlay on the current `static-script` package/runtime path, for a program its owner does not fully trust. It exists to run one agent inside limits the owner sets, cut off from the workload-zone Vault and, until WI-4, from every network (contracts.md section 6, agent runtime profile). The profile is a separate name rather than a stricter default because the default profile serves callers whose runs need an identity and carry no owner limits.",
+			"- `agent/v1` is an explicit opt-in runtime-profile overlay on the current `static-script` package/runtime path, for a program its owner does not fully trust. It exists to run one agent inside limits the owner sets, cut off from the workload-zone Vault and, until WI-4, from every network (contracts.md section 6, agent runtime profile). The profile is a separate name rather than a stricter default because runs on `static-script/default` carry no owner limits.",
 			"Successful authenticated public Logs are opaque workload bytes of at most 64 MiB. A longer log, or an incomplete one of a run that has ended, is refused unless the caller allows it, and is then marked as incomplete (contracts.md section 8).",
-			"- A run on `agent/v1` has none of this interaction: ES hands it no endpoint, no workload-vault metadata and no trust material, and its handoff fact says so.",
+			"- No run has a workload identity (contracts.md section 14): ES hands it no endpoint, no Vault setting and no trust material. The path `/run/es-runtime-identity` stays reserved for the endpoint of a run with an identity, which WI-3e brings (`.docs/system_overview/named_workload_identities.md`).",
 		}},
 		{".docs/execution_lifecycle/es_execution_admission_model.md", []string{
 			"| Runtime-profile selection | `temporary compatibility edge` | `invocation.annotations[\"execution_substrate.runtime_profile\"]` plus `agent/v1` remains the current opt-in `static-script` runtime overlay.",
@@ -171,19 +176,21 @@ func TestAgentRuntimeProfileIsDocumentedOnThePagesItChanges(t *testing.T) {
 			"Successful authenticated public Logs are opaque workload-output bytes of at most 64 MiB, the limit of `.docs/execution_lifecycle/contracts.md` section 8, and are not structured provider JSON. B2 selects no universal provider-response limit.",
 		}},
 		{".docs/system_overview/architecture.md", []string{
-			"A run on the agent runtime profile, `agent/v1`, takes no part in this flow: ES gives it no identity endpoint, no SPIRE channel and no workload-vault handoff, the supervisor starts no helper, and `authority_handoff` reports the absence of an identity (`.docs/execution_lifecycle/contracts.md`, sections 6 and 7).",
+			"ES stages execution inputs and hands the run to Nomad. No run has a workload identity: ES gives it no identity endpoint, no SPIRE channel and no Vault setting, and the platform-owned supervisor starts the workload as fixed non-root `10000:10000` without a helper (`.docs/execution_lifecycle/contracts.md`, section 14).",
+			"The `authority_handoff` read fact reports the selected runtime profile and that the run has no identity.",
+			"WI-3e hands a run an identity again when a workload grant names one (`.docs/system_overview/named_workload_identities.md`). The platform-owned helper then serves the endpoint inside the task, is the only runtime component that talks to SPIRE, and its death ends the task. That code stays in `es/runtimehelper`, with its tests. ES owns the handoff boundary, not the runtime credential system: it issues no token and runs no part of the endpoint.",
 		}},
 		{".docs/system_overview/boundaries.md", []string{
 			"Successful authenticated public Logs are opaque workload output of at most 64 MiB. ES refuses a longer or an incomplete log of a run that has ended unless the caller allows an incomplete one, and then says so. ES selects no universal provider-response limit.",
-			"- One bounded opt-in runtime profile for agents, `agent/v1`: selected by the same annotation, realized by an ES-configured image pinned by digest, held to the owner's limits on time, CPU, memory and processes, and handed no runtime identity, no workload-zone Vault settings and, until WI-4, no network (`.docs/execution_lifecycle/contracts.md`, section 6)",
+			"- One bounded opt-in runtime profile for agents, `agent/v1`: selected by the same annotation, realized by an ES-configured image pinned by digest, held to the owner's limits on time, CPU, memory and processes, and, until WI-4, given no network (`.docs/execution_lifecycle/contracts.md`, section 6)",
 		}},
 		{".docs/system_overview/configuration.md", []string{
 			"- `execution.runtime_profiles.agent.*` only when the agent runtime profile is enabled",
 			"- A rule's `signer_key_id` must be `verification.provenance.key_id`, the only key ES admits artifact evidence from, and its `runtime_profile` must be `static-script/default` or `agent/v1`.",
-			"- Until WI-3, ES refuses to start when a rule for `agent/v1` grants an egress lane with `reaches_workload_vault=true`. Before WI-4 that is the only kind of lane, so a rule for `agent/v1` grants none.",
+			"- Until WI-3f, ES refuses to start when a rule for `agent/v1` grants an egress lane with `reaches_workload_vault=true`. Before WI-4 that is the only kind of lane, so a rule for `agent/v1` grants none.",
 			"- Today's grants, written by the example configurations, `scripts/72_supported_local_setup.sh` and the Remote Alpha ES upgrade (`scripts/internal/remote_alpha_upgrade_es.py migrate-config`), give the lane `unrestricted` to `static-script` runs on `static-script/default`, and none to runs on `agent/v1`, for each `<prefix>` in `authorization.allowed_spiffe_path_prefixes`, where `spiffe://execution.internal/<prefix>` is both the publisher and the caller, signed with the provenance key.",
 			"- to enable the agent runtime profile, include: - `execution.runtime_profiles.agent.enabled=true` - `execution.runtime_profiles.agent.image` - `execution.runtime_profiles.agent.max_timeout_seconds` - `execution.runtime_profiles.agent.max_cpu` - `execution.runtime_profiles.agent.max_memory_mb` - `execution.runtime_profiles.agent.max_processes`",
-			"- the agent runtime profile `agent/v1` runs without a workload identity, without workload-zone Vault settings and, until WI-4, without a network; `.docs/execution_lifecycle/contracts.md`, section 6 (agent runtime profile), is its contract. When `execution.runtime_profiles.agent.enabled` is true, ES startup requires:",
+			"- the agent runtime profile `agent/v1` runs, until WI-4, without a network; `.docs/execution_lifecycle/contracts.md`, section 6 (agent runtime profile), is its contract. When `execution.runtime_profiles.agent.enabled` is true, ES startup requires:",
 			"- `execution.runtime_profiles.agent.image`: the image, written `<name>@sha256:<64 lowercase hex digits>` without a tag; `docker image inspect --format '{{index .RepoDigests 0}}' <image>` prints this form for an image that was pulled from a registry",
 			"- `execution.runtime_profiles.agent.max_timeout_seconds`: the longest time a run may ask for and the time a run gets that asks for none, 1 to 86,400 seconds",
 			"- `execution.runtime_profiles.agent.max_cpu`: the most CPU a run may ask for, in Nomad's MHz, and what a run gets that asks for none; 100 to 2,147,483,647",
@@ -195,20 +202,17 @@ func TestAgentRuntimeProfileIsDocumentedOnThePagesItChanges(t *testing.T) {
 		{".docs/system_overview/contracts.md", []string{
 			"- `agent/v1`: opt in to the agent runtime profile",
 			"Successful authenticated public Logs are opaque workload output of at most 64 MiB, the bytes Nomad holds. ES refuses a longer log with `409 logs_too_large` and an incomplete one with `409 logs_incomplete`, unless the request has `allow_incomplete=true` (`.docs/execution_lifecycle/contracts.md`, section 8). ES selects no universal control-response size policy.",
-			"- A run on the agent runtime profile, `agent/v1`, gets no runtime identity handoff: no endpoint, no helper, no SPIRE channel and no workload-zone Vault settings (`.docs/execution_lifecycle/contracts.md`, section 6). The other invariants here are about every other run.",
 		}},
 		{".docs/system_overview/runtime_identity_handoff.md", []string{
-			"- A run on the agent runtime profile, `agent/v1`, already gets no identity handoff today, before WI-3: it is the first run without one, in the form this section describes. ES startup refuses to grant it a lane that reaches the workload-zone Vault, so that it needs no named identity to be cut off from Vault. The contract is `.docs/execution_lifecycle/contracts.md`, sections 5B and 6 (agent runtime profile). WI-3 decides whether an agent run may be granted an identity, and replaces that refusal in the same change.",
-			"`agent/v1` runs, which never had an identity, carry the shape for a run without one from the start (`.docs/execution_lifecycle/contracts.md`, section 7), so no consumer loses a field there. The identity pull request extends that shape to `static-script/default`.",
+			"- ES startup refuses to grant a run on the agent runtime profile, `agent/v1`, a lane that reaches the workload-zone Vault, so that it needs no named identity to be cut off from Vault. The contract is `.docs/execution_lifecycle/contracts.md`, sections 5B and 6 (agent runtime profile). WI-3f decides whether an agent run may be granted an identity, and replaces that refusal in the same change.",
 		}},
 		{".runbooks/system/Governed Execution ES System Bring-Up.md", []string{
-			"- the image of an enabled `agent/v1` profile is present in the Docker daemon used by Nomad before submit-ready is claimed",
 			"| execution outcome after successful submit | `:submit` returned a `run_id` and the workload later reached any observable outcome, or ES refused to return its output because it is over a limit (`409 logs_too_large`, `409 result_too_large`), or because it cannot show that the log is complete (`409 logs_incomplete`). | `scripts/50_lifecycle.sh` or `scripts/60_execute_loop.sh`. | Workload logs from `scripts/50_lifecycle.sh` or the per-run `logs.txt` from `scripts/60_execute_loop.sh`, plus `es.log` and `nomad.log` if the runtime handoff itself looks suspicious. | Yes.",
 			"For `409 logs_too_large` and `409 result_too_large`, asking again gives the same answer: run it again with less output, as the message says; the files of a result that is too large are still in the retained staging. For `409 logs_incomplete`, asking again gives the same answer too: to see what there is of the log, request `/v1/executions/<run_id>/logs?allow_incomplete=true`; to get all of it, run the work again with less output, or write the output to `/execution/run/result`. |",
 			"- **2026-12-23:** the agent runtime profile, `agent/v1`: `submit-ready` also requires its image when it is enabled, and \"What do the failures mean?\" files `403 resource_limit_exceeded` under invalid input, `409 logs_too_large`, `409 logs_incomplete` and `409 result_too_large` under the execution outcome, and says that no grant gives such a run the network yet. The helpers' categories and next steps match. No step's commands changed; the image check is tested (`TestRuntimeProfileImageReadinessCoversTheAgentProfile`), not run end to end.",
 		}},
 		{"PLANS.md", []string{
-			"- ES has an opt-in agent profile, `agent/v1`, with the owner's limits and no identity (`.docs/execution_lifecycle/contracts.md`, section 6). Until WI-3, ES refuses to start when a grant gives it an egress lane that reaches the workload-zone Vault.",
+			"- ES has an opt-in agent profile, `agent/v1`, with the owner's limits (`.docs/execution_lifecycle/contracts.md`, section 6). Until WI-3f, ES refuses to start when a grant gives it an egress lane that reaches the workload-zone Vault.",
 		}},
 	} {
 		assertContainsAll(t, page.path, compactText(mustRead(t, page.path)), page.text...)

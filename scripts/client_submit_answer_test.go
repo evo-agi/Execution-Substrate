@@ -30,7 +30,6 @@ const (
 		" Do not submit again yet: that can start a second run. Ask the operator to check Nomad for a new exec-run-... job first."
 	submitAnswerGenericAmbiguity = "ES may have started this run, because it could not confirm whether Nomad took the job." +
 		" Do not submit again yet: that can start a second run. Ask the operator to check Nomad for a new exec-run-... job first."
-	runtimeConfigCategory = "runtime-config reference or blob failure"
 )
 
 type answerRequest struct {
@@ -1265,16 +1264,6 @@ func TestSubmitHTTPAnswerAdvice(t *testing.T) {
 			code:        "decision_record_unavailable",
 			message40:   "ES could not record its decision",
 			message60:   "ES could not record its decision",
-		},
-		{
-			name:        "503 workload_zone_vault_unavailable keeps its ordinary retry",
-			status:      http.StatusServiceUnavailable,
-			body:        `{"success":false,"error":"artifact registry workload-zone vault blob is unavailable","code":"workload_zone_vault_unavailable"}`,
-			category:    runtimeConfigCategory,
-			categoryKey: "runtime-config",
-			code:        "workload_zone_vault_unavailable",
-			message40:   "artifact registry workload-zone vault blob is unavailable",
-			message60:   "artifact registry workload-zone vault blob is unavailable",
 		},
 		{
 			name:           "503 unknown service code may have started the run",

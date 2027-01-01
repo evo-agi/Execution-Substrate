@@ -34,7 +34,6 @@ import (
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
 	"execution-substrate/internal/callerauth/callerauthtest"
-	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
 const (
@@ -272,18 +271,12 @@ func newVanishedAllocationConfig(
 			ArtifactRegistry:    dependency,
 			ExecutionGovernance: dependency,
 		},
-		RuntimeConfig: esconfig.RuntimeConfigConfig{
-			WorkloadZoneVaultConfigRef: runtimeconfig.WorkloadZoneVaultConfigRef{
-				Digest: "sha256:" + strings.Repeat("a", 64),
-			},
-		},
 		Verification: esconfig.VerificationConfig{
 			TrustModel:              verifier,
 			Provenance:              verifier,
 			DerivationAttestation:   verifier,
 			WorkloadIdentityBinding: verifier,
 		},
-		WorkloadVaultAuth: esconfig.WorkloadVaultAuthConfig{DefaultMode: esconfig.WorkloadVaultAuthModeVaultIdentityJWT},
 		Nomad: esconfig.NomadConfig{
 			BaseURL:          serverURL,
 			ServerName:       testVanishedAllocationServerName,
@@ -294,12 +287,11 @@ func newVanishedAllocationConfig(
 			TokenFile:        nomadTokenPath,
 		},
 		Execution: esconfig.ExecutionConfig{
-			StagingRootDir:             stagingRoot,
-			ResultsRootDir:             resultsRoot,
-			RetainedResultAuth:         esconfig.RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: resultKeyPath},
-			BaseImage:                  "alpine:3.20",
-			RuntimeSupportBinary:       runtimeSupportPath,
-			SPIREWorkloadAPISocketPath: filepath.Join(configDir, "spire", "spire-agent.sock"),
+			StagingRootDir:       stagingRoot,
+			ResultsRootDir:       resultsRoot,
+			RetainedResultAuth:   esconfig.RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: resultKeyPath},
+			BaseImage:            "alpine:3.20",
+			RuntimeSupportBinary: runtimeSupportPath,
 		},
 		State: esconfig.StateConfig{Dir: stateDir},
 	}

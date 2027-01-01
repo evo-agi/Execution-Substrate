@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -156,9 +157,9 @@ func operationalFixturePayload(t *testing.T, base durableClaimRecord, keys Priva
 	f := progressVectorFields(t, fixtureReplayPayload(t, base, keys)[14:])
 	realm := [][]byte{[]byte{0, 1}, bytes.Repeat([]byte{23}, 32), binary.BigEndian.AppendUint64(nil, 1), bytes.Repeat([]byte{24}, 32),
 		bytes.Repeat([]byte{25}, 32), []byte("127.0.0.1"), []byte{0x11, 0x22}, []byte("global"), []byte("dc1"), []byte("es-operational-v1"),
-		[]byte(root + "/stage"), []byte(root + "/results"), []byte(root + "/spire.sock"), bytes.Repeat([]byte{26}, 32), bytes.Repeat([]byte{27}, 32)}
+		[]byte(root + "/stage"), []byte(root + "/results"), bytes.Repeat([]byte{26}, 32), bytes.Repeat([]byte{27}, 32)}
 	placement := progressVectorFields(t, f[6])
-	placement[0], placement[1], placement[2], placement[3] = realm[10], realm[11], realm[12], realm[8]
+	placement[0], placement[1], placement[2] = realm[10], realm[11], realm[8]
 	f[6] = progressVectorObject(placement...)
 	digest := bytes.Repeat([]byte{28}, 32)
 	f[5] = progressVectorObject([]byte("fixture@sha256:"+fmtHex(digest)), digest, []byte("owned-proof"), []byte{2}, realm[8])
@@ -278,7 +279,24 @@ func testOperationalQualificationWith(a *OperationalAccess, held OperationalAdmi
 	}
 }
 
+// testStageEntry is one folder (tag 1) or file (tag 2) of a synthetic stage.
+type testStageEntry struct {
+	name string
+	tag  byte
+	mode uint32
+}
+
+// testRunStage is every folder and file ES stages for a run.
+var testRunStage = []testStageEntry{
+	{"payload", 1, 0o750}, {"payload/artifact.tar.gz", 2, 0o600},
+	{"run", 1, 0o750}, {"run/platform", 1, 0o750}, {"run/platform/es-runtime-support", 2, 0o750}, {"run/result", 1, 0o750},
+}
+
 func testOperationalStagePreimage(p OperationalProjection) []byte {
+	return testOperationalStagePreimageOf(p, testRunStage)
+}
+
+func testOperationalStagePreimageOf(p OperationalProjection, entries []testStageEntry) []byte {
 	// These descriptors are synthetic storage operands. The admission tests
 	// prove real held descriptors before issuing any sender.
 	buf := append([]byte("ESOHSTG2"), p.original[:]...)
@@ -294,15 +312,8 @@ func testOperationalStagePreimage(p OperationalProjection) []byte {
 		buf = binary.BigEndian.AppendUint32(buf, mode)
 	}
 	metadata(1, 0o750)
-	buf = binary.BigEndian.AppendUint16(buf, 6)
-	for i, entry := range []struct {
-		name string
-		tag  byte
-		mode uint32
-	}{
-		{"payload", 1, 0o750}, {"payload/artifact.tar.gz", 2, 0o600},
-		{"run", 1, 0o750}, {"run/platform", 1, 0o750}, {"run/platform/es-runtime-support", 2, 0o750}, {"run/result", 1, 0o750},
-	} {
+	buf = binary.BigEndian.AppendUint16(buf, uint16(len(entries)))
+	for i, entry := range entries {
 		frame([]byte(entry.name))
 		metadata(entry.tag, entry.mode)
 		var digest [32]byte
@@ -423,6 +434,52 @@ func TestOperationalStagePreimageIsTheOneLayout(t *testing.T) {
 	owned := bytes.ReplaceAll(raw, []byte{0, 0, 1, 245, 0, 0, 0, 20}, []byte{0, 0, 1, 246, 0, 0, 0, 21})
 	if !validOperationalStagePreimage(p, project, owned) {
 		t.Fatal("another owner of the whole stage is refused")
+	}
+}
+
+// A stage is bound only with exactly the folders and files ES stages for every
+// run. The certificate files ES once staged for a run that logged in to Vault
+// are refused, each alone and both together, wherever they stand.
+func TestOperationalStagePreimageHoldsOnlyWhatEveryRunHas(t *testing.T) {
+	p := OperationalProjection{original: [32]byte{41}, run: operationalRunName([32]byte{42}), intent: [32]byte{43}}
+	project := [32]byte{32}
+	valid := testOperationalStagePreimage(p)
+	if !validOperationalStagePreimage(p, project, valid) {
+		t.Fatal("the stage of every run is refused")
+	}
+	// The number of entries stands after the metadata of the stage's root.
+	count := len("ESOHSTG2") + 32 + 4 + len(p.run) + 32 + 32 + 13
+	if got := binary.BigEndian.Uint16(valid[count:]); int(got) != len(testRunStage) {
+		t.Fatalf("the test reads %d entries at byte %d, want %d", got, count, len(testRunStage))
+	}
+	ca := testStageEntry{"run/platform/workload-ca-bundle.pem", 2, 0o640}
+	vaultCA := testStageEntry{"run/platform/workload-vault-ca.pem", 2, 0o640}
+	for at := 0; at <= len(testRunStage); at++ {
+		for _, extra := range [][]testStageEntry{{ca}, {vaultCA}, {ca, vaultCA}, {vaultCA, ca}} {
+			raw := testOperationalStagePreimageOf(p, slices.Insert(slices.Clone(testRunStage), at, extra...))
+			if validOperationalStagePreimage(p, project, raw) {
+				t.Errorf("a stage with %v at %d is accepted", extra, at)
+			}
+			binary.BigEndian.PutUint16(raw[count:], uint16(len(testRunStage)))
+			if validOperationalStagePreimage(p, project, raw) {
+				t.Errorf("a stage with %v at %d that counts only the usual entries is accepted", extra, at)
+			}
+		}
+	}
+	for at := range testRunStage {
+		if validOperationalStagePreimage(p, project, testOperationalStagePreimageOf(p, slices.Delete(slices.Clone(testRunStage), at, at+1))) {
+			t.Errorf("a stage without %s is accepted", testRunStage[at].name)
+		}
+	}
+	for _, wrong := range []int{0, len(testRunStage) - 1, len(testRunStage) + 1, 1<<16 - 1} {
+		raw := bytes.Clone(valid)
+		binary.BigEndian.PutUint16(raw[count:], uint16(wrong))
+		if validOperationalStagePreimage(p, project, raw) {
+			t.Errorf("a stage with the usual entries that counts %d of them is accepted", wrong)
+		}
+	}
+	if validOperationalStagePreimage(p, project, append(bytes.Clone(valid), 0)) {
+		t.Error("a stage with a byte after its last entry is accepted")
 	}
 }
 
@@ -1924,14 +1981,6 @@ func TestOperationalStagePreimageRules(t *testing.T) {
 		if _, err := bind(raw(base, root)); err != nil {
 			t.Fatalf("control stage: %v", err)
 		}
-		count8 := append([]operationalStageTestEntry{}, base[:5]...)
-		count8 = append(count8,
-			operationalStageTestEntryOf("run/platform/workload-ca-bundle.pem", 2, 0o640, 1, sha256.Sum256([]byte{2})),
-			operationalStageTestEntryOf("run/platform/workload-vault-ca.pem", 2, 0o640, 1, sha256.Sum256([]byte{3})),
-			operationalStageTestEntryOf("run/result", 1, 0o750, 0, [32]byte{}))
-		if _, err := bind(raw(count8, root)); err != nil {
-			t.Fatalf("control trust stage: %v", err)
-		}
 		entries := func(change func([]operationalStageTestEntry)) []operationalStageTestEntry {
 			e := operationalStageTestEntries()
 			change(e)
@@ -2001,17 +2050,10 @@ func TestOperationalStagePreimageRules(t *testing.T) {
 				}
 			})
 		}
-		maxFile := operationalStageTestEntries()
-		maxFile[1].length = 262144
-		if _, err := bind(raw(maxFile, root)); err != nil {
-			t.Fatalf("file at limit: %v", err)
-		}
-		maxTotal := append([]operationalStageTestEntry{}, count8...)
-		for _, i := range []int{1, 4, 5, 6} {
-			maxTotal[i].length = 262144
-		}
-		if _, err := bind(raw(maxTotal, root)); err != nil {
-			t.Fatalf("aggregate at limit: %v", err)
+		maxFiles := operationalStageTestEntries()
+		maxFiles[1].length, maxFiles[4].length = 262144, 262144
+		if _, err := bind(raw(maxFiles, root)); err != nil {
+			t.Fatalf("both files at their limit: %v", err)
 		}
 		measured := raw(base, root)
 		var measureErr error

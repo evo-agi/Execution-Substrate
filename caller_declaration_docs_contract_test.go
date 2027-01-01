@@ -265,7 +265,7 @@ func TestRunbooksAndExamplesDeclareNoReservedEnvironmentKey(t *testing.T) {
 		}
 	}
 	// The scan must read every root and see the declarations it guards: in
-	// each root that holds some today, and the known keys.
+	// each root that holds some today, and the known key.
 	for _, root := range []string{".runbooks", ".examples", ".docs", "scripts"} {
 		if files[root] == 0 {
 			t.Fatalf("scanned no file in %s", root)
@@ -276,10 +276,8 @@ func TestRunbooksAndExamplesDeclareNoReservedEnvironmentKey(t *testing.T) {
 			t.Fatalf("found no environment_variables declaration in %s", root)
 		}
 	}
-	for _, key := range []string{"APP_MODE", "WORKLOAD_VAULT_SECRET_PATH", "REFERENCE_IDENTITY_URL"} {
-		if len(declared[key]) == 0 {
-			t.Fatalf("did not find the declaration of %s in the runbooks and examples", key)
-		}
+	if len(declared["APP_MODE"]) == 0 {
+		t.Fatal("did not find the declaration of APP_MODE in the runbooks and examples")
 	}
 	var refused []string
 	for key, paths := range declared {

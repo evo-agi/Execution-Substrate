@@ -293,9 +293,6 @@ func TestEveryRefusalIsRecordedWithWhatESKnewWhenItStopped(t *testing.T) {
 		{"a mount target the artifact does not declare", both, func(f *decisionFixture) {
 			f.request.Invocation.Mounts[0].TargetPath = "/execution/mounts/caller-chosen"
 		}, knowsPublisher, "artifact", http.StatusBadRequest, codeInvalidRequest, "mount target_path is not declared by the runtime interface"},
-		{"no workload vault configuration", both, func(f *decisionFixture) {
-			f.arsFailing("/v1/blobs/"+testWorkloadZoneVaultConfigDigest+":json", http.StatusInternalServerError)
-		}, knowsMounts, "workload_vault", http.StatusServiceUnavailable, codeWorkloadZoneVaultUnavailable, "artifact registry workload-zone vault blob is unavailable"},
 		{"an unknown runtime profile", both, func(f *decisionFixture) {
 			f.request.Invocation.Annotations = map[string]string{runtimeProfileAnnotationKey: "caller-chosen/v1"}
 		}, knowsMounts, "network_grant", http.StatusBadRequest, codeUnsupportedRuntimeProfile, "unsupported runtime profile"},

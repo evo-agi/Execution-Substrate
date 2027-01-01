@@ -270,12 +270,12 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSl
 # the step "Test".
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
 
-# Scripts package: the ES upgrade's drop-retired-profile writes es.json again
+# Scripts package: the ES upgrade's drop-retired-settings writes es.json again
 # with the owner and group it had, since ES reads it through its group
-# (scripts/remote_alpha_upgrade_es_drop_retired_profile_test.go). Giving the
+# (scripts/remote_alpha_upgrade_es_drop_retired_settings_test.go). Giving the
 # file to another account needs root, so the test skips itself in the step
 # "Test".
-skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESDropRetiredProfileKeepsTheOwnerAsRoot
+skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESDropRetiredSettingsKeepsTheOwnerAsRoot
 
 # Scripts package: the host updates refuse a host where one of Nomad's or the
 # update window's files or folders is not root's alone

@@ -72,11 +72,11 @@ authority, fixture issuer, or production evidence intake.
 
 Current ES admission composes its documented upstream inputs, applies the
 configured caller SPIFFE allowlist, submits one Nomad job, and projects Nomad
-lifecycle without creating a parallel lifecycle store. The current
+lifecycle without creating a parallel lifecycle store.
 `EXEC_WORKLOAD_IDENTITY_ENDPOINT` is workload-visible discovery of the
-supervisor/helper JWT endpoint; SPIRE issues JWT-SVIDs and Vault owns subsequent
-workload token/secret/lease issuance. The proposed observer/receiver endpoint
-is separate and absent. The runtime-profile selection annotation remains a
+supervisor/helper JWT endpoint, which no run has today; SPIRE issues JWT-SVIDs
+and Vault owns subsequent workload token/secret/lease issuance. The proposed
+observer/receiver endpoint is separate and absent. The runtime-profile selection annotation remains a
 **Temporary compatibility edge** with the reason, scope, and removal condition
 in the existing lifecycle contracts. No Stage A file changes that behavior.
 

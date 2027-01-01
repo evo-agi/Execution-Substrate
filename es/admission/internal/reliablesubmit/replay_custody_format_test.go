@@ -99,30 +99,42 @@ func TestReplayCustodyNestedFormatLiteralGolden(t *testing.T) {
 	}
 }
 
-// TestReplayCustodyRefusesATrustFlagThatIsNoBool sets each of the authority
-// object's two trust flags, its fields 8 and 9, to every kind of byte: 0 and
-// 1 are the only values the store takes.
-func TestReplayCustodyRefusesATrustFlagThatIsNoBool(t *testing.T) {
-	payload := readPublicReplayLiteral(t, "replay_payload_v1.hex")
-	flags := []byte{0, 8, 1, 0, 0, 0, 1, 0, 0, 9, 1, 0, 0, 0, 1, 0}
-	at := bytes.Index(payload, flags)
-	if at < 0 || bytes.Count(payload, flags) != 1 {
-		t.Fatalf("the literal payload holds the two trust flags %d times, want once", bytes.Count(payload, flags))
+// Every material a stored original describes is present (1) or, for a folder's
+// content, inapplicable (2). No material is optional, so 0, once "absent", is
+// refused like any other value.
+func TestReplayMaterialDescriptorStates(t *testing.T) {
+	for state := range 256 {
+		descriptor := make([]byte, 41)
+		descriptor[0] = byte(state)
+		err := (&replayStructure{}).scalar(replayField{id: 1, state: 1, value: descriptor}, 'd', 41, false)
+		if accepted := state == 1 || state == 2; (err == nil) != accepted {
+			t.Errorf("descriptor state %d: error %v", state, err)
+		}
 	}
-	for _, field := range []struct {
-		name   string
-		offset int
-	}{{"Vault CA, field 8", at + 7}, {"TLS bundle, field 9", at + 15}} {
-		for _, value := range []byte{0, 1, 2, 'x'} {
-			changed := bytes.Clone(payload)
-			changed[field.offset] = value
-			fields, err := parsePrivateReplayPayload(changed)
-			if err == nil {
-				err = validateReplayPayloadStructure(fields)
-			}
-			if accepted := err == nil; accepted != (value <= 1) {
-				t.Errorf("%s with the byte %d: accepted = %v (%v), want %v", field.name, value, accepted, err, value <= 1)
-			}
+	for _, at := range []int{1, 8, 9, 40} {
+		descriptor := make([]byte, 41)
+		descriptor[0], descriptor[at] = 2, 1
+		if err := (&replayStructure{}).scalar(replayField{id: 1, state: 1, value: descriptor}, 'd', 41, false); err == nil {
+			t.Errorf("an inapplicable descriptor with a length or digest (byte %d) is accepted", at)
+		}
+	}
+}
+
+// The command of a run is 13 arguments of ES's own and at most 100 of the
+// caller's.
+func TestReplayPlanLimitsTheCommandsArguments(t *testing.T) {
+	_, record, keys, _, _ := a1ReadCustodyFixture(t)
+	fields := progressVectorFields(t, fixtureReplayPayload(t, record, keys)[14:])
+	for count, accepted := range map[int]bool{0: true, 113: true, 114: false} {
+		plan := progressVectorFields(t, fields[2])
+		arguments := binary.BigEndian.AppendUint16(nil, uint16(count))
+		for range count {
+			arguments = append(arguments, 0, 0, 0, 1, 'a')
+		}
+		plan[6] = progressVectorObject([]byte("/bin/true"), arguments)
+		err := (&replayStructure{}).plan(replayField{id: 3, state: 1, value: progressVectorObject(plan...)})
+		if (err == nil) != accepted {
+			t.Errorf("%d arguments: error %v", count, err)
 		}
 	}
 }
@@ -153,20 +165,12 @@ func TestReplayCustodyMountAuthorityFraming(t *testing.T) {
 		!bytes.Equal(outer[:7], []byte{0, 9, 1, 0, 0, 0, 49}) {
 		t.Fatalf("mount framing len=%d field=%x", len(outer), outer[:7])
 	}
-	authorityLeaves := [][]byte{
-		[]byte("p"), []byte("m"), []byte("u"), []byte("a"),
-		[]byte("r"), []byte("j"), []byte("z"), {1}, {0},
-	}
-	fields := make([]replayField, len(authorityLeaves))
-	for i, value := range authorityLeaves {
-		fields[i] = replayField{id: uint16(i + 1), state: 1, value: value}
-	}
-	authority, err := encodeReplayObject(fields)
+	authority, err := encodeReplayObject([]replayField{{id: 1, state: 1, value: []byte("p")}})
 	if err != nil {
 		t.Fatalf("authority: %v", err)
 	}
-	if len(authority) != 74 || !bytes.Equal(authority[:2], []byte{0, 9}) {
-		t.Fatalf("authority framing len=%d", len(authority))
+	if !bytes.Equal(authority, []byte{0, 1, 0, 1, 1, 0, 0, 0, 1, 'p'}) {
+		t.Fatalf("authority framing %x", authority)
 	}
 }
 
@@ -434,7 +438,7 @@ func TestReplayCustodyBinaryCustodyEncoders(t *testing.T) {
 		_, err = EncodePrivateReplayIdentity(claim)
 		replayRequireErr(t, err, errReplayFormat)
 	}
-	material := replayFormatObject(replayFormatField(1, 1, nil), replayFormatField(2, 1, nil), replayFormatField(3, 1, nil), replayFormatField(4, 1, nil), replayFormatField(5, 1, nil))
+	material := replayFormatObject(replayFormatField(1, 1, nil), replayFormatField(2, 1, nil), replayFormatField(3, 1, nil))
 	assessment, err := EncodePrivateReplayAssessment(record.plan, material)
 	replayRequireOK(t, err)
 	parts, err := parseReplayObject(assessment, 4, &replayDecodeBudget{}, 1, 1)

@@ -626,7 +626,6 @@ result = {
     "local_state_paths": {
         "staging_root_dir": "",
         "results_root_dir": "",
-        "spire_workload_api_socket_path": "",
     },
     "log_sink": "journald/stdout",
 }
@@ -670,7 +669,6 @@ for key in ("base_url", "client_cert_file", "client_key_file", "root_ca_file"):
 execution = payload.get("execution") or {}
 result["local_state_paths"]["staging_root_dir"] = str(execution.get("staging_root_dir") or "").strip()
 result["local_state_paths"]["results_root_dir"] = str(execution.get("results_root_dir") or "").strip()
-result["local_state_paths"]["spire_workload_api_socket_path"] = str(execution.get("spire_workload_api_socket_path") or "").strip()
 
 required_paths = [
     result["tls"]["cert_file"],
@@ -1175,7 +1173,6 @@ allowed_paths = {
 tracked_state_paths = {
     "execution.staging_root_dir",
     "execution.results_root_dir",
-    "execution.spire_workload_api_socket_path",
 }
 
 changed_paths = []

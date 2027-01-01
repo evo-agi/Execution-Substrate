@@ -797,7 +797,6 @@ if service == "ars":
 elif service == "es":
     staging_root = get_path("execution", "staging_root_dir")
     results_root = get_path("execution", "results_root_dir")
-    spire_socket = get_path("execution", "spire_workload_api_socket_path")
     state_dir = get_exact_path("state", "dir")
     # A lone surrogate or U+FFFD in state.dir is service_paths_host_check.py's
     # to refuse, in one line, before any container starts; printed here, a
@@ -810,8 +809,6 @@ elif service == "es":
         rw_dirs.add(os.path.normpath(staging_root))
     if results_root and os.path.isabs(results_root):
         rw_dirs.add(os.path.normpath(results_root))
-    if spire_socket and os.path.isabs(spire_socket):
-        ro_files.add(os.path.normpath(spire_socket))
 
 def is_ancestor(parent, child):
     if parent == child:
@@ -952,7 +949,6 @@ cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 execution = cfg.get("execution") or {}
 staging_root = execution.get("staging_root_dir") or ""
 results_root = execution.get("results_root_dir") or ""
-spire_socket = execution.get("spire_workload_api_socket_path") or ""
 if not staging_root.strip():
     raise SystemExit("missing execution.staging_root_dir")
 if not results_root.strip():
@@ -968,7 +964,6 @@ if not results_root.strip():
 for name, path in (
     ("staging_root_dir", staging_root),
     ("results_root_dir", results_root),
-    ("spire_workload_api_socket_path", spire_socket),
 ):
     if path != path.strip() or any(char in ":\ufffd" or unicodedata.category(char) in ("Cc", "Cs") for char in path):
         print(f"execution.{name} starts or ends with white space, or holds a colon, a control character, U+FFFD or a lone surrogate: name it by a path without these")

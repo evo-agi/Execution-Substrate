@@ -724,17 +724,22 @@ remote_alpha_deploy_es_binaries_main --apply --summary-path %q
 	if _, err := os.Stat(filepath.Join(backupPath, "es-runtime-support.pre-apply")); err != nil {
 		t.Fatalf("expected pre-apply runtime-support backup: %v", err)
 	}
-	rollbackNotes, ok := backup["rollback_notes"].([]any)
-	if !ok || len(rollbackNotes) == 0 {
-		t.Fatalf("expected rollback notes, got %+v", backup["rollback_notes"])
-	}
-	// The old ES can refuse a database that the new one has used, so the notes
+	// The way back, in the order the operator has to follow: an ES that gave
+	// runs the shared identity does not start on an es.json without the settings
+	// that drop-retired-settings takes out, so those go back first, and nothing
+	// else of the older file. After any later deployment the older ES refuses
+	// them, so the note names the case.
+	// The old ES can refuse a database that the new ES has used, so the notes
 	// say what to do before the restart.
-	const database = `If the old ES refuses the format of the installation database, put back the copy of the state.dir folder made before the deployment and run es state restore with the old ES before you start it (.docs/system_overview/configuration.md, ES, "state").`
-	if last := len(rollbackNotes) - 1; last < 1 || rollbackNotes[last-1] != any(database) || !strings.HasPrefix(fmt.Sprint(rollbackNotes[last]), "Restart ") {
-		t.Fatalf("the rollback notes do not say what to do about the installation database before the restart: %q", rollbackNotes)
+	if got, want := jsonStringSlice(t, backup["rollback_notes"]), []string{
+		"Only if the old ES still gave runs the shared workload identity (this deployment came right after drop-retired-settings): go back only to an ES built from eb7fb11d (ES PR #381) or later. An older one does not start beside the AGS and EGS of now, so keep the new ES. The old ES gives more than the new ES, and this step is meant all the same, also where a note after this one says that nobody may get more. Every run on the default profile has that identity again, whoever submits it, with a network or without, and with it a login for the workload-zone Vault that it can pass on and that reads whatever any other such run can. The old ES lacks every other limit that a later ES added too. So first take out of es.json every caller who may not read those secrets, and every caller, workload grant and egress lane that was added or changed since (a user name with scripts/remote_alpha_user_identity.sh revoke), or keep the new ES. Then put the settings of that identity back into es.json: sudo scripts/remote_alpha_upgrade_es.sh put-back-identity-settings --backup-dir <the folder it printed>. It refuses while one that was added or changed since is still there. The old ES does not start without these settings, and the new ES and every ES after it refuse them: to keep the new ES after all, run drop-retired-settings again. Everything else in es.json stays as it is now. Do not put the older es.json itself back: that would undo what was limited or taken away since. If es.json has a setting that the old ES does not know, read \"The retired settings\" in .docs/system_overview/remote_supported_host_alpha.md before this step: taking out only that setting can lift a limit.",
+		"Install " + filepath.Join(backupPath, "es.pre-apply") + " back to " + fixture.LiveESBinaryPath + " as root:root mode 0755.",
+		"Install " + filepath.Join(backupPath, "es-runtime-support.pre-apply") + " back to " + fixture.LiveRuntimePath + " as root:root mode 0755.",
+		`If the old ES refuses the format of the installation database, put back the copy of the state.dir folder made before the deployment and run es state restore with the old ES before you start it (.docs/system_overview/configuration.md, ES, "state").`,
+		"Restart es.service once after restoring the old binaries.",
+	}; !slices.Equal(got, want) {
+		t.Fatalf("rollback notes:\n got: %q\nwant: %q", got, want)
 	}
-
 	liveESBytes, err := os.ReadFile(fixture.LiveESBinaryPath)
 	if err != nil {
 		t.Fatalf("read live es after apply: %v", err)

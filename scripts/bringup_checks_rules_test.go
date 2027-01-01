@@ -372,18 +372,6 @@ func BringupChecksRulesStartTLSServer(t *testing.T, handler http.Handler, materi
 	return "https://" + listener.Addr().String()
 }
 
-func BringupChecksRulesShortDir(t *testing.T, prefix string) string {
-	t.Helper()
-	dir, err := os.MkdirTemp("", prefix)
-	if err != nil {
-		t.Fatalf("create short temp folder: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = os.RemoveAll(dir)
-	})
-	return dir
-}
-
 func BringupChecksRulesWriteJSON(t *testing.T, path string, payload map[string]any) {
 	t.Helper()
 	data, err := json.Marshal(payload)
@@ -915,125 +903,46 @@ func TestBringupChecksRulesHealthCredentialPairs(t *testing.T) {
 	dir := t.TempDir()
 	callerCert := filepath.Join(dir, "caller-cert.pem")
 	callerKey := filepath.Join(dir, "caller-key.pem")
-	arsCert := filepath.Join(dir, "ars-cert.pem")
-	arsKey := filepath.Join(dir, "ars-key.pem")
-	for _, path := range []string{callerCert, callerKey, arsCert, arsKey} {
+	for _, path := range []string{callerCert, callerKey} {
 		writeFile(t, path, []byte("stand-in\n"), 0o600)
 	}
 	caller := callerCert + "\n" + callerKey + "\n"
-	ars := arsCert + "\n" + arsKey + "\n"
 	missing := filepath.Join(dir, "missing.pem")
 	for _, tc := range []struct {
-		name     string
-		function string
-		env      map[string]string
-		want     string
-		refusal  string
+		name    string
+		env     map[string]string
+		want    string
+		refusal string
 	}{
 		{
-			name:     "health caller pair",
-			function: "resolve_health_check_credentials",
-			env:      nil,
-			want:     caller,
+			name: "health caller pair",
+			env:  nil,
+			want: caller,
 		},
 		{
-			name:     "health caller preferred over ARS pair",
-			function: "resolve_health_check_credentials",
-			env:      map[string]string{"ARS_READ_CERT": arsCert, "ARS_READ_KEY": arsKey},
-			want:     caller,
+			name:    "health missing pair",
+			env:     map[string]string{"CALLER_CERT": "", "CALLER_KEY": ""},
+			refusal: "service health verification requires CALLER_CERT and CALLER_KEY",
 		},
 		{
-			name:     "health ARS pair when caller unset",
-			function: "resolve_health_check_credentials",
-			env: map[string]string{
-				"CALLER_CERT": "", "CALLER_KEY": "",
-				"ARS_READ_CERT": arsCert, "ARS_READ_KEY": arsKey,
-			},
-			want: ars,
+			name:    "health only cert given",
+			env:     map[string]string{"CALLER_CERT": callerCert, "CALLER_KEY": ""},
+			refusal: "service health verification requires CALLER_CERT and CALLER_KEY",
 		},
 		{
-			name:     "health missing pair",
-			function: "resolve_health_check_credentials",
-			env: map[string]string{
-				"CALLER_CERT": "", "CALLER_KEY": "",
-				"ARS_READ_CERT": "", "ARS_READ_KEY": "",
-			},
-			refusal: "service health verification requires CALLER_CERT/CALLER_KEY or ARS_READ_CERT/ARS_READ_KEY",
+			name:    "health only key given",
+			env:     map[string]string{"CALLER_CERT": "", "CALLER_KEY": callerKey},
+			refusal: "service health verification requires CALLER_CERT and CALLER_KEY",
 		},
 		{
-			name:     "health only cert given",
-			function: "resolve_health_check_credentials",
-			env:      map[string]string{"CALLER_CERT": callerCert, "CALLER_KEY": ""},
-			refusal:  "service health verification requires CALLER_CERT/CALLER_KEY or ARS_READ_CERT/ARS_READ_KEY",
+			name:    "health missing cert file is refused",
+			env:     map[string]string{"CALLER_CERT": missing, "CALLER_KEY": callerKey},
+			refusal: "health-check client cert must point to a readable file: " + missing,
 		},
 		{
-			name:     "health only key given",
-			function: "resolve_health_check_credentials",
-			env:      map[string]string{"CALLER_CERT": "", "CALLER_KEY": callerKey},
-			refusal:  "service health verification requires CALLER_CERT/CALLER_KEY or ARS_READ_CERT/ARS_READ_KEY",
-		},
-		{
-			name:     "health missing cert file is refused",
-			function: "resolve_health_check_credentials",
-			env:      map[string]string{"CALLER_CERT": missing, "CALLER_KEY": callerKey},
-			refusal:  "health-check client cert must point to a readable file: " + missing,
-		},
-		{
-			name:     "health missing key file is refused",
-			function: "resolve_health_check_credentials",
-			env:      map[string]string{"CALLER_CERT": callerCert, "CALLER_KEY": missing},
-			refusal:  "health-check client key must point to a readable file: " + missing,
-		},
-		{
-			name:     "ARS read caller fallback",
-			function: "resolve_ars_read_credentials",
-			env:      nil,
-			want:     caller,
-		},
-		{
-			name:     "ARS read pair preferred over caller",
-			function: "resolve_ars_read_credentials",
-			env:      map[string]string{"ARS_READ_CERT": arsCert, "ARS_READ_KEY": arsKey},
-			want:     ars,
-		},
-		{
-			name:     "ARS read pair alone",
-			function: "resolve_ars_read_credentials",
-			env: map[string]string{
-				"CALLER_CERT": "", "CALLER_KEY": "",
-				"ARS_READ_CERT": arsCert, "ARS_READ_KEY": arsKey,
-			},
-			want: ars,
-		},
-		{
-			name:     "ARS read missing pair",
-			function: "resolve_ars_read_credentials",
-			env: map[string]string{
-				"CALLER_CERT": "", "CALLER_KEY": "",
-				"ARS_READ_CERT": "", "ARS_READ_KEY": "",
-			},
-			refusal: "ARS blob readiness verification requires ARS_READ_CERT/ARS_READ_KEY or CALLER_CERT/CALLER_KEY",
-		},
-		{
-			name:     "ARS read only cert given",
-			function: "resolve_ars_read_credentials",
-			env: map[string]string{
-				"CALLER_CERT": "", "CALLER_KEY": "",
-				"ARS_READ_CERT": arsCert, "ARS_READ_KEY": "",
-			},
-			refusal: "ARS blob readiness verification requires ARS_READ_CERT/ARS_READ_KEY or CALLER_CERT/CALLER_KEY",
-		},
-		{
-			name:     "ARS read missing cert file is refused",
-			function: "resolve_ars_read_credentials",
-			env:      map[string]string{"ARS_READ_CERT": missing, "ARS_READ_KEY": arsKey},
-			refusal:  "ARS read client cert must point to a readable file: " + missing,
-		},
-		{
-			name:     "ARS read missing key file is refused",
-			function: "resolve_ars_read_credentials",
-			env:      map[string]string{"ARS_READ_CERT": arsCert, "ARS_READ_KEY": missing},
-			refusal:  "ARS read client key must point to a readable file: " + missing,
+			name:    "health missing key file is refused",
+			env:     map[string]string{"CALLER_CERT": callerCert, "CALLER_KEY": missing},
+			refusal: "health-check client key must point to a readable file: " + missing,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1041,7 +950,7 @@ func TestBringupChecksRulesHealthCredentialPairs(t *testing.T) {
 			for name, value := range tc.env {
 				env[name] = value
 			}
-			run := BringupChecksRulesCall(t, tc.function, nil, env, nil)
+			run := BringupChecksRulesCall(t, "resolve_health_check_credentials", nil, env, nil)
 			if tc.refusal != "" {
 				BringupChecksRulesRequireRefusal(t, run, tc.refusal)
 				return
@@ -1296,9 +1205,7 @@ func TestBringupChecksRulesCheckServiceReadyOnce(t *testing.T) {
 	nomadCA := filepath.Join(dir, "nomad-ca.pem")
 	callerCert := filepath.Join(dir, "caller-cert.pem")
 	callerKey := filepath.Join(dir, "caller-key.pem")
-	arsCert := filepath.Join(dir, "ars-cert.pem")
-	arsKey := filepath.Join(dir, "ars-key.pem")
-	for _, path := range []string{caFile, nomadCA, callerCert, callerKey, arsCert, arsKey} {
+	for _, path := range []string{caFile, nomadCA, callerCert, callerKey} {
 		writeFile(t, path, []byte("stand-in\n"), 0o600)
 	}
 	baseEnv := func(t *testing.T, body []byte, status string) (map[string]string, string, string) {
@@ -1312,8 +1219,6 @@ func TestBringupChecksRulesCheckServiceReadyOnce(t *testing.T) {
 			"NOMAD_CACERT":    nomadCA,
 			"CALLER_CERT":     callerCert,
 			"CALLER_KEY":      callerKey,
-			"ARS_READ_CERT":   arsCert,
-			"ARS_READ_KEY":    arsKey,
 		}, bodyFile, logFile
 	}
 	t.Run("ready answer", func(t *testing.T) {
@@ -1344,21 +1249,6 @@ func TestBringupChecksRulesCheckServiceReadyOnce(t *testing.T) {
 		}
 		if row.failWithBody != "1" {
 			t.Fatalf("health curl lacks --fail-with-body: %+v", row)
-		}
-	})
-	t.Run("ARS read pair when caller unset", func(t *testing.T) {
-		body := []byte("{\"status\":\"ok\",\"ready\":true}\n")
-		env, _, logFile := baseEnv(t, body, "200")
-		env["CALLER_CERT"] = ""
-		env["CALLER_KEY"] = ""
-		run := BringupChecksRulesRunServiceReady(t, env, "https://ars.example:8443", "")
-		BringupChecksRulesRequireSuccess(t, run)
-		rows := BringupChecksRulesReadCurlLog(t, logFile)
-		if len(rows) != 1 {
-			t.Fatalf("curl calls %d, want 1", len(rows))
-		}
-		if rows[0].cert != arsCert || rows[0].key != arsKey {
-			t.Fatalf("health presented cert %q key %q, want ARS read pair", rows[0].cert, rows[0].key)
 		}
 	})
 	for _, status := range []string{"201", "204", "206", "302", "503"} {
@@ -1412,10 +1302,8 @@ func TestBringupChecksRulesCheckServiceReadyOnce(t *testing.T) {
 		env, _, logFile := baseEnv(t, body, "200")
 		env["CALLER_CERT"] = ""
 		env["CALLER_KEY"] = ""
-		env["ARS_READ_CERT"] = ""
-		env["ARS_READ_KEY"] = ""
 		run := BringupChecksRulesRunServiceReady(t, env, "https://svc.example:8443", "")
-		BringupChecksRulesRequireRefusal(t, run, "service health verification requires CALLER_CERT/CALLER_KEY or ARS_READ_CERT/ARS_READ_KEY")
+		BringupChecksRulesRequireRefusal(t, run, "service health verification requires CALLER_CERT and CALLER_KEY")
 		if _, err := os.Stat(logFile); !os.IsNotExist(err) {
 			t.Fatalf("credential refusal made a curl call: %v", err)
 		}
@@ -2662,11 +2550,10 @@ func BringupChecksRulesSubmitEnabledConfig() map[string]any {
 			"token_file":         "/abs/es-token",
 		},
 		"execution": map[string]any{
-			"staging_root_dir":               "/abs/es-staging",
-			"results_root_dir":               "/abs/es-results",
-			"base_image":                     "python:3.13-alpine",
-			"runtime_support_binary":         "/abs/es-runtime-support",
-			"spire_workload_api_socket_path": "/abs/spire.sock",
+			"staging_root_dir":       "/abs/es-staging",
+			"results_root_dir":       "/abs/es-results",
+			"base_image":             "python:3.13-alpine",
+			"runtime_support_binary": "/abs/es-runtime-support",
 		},
 	}
 }
@@ -2715,7 +2602,6 @@ func TestBringupChecksRulesVerifySubmitConfigEnabled(t *testing.T) {
 		"execution.results_root_dir",
 		"execution.base_image",
 		"execution.runtime_support_binary",
-		"execution.spire_workload_api_socket_path",
 	}
 	for _, dotted := range paths {
 		t.Run("missing "+dotted, func(t *testing.T) {
@@ -2843,19 +2729,17 @@ type BringupChecksRulesSubmitFixture struct {
 	results        string
 	tokenFile      string
 	runtimeSupport string
-	spireSocket    string
 }
 
 func BringupChecksRulesNewSubmitFixture(t *testing.T) *BringupChecksRulesSubmitFixture {
 	t.Helper()
-	dir := BringupChecksRulesShortDir(t, "bcr-submit-")
+	dir := t.TempDir()
 	f := &BringupChecksRulesSubmitFixture{
 		dir:            dir,
 		staging:        filepath.Join(dir, "staging"),
 		results:        filepath.Join(dir, "results"),
 		tokenFile:      filepath.Join(dir, "es-token"),
 		runtimeSupport: filepath.Join(dir, "runtime-support"),
-		spireSocket:    filepath.Join(dir, "s.sock"),
 	}
 	for _, path := range []string{f.staging, f.results} {
 		if err := os.MkdirAll(path, 0o755); err != nil {
@@ -2864,13 +2748,6 @@ func BringupChecksRulesNewSubmitFixture(t *testing.T) *BringupChecksRulesSubmitF
 	}
 	writeFile(t, f.tokenFile, []byte("token\n"), 0o600)
 	writeFile(t, f.runtimeSupport, []byte("binary\n"), 0o600)
-	listener, err := net.Listen("unix", f.spireSocket)
-	if err != nil {
-		t.Fatalf("listen unix socket: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = listener.Close()
-	})
 	return f
 }
 
@@ -2888,11 +2765,10 @@ func (f *BringupChecksRulesSubmitFixture) BringupChecksRulesConfig(tokenFile str
 			"token_file":         tokenFile,
 		},
 		"execution": map[string]any{
-			"staging_root_dir":               f.staging,
-			"results_root_dir":               f.results,
-			"base_image":                     "python:3.13-alpine",
-			"runtime_support_binary":         f.runtimeSupport,
-			"spire_workload_api_socket_path": f.spireSocket,
+			"staging_root_dir":       f.staging,
+			"results_root_dir":       f.results,
+			"base_image":             "python:3.13-alpine",
+			"runtime_support_binary": f.runtimeSupport,
 		},
 	}
 }
@@ -2920,7 +2796,6 @@ func BringupChecksRulesSubmitSummaryLine(f *BringupChecksRulesSubmitFixture, tok
 		"results_root_dir=" + f.results + " " +
 		"base_image=python:3.13-alpine " +
 		"runtime_support_binary=" + f.runtimeSupport + " " +
-		"spire_workload_api_socket_path=" + f.spireSocket + " " +
 		"ready=true\n"
 }
 
@@ -2942,7 +2817,6 @@ func TestBringupChecksRulesSubmitConfigSummary(t *testing.T) {
 		"execution.results_root_dir",
 		"execution.base_image",
 		"execution.runtime_support_binary",
-		"execution.spire_workload_api_socket_path",
 	} {
 		t.Run("missing "+dotted, func(t *testing.T) {
 			f := BringupChecksRulesNewSubmitFixture(t)
@@ -3141,28 +3015,6 @@ func TestBringupChecksRulesSubmitConfigSummary(t *testing.T) {
 			BringupChecksRulesRequireRefusal(t, run, "es submit config: nomad.token_file must have mode 0400 or 0600: "+path)
 		}
 	})
-	t.Run("spire socket rules", func(t *testing.T) {
-		f := BringupChecksRulesNewSubmitFixture(t)
-		regular := filepath.Join(f.dir, "not-a-socket")
-		writeFile(t, regular, []byte("x\n"), 0o600)
-		missing := filepath.Join(f.dir, "missing-sock")
-		for _, tc := range []struct {
-			name string
-			path string
-			want string
-		}{
-			{"relative socket", "s.sock", "es submit config: execution.spire_workload_api_socket_path must be an absolute path"},
-			{"missing socket", missing, "es submit config: execution.spire_workload_api_socket_path does not exist: " + missing},
-			{"regular file socket", regular, "es submit config: execution.spire_workload_api_socket_path is not a Unix socket: " + regular},
-			{"directory socket", f.dir, "es submit config: execution.spire_workload_api_socket_path is not a Unix socket: " + f.dir},
-		} {
-			path := BringupChecksRulesWriteSubmitConfig(t, f, "", func(config map[string]any) {
-				BringupChecksRulesSetConfigPath(config, "execution.spire_workload_api_socket_path", tc.path)
-			})
-			run := BringupChecksRulesCall(t, "es_submit_config_summary", []string{path, ""}, nil, nil)
-			BringupChecksRulesRequireRefusal(t, run, tc.want)
-		}
-	})
 }
 
 func TestBringupChecksRulesCheckSubmitConfigOnce(t *testing.T) {
@@ -3203,282 +3055,5 @@ func TestBringupChecksRulesCheckSubmitConfigOnce(t *testing.T) {
 		if run.stdout != "" {
 			t.Fatalf("invalid proof wrote stdout %q", run.stdout)
 		}
-	})
-}
-
-func BringupChecksRulesVaultConfig(t *testing.T, digest string) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "es.json")
-	payload := map[string]any{
-		"runtime_config": map[string]any{
-			"workload_zone_vault_config_ref": map[string]any{"digest": digest},
-		},
-	}
-	BringupChecksRulesWriteJSON(t, path, payload)
-	return path
-}
-
-func TestBringupChecksRulesWorkloadZoneVaultBlobDigest(t *testing.T) {
-	t.Run("valid digest is trimmed", func(t *testing.T) {
-		path := BringupChecksRulesVaultConfig(t, "  digest-42  ")
-		run := BringupChecksRulesCall(t, "workload_zone_vault_blob_digest", []string{path}, nil, nil)
-		BringupChecksRulesRequireSuccess(t, run)
-		if run.stdout != "digest-42\n" || run.stderr != "" {
-			t.Fatalf("digest output %q / %q", run.stdout, run.stderr)
-		}
-	})
-	t.Run("top-level digest is ignored", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "es.json")
-		BringupChecksRulesWriteJSON(t, path, map[string]any{"digest": "top-level-digest"})
-		run := BringupChecksRulesCall(t, "workload_zone_vault_blob_digest", []string{path}, nil, nil)
-		BringupChecksRulesRequireRefusal(t, run, "runtime_config.workload_zone_vault_config_ref.digest is required for workload-zone Vault blob verification")
-	})
-	for _, tc := range []struct {
-		name    string
-		payload map[string]any
-	}{
-		{"missing runtime_config", map[string]any{}},
-		{"missing ref", map[string]any{"runtime_config": map[string]any{}}},
-		{"empty digest", map[string]any{"runtime_config": map[string]any{
-			"workload_zone_vault_config_ref": map[string]any{"digest": ""},
-		}}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "es.json")
-			BringupChecksRulesWriteJSON(t, path, tc.payload)
-			run := BringupChecksRulesCall(t, "workload_zone_vault_blob_digest", []string{path}, nil, nil)
-			BringupChecksRulesRequireRefusal(t, run, "runtime_config.workload_zone_vault_config_ref.digest is required for workload-zone Vault blob verification")
-		})
-	}
-}
-
-func BringupChecksRulesRunVaultSummary(t *testing.T, body []byte, digest string) BringupChecksRulesRun {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "blob.json")
-	writeFile(t, path, body, 0o600)
-	return BringupChecksRulesCall(t, "workload_zone_vault_blob_summary", []string{path, digest}, nil, nil)
-}
-
-func TestBringupChecksRulesWorkloadZoneVaultBlobSummary(t *testing.T) {
-	material := BringupChecksRulesNewTLSMaterial(t)
-	validVault := `{"vault_config":{"address":"https://vault.example:8200","auth_mount":"jwt","auth_role":"r","jwt_audience":"v"}}`
-	t.Run("valid absent CA bundle", func(t *testing.T) {
-		run := BringupChecksRulesRunVaultSummary(t, []byte(validVault), "digest-42")
-		BringupChecksRulesRequireSuccess(t, run)
-		if run.stdout != "workload-zone vault blob: digest=digest-42 vault_ca_bundle=absent ready=true\n" || run.stderr != "" {
-			t.Fatalf("vault summary output %q / %q", run.stdout, run.stderr)
-		}
-	})
-	t.Run("valid present CA bundle", func(t *testing.T) {
-		quotedCA, err := json.Marshal(string(material.caPEM))
-		if err != nil {
-			t.Fatalf("marshal CA PEM: %v", err)
-		}
-		body := `{"vault_config":{"address":"https://vault.example:8200","auth_mount":"jwt",` +
-			`"auth_role":"r","jwt_audience":"v","ca_bundle_pem":` + string(quotedCA) + `}}`
-		run := BringupChecksRulesRunVaultSummary(t, []byte(body), "digest-42")
-		BringupChecksRulesRequireSuccess(t, run)
-		if run.stdout != "workload-zone vault blob: digest=digest-42 vault_ca_bundle=present ready=true\n" || run.stderr != "" {
-			t.Fatalf("vault CA summary output %q / %q", run.stdout, run.stderr)
-		}
-	})
-	t.Run("invalid CA bundles are refused", func(t *testing.T) {
-		for _, value := range []string{`""`, `"   "`, `"not pem"`, `7`} {
-			body := `{"vault_config":{"address":"https://vault.example:8200","auth_mount":"jwt","auth_role":"r","jwt_audience":"v","ca_bundle_pem":` + value + `}}`
-			run := BringupChecksRulesRunVaultSummary(t, []byte(body), "digest-42")
-			BringupChecksRulesRequireRefusal(t, run, "invalid vault_config.ca_bundle_pem")
-			if strings.Contains(run.stderr, "Traceback") {
-				t.Fatalf("invalid CA %s printed a traceback:\n%s", value, run.stderr)
-			}
-			if value == `""` || value == `"   "` {
-				if run.stderr != "workload-zone vault blob has invalid vault_config.ca_bundle_pem\n" {
-					t.Fatalf("invalid CA %s wrote %q", value, run.stderr)
-				}
-			}
-		}
-	})
-	t.Run("invalid JSON and wrong top-level types", func(t *testing.T) {
-		run := BringupChecksRulesRunVaultSummary(t, []byte("ok"), "digest-42")
-		BringupChecksRulesRequireRefusal(t, run, "workload-zone vault blob answer is not valid JSON")
-		for _, body := range []string{"[]", "null", `"x"`} {
-			run := BringupChecksRulesRunVaultSummary(t, []byte(body), "digest-42")
-			BringupChecksRulesRequireRefusal(t, run, "workload-zone vault blob is missing vault_config")
-			if strings.Contains(run.stderr, "Traceback") {
-				t.Fatalf("top-level %s printed a traceback:\n%s", body, run.stderr)
-			}
-		}
-	})
-	t.Run("missing vault_config", func(t *testing.T) {
-		for _, body := range []string{`{}`, `{"vault_config":[]}`, `{"vault_config":null}`} {
-			run := BringupChecksRulesRunVaultSummary(t, []byte(body), "digest-42")
-			BringupChecksRulesRequireRefusal(t, run, "workload-zone vault blob is missing vault_config")
-		}
-	})
-	t.Run("vault address must be https with a host", func(t *testing.T) {
-		for _, address := range []string{`"http://vault.example:8200"`, `"https://"`, `""`, `"   "`} {
-			body := `{"vault_config":{"address":` + address + `,"auth_mount":"jwt","auth_role":"r","jwt_audience":"v"}}`
-			run := BringupChecksRulesRunVaultSummary(t, []byte(body), "digest-42")
-			BringupChecksRulesRequireRefusal(t, run, "workload-zone vault blob has invalid vault_config.address")
-		}
-	})
-	t.Run("validation fields are required", func(t *testing.T) {
-		for _, field := range []string{"auth_mount", "auth_role", "jwt_audience"} {
-			vault := map[string]any{
-				"address":      "https://vault.example:8200",
-				"auth_mount":   "jwt",
-				"auth_role":    "r",
-				"jwt_audience": "v",
-			}
-			vault[field] = "  "
-			body, err := json.Marshal(map[string]any{"vault_config": vault})
-			if err != nil {
-				t.Fatalf("marshal vault body: %v", err)
-			}
-			run := BringupChecksRulesRunVaultSummary(t, body, "digest-42")
-			BringupChecksRulesRequireRefusal(t, run, "workload-zone vault blob is missing vault_config."+field)
-		}
-	})
-}
-
-type BringupChecksRulesVaultFixture struct {
-	dir        string
-	configPath string
-	bodyFile   string
-	logFile    string
-	caFile     string
-	nomadCA    string
-	arsCert    string
-	arsKey     string
-	callerCert string
-	callerKey  string
-}
-
-func BringupChecksRulesNewVaultFixture(t *testing.T, blob []byte) *BringupChecksRulesVaultFixture {
-	t.Helper()
-	dir := t.TempDir()
-	f := &BringupChecksRulesVaultFixture{
-		dir:        dir,
-		configPath: BringupChecksRulesVaultConfig(t, "digest-42"),
-		bodyFile:   filepath.Join(dir, "blob.json"),
-		logFile:    filepath.Join(dir, "curl.log"),
-		caFile:     filepath.Join(dir, "ca.pem"),
-		nomadCA:    filepath.Join(dir, "nomad-ca.pem"),
-		arsCert:    filepath.Join(dir, "ars-cert.pem"),
-		arsKey:     filepath.Join(dir, "ars-key.pem"),
-		callerCert: filepath.Join(dir, "caller-cert.pem"),
-		callerKey:  filepath.Join(dir, "caller-key.pem"),
-	}
-	for _, path := range []string{f.caFile, f.nomadCA, f.arsCert, f.arsKey, f.callerCert, f.callerKey} {
-		writeFile(t, path, []byte("stand-in\n"), 0o600)
-	}
-	writeFile(t, f.bodyFile, blob, 0o600)
-	return f
-}
-
-func (f *BringupChecksRulesVaultFixture) BringupChecksRulesEnv(status string) map[string]string {
-	return map[string]string{
-		"ARS_URL":         "https://ars.example:8443",
-		"ES_URL":          "https://es.example:8445",
-		"CA_CERT":         f.caFile,
-		"NOMAD_CACERT":    f.nomadCA,
-		"ARS_READ_CERT":   f.arsCert,
-		"ARS_READ_KEY":    f.arsKey,
-		"CALLER_CERT":     f.callerCert,
-		"CALLER_KEY":      f.callerKey,
-		"BCR_BODY_FILE":   f.bodyFile,
-		"BCR_LOG":         f.logFile,
-		"BCR_HTTP_STATUS": status,
-	}
-}
-
-func TestBringupChecksRulesCheckWorkloadZoneVaultBlob(t *testing.T) {
-	BringupChecksRulesUseSharedStandIns(t)
-	validBlob := []byte(`{"vault_config":{"address":"https://vault.example:8200","auth_mount":"jwt","auth_role":"r","jwt_audience":"v"}}`)
-	resolve := "ars.example:8443:127.0.0.1"
-	bins := map[string]string{"curl": BringupChecksRulesCurlStandIn}
-	t.Run("successful ARS blob read", func(t *testing.T) {
-		f := BringupChecksRulesNewVaultFixture(t, validBlob)
-		run := BringupChecksRulesCall(t, "check_workload_zone_vault_blob", []string{f.configPath, resolve}, f.BringupChecksRulesEnv("200"), bins)
-		BringupChecksRulesRequireSuccess(t, run)
-		if run.stdout != "workload-zone vault blob: digest=digest-42 vault_ca_bundle=absent ready=true\n" || run.stderr != "" {
-			t.Fatalf("blob check output %q / %q", run.stdout, run.stderr)
-		}
-		BringupChecksRulesRequireEmptyDir(t, run.temp)
-		rows := BringupChecksRulesReadCurlLog(t, f.logFile)
-		if len(rows) != 1 {
-			t.Fatalf("blob check made %d curl calls, want 1", len(rows))
-		}
-		row := rows[0]
-		if row.url != "https://ars.example:8443/v1/blobs/digest-42:json" {
-			t.Fatalf("blob URL %q", row.url)
-		}
-		if row.hasResolve != "1" || row.resolve != resolve {
-			t.Fatalf("blob resolve has=%q value=%q", row.hasResolve, row.resolve)
-		}
-		if row.cacert != f.caFile {
-			t.Fatalf("blob read trusted %q, want CA_CERT %q", row.cacert, f.caFile)
-		}
-		if row.cert != f.arsCert || row.key != f.arsKey {
-			t.Fatalf("blob read presented cert %q key %q, want ARS read pair", row.cert, row.key)
-		}
-		if row.failWithBody != "1" {
-			t.Fatalf("blob read lacked --fail-with-body: %+v", row)
-		}
-	})
-	t.Run("missing credentials stop before curl", func(t *testing.T) {
-		f := BringupChecksRulesNewVaultFixture(t, validBlob)
-		env := f.BringupChecksRulesEnv("200")
-		env["CALLER_CERT"] = ""
-		env["CALLER_KEY"] = ""
-		env["ARS_READ_CERT"] = ""
-		env["ARS_READ_KEY"] = ""
-		run := BringupChecksRulesCall(t, "check_workload_zone_vault_blob", []string{f.configPath, resolve}, env, bins)
-		BringupChecksRulesRequireRefusal(t, run, "ARS blob readiness verification requires ARS_READ_CERT/ARS_READ_KEY or CALLER_CERT/CALLER_KEY")
-		if _, err := os.Stat(f.logFile); !os.IsNotExist(err) {
-			t.Fatalf("credential refusal made a curl call: %v", err)
-		}
-		BringupChecksRulesRequireEmptyDir(t, run.temp)
-	})
-	t.Run("invalid config stops before curl", func(t *testing.T) {
-		f := BringupChecksRulesNewVaultFixture(t, validBlob)
-		badConfig := filepath.Join(f.dir, "bad-es.json")
-		BringupChecksRulesWriteJSON(t, badConfig, map[string]any{})
-		run := BringupChecksRulesCall(t, "check_workload_zone_vault_blob", []string{badConfig, resolve}, f.BringupChecksRulesEnv("200"), bins)
-		BringupChecksRulesRequireRefusal(t, run, "runtime_config.workload_zone_vault_config_ref.digest is required")
-		if _, err := os.Stat(f.logFile); !os.IsNotExist(err) {
-			t.Fatalf("invalid config made a curl call: %v", err)
-		}
-		BringupChecksRulesRequireEmptyDir(t, run.temp)
-	})
-	for _, status := range []string{"201", "204", "206", "302", "503"} {
-		t.Run("status "+status, func(t *testing.T) {
-			f := BringupChecksRulesNewVaultFixture(t, validBlob)
-			run := BringupChecksRulesCall(t, "check_workload_zone_vault_blob", []string{f.configPath, resolve}, f.BringupChecksRulesEnv(status), bins)
-			BringupChecksRulesRequireRefusal(t, run, "HTTP "+status)
-			if run.stdout != "" {
-				t.Fatalf("status %s wrote stdout %q", status, run.stdout)
-			}
-			BringupChecksRulesRequireEmptyDir(t, run.temp)
-		})
-	}
-	t.Run("missing status is refused", func(t *testing.T) {
-		f := BringupChecksRulesNewVaultFixture(t, validBlob)
-		env := f.BringupChecksRulesEnv("200")
-		env["BCR_OMIT_WRITE_OUT"] = "1"
-		run := BringupChecksRulesCall(t, "check_workload_zone_vault_blob", []string{f.configPath, resolve}, env, bins)
-		BringupChecksRulesRequireRefusal(t, run, "status missing")
-		if run.stdout != "" {
-			t.Fatalf("missing status wrote stdout %q", run.stdout)
-		}
-		BringupChecksRulesRequireEmptyDir(t, run.temp)
-	})
-	t.Run("invalid blob answer fails", func(t *testing.T) {
-		f := BringupChecksRulesNewVaultFixture(t, []byte("ok"))
-		run := BringupChecksRulesCall(t, "check_workload_zone_vault_blob", []string{f.configPath, resolve}, f.BringupChecksRulesEnv("200"), bins)
-		BringupChecksRulesRequireRefusal(t, run, "workload-zone vault blob answer is not valid JSON")
-		if run.stdout != "" {
-			t.Fatalf("invalid blob wrote stdout %q", run.stdout)
-		}
-		BringupChecksRulesRequireEmptyDir(t, run.temp)
 	})
 }

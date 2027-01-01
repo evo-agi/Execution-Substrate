@@ -68,7 +68,7 @@ func operationalVectorReplaceProvenance(t *testing.T, wire []byte, kind string, 
 		t.Fatal("independent scope-3 header mismatch")
 	}
 	fields := operationalVectorFields(t, wire[14:], 11)
-	provenance := operationalVectorFields(t, fields[7], 6)
+	provenance := operationalVectorFields(t, fields[7], 5)
 	provenance[0], provenance[4] = []byte(kind), bytes.Clone(record)
 	fields[7] = operationalVectorObject(provenance...)
 	body := operationalVectorObject(fields...)
@@ -220,19 +220,12 @@ func operationalVectorBinding(t *testing.T, original verifiedOperationalOriginal
 	command := operationalVectorPBRecord(10, operationalVectorPBString(1, p.runtimeCommand.executable),
 		operationalVectorPBStrings(2, p.runtimeCommand.arguments))
 	var emptyMounts []byte = operationalVectorU64(0)
-	vault := p.authority.workloadVault
 	authority := operationalVectorPBRecord(14, operationalVectorPBState(1, 1),
-		operationalVectorPBString(2, p.authority.runtimeProfileName),
-		operationalVectorPBRecord(3, operationalVectorPBString(1, vault.mode), operationalVectorPBString(2, vault.address),
-			operationalVectorPBString(3, vault.authMount), operationalVectorPBString(4, vault.authRole),
-			operationalVectorPBString(5, vault.jwtAudience)),
-		operationalVectorPBString(4, p.authority.workloadZoneVaultConfigDigest),
-		operationalVectorPBRecord(5, operationalVectorPBBool(1, p.authority.trustMaterial.vaultCACert),
-			operationalVectorPBBool(2, p.authority.trustMaterial.workloadTLSBundle)))
+		operationalVectorPBString(2, p.authority.runtimeProfileName))
 	support := operationalVectorPBRecord(15, operationalVectorPBString(1, p.runtimeSupportDigest),
 		operationalVectorPBDescriptor(2, m.runtimeSupportBytes, 1))
 	job := p.jobEnvelope
-	jobRecord := operationalVectorPBRecord(17,
+	jobRecord := operationalVectorPBRecord(16,
 		operationalVectorPBString(1, job.jobType), operationalVectorPBString(2, job.groupName),
 		operationalVectorPBI64(3, int64(job.groupCount)), operationalVectorPBString(4, job.taskName),
 		operationalVectorPBString(5, job.driver), operationalVectorPBString(6, job.user),
@@ -244,23 +237,13 @@ func operationalVectorBinding(t *testing.T, original verifiedOperationalOriginal
 			operationalVectorPBI64(1, int64(job.reschedulePolicy.attempts)), operationalVectorPBBool(2, job.reschedulePolicy.unlimited),
 			operationalVectorPBI64(3, job.reschedulePolicy.delay), operationalVectorPBString(4, job.reschedulePolicy.delayFunction),
 			operationalVectorPBI64(5, job.reschedulePolicy.maxDelay)))
-	vaultState := byte(0)
-	if len(m.trust.vaultCACertBytes) != 0 {
-		vaultState = 1
-	}
-	tlsState := byte(0)
-	if len(m.trust.workloadTLSBundleBytes) != 0 {
-		tlsState = 1
-	}
-	trust := operationalVectorPBRecord(18, operationalVectorPBDescriptor(1, m.trust.vaultCACertBytes, vaultState),
-		operationalVectorPBDescriptor(2, m.trust.workloadTLSBundleBytes, tlsState))
 	canonical := bytes.Join([][]byte{
 		family, operationalVectorPBString(2, string(p.mode)), operationalVectorPBI64(3, int64(p.timeoutSeconds)),
 		operationalVectorPBI64(4, int64(p.resources.cpu)), operationalVectorPBI64(5, int64(p.resources.memoryMB)),
 		profile, primary, operationalVectorPBString(8, p.derivationSpecDigest), operationalVectorPBString(9, p.outputID),
 		command, operationalVectorPBMap(11, p.semanticEnvironment), operationalVectorPBField(12, 5, emptyMounts),
 		operationalVectorPBBool(13, p.networkAccess), authority, support,
-		operationalVectorPBI64(16, p.runtimeIdentityTmpfsSize), jobRecord, trust,
+		jobRecord,
 	}, nil)
 	header := append([]byte("ESRS-PB\x00\x01"), byte(len(keys.bindingID)>>8), byte(len(keys.bindingID)))
 	header = append(header, keys.bindingID...)
@@ -271,14 +254,12 @@ func operationalVectorBinding(t *testing.T, original verifiedOperationalOriginal
 	return append(header, mac.Sum(nil)...)
 }
 
-func operationalVectorDescriptor(content []byte, present bool) []byte {
+func operationalVectorDescriptor(content []byte) []byte {
 	result := make([]byte, 41)
-	if present {
-		result[0] = 1
-		binary.BigEndian.PutUint64(result[1:9], uint64(len(content)))
-		sum := sha256.Sum256(content)
-		copy(result[9:], sum[:])
-	}
+	result[0] = 1
+	binary.BigEndian.PutUint64(result[1:9], uint64(len(content)))
+	sum := sha256.Sum256(content)
+	copy(result[9:], sum[:])
 	return result
 }
 
@@ -323,13 +304,6 @@ func operationalVectorWire(t *testing.T, f *operationalFixture, original verifie
 	for _, option := range p.jobEnvelope.securityOptions {
 		security = append(security, []byte(option))
 	}
-	a := p.authority
-	authority := operationalVectorObject(
-		[]byte(a.runtimeProfileName),
-		[]byte(a.workloadVault.mode), []byte(a.workloadVault.address), []byte(a.workloadVault.authMount),
-		[]byte(a.workloadVault.authRole), []byte(a.workloadVault.jwtAudience),
-		[]byte(a.workloadZoneVaultConfigDigest), operationalVectorBool(a.trustMaterial.vaultCACert),
-		operationalVectorBool(a.trustMaterial.workloadTLSBundle))
 	job := p.jobEnvelope
 	jobObject := operationalVectorObject(
 		[]byte(job.jobType), []byte(job.groupName), operationalVectorU32(uint32(job.groupCount)),
@@ -348,22 +322,19 @@ func operationalVectorWire(t *testing.T, f *operationalFixture, original verifie
 		operationalVectorObject([]byte(p.derivationSpecDigest), []byte(p.outputID)),
 		operationalVectorObject([]byte(p.runtimeCommand.executable), operationalVectorSequence(arguments...)),
 		operationalVectorStringMap(p.semanticEnvironment), operationalVectorSequence(), operationalVectorBool(p.networkAccess),
-		authority, []byte(p.runtimeSupportDigest), operationalVectorU64(uint64(p.runtimeIdentityTmpfsSize)), jobObject)
+		operationalVectorObject([]byte(p.authority.runtimeProfileName)), []byte(p.runtimeSupportDigest), jobObject)
 	material := operationalVectorTLV(
 		operationalVectorPresent(bytes.Clone(m.payloadBytes)), operationalVectorPresent(bytes.Clone(m.runtimeSupportBytes)),
-		operationalVectorPresent(operationalVectorSequence()),
-		operationalVectorOptional(len(m.trust.vaultCACertBytes) != 0, bytes.Clone(m.trust.vaultCACertBytes)),
-		operationalVectorOptional(len(m.trust.workloadTLSBundleBytes) != 0, bytes.Clone(m.trust.workloadTLSBundleBytes)))
+		operationalVectorPresent(operationalVectorSequence()))
 	binding := operationalVectorBinding(t, original, f.domain.keys)
 	bindingValue := binary.BigEndian.AppendUint16(nil, uint16(len(binding)))
 	bindingValue = append(bindingValue, binding...)
 	materialIdentities := operationalVectorObject(
-		operationalVectorDescriptor(m.payloadBytes, true), operationalVectorDescriptor(m.runtimeSupportBytes, true),
-		operationalVectorSequence(), operationalVectorDescriptor(m.trust.vaultCACertBytes, len(m.trust.vaultCACertBytes) != 0),
-		operationalVectorDescriptor(m.trust.workloadTLSBundleBytes, len(m.trust.workloadTLSBundleBytes) != 0))
+		operationalVectorDescriptor(m.payloadBytes), operationalVectorDescriptor(m.runtimeSupportBytes),
+		operationalVectorSequence())
 	assessment := operationalVectorObject(bindingValue, []byte{0x3f, 0xff}, []byte{0, 0}, materialIdentities)
 	image := operationalVectorObject([]byte(p.runtimeProfile.image), r.image[:], []byte(r.imageIssuer), []byte{2}, []byte(r.datacenter))
-	placement := operationalVectorObject([]byte(r.staging), []byte(r.results), []byte(r.spireSocket),
+	placement := operationalVectorObject([]byte(r.staging), []byte(r.results),
 		[]byte(r.datacenter), operationalVectorU32(uint32(r.owner.UID)), operationalVectorU32(uint32(r.owner.GID)))
 	kind := "operational_local_v2"
 	provenanceLeaf := []byte(artifactEvidence)
@@ -372,13 +343,12 @@ func operationalVectorWire(t *testing.T, f *operationalFixture, original verifie
 		provenanceLeaf = operationalVectorSequence()
 	}
 	provenance := operationalVectorObject([]byte(kind), []byte(p.artifactDigest), []byte(p.payloadDigest),
-		[]byte(p.runtimeSupportDigest), provenanceLeaf,
-		operationalVectorObject(operationalVectorBool(a.trustMaterial.vaultCACert), operationalVectorBool(a.trustMaterial.workloadTLSBundle)))
+		[]byte(p.runtimeSupportDigest), provenanceLeaf)
 	keys := operationalVectorObject([]byte{0, 1}, []byte(f.domain.keys.bindingID), []byte(f.domain.keys.envelopeID),
 		[]byte{0, 3}, []byte{0, 3}, []byte{0, 1})
 	realm := operationalVectorObject([]byte{0, 1}, r.installation[:], operationalVectorU64(r.epoch), r.provider[:], r.spki[:],
 		[]byte(r.host), binary.BigEndian.AppendUint16(nil, r.port), []byte(r.region), []byte(r.datacenter),
-		[]byte("es-operational-v1"), []byte(r.staging), []byte(r.results), []byte(r.spireSocket), r.build[:], r.template[:])
+		[]byte("es-operational-v1"), []byte(r.staging), []byte(r.results), r.build[:], r.template[:])
 	body := operationalVectorObject(identity, intent, plan, material, assessment, image, placement, provenance, keys, []byte{3}, realm)
 	wire := binary.BigEndian.AppendUint16([]byte("ESRSPAY3"), 3)
 	wire = binary.BigEndian.AppendUint32(wire, uint32(len(body)))
@@ -401,10 +371,10 @@ func TestOperationalOriginalBindingAndCustody(t *testing.T) {
 		t.Fatalf("resolve selected fixture: %s", failure.Code)
 	}
 	if !validateOperationalPlan(request, resolved, f.domain.realm) {
-		t.Fatalf("selected fixture: mode=%q profile=%q network=%t image=%t args=%d stage=%t result=%t identity=%t owner=%t",
+		t.Fatalf("selected fixture: mode=%q profile=%q network=%t image=%t args=%d stage=%t result=%t owner=%t",
 			resolved.plan.mode, resolved.plan.runtimeProfile.name, resolved.plan.networkAccess, resolved.plan.runtimeProfile.image == f.service.cfg.Execution.BaseImage,
 			len(resolved.plan.runtimeCommand.arguments), resolved.custodyPlacement.stagingRootDir == f.domain.realm.staging,
-			resolved.custodyPlacement.resultsRootDir == f.domain.realm.results, resolved.host.spireSourceDir == filepath.Dir(f.domain.realm.spireSocket),
+			resolved.custodyPlacement.resultsRootDir == f.domain.realm.results,
 			resolved.host.owner == f.domain.realm.owner)
 	}
 	original, err := f.service.composeOperationalOriginal(ctx, request, f.domain.keys, f.domain.realm)
@@ -427,12 +397,11 @@ func TestOperationalOriginalBindingAndCustody(t *testing.T) {
 	}
 }
 
-// TestReplayPlanKeepsEachAuthorityFieldInItsPlace gives each of the nine
-// authority fields of the replay payload a value of its own, one trust flag
-// set and the other not, and checks the bytes against an encoder written for
-// the tests and the values that the reader takes from them. In the fixtures
-// both flags are equal, so an exchange of the two would show nowhere else.
-func TestReplayPlanKeepsEachAuthorityFieldInItsPlace(t *testing.T) {
+// TestReplayPlanKeepsItsAuthorityObject gives the one authority field of the
+// replay payload a value of its own and checks the bytes against an encoder
+// written for the tests and the value that the reader takes from them. No
+// other authority field is written: a run gets no identity and no Vault.
+func TestReplayPlanKeepsItsAuthorityObject(t *testing.T) {
 	f := makeOperationalFixture(t, "")
 	caller, err := newSyntheticCallerFact(f.domain.caller.String())
 	if err != nil {
@@ -446,35 +415,22 @@ func TestReplayPlanKeepsEachAuthorityFieldInItsPlace(t *testing.T) {
 	if failure != nil {
 		t.Fatalf("resolve selected fixture: %s", failure.Code)
 	}
-	for _, trust := range []stagedWorkloadTrustMaterial{{vaultCACert: true}, {workloadTLSBundle: true}} {
-		plan := resolved.plan
-		plan.authority = resolvedAuthorityPlan{
-			runtimeProfileName: "authority-profile",
-			workloadVault: resolvedWorkloadVaultPlan{
-				mode: "authority-mode", address: "authority-address", authMount: "authority-mount",
-				authRole: "authority-role", jwtAudience: "authority-audience",
-			},
-			workloadZoneVaultConfigDigest: "authority-digest",
-			trustMaterial:                 trust,
-		}
-		encoder := privateReplayEncoder{}
-		wire := encoder.plan(plan)
-		if encoder.err != nil {
-			t.Fatal(encoder.err)
-		}
-		want := operationalVectorObject([]byte("authority-profile"), []byte("authority-mode"), []byte("authority-address"),
-			[]byte("authority-mount"), []byte("authority-role"), []byte("authority-audience"), []byte("authority-digest"),
-			operationalVectorBool(trust.vaultCACert), operationalVectorBool(trust.workloadTLSBundle))
-		if !bytes.Contains(wire, want) {
-			t.Errorf("trust %+v: the plan does not hold the authority object %x", trust, want)
-		}
-		facts, err := (&privateReplayReader{}).plan(wire)
-		if err != nil {
-			t.Fatalf("trust %+v: read the plan back: %v", trust, err)
-		}
-		if facts.authority != plan.authority {
-			t.Errorf("read back the authority %+v, want %+v", facts.authority, plan.authority)
-		}
+	plan := resolved.plan
+	plan.authority = resolvedAuthorityPlan{runtimeProfileName: "authority-profile"}
+	encoder := privateReplayEncoder{}
+	wire := encoder.plan(plan)
+	if encoder.err != nil {
+		t.Fatal(encoder.err)
+	}
+	if want := operationalVectorObject([]byte("authority-profile")); !bytes.Contains(wire, want) {
+		t.Errorf("the plan does not hold the authority object %x", want)
+	}
+	facts, err := (&privateReplayReader{}).plan(wire)
+	if err != nil {
+		t.Fatalf("read the plan back: %v", err)
+	}
+	if facts.authority != plan.authority {
+		t.Errorf("read back the authority %+v, want %+v", facts.authority, plan.authority)
 	}
 }
 

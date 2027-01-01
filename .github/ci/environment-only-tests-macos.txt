@@ -250,11 +250,11 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationTakesWhatVaultSet
 # it as root.
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
 
-# The test that the ES upgrade's drop-retired-profile keeps es.json's owner
+# The test that the ES upgrade's drop-retired-settings keeps es.json's owner
 # and group gives the file to another account, which needs root. The macOS
 # runner runs the tests without root, so it skips itself. go.yml runs it as
 # root.
-skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESDropRetiredProfileKeepsTheOwnerAsRoot
+skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESDropRetiredSettingsKeepsTheOwnerAsRoot
 
 # The test that the host updates refuse a host where one of Nomad's or the
 # update window's files or folders is not root's alone gives them to another
@@ -307,13 +307,9 @@ skips-itself execution-substrate/scripts TestServiceUpgradeDoesNotGoByAnotherAcc
 skips-itself execution-substrate/scripts TestSupportedLocalRendererWritesEachValueWhereItBelongs
 skips-itself execution-substrate/scripts TestSupportedLocalSetupKeepsWhatTheLaunchersMountBelowTheProofFolder
 
-# The tests of the files that the supported-local setup writes secrets into
-# source scripts/72_supported_local_setup.sh, which runs on Linux; a Mac runs
-# it in its Lima guest. They skip themselves on any other system. go.yml runs
-# all four.
-skips-itself execution-substrate/scripts TestSupportedLocalSecretFilesAreMadePrivate
-skips-itself execution-substrate/scripts TestSupportedLocalSecretFilesRefuseAnExistingName
-skips-itself execution-substrate/scripts TestSupportedLocalSetupStopsWithoutAJoinToken
+# The test of the mode of the supported-local setup's TLS keys sources
+# scripts/72_supported_local_setup.sh, which runs on Linux; a Mac runs it in
+# its Lima guest. It skips itself on any other system. go.yml runs it.
 skips-itself execution-substrate/scripts TestSupportedLocalLeafKeysAreMadePrivate
 
 # The tests of the Vault that the same setup and the bring-up runbook start for

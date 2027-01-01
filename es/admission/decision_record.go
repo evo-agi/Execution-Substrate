@@ -22,7 +22,9 @@ const (
 )
 
 // The stages an entry of the record names: where ES stopped
-// (.docs/execution_lifecycle/contracts.md, section 5C).
+// (.docs/execution_lifecycle/contracts.md, section 5C). stageWorkloadVault
+// belongs to version v1 of the entry, and ES never stops there: it reads no
+// workload-zone Vault configuration, because no run has an identity.
 const (
 	stageRequest       = "request"
 	stageRuntime       = "runtime"

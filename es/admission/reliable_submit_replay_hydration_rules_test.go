@@ -662,17 +662,6 @@ func TestReplayHydrationScopedPayloadRules(t *testing.T) {
 		})
 	}
 }
-func replayRulePlanAuthority(overrides map[int][]byte) []byte {
-	values := [][]byte{
-		[]byte("profile"), []byte("vault_identity_jwt"), []byte("address"), []byte("auth-mount"),
-		[]byte("auth-role"), []byte("audience"), []byte("zone-digest"),
-		replayRuleBool(false), replayRuleBool(false),
-	}
-	for id, value := range overrides {
-		values[id-1] = value
-	}
-	return replayRuleObj(values...)
-}
 func replayRulePlanJob(overrides map[int][]byte) []byte {
 	values := [][]byte{
 		[]byte("batch"), []byte("group"), replayRuleU32(1), []byte("task"),
@@ -706,8 +695,8 @@ func TestReplayHydrationPlanRules(t *testing.T) {
 		{"plan cpu zero", replace(3, replayRuleObj(replayRuleU32(0), replayRuleU32(1)))},
 		{"plan memory zero", replace(3, replayRuleObj(replayRuleU32(1), replayRuleU32(0)))},
 		{"plan mount object count", replace(9, replayRuleSeq(replayRuleObj([]byte("a"), []byte("b"), []byte("c"), []byte("d"), replayRuleBool(true), []byte("x"))))},
-		{"job group count zero", replace(14, replayRulePlanJob(map[int][]byte{3: replayRuleU32(0)}))},
-		{"job security options count", replace(14, replayRulePlanJob(map[int][]byte{
+		{"job group count zero", replace(13, replayRulePlanJob(map[int][]byte{3: replayRuleU32(0)}))},
+		{"job security options count", replace(13, replayRulePlanJob(map[int][]byte{
 			8: replayRuleSeq(replayRuleMakeItems(33)...)}))},
 	}
 	for _, tc := range refuse {
@@ -1070,8 +1059,6 @@ func TestReplayFormatEncoderPlanFieldLimits(t *testing.T) {
 			})},
 		{"authority profile name max (direct encoder.plan)", "plan.authority.runtimeProfileName", 4096,
 			planLimit(func(p *resolvedExecutionPlan, n uint64) { p.authority.runtimeProfileName = rep("p", int(n)) })},
-		{"authority vault address max (direct encoder.plan)", "plan.authority.workloadVault.address", 4096,
-			planLimit(func(p *resolvedExecutionPlan, n uint64) { p.authority.workloadVault.address = rep("a", int(n)) })},
 		{"job security options count max (direct encoder.plan)", "plan.jobEnvelope.securityOptions", 32,
 			planLimit(func(p *resolvedExecutionPlan, n uint64) {
 				p.jobEnvelope.securityOptions = make([]string, int(n))
@@ -1112,8 +1099,16 @@ func TestReplayFormatEncoderMaterialFieldLimits(t *testing.T) {
 	}
 	identitiesLimit := func(mutate func(*bindingMaterialIdentities, uint64)) func(uint64) ([]byte, error) {
 		return func(n uint64) ([]byte, error) {
-			var identities bindingMaterialIdentities
+			// Every descriptor of a stored original says whether the material is there.
+			none := bindingMaterialDescriptor{state: bindingStateInapplicable}
+			identities := bindingMaterialIdentities{primary: none, support: none}
 			mutate(&identities, n)
+			for i := range identities.mounts {
+				identities.mounts[i].compressed = none
+				for j := range identities.mounts[i].entries {
+					identities.mounts[i].entries[j].content = none
+				}
+			}
 			e := privateReplayEncoder{}
 			out := e.materialIdentities(identities)
 			return out, e.err
@@ -1245,8 +1240,6 @@ func TestReplayFormatEncoderOtherFieldLimits(t *testing.T) {
 			placementLimit(func(r *resolvedExecution, n uint64) { r.host.owner.GID = int(n) })},
 		{"placement staging path max (direct encoder.placement)", "custodyPlacement.stagingRootDir", 4096,
 			placementLimit(func(r *resolvedExecution, n uint64) { r.custodyPlacement.stagingRootDir = rep("s", int(n)) })},
-		{"placement spire path max (direct encoder.placement)", "host.spireSourceDir", 4096,
-			placementLimit(func(r *resolvedExecution, n uint64) { r.host.spireSourceDir = rep("s", int(n)) })},
 		{"provenance mount digest max (direct encoder.provenance)", "plan.mounts[].artifactDigest", 256,
 			provenanceLimit(func(r *resolvedExecution, n uint64) {
 				r.plan.mounts = []resolvedMountPlan{{artifactDigest: rep("d", int(n))}}
@@ -1392,7 +1385,7 @@ func TestReplayHydrationPlanFieldLimits(t *testing.T) {
 			func(n uint64) []byte {
 				return replace(7, replayRuleObj([]byte(rep("e", int(n))), replayRuleSeq()))
 			}},
-		{"plan arguments count max (direct reader.plan)", "plan.runtimeCommand.arguments", 112,
+		{"plan arguments count max (direct reader.plan)", "plan.runtimeCommand.arguments", 113,
 			func(n uint64) []byte {
 				return replace(7, replayRuleObj([]byte("e"), replayRuleSeq(replayRuleMakeItems(int(n))...)))
 			}},
@@ -1427,39 +1420,33 @@ func TestReplayHydrationPlanFieldLimits(t *testing.T) {
 			}},
 		{"authority profile name max (direct reader.plan)", "plan.authority.runtimeProfileName", 4096,
 			func(n uint64) []byte {
-				return replace(11, replayRulePlanAuthority(map[int][]byte{1: []byte(rep("p", int(n)))}))
-			}},
-		{"authority vault address max (direct reader.plan)", "plan.authority.workloadVault.address", 4096,
-			func(n uint64) []byte {
-				return replace(11, replayRulePlanAuthority(map[int][]byte{3: []byte(rep("a", int(n)))}))
+				return replace(11, replayRuleObj([]byte(rep("p", int(n)))))
 			}},
 		{"plan support digest max (direct reader.plan)", "plan.runtimeSupportDigest", 256,
 			func(n uint64) []byte { return replace(12, []byte(rep("d", int(n)))) }},
-		{"plan tmpfs size max (direct reader.plan)", "plan.runtimeIdentityTmpfsSize", 4294967295,
-			func(n uint64) []byte { return replace(13, replayRuleU64(n)) }},
 		{"job type max (direct reader.plan)", "plan.jobEnvelope.jobType", 64,
 			func(n uint64) []byte {
-				return replace(14, replayRulePlanJob(map[int][]byte{1: []byte(rep("j", int(n)))}))
+				return replace(13, replayRulePlanJob(map[int][]byte{1: []byte(rep("j", int(n)))}))
 			}},
 		{"job group count max (direct reader.plan)", "plan.jobEnvelope.groupCount", 2147483647,
 			func(n uint64) []byte {
-				return replace(14, replayRulePlanJob(map[int][]byte{3: replayRuleU32(uint32(n))}))
+				return replace(13, replayRulePlanJob(map[int][]byte{3: replayRuleU32(uint32(n))}))
 			}},
 		{"job security option bytes max (direct reader.plan)", "plan.jobEnvelope.securityOptions[]", 4096,
 			func(n uint64) []byte {
-				return replace(14, replayRulePlanJob(map[int][]byte{8: replayRuleSeq([]byte(rep("s", int(n))))}))
+				return replace(13, replayRulePlanJob(map[int][]byte{8: replayRuleSeq([]byte(rep("s", int(n))))}))
 			}},
 		{"job signed int max (direct reader.plan)", "plan.jobEnvelope.restartPolicy.interval", 9223372036854775807,
 			func(n uint64) []byte {
-				return replace(14, replayRulePlanJob(map[int][]byte{11: replayRuleU64(n)}))
+				return replace(13, replayRulePlanJob(map[int][]byte{11: replayRuleU64(n)}))
 			}},
 		{"job restart attempts max (direct reader.plan)", "plan.jobEnvelope.restartPolicy.attempts", 2147483647,
 			func(n uint64) []byte {
-				return replace(14, replayRulePlanJob(map[int][]byte{9: replayRuleU32(uint32(n))}))
+				return replace(13, replayRulePlanJob(map[int][]byte{9: replayRuleU32(uint32(n))}))
 			}},
 		{"job reschedule attempts max (direct reader.plan)", "plan.jobEnvelope.reschedulePolicy.attempts", 2147483647,
 			func(n uint64) []byte {
-				return replace(14, replayRulePlanJob(map[int][]byte{13: replayRuleU32(uint32(n))}))
+				return replace(13, replayRulePlanJob(map[int][]byte{13: replayRuleU32(uint32(n))}))
 			}},
 	}
 	for _, tc := range cases {
@@ -1525,10 +1512,6 @@ func TestReplayHydrationMaterialFieldLimits(t *testing.T) {
 				entry := replayRuleEntry("file", false, 0o644, make([]byte, int(n)), true)
 				return replace(3, replayRuleSeq(replayRuleArchive([]byte{}, replayRuleSeq(entry))), true)
 			}},
-		{"material vault CA max (direct reader.material)", "material.trust.vaultCACertBytes", 262144,
-			func(n uint64) []byte { return replace(4, make([]byte, int(n)), true) }},
-		{"material workload TLS max (direct reader.material)", "material.trust.workloadTLSBundleBytes", 262144,
-			func(n uint64) []byte { return replace(5, make([]byte, int(n)), true) }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

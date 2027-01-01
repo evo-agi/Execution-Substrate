@@ -210,15 +210,10 @@ func (f *runRecordFixture) requireNoRunRecord() {
 	}
 }
 
-// comparableSubmitResult removes the run-specific values that two fresh
-// fixtures draw differently from the run ID.
-func comparableSubmitResult(result SubmitResult, runID string) SubmitResult {
+// comparableSubmitResult removes the run ID, which two fresh fixtures draw
+// differently.
+func comparableSubmitResult(result SubmitResult) SubmitResult {
 	result.RunID = ""
-	if result.AuthorityHandoff != nil {
-		handoff := *result.AuthorityHandoff
-		handoff.IdentityHandoff.EndpointURI = strings.ReplaceAll(handoff.IdentityHandoff.EndpointURI, runID, "<run>")
-		result.AuthorityHandoff = &handoff
-	}
 	return result
 }
 
@@ -659,7 +654,7 @@ func TestSubmitRecordsHandoffOnlyWhenNomadAcceptedTheJob(t *testing.T) {
 				if refusal != nil || baselineRefusal != nil {
 					t.Fatalf("refusal %+v, baseline refusal %+v, want the same success", refusal, baselineRefusal)
 				}
-				if !reflect.DeepEqual(comparableSubmitResult(result, result.RunID), comparableSubmitResult(baselineResult, baselineResult.RunID)) {
+				if !reflect.DeepEqual(comparableSubmitResult(result), comparableSubmitResult(baselineResult)) {
 					t.Fatalf("result %+v, want the answer without a run record %+v", result, baselineResult)
 				}
 			}
@@ -866,7 +861,7 @@ func TestSubmitHandoffFailureKeepsAnswerAndLogsOneLine(t *testing.T) {
 		if baselineRefusal != nil || !baselineResult.Success {
 			t.Fatalf("control submit: result %+v, refusal %+v", baselineResult, baselineRefusal)
 		}
-		if !reflect.DeepEqual(comparableSubmitResult(result, result.RunID), comparableSubmitResult(baselineResult, baselineResult.RunID)) {
+		if !reflect.DeepEqual(comparableSubmitResult(result), comparableSubmitResult(baselineResult)) {
 			t.Fatalf("result %+v, want the answer without a run record %+v", result, baselineResult)
 		}
 		if f.nomad.count() != 1 || f.jobRequests.Load() != 1 {

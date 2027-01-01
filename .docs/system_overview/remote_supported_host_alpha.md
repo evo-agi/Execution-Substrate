@@ -106,10 +106,10 @@ Milestone 1 preserves these current boundaries:
 
 - Nomad remains lifecycle authority after ES submission.
 - ES remains a lifecycle projector, not a parallel scheduler.
-- The raw SPIRE Workload API socket remains helper-private.
-- Workloads see `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, not the raw SPIRE Workload
-  API socket.
-- Workload-side Vault credential acquisition remains preserved.
+- No run gets the raw SPIRE Workload API socket or the folder that holds it.
+- A run with an identity, which WI-3e brings, sees
+  `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, not the raw SPIRE Workload API socket, and
+  logs in to Vault itself.
 - ES does not fetch, mint, broker, store, rotate, parse, or validate Vault
   tokens.
 - Infrastructure Manager support bundles and readiness/support artifacts remain
@@ -149,10 +149,10 @@ Milestone 1 boundary posture matrix:
 | Surface | Posture | Rationale | Current evidence | Removal condition | Explicit non-claim |
 | --- | --- | --- | --- | --- | --- |
 | Nomad host client/server substrate | `blocker` | Remote Alpha still depends on a pre-managed non-dev Linux Nomad client/server. Upstream least-privilege guidance is to keep Nomad servers as narrow as feasible, but the Linux Nomad client remains a root-managed isolation boundary today and a rootless client is not the current supported/well-tested repo posture. | Remote Alpha doctor vocabulary still treats `nomad_ready` as an environment gate, the supported-path docs still require a pre-managed Nomad baseline, and the landed ES happy paths still hand lifecycle authority to Nomad. | Revisit only if a later separately documented substrate decision proves a supported client posture that does not depend on an unsupported rootless-client assumption while preserving Nomad as lifecycle authority. | Milestone 1 does not claim a rootless Nomad client or full Nomad least-privilege closeout. |
-| SPIRE raw-socket traversal and selector posture | `accepted MVP compatibility edge` | The workload-visible contract is already narrowed to `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, but the helper-private raw SPIRE path and the broad root selector scope remain explicit compatibility edges rather than a finished least-privilege identity model. | The runtime-identity helper proof slice and runtime-helper tests keep the raw SPIRE path out of workload env; the retired ES service-user route provides no current evidence. | Revisit only through the later runtime-boundary redesign seam after a narrower helper principal or equivalent traversal model is documented and re-proved. Workstream F slice F1 removes the broad root selector scope with WI-3 and keeps the helper-private raw SPIRE path. | Workloads do not receive the raw SPIRE Workload API socket, and this milestone does not claim final SPIRE selector least privilege. |
-| Vault workload-side auth / workload-zone handoff | `accepted MVP compatibility edge` | The least-privilege direction is workload-side credential acquisition without ES token brokerage. Remote Alpha preserves that handoff boundary; where Vault host posture is operator-owned, the intended direction is a dedicated unprivileged Vault service account rather than root, but Milestone 1 does not widen ES contracts into full remote Vault lifecycle authority. | Useful credential flow completion is already landed, `sudo scripts/remote_alpha_vault_workload_auth_check.sh` records bounded host-local evidence, and the current `authority_handoff` plus `readiness_not_claimed.*` vocabulary preserve non-brokering, workload-side auth. | Revisit only if a later documented boundary change keeps workload-side auth intact and preserves the no-token-brokerage rule. | ES does not broker Vault tokens, and Vault/readiness summaries do not by themselves prove runtime-profile readiness or governed execution proof. |
-| ES runtime helper | `accepted MVP compatibility edge` | The current helper isolates privileged runtime bootstrap from the long-lived ES service path, but it still starts from root and therefore remains a bounded compatibility edge rather than a full runtime de-root result. | The runtime-identity helper proof slice, helper-death/task-fatal behavior, and the remote helper summary all prove the current fail-closed helper boundary. | Revisit only if a later redesign re-proves equivalent runtime identity delivery, workload launch, and result-path guarantees with a narrower startup privilege model. | Milestone 1 does not claim rootless helper startup or full ES/runtime de-root. |
-| Nomad task user | `accepted MVP compatibility edge` | The current runtime companion still needs task-start `0:0` so it can create the helper-private SPIRE boundary and exec the workload as fixed non-root `10000:10000`. | The current remote/runtime helper proof and the landed ES happy path still rely on the present task-start contract, and the docs keep `User: "0:0"` explicit rather than implied. | Revisit only as part of a broader runtime-boundary redesign that re-derives helper launch, workload launch, and SPIRE/Vault handoff together. | The current posture is not non-root task launch and not rootless workload orchestration. |
+| SPIRE raw-socket traversal and selector posture | `accepted MVP compatibility edge` | No run has a workload identity, so no run gets the SPIRE Workload API socket. The broad root selector scope matters only on a host that still has the shared SPIRE entry. | `TestNoRunIsHandedAnIdentityOrAVault` in `es/admission` finds no mount from outside a run's own folder in any kind of run. Retired existing-host migration artifacts are historical evidence only and are not current boundary proof. | The last step of WI-3b deletes the shared entry on such a host. WI-3d registers one entry per name instead, for one container label, and keeps the raw SPIRE path private to the helper. | Workloads do not receive the raw SPIRE Workload API socket, and this milestone does not claim final SPIRE selector least privilege. |
+| Vault workload-side auth / workload-zone handoff | `accepted MVP compatibility edge` | ES gives no run a login for Vault today. For a run with an identity, the least-privilege direction is workload-side credential acquisition without ES token brokerage. Where Vault host posture is operator-owned, the intended direction is a dedicated unprivileged Vault service account rather than root, but Milestone 1 does not widen ES contracts into full remote Vault lifecycle authority. | `authority_handoff` reports that the run has no identity, and `sudo scripts/remote_alpha_vault_workload_auth_check.sh` still records bounded host-local evidence about the shared role, with the `readiness_not_claimed.*` vocabulary. | Revisit only if a later documented boundary change keeps workload-side auth intact and preserves the no-token-brokerage rule. | ES does not broker Vault tokens, and Vault/readiness summaries do not by themselves prove runtime-profile readiness or governed execution proof. |
+| ES runtime supervisor and helper | `accepted MVP compatibility edge` | The supervisor isolates privileged runtime bootstrap from the long-lived ES service path, but it still starts from root and therefore remains a bounded compatibility edge rather than a full runtime de-root result. No run starts the identity helper today. | Tests of `es/runtimehelper` and of the default profile in `es/app` prove the current fail-closed boundary. | Revisit only if a later redesign re-proves equivalent workload launch, result-path guarantees and, once WI-3e brings it back, runtime identity delivery with a narrower startup privilege model. | Milestone 1 does not claim rootless supervisor startup or full ES/runtime de-root. |
+| Nomad task user | `accepted MVP compatibility edge` | The supervisor still needs task-start `0:0` so it can prepare the run's folders and exec the workload as fixed non-root `10000:10000`. | The landed happy path still uses the current job-spec model, job-spec tests preserve `User: "0:0"`, and the supervisor/workload-boundary tests still depend on that task-start contract. | Revisit only as part of a broader runtime-boundary redesign that re-derives supervisor launch, workload launch, and SPIRE/Vault handoff together. | The current posture is not non-root task launch and not rootless workload orchestration. |
 | Evidence/support artifacts | `accepted MVP compatibility edge` | Privilege-sensitive host evidence collection may still be necessary, but it must stay outside ES/CP authority boundaries and must not backdoor a broader runtime claim. | Remote doctor output, support-bundle summaries, staged-helper records, apply summaries, and the combined readiness report are all already documented as evidence/projection/provenance only. | Revisit only if later operator tooling reduces privileged collection without weakening the non-authority and non-proof boundary. | Support bundles, readiness reports, and apply summaries are not ES/CP/IM authority and are not governed execution proof by themselves. |
 
 ## Remote Runtime/Security Boundary Checker
@@ -5051,8 +5051,8 @@ deeply for the check to read, or whose `tls.client_ca_file` is not a clean
 absolute path (ES reads a relative one from its own working directory). A
 current config the check cannot read, one that is not JSON at all included,
 blocks `rollback` and `restore` until it is fixed by hand; a missing one
-reads as empty. `apply`, `rollback`, `restore` and `drop-retired-profile`
-hold the helper's lock
+reads as empty. `apply`, `rollback`, `restore`, `drop-retired-settings` and
+`put-back-identity-settings` hold the helper's lock
 (`/run/execution-substrate-remote-alpha-user-identity.lock`) from their first
 read of these files to their last write, so no `allow` or `revoke` lands in
 between; while a run of the helper holds it, they refuse and change nothing,
@@ -6746,7 +6746,12 @@ The required operator flow for this binary-deployment surface is:
    `es.json` no longer lets apply probe ES, both are blockers too, never a
    pass that was not observed. Either way the installed binaries stay in
    place, and the summary of an apply that installed them holds the backup
-   path and rollback notes.
+   path and rollback notes. When the deployment came right after
+   `drop-retired-settings`, the way back starts with
+   `put-back-identity-settings --backup-dir <dir>` ("The retired settings"
+   below), because the ES before it does not start without those settings. The
+   rollback notes say so first, and for which case. After any later
+   deployment, leave that step out: the ES before it refuses those settings.
    Apply also reads the program that the main process of `es.service` runs,
    from `/proc/<MainPID>/exe`, since a file can change on disk while the old
    program keeps running. When that program is not the payload's `es`, or
@@ -8553,10 +8558,15 @@ Operator interface:
   runs the same checks, then the steps below.
 - `sudo scripts/remote_alpha_upgrade_es.sh rollback --backup-dir <dir>`
   puts a backup back.
-- `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-profile` takes the
-  retired runtime profile `control-plane-normal-shell/v1` out of the
-  installed `es.json` ("The retired runtime profile" below). With
+- `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes the
+  settings of what current ES no longer has out of the installed `es.json`:
+  those of the retired runtime profile `control-plane-normal-shell/v1` and of the
+  shared workload identity ("The retired settings" below). With
   `--dry-run` it only prints what it would take out.
+- `sudo scripts/remote_alpha_upgrade_es.sh put-back-identity-settings --backup-dir <dir>`
+  puts the settings of the shared workload identity, and nothing else, back
+  into the installed `es.json` from a backup of `drop-retired-settings`, for an
+  older ES that does not start without them ("The retired settings" below).
 
 Hand the clone and the payload to root before `check` (`chown -R root:root`)
 so that no other account can change them between the check and the run;
@@ -8571,7 +8581,7 @@ own:
 | --- | --- | --- |
 | `/etc/nomad.d/nomad.hcl` | the box's file after the lock and the host-network repair of 2026-11-24 (SHA-256 `ea333055…5163`, 1126 bytes) | that file with the `tls` block of `scripts/70_linux_setup.sh` appended |
 | `/etc/nomad.d/tls` | absent | `root:root 0755`, holding exactly `ca.pem`, `server.pem` and `server-key.pem`, which pass the setup's `nomad_tls_material_ok` |
-| `/etc/execution-substrate/es.json` | the box build's 49 key paths, of which the five of the retired runtime profile may be gone, and the four that ES PR #54's upgrade added (`nomad.token_file` `/etc/execution-substrate/nomad-acl/es-token`, `execution.retained_result_auth` `{store_id: remote-alpha, key_id: k1, key_file: /etc/execution-substrate/retained-result-auth/es.key}`), with `nomad.base_url` `http://127.0.0.1:4646` | the same without the five of the retired runtime profile and with today's workload grants, with `nomad.base_url` `https://127.0.0.1:4646` and `nomad.server_name` `server.global.nomad`, `nomad.root_ca_file` `/etc/nomad.d/tls/ca.pem` and `nomad.server_spki_sha256` the SHA-256 of the public key of the certificate on disk |
+| `/etc/execution-substrate/es.json` | the box build's 49 key paths, of which the eight of the retired settings may be gone, and the four that ES PR #54's upgrade added (`nomad.token_file` `/etc/execution-substrate/nomad-acl/es-token`, `execution.retained_result_auth` `{store_id: remote-alpha, key_id: k1, key_file: /etc/execution-substrate/retained-result-auth/es.key}`), with `nomad.base_url` `http://127.0.0.1:4646` | the same without the eight of the retired settings and with today's workload grants, with `nomad.base_url` `https://127.0.0.1:4646` and `nomad.server_name` `server.global.nomad`, `nomad.root_ca_file` `/etc/nomad.d/tls/ca.pem` and `nomad.server_spki_sha256` the SHA-256 of the public key of the certificate on disk |
 | `es` and `es-runtime-support` | clean builds of `16cbf739` by their own Go build info | the verified payload's builds of `<commit>` |
 
 On `locked-http`, `check` reports what `apply` will change. On `https` for
@@ -8672,8 +8682,8 @@ binary deployment ("Remote ES Binary Deployment Surface").
    `nomad.server_name`, `nomad.root_ca_file` and `nomad.server_spki_sha256`
    added after it, today's workload grants
    (`.docs/system_overview/configuration.md`, `admission_policy`) added and
-   the retired runtime profile taken out, and nothing else changed, after the
-   new ES's `config.Load` accepts it; requires the retained-result key and ES's token
+   the retired settings taken out, and nothing else changed, after the new
+   ES's `config.Load` accepts it; requires the retained-result key and ES's token
    file to be ES's own; then installs `es` and `es-runtime-support`
    (`root:root 0755`). Every file is replaced by one rename.
 7. starts ES and verifies: within 60 seconds ES is active, ES's and AGS's
@@ -8740,9 +8750,9 @@ five of them and then the number of the others. Before it stops anything,
 namespace to a CA that ES's client CA file holds, or the user CA to `user`,
 or that would put back a `user/` allowlist entry `es.json` no longer lists;
 no backup may hold the client CA file, so the user identity helper's binding and its CA
-must not come apart. `apply`, `rollback`, `restore` and
-`drop-retired-profile` hold the helper's lock throughout ("ES upgrade rollback interaction" in the user identity
-section). It refuses a backup of ES PR #54's upgrade
+must not come apart. `apply`, `rollback`, `restore`, `drop-retired-settings`
+and `put-back-identity-settings` hold the helper's lock throughout ("ES upgrade
+rollback interaction" in the user identity section). It refuses a backup of ES PR #54's upgrade
 (schema v1), which the script at `16cbf739` restores. Output that can no
 longer be written never stops either one: a terminal that hangs up sends
 `SIGHUP`, so `apply` rolls back, while a closed output pipe alone does not,
@@ -8776,46 +8786,102 @@ a secret from Vault fails, while the ES answers as ready. The runbook
 "Rolling ES back", says how to find out before a rollback and what the ways out
 are.
 
-### The retired runtime profile
+### The retired settings
 
-A box that an earlier upgrade moved to HTTPS still has the retired profile
-in its `es.json`: the block
-`execution.runtime_profiles.control_plane_normal_shell`, and a workload grant
-for the profile where someone wrote one. Current ES refuses such a file, so
-`drop-retired-profile` has to run before the ES binary deployment brings a
-current ES; the deployment's config check stops it otherwise.
+Current ES refuses an `es.json` that still has a setting of something ES no
+longer has. A box that an earlier upgrade moved to HTTPS still has two kinds:
 
-`drop-retired-profile` takes out that block, also when it is disabled, and
-every grant whose `runtime_profile` is `control-plane-normal-shell/v1`. It
-leaves the config of any other profile alone, and takes out the key
-`execution.runtime_profiles` when no other profile is in it. It adds nothing: the
-box's ES already enforces grants, so a grant that is not in the file is a
-network that the caller does not have. It keeps every other key, value and
-grant, the key order, and the file's owner, group and mode. It does not take
-the caller `service/control-plane` out of an allowlist, nor a grant that
-names that caller for another profile: the owner does both by hand.
+- the retired runtime profile: the block
+  `execution.runtime_profiles.control_plane_normal_shell`, and a workload
+  grant for the profile where someone wrote one;
+- the shared workload identity: `runtime_config`,
+  `workload_vault_auth`, `execution.spire_workload_api_socket_path` and, where
+  someone set it, `execution.runtime_identity_tmpfs_size`.
+
+So `drop-retired-settings` has to run before the ES binary deployment brings
+a current ES; the deployment's config check stops it otherwise. An ES that
+still gives runs that identity does not start on the result, so do not restart
+ES between this command and the deployment. Copying the folder that `state.dir`
+names takes a restart (step 3 of the ES binary deployment), so make that copy
+before this command. To go back to such an ES, where that is possible (below),
+put the settings of that identity back first
+(`put-back-identity-settings --backup-dir <dir>`), then the old binaries.
+
+`drop-retired-settings` takes out that block, also when it is disabled, every
+grant whose `runtime_profile` is `control-plane-normal-shell/v1`, and those
+settings of the shared identity. It leaves the config of any other profile
+alone, and takes out the key `execution.runtime_profiles` when no other profile
+is in it. It adds nothing: the box's ES already enforces grants, so a grant
+that is not in the file is a network that the caller does not have. It keeps
+every other key, value and grant, the key order, and the file's owner, group
+and mode. It does not take the caller `service/control-plane` out of an
+allowlist, nor a grant that names that caller for another profile: the owner
+does both by hand.
 
 It holds the user identity helper's lock from its first read to its last
 write, copies `es.json` into a new folder
-`/var/backups/execution-substrate-es-upgrade/<UTC time>-drop-retired-profile`
+`/var/backups/execution-substrate-es-upgrade/<UTC time>-drop-retired-settings`
 (root, 0700), replaces `es.json` in one rename, and prints what it took out
 and the folder. When there is nothing to take out it writes nothing and prints
-no folder. It refuses an `es.json` that is a link, that is not JSON, or that
-Go could read otherwise than it does. It restarts nothing. An ES from before
-the profile was retired accepts the file too, so restart ES on it before the
-deployment to see that. `restore --backup-dir <dir>` puts the old file back,
-which only such an older ES accepts; `rollback` refuses that folder, because
-it does not hold what `apply` backs up.
+no folder. It refuses an `es.json` that is a link, that is not JSON, that has
+a key twice in one object, or that has a key of anything but lower-case ASCII
+letters, digits and `_` at the top level or in `tls`, `security` or
+`authorization`. It restarts nothing. `restore` and `rollback` refuse that
+backup by its manifest, so also when its folder was copied or has another name:
+the older `es.json` in it may lack a limit that the owner has set since, or
+allow what the owner has taken away since, so it does not go back whole.
+
+`put-back-identity-settings --backup-dir <that folder>` puts the settings of
+the shared identity that the older file has into `es.json`, and nothing else of
+that file: not the retired runtime profile, nor a grant for it. Whatever
+`es.json` has now stays as it is, also a setting of that identity that is there
+already. Current ES refuses the result. The command refuses a backup without
+any of these settings, and an `es.json` that `drop-retired-settings` refuses. It
+keeps the file's owner, group and mode, and it restarts nothing. It makes no
+backup: `drop-retired-settings` takes the settings out again.
+
+This way back is only for an ES built from `eb7fb11d` (ES PR #381) or later. An
+older one does not start beside the AGS and EGS of now, because they sign
+another way since ([contracts.md](contracts.md), section 3, "Signed
+statements"). These steps are not enough for it, so keep the current ES. Do not
+put an older `egs.json` back to make it start: that can lift every revocation
+made since.
+
+Going back to such an ES gives more than the current ES does:
+
+- Every run on `static-script/default` has the shared identity again, whoever
+  submits it, and with it a login for the workload-zone Vault that reads
+  whatever any other such run can. That holds for a run without a network too:
+  it cannot reach that Vault itself, but it can pass the login on.
+- It lacks every other limit that a later ES added.
+
+So take every caller who may not read those secrets out of `es.json` first,
+also one without a network grant. Whoever was let in since always goes out. The
+command refuses while `es.json` has an allowlist entry, a workload grant or an
+egress lane that the older file does not have exactly so, and names up to five
+of them. One that was only made narrower counts too. The command sees only
+`es.json`. A caller that got its certificate since, under an entry that both
+files have, does not show there: take that entry out too. Take a user name out
+with the user identity helper's `revoke`, and the rest by hand. Where one of
+them has to stay, keep the current ES. To keep the current ES after this
+command, run `drop-retired-settings` again.
+
+An older ES refuses a setting that it does not know, and does not start. Do not
+take only that setting out of `es.json`: it can be a limit, and the older ES
+would then run without it. Take out with it whatever it limits, such as a grant
+for `agent/v1` with the settings of that profile, and put nothing in its place.
+Apart from the shared identity, the changed file may allow nobody more than the
+current one does; where that is not possible, keep the current ES.
 
 `migrate-config`, the step of `apply` that writes the grants, changes nothing
 in an `es.json` that already reaches Nomad over HTTPS: it refuses one that
-still has the retired profile or has no workload grants.
+still has a retired setting or has no workload grants.
 
 ### Tests
 
 The tests (`scripts/remote_alpha_upgrade_es_test.go`,
 `scripts/remote_alpha_upgrade_es_host_test.go`,
-`scripts/remote_alpha_upgrade_es_drop_retired_profile_test.go`,
+`scripts/remote_alpha_upgrade_es_drop_retired_settings_test.go`,
 `scripts/remote_alpha_upgrade_es_rollback_report_test.go`,
 `scripts/remote_alpha_upgrade_es_restore_outcome_test.go`,
 `scripts/remote_alpha_upgrade_es_signal_start_test.go` and
@@ -8833,10 +8899,12 @@ paths in the result and error line, the whole `after_rollback` state on each
 `rollback_failed` case, and the rollback output kept as before; and `build`
 with a fake Go against a dirty checkout and build info that names another
 commit or a modified build. They run
-`drop-retired-profile` on an `es.json` with and without grants of its own and
-hold the whole file to the old one without the profile, ES's own
+`drop-retired-settings` on an `es.json` with and without grants of its own and
+hold the whole file to the old one without the retired settings, ES's own
 `config.Load` to the result, the file's owner and mode, the backup, the lock
-and each refusal.
+and each refusal. They run `put-back-identity-settings` on an `es.json` that the
+owner has changed since, and hold the whole file to the changed one with the
+settings of the identity.
 `TestRemoteAlphaUpgradeESMovesARealNomadToHTTPS` runs `check`, `apply`, the
 in-place check and `rollback` against a real Nomad agent started on the
 box's own `nomad.hcl` (with a data folder, free ports and the TLS paths under

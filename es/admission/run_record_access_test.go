@@ -1334,7 +1334,7 @@ func TestRunRecordPortIsWiredIntoNewService(t *testing.T) {
 	if count := strings.Count(source, field); count != 1 {
 		t.Fatalf("es/admission/service.go has the runs field block %d times, want once", count)
 	}
-	line := "\t\truns:                       trustFloor,\n"
+	line := "\t\truns:                     trustFloor,\n"
 	if count := strings.Count(source, line); count != 1 {
 		t.Fatalf("es/admission/service.go sets runs in the literal of NewService %d times, want once", count)
 	}

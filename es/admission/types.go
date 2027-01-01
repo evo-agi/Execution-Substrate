@@ -100,12 +100,10 @@ type ExecutionOutcomeEvidence struct {
 // avoids live credential, lease, approval, scheduler identifier, or lifecycle
 // store claims.
 type ExecutionAuthorityHandoff struct {
-	AuthorityPath     string                              `json:"authority_path"`
-	RuntimeProfile    ExecutionAuthorityRuntimeProfile    `json:"runtime_profile"`
-	IdentityHandoff   ExecutionAuthorityIdentityHandoff   `json:"identity_handoff"`
-	WorkloadVault     ExecutionAuthorityWorkloadVault     `json:"workload_vault,omitzero"`
-	RuntimeConfigRefs ExecutionAuthorityRuntimeConfigRefs `json:"runtime_config_refs,omitzero"`
-	Evidence          ExecutionAuthorityEvidence          `json:"evidence"`
+	AuthorityPath   string                            `json:"authority_path"`
+	RuntimeProfile  ExecutionAuthorityRuntimeProfile  `json:"runtime_profile"`
+	IdentityHandoff ExecutionAuthorityIdentityHandoff `json:"identity_handoff"`
+	Evidence        ExecutionAuthorityEvidence        `json:"evidence"`
 }
 
 type ExecutionAuthorityRuntimeProfile struct {
@@ -113,38 +111,13 @@ type ExecutionAuthorityRuntimeProfile struct {
 }
 
 type ExecutionAuthorityIdentityHandoff struct {
-	Mode          string `json:"mode"`
-	EndpointEnv   string `json:"endpoint_env,omitempty"`
-	EndpointURI   string `json:"endpoint_uri,omitempty"`
-	JWTSVIDTarget string `json:"jwt_svid_target,omitempty"`
-}
-
-type ExecutionAuthorityWorkloadVault struct {
-	AuthMode      string `json:"auth_mode"`
-	Address       string `json:"address"`
-	AuthMount     string `json:"auth_mount"`
-	AuthRole      string `json:"auth_role"`
-	JWTAudience   string `json:"jwt_audience"`
-	CACertEnv     string `json:"ca_cert_env,omitempty"`
-	CACertPath    string `json:"ca_cert_path,omitempty"`
-	TLSBundleEnv  string `json:"tls_bundle_env,omitempty"`
-	TLSBundlePath string `json:"tls_bundle_path,omitempty"`
-}
-
-type ExecutionAuthorityRuntimeConfigRefs struct {
-	WorkloadZoneVaultConfig ExecutionAuthorityRuntimeConfigRef `json:"workload_zone_vault_config"`
-}
-
-type ExecutionAuthorityRuntimeConfigRef struct {
-	Digest string `json:"digest"`
+	Mode string `json:"mode"`
 }
 
 type ExecutionAuthorityEvidence struct {
-	Source            string `json:"source"`
-	RuntimeProfile    string `json:"runtime_profile"`
-	IdentityHandoff   string `json:"identity_handoff"`
-	WorkloadVault     string `json:"workload_vault,omitempty"`
-	RuntimeConfigRefs string `json:"runtime_config_refs,omitempty"`
+	Source          string `json:"source"`
+	RuntimeProfile  string `json:"runtime_profile"`
+	IdentityHandoff string `json:"identity_handoff"`
 }
 
 // ExecutionCancelResult is the bounded cancellation receipt for the Nomad-

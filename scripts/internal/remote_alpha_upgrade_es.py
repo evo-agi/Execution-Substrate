@@ -27,28 +27,38 @@ host steps:
                   before anything stops, a backup whose es.json would leave
                   ES trusting a CA without its namespace binding or would
                   admit a user name again, or that holds a client CA file
-  drop-retired-profile
-                  (root) back up the installed es.json and take the runtime
-                  profile current ES no longer has out of it, with the
-                  workload grants for that profile and nothing else
+  drop-retired-settings
+                  (root) back up the installed es.json and take the retired
+                  settings, which current ES refuses, out of it, and nothing
+                  else: the retired runtime profile, with the workload grants
+                  for it, and the settings of the workload identity that all
+                  runs on the default profile shared; an ES that still
+                  has that identity does not start on the result
+  put-back-identity-settings
+                  (root) before such an ES comes back: take the settings of
+                  that identity, and nothing else, from a backup of
+                  drop-retired-settings into the installed es.json; refuse
+                  while es.json has a caller, a workload grant or an egress
+                  lane that the backup's does not have exactly so
 
 and the host-independent pieces they are built on:
 
   migrate-config  turn an es.json that reaches Nomad over plain HTTP into
                   the one current ES needs: add the Nomad TLS keys and
-                  today's workload grants, and take the retired runtime
-                  profile out
+                  today's workload grants, and take the retired settings
+                  out
   provision-key   create the retained-result key file, or accept an
                   existing one that already meets ES's rules (check and
                   apply use it to verify the key the first upgrade made)
   backup          copy named files, with owner, mode and SHA-256, into a
                   new root-only backup directory
   restore         put every file of such a backup back exactly, with the
-                  same refusal as rollback
+                  same refusals as rollback; both refuse a backup of
+                  drop-retired-settings, which holds an older es.json alone
 
-apply, rollback, restore and drop-retired-profile hold the user identity
-helper's lock from their first read of es.json to their last write, and refuse
-while another run holds it.
+apply, rollback, restore, drop-retired-settings and put-back-identity-settings
+hold the user identity helper's lock from their first read of es.json to their
+last write, and refuse while another run holds it.
 
 Everything refuses what it does not recognise rather than guess. Nothing
 prints key or token material.
@@ -169,7 +179,7 @@ def migrate_config(doc, spki_sha256, expected_source_paths=None):
     one reaches it at the HTTPS address, trusting only Nomad's CA for
     Nomad's server name, and pins spki_sha256, the SHA-256 of the server
     certificate's public key. When expected_source_paths is given, the
-    input's key paths, the retired runtime profile's aside, must equal it
+    input's key paths, those of the retired settings aside, must equal it
     exactly, so an es.json with any key this upgrade was not written for is
     refused.
 
@@ -194,9 +204,8 @@ def migrate_config(doc, spki_sha256, expected_source_paths=None):
                 "es.json already has Nomad TLS settings with other values; "
                 "it was changed by something other than this upgrade"
             )
-        if drop_retired_runtime_profile(doc)[1]:
-            raise Refusal(f"es.json still has the retired runtime profile {RETIRED_RUNTIME_PROFILE}; "
-                          "drop-retired-profile takes it out")
+        if drop_retired_settings(doc)[1]:
+            raise Refusal("es.json still has retired settings; drop-retired-settings takes them out")
         if "admission_policy" not in doc:
             raise Refusal(
                 "es.json already reaches Nomad over HTTPS and has no workload grants, and this upgrade writes them only "
@@ -206,7 +215,7 @@ def migrate_config(doc, spki_sha256, expected_source_paths=None):
     if nomad["base_url"] != nomad_http_addr():
         raise Refusal(f"es.json's nomad.base_url is {nomad['base_url']!r}, not {nomad_http_addr()!r}")
 
-    new_doc, retired_changes = drop_retired_runtime_profile(doc)
+    new_doc, retired_changes = drop_retired_settings(doc)
     if expected_source_paths is not None:
         found = leaf_paths(new_doc)
         expected = set(expected_source_paths)
@@ -225,10 +234,88 @@ def migrate_config(doc, spki_sha256, expected_source_paths=None):
     return new_doc, ["nomad.base_url", *[f"nomad.{key}" for key in NOMAD_TLS_KEYS], *retired_changes, *grant_changes]
 
 
+def drop_retired_settings(doc):
+    """Return (new_doc, changes): doc without the retired settings, those of
+    something current ES no longer has: the retired runtime profile, and the
+    workload identity that all runs on the default profile shared."""
+    changes = []
+    for step in (drop_retired_runtime_profile, drop_workload_identity_settings):
+        doc, made = step(doc)
+        changes += made
+    return doc, changes
+
+
+# The settings of the workload identity that all runs on the default profile
+# shared. Current ES gives no run an identity and refuses an es.json that still
+# has one of them. An ES that still has the identity does not start without all
+# but the last.
+WORKLOAD_IDENTITY_SETTINGS = ("runtime_config", "workload_vault_auth")
+WORKLOAD_IDENTITY_EXECUTION_SETTINGS = ("spire_workload_api_socket_path", "runtime_identity_tmpfs_size")
+
+
+def drop_workload_identity_settings(doc):
+    """Return (new_doc, changes): doc without the settings of the shared
+    workload identity."""
+    changes = [f"{key} (removed)" for key in WORKLOAD_IDENTITY_SETTINGS if key in doc]
+    doc = {key: value for key, value in doc.items() if key not in WORKLOAD_IDENTITY_SETTINGS}
+    execution = doc.get("execution")
+    if isinstance(execution, dict):
+        changes += [f"execution.{key} (removed)" for key in WORKLOAD_IDENTITY_EXECUTION_SETTINGS if key in execution]
+        doc["execution"] = {key: value for key, value in execution.items() if key not in WORKLOAD_IDENTITY_EXECUTION_SETTINGS}
+    return doc, changes
+
+
+def let_in_since(doc, old):
+    """Name each allowlist entry, workload grant and egress lane that doc has
+    and old, an earlier es.json, does not have exactly so."""
+    def entries(config, *path):
+        for key in path:
+            config = config.get(key) if isinstance(config, dict) else None
+        return config if isinstance(config, list) else []
+
+    found = []
+    for what, label, path in (("caller", None, ("authorization", "allowed_spiffe_path_prefixes")),
+                              ("workload grant", "id", ("admission_policy", "workload_grants", "rules")),
+                              ("egress lane", "name", ("admission_policy", "workload_grants", "egress_lanes"))):
+        before = entries(old, *path)
+        found += [f"the {what} {entry.get(label) if isinstance(entry, dict) else entry}"
+                  for entry in entries(doc, *path) if entry not in before]
+    return found
+
+
+def put_back_identity_settings(doc, old):
+    """Return (new_doc, changes): doc with the settings of the shared workload
+    identity that old has and doc lacks. Everything doc has stays as it is:
+    old is an earlier es.json, and may lack a limit the owner has set since or
+    allow what the owner has taken away since. An ES that reads the result gives
+    every run on the default profile that identity, so a doc with an
+    allowlist entry, grant or lane that old does not have is refused."""
+    old_execution = old.get("execution") if isinstance(old.get("execution"), dict) else {}
+    settings = {key: old[key] for key in WORKLOAD_IDENTITY_SETTINGS if key in old}
+    execution_settings = {key: old_execution[key] for key in WORKLOAD_IDENTITY_EXECUTION_SETTINGS if key in old_execution}
+    if not settings and not execution_settings:
+        raise Refusal("the backup's es.json has no setting of the shared workload identity; nothing was changed")
+    since = let_in_since(doc, old)
+    if since:
+        more = f" and {len(since) - 5} others" if len(since) > 5 else ""
+        raise Refusal(f"es.json has what the backup's does not: {', '.join(since[:5])}{more}; the older ES would give "
+                      "every run on the default profile the shared workload identity, so take these out first (a user "
+                      "with scripts/remote_alpha_user_identity.sh revoke) or keep the current ES; nothing was changed")
+    changes = [f"{key} (put back)" for key in settings if key not in doc]
+    doc = {**settings, **doc}
+    if execution_settings:
+        execution = doc.get("execution")
+        if not isinstance(execution, dict):
+            raise Refusal("es.json has no execution section to put the identity settings in; nothing was changed")
+        changes += [f"execution.{key} (put back)" for key in execution_settings if key not in execution]
+        doc["execution"] = {**execution_settings, **execution}
+    return doc, changes
+
+
 # The runtime profile ES had for a retired agent, Codex, and the execution
 # config it read. Current ES refuses an es.json that still has the config
 # block or a workload grant for the profile, so the migration takes both out,
-# and drop-retired-profile does it on a box that is already on HTTPS.
+# and drop-retired-settings does it on a box that is already on HTTPS.
 RETIRED_RUNTIME_PROFILE = "control-plane-normal-shell/v1"
 
 
@@ -312,7 +399,7 @@ def add_workload_grants(doc):
     returned unchanged; one with any other admission_policy is refused."""
     grants = today_workload_grants(doc)
     if "admission_policy" not in doc:
-        return insert_after(doc, "workload_vault_auth", "admission_policy", {"workload_grants": grants}), \
+        return insert_after(doc, "verification", "admission_policy", {"workload_grants": grants}), \
             ["admission_policy.workload_grants"]
     policy = doc["admission_policy"]
     if policy == {"workload_grants": grants}:
@@ -417,6 +504,11 @@ BACKUP_MANIFEST = "manifest.json"
 # also holds directory owners and modes that this restore does not put
 # back, so it is refused here; the script at 16cbf739 restores it.
 BACKUP_SCHEMA = "execution-substrate.remote-alpha.es-upgrade-backup.v2"
+# The backup of drop-retired-settings: an older es.json and no ES binary to go
+# with it. It has a schema of its own, so that no restore puts it back whole,
+# whatever its folder is called: that would undo what the owner has limited or
+# taken away in es.json since.
+DROPPED_BACKUP_SCHEMA = "execution-substrate.remote-alpha.es-upgrade-dropped-settings-backup.v1"
 
 
 def sha256_bytes(data):
@@ -499,7 +591,7 @@ def file_record(path):
     }, data
 
 
-def backup_files(backup_dir, paths):
+def backup_files(backup_dir, paths, schema=BACKUP_SCHEMA):
     """Copy each path into a new backup directory and write its manifest.
 
     The directory must not exist yet; it is created 0700. A path that does
@@ -522,7 +614,7 @@ def backup_files(backup_dir, paths):
                 os.fsync(handle.fileno())
             record["copy"] = copy
         entries.append(record)
-    manifest = {"schema": BACKUP_SCHEMA, "files": entries}
+    manifest = {"schema": schema, "files": entries}
     fd = os.open(os.path.join(backup_dir, BACKUP_MANIFEST), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(json.dumps(manifest, indent=2) + "\n")
@@ -531,13 +623,17 @@ def backup_files(backup_dir, paths):
     return manifest
 
 
-def load_backup(backup_dir):
+def load_backup(backup_dir, schemas=(BACKUP_SCHEMA,)):
     st = os.lstat(backup_dir)
     if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o700 or st.st_uid != os.geteuid():
         raise Refusal("the backup directory must be a 0700 directory owned by the user running the restore")
     data, _ = read_regular_file(os.path.join(backup_dir, BACKUP_MANIFEST))
     manifest = json.loads(data)
-    if manifest.get("schema") != BACKUP_SCHEMA:
+    schema = manifest.get("schema")
+    if schema not in schemas:
+        if schema == DROPPED_BACKUP_SCHEMA:
+            raise Refusal("this backup of drop-retired-settings holds an older es.json, which does not go back whole; "
+                          "put-back-identity-settings takes the settings an older ES needs from it; nothing was changed")
         raise Refusal("the backup manifest has an unknown schema")
     for entry in manifest["files"]:
         if not entry["exists"]:
@@ -736,8 +832,8 @@ def take_user_identity_lock():
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(fd)
-        raise Refusal(f"another apply, rollback, restore or drop-retired-profile of this upgrade, a run of the user "
-                      f"identity helper "
+        raise Refusal(f"another apply, rollback, restore, drop-retired-settings or put-back-identity-settings of this "
+                      f"upgrade, a run of the user identity helper "
                       f"(scripts/remote_alpha_user_identity.sh), of the signing key rotation "
                       f"(scripts/remote_alpha_rotate_signing_keys.sh), of the service upgrade "
                       f"(scripts/remote_alpha_upgrade_service.sh), of the host updates "
@@ -942,8 +1038,9 @@ PLACEHOLDER_PIN = "0" * 64
 BOX_ES_COMMIT = "16cbf739eea8c6a673aef8048aefb69cebd5121b"
 
 # The key paths of the box's es.json: those the preflight read (ES build
-# 74748063) and the four that ES PR #54's upgrade added, without the five of
-# the retired runtime profile, which this upgrade takes out. Any other set is
+# 74748063) and the four that ES PR #54's upgrade added, without the eight of
+# the retired settings, which this upgrade takes out: five of the retired
+# runtime profile and three of the shared workload identity. Any other set is
 # refused.
 START_ES_PATHS = (
     "authorization.allowed_spiffe_path_prefixes[]",
@@ -953,21 +1050,18 @@ START_ES_PATHS = (
     "execution.results_root_dir",
     *[f"execution.retained_result_auth.{field}" for field in ("key_file", "key_id", "store_id")],
     "execution.runtime_support_binary",
-    "execution.spire_workload_api_socket_path",
     "execution.staging_root_dir",
     *[f"http.{field}" for field in ("bind_address", "port", "read_timeout_seconds", "shutdown_timeout_seconds", "write_timeout_seconds")],
     "nomad.base_url",
     "nomad.datacenter",
     "nomad.timeout_seconds",
     "nomad.token_file",
-    "runtime_config.workload_zone_vault_config_ref.digest",
     "security.bootstrap_issuer_common_name",
     "tls.cert_file",
     "tls.client_ca_file",
     "tls.key_file",
     *[f"verification.{part}.{field}" for part in ("derivation_attestation", "provenance", "trust_model", "workload_identity_binding")
       for field in ("algorithm", "key_id", "public_key_hex")],
-    "workload_vault_auth.default_mode",
 )
 
 # SHA-256 of the box's nomad.hcl before ES PR #54's lock (529 bytes, Remote
@@ -1462,7 +1556,7 @@ def es_config_shape(doc, pin):
     execution = doc.get("execution") if isinstance(doc.get("execution"), dict) else {}
     if nomad.get("token_file") != ES_TOKEN_FILE or execution.get("retained_result_auth") != retained_result_auth():
         return None, "unknown (nomad.token_file or execution.retained_result_auth is not what ES PR #54's upgrade set)"
-    clean, retired = drop_retired_runtime_profile(doc)
+    clean, retired = drop_retired_settings(doc)
     if not all(key in nomad for key in NOMAD_TLS_KEYS):
         problem = es_config_key_problem(clean, START_ES_PATHS)
         if problem:
@@ -1471,11 +1565,10 @@ def es_config_shape(doc, pin):
             return "locked-http", f"locked-http (Nomad at {nomad_http_addr()})"
         return None, f"unknown (nomad.base_url {nomad.get('base_url')!r})"
     if retired:
-        # Where an upgrade before the profile was retired left the box,
-        # whatever grants the owner has written since. Current ES refuses the
-        # file.
-        return None, (f"https with the retired runtime profile {RETIRED_RUNTIME_PROFILE} (where an earlier upgrade left it; "
-                      "drop-retired-profile takes it out)")
+        # Where an upgrade to an ES that still had them left the box, whatever
+        # grants the owner has written since. Current ES refuses the file.
+        return None, ("https with retired settings (where an earlier upgrade left it; "
+                      "drop-retired-settings takes them out)")
     problem = es_config_key_problem({key: value for key, value in clean.items() if key != "admission_policy"},
                                     [*START_ES_PATHS, *[f"nomad.{key}" for key in NOMAD_TLS_KEYS]])
     if problem:
@@ -2258,27 +2351,51 @@ def cmd_rollback(args):
         raise Refusal(f"{state_problem(after)}, after the rollback")
 
 
-def cmd_drop_retired_profile(args):
-    """Take the retired runtime profile, and nothing else, out of the installed
+def read_es_config(path, name):
+    """(document, stat) of an es.json that is not a link. Refuses what
+    trust_view cannot read."""
+    try:
+        data, st = read_regular_file(path)
+        trust_view(data)
+    except (OSError, ValueError) as exc:
+        raise Refusal(f"cannot read {name} ({exc}); nothing was changed")
+    return json.loads(data), st
+
+
+def cmd_drop_retired_settings(args):
+    """Take the retired settings, and nothing else, out of the installed
     es.json. The running ES keeps the config it started with: this restarts
     nothing."""
     if not args.dry_run:
         take_user_identity_lock()
     path = host(ES_CONFIG)
-    try:
-        data, st = read_regular_file(path)
-        # Refuses what Go could read otherwise than json.loads does.
-        trust_view(data)
-    except (OSError, ValueError) as exc:
-        raise Refusal(f"cannot read {ES_CONFIG} ({exc}); nothing was changed")
-    new_doc, changes = drop_retired_runtime_profile(json.loads(data))
+    doc, st = read_es_config(path, ES_CONFIG)
+    new_doc, changes = drop_retired_settings(doc)
     report = {"changes": changes}
     if changes and not args.dry_run:
         report["backup_dir"] = os.path.join(backup_root_ready(),
-                                            time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-drop-retired-profile")
-        backup_files(report["backup_dir"], [path])
+                                            time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-drop-retired-settings")
+        backup_files(report["backup_dir"], [path], DROPPED_BACKUP_SCHEMA)
         atomic_replace(path, render_json(new_doc).encode(), st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
     say(json.dumps(report))
+
+
+def cmd_put_back_identity_settings(args):
+    """Put the settings of the shared workload identity from a backup's
+    es.json into the installed one, which otherwise stays as it is. It makes no
+    backup: drop-retired-settings takes them out again. It restarts nothing."""
+    take_user_identity_lock()
+    path = host(ES_CONFIG)
+    backup = load_backup(args.backup_dir, (DROPPED_BACKUP_SCHEMA, BACKUP_SCHEMA))
+    copies = [e["copy"] for e in backup["files"] if e["exists"] and e["path"] == path]
+    if len(copies) != 1:
+        raise Refusal(f"the backup does not hold {ES_CONFIG} once; nothing was changed")
+    old, _ = read_es_config(os.path.join(args.backup_dir, "files", copies[0]), "the backup's es.json")
+    doc, st = read_es_config(path, ES_CONFIG)
+    new_doc, changes = put_back_identity_settings(doc, old)
+    if changes:
+        atomic_replace(path, render_json(new_doc).encode(), st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
+    say(json.dumps({"changes": changes}))
 
 
 # --- go build info ---
@@ -3291,9 +3408,13 @@ def main(argv):
     rb.add_argument("--backup-dir", required=True)
     rb.set_defaults(func=cmd_rollback)
 
-    dp = sub.add_parser("drop-retired-profile")
-    dp.add_argument("--dry-run", action="store_true")
-    dp.set_defaults(func=cmd_drop_retired_profile)
+    ds = sub.add_parser("drop-retired-settings")
+    ds.add_argument("--dry-run", action="store_true")
+    ds.set_defaults(func=cmd_drop_retired_settings)
+
+    pb = sub.add_parser("put-back-identity-settings")
+    pb.add_argument("--backup-dir", required=True)
+    pb.set_defaults(func=cmd_put_back_identity_settings)
 
     bd = sub.add_parser("build")
     bd.add_argument("--out", required=True)
