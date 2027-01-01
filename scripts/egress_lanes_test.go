@@ -511,9 +511,10 @@ with socket.create_server((address, port), family=family, backlog=0 if name == b
 // egressProbe says what it got from there, "open" when it got a connection and
 // nothing else, "refused", or "cut". The first try can fill the queue of a
 // stranger. By "arp" it says 0x2 when it learned the hardware address there, by
-// "ping" it says "answer", and by "many" it only sends 50 packets.
+// "ping" it says "answer", and by "many" it only sends 50 packets. Each ping has
+// a number of its own: the kernel lets one go on that was answered before.
 const egressProbe = `
-import socket, sys
+import os, socket, struct, sys
 kind, address, port = sys.argv[1:]
 got = "cut"
 if kind == "ping":
@@ -522,7 +523,8 @@ if kind == "ping":
     s.settimeout(2)
     try:
         s.connect((address, 0))
-        s.send(b"\x08\0\xf7\xfe\0\0\0\1")
+        number = os.getpid() % 0xf000
+        s.send(struct.pack("!HHHH", 0x0800, 0xf7fe - number, number, 1))
         if s.recv(64): got = "answer"
     except OSError: pass
 if kind == "many":
