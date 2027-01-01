@@ -64,7 +64,7 @@ func TestAdmissionDistinguishesPayloadDigestFromArtifactDigest(t *testing.T) {
 
 	payloadAsArtifactRequest := request
 	payloadAsArtifactRequest.Invocation.ArtifactDigest = fixture.evidence.Claims.Package.Identity.PayloadDigest
-	_, err := service.prepareArtifactFromDiscovery(payloadAsArtifactRequest, fixture.trustModel, discoveredArtifact{
+	_, err := service.prepareArtifactFromDiscovery(t.Context(), payloadAsArtifactRequest, fixture.trustModel, discoveredArtifact{
 		discovery: fixture.discovery,
 		evidence:  fixture.evidence,
 	})
@@ -74,7 +74,7 @@ func TestAdmissionDistinguishesPayloadDigestFromArtifactDigest(t *testing.T) {
 
 	payloadReferenceUsesArtifactDigest := fixture.discovery
 	payloadReferenceUsesArtifactDigest.Payload.Digest = fixture.evidence.Claims.Package.Identity.ArtifactDigest
-	_, err = service.prepareArtifactFromDiscovery(request, fixture.trustModel, discoveredArtifact{
+	_, err = service.prepareArtifactFromDiscovery(t.Context(), request, fixture.trustModel, discoveredArtifact{
 		discovery: payloadReferenceUsesArtifactDigest,
 		evidence:  fixture.evidence,
 	})

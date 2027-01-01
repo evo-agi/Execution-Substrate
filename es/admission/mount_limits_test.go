@@ -16,7 +16,7 @@ const (
 	mountPathTooDeepText    = "mount payload archive has a path of more than 64 names: nest its folders less deeply and publish it again"
 	mountNameTooLongText    = "mount payload archive has a file or folder name longer than 255 bytes: shorten the name and publish it again"
 	mountsTooManyText       = "mounts have more than 4096 files and folders in total: mount fewer, or pack them into one archive file inside the mount"
-	mountTargetTooLongText  = "mount target_path is longer than 1024 bytes: publish the artifact with a shorter mount target"
+	mountTargetTooLongText  = "mount target_path is longer than 512 bytes: publish the artifact with a shorter mount target"
 	mountTargetLongNameText = "mount target_path has a name longer than 255 bytes: publish the artifact with a shorter mount target"
 )
 
@@ -390,10 +390,10 @@ func TestRuntimeMountTargetLengthLimits(t *testing.T) {
 	}
 	named := func(length int) string { return "/execution/mounts/" + strings.Repeat("n", length) }
 	for _, test := range []struct{ name, target, want string }{
-		{name: "1024 bytes", target: target(1024)},
-		{name: "1025 bytes", target: target(1025), want: mountTargetTooLongText},
-		{name: "1024 bytes in fewer letters", target: target(1022) + "é"},
-		{name: "1025 bytes in 1024 letters", target: target(1023) + "é", want: mountTargetTooLongText},
+		{name: "512 bytes", target: target(512)},
+		{name: "513 bytes", target: target(513), want: mountTargetTooLongText},
+		{name: "512 bytes in fewer letters", target: target(510) + "é"},
+		{name: "513 bytes in 512 letters", target: target(511) + "é", want: mountTargetTooLongText},
 		{name: "last name of 255 bytes", target: named(255)},
 		{name: "last name of 256 bytes", target: named(256), want: mountTargetLongNameText},
 		{name: "middle name of 255 bytes", target: named(255) + "/x"},
