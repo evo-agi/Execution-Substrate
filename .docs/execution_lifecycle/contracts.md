@@ -248,8 +248,8 @@ These labels are intentionally different. A contract may be live today, relied o
   submitter is the caller its claim is bound to.
 - `status`, `logs`, `result` and `cancel` answer only the run's submitter.
   Any other allowed caller gets exactly the answer for a `run_id` that names
-  no run: `404 execution_not_found` with the message
-  `execution was not found`. While Nomad does not answer, both get
+  no run, but for the one exception at the end of the next point: `404
+  execution_not_found` with the message `execution was not found`. While Nomad does not answer, both get
   `503 execution_runtime_unavailable`, because ES takes the same steps for both:
   it reads the run record, for `result` it checks the results root, and it looks
   the job up. For that caller ES reads no allocation, logs or

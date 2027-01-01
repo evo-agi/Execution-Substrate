@@ -13649,7 +13649,7 @@ func TestRunSubmitterDocsContract(t *testing.T) {
 	contract := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
 	for _, required := range []string{
 		"**Run submitter (current contract invariant)**",
-		"`status`, `logs`, `result` and `cancel` answer only the run's submitter. Any other allowed caller gets exactly the answer for a `run_id` that names no run: `404 execution_not_found` with the message `execution was not found`.",
+		"`status`, `logs`, `result` and `cancel` answer only the run's submitter. Any other allowed caller gets exactly the answer for a `run_id` that names no run, but for the one exception at the end of the next point: `404 execution_not_found` with the message `execution was not found`.",
 		"its job meta under `execution_substrate.run_submitter`.",
 		"`:submit` refuses, before any staging or Nomad effect, a request whose context carries no authenticated caller.",
 		"A job without that meta belongs to a run that an ES from before this rule submitted, before the rule took effect or during a rollback to such an ES (see the bullet on rolling ES back, below). It has no recorded submitter and answers `execution_not_found` to every caller, the caller that submitted it included. A result with only a `result.commit.v1` record was retained by such an ES and is never served: while Nomad holds a job that names the caller as its submitter, that caller gets `result_unavailable` (section 9), and every other answer is `execution_not_found`. ES migrates, repairs and deletes nothing: the operator can still read them on the host.",
