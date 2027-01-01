@@ -1527,7 +1527,6 @@ for f in /proc/sys/net/bridge/bridge-nf-call-*; do [ ! -e "$f" ] || echo 0 >"$f"
 		from, to      []string
 		address, port string
 	}{
-		{"the service to a neighbour", service, machine, egressNeighbour, "443"},
 		{"a run to a neighbour", run, machine, egressNeighbour, "9000"},
 		{"a run to the host", run, host, "10.231.0.1", "9000"},
 		{"a run to another", run, otherRun, "10.231.0.3", "9000"},
@@ -1536,17 +1535,20 @@ for f in /proc/sys/net/bridge/bridge-nf-call-*; do [ ! -e "$f" ] || echo 0 >"$f"
 	for _, way := range ways {
 		names = append(names, way.name)
 	}
-	names = append(names, "the endpoint to another machine, which began connections")
+	// On these two ways, connections are begun. So the first one gets as far as
+	// the rules for the addresses that are not public: the service may use port
+	// 443 of the others.
+	names = append(names, "the service to a neighbour", "the endpoint to another machine")
 	// through says how many packets went each of these ways while the script ran.
 	through := func(script string) (counts []string) {
 		t.Helper()
-		l.run(machine[0], append(machine[1:4:4], "/usr/sbin/nft", "flush ruleset; table inet t { chain c { type filter hook prerouting priority 0; tcp sport 8080 counter; }; }")...)
+		l.run(machine[0], append(machine[1:4:4], "/usr/sbin/nft", "flush ruleset; table inet t { chain c { type filter hook prerouting priority 0; tcp dport 443 counter; tcp sport 8080 counter; }; }")...)
 		var counters, hammers []func() string
 		for _, way := range ways {
 			counters = append(counters, l.talk(way.to, "ready", egressCounter, way.address, way.port))
 			hammers = append(hammers, l.talk(way.from, "ready", egressHammer, "udp", way.address, way.port))
 		}
-		hammers = append(hammers, l.talk(machine, "ready", egressHammer, "tcp", "10.231.0.1", "8080"))
+		hammers = append(hammers, l.talk(service, "ready", egressHammer, "tcp", egressNeighbour, "443"), l.talk(machine, "ready", egressHammer, "tcp", "10.231.0.1", "8080"))
 		l.run(host[0], append(host[1:4:4], "/bin/sh", "-ec", script)...)
 		for _, stop := range hammers {
 			stop()
@@ -1554,8 +1556,8 @@ for f in /proc/sys/net/bridge/bridge-nf-call-*; do [ ! -e "$f" ] || echo 0 >"$f"
 		for _, count := range counters {
 			counts = append(counts, count())
 		}
-		counted := regexp.MustCompile(`packets ([0-9]+)`).FindStringSubmatch(l.run(machine[0], append(machine[1:4:4], "/usr/sbin/nft", "list", "ruleset")...))
-		return append(counts, counted[1])
+		counted := regexp.MustCompile(`packets ([0-9]+)`).FindAllStringSubmatch(l.run(machine[0], append(machine[1:4:4], "/usr/sbin/nft", "list", "ruleset")...), -1)
+		return append(counts, counted[0][1], counted[1][1])
 	}
 	again := func(commands ...string) string {
 		return "end=$(($(date +%s) + 4)); while [ $(date +%s) -lt $end ]; do\n" + strings.Join(commands, "\n") + "\ndone"
