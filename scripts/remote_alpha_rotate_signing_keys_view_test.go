@@ -403,7 +403,7 @@ func TestSigningKeyRotationAdviceAfterAFailedRollbackIsWhatARollbackDoes(t *test
 		// Both forms of the advice keep the way out: a host settled by hand
 		// lets the folder be moved out of the backup root (Sonnet re-check
 		// 24, T03 and T04).
-		way := "tries again, or, once the host is settled by hand, move " + rotationShownBackup(backup) + " out of /" + rotationBackupRoot
+		way := "tries again, or, once the host is settled by hand, " + movedAway(rotationShownBackup(backup))
 		stdout, stderr, code = h.checkChangingNothing()
 		problems := rotationProblems(h.report(stdout, stderr, code))
 		for _, want := range []string{
@@ -779,7 +779,7 @@ func TestSigningKeyRotationAdviceAfterARunThatDidNotFinishIsWhatARollbackDoes(t 
 			stdout, stderr, code := h.checkChangingNothing()
 			problems := rotationProblems(h.report(stdout, stderr, code))
 			want := fmt.Sprintf(run.named, shown) + "a rollback cannot read that backup (the backup copy of /etc/execution-substrate/egs.json " +
-				"does not match its manifest); once the host is settled by hand, move " + shown + " out of /" + rotationBackupRoot
+				"does not match its manifest); once the host is settled by hand, " + movedAway(shown)
 			if code != 1 || !strings.Contains(problems, want) || strings.Contains(problems, run.does) {
 				t.Fatalf("check with a damaged backup: exit %d problems %s, want %q", code, problems, want)
 			}
