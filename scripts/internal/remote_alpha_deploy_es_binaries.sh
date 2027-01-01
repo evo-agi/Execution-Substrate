@@ -671,7 +671,7 @@ def state_database_status():
     try:
         config = json.loads(pathlib.Path(CONFIG_PATH).read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001
-        # load_runtime_config reports it, whatever it is.
+        # load_runtime_config reports why it could not be read.
         return make_status("not_observed", "ES config could not be read, so its state.dir was not looked at", **fields)
     state = config.get("state")
     state_dir = state.get("dir") if isinstance(state, dict) else None
@@ -1072,11 +1072,11 @@ def create_backup(summary):
         "pre_apply_es_binary_copy": os.fspath(backup_dir / "es.pre-apply"),
         "pre_apply_runtime_support_copy": os.fspath(backup_dir / "es-runtime-support.pre-apply"),
         "rollback_notes": [
-            "These notes put back ES alone. They are no way back when EGS, AGS, egs.json or ags.json changed too. Never put an older egs.json or ags.json back (.runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md).",
+            "These notes put back ES alone. They may not be enough when EGS, AGS, egs.json or ags.json changed too. Never put an older egs.json or ags.json back (.runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md).",
             f"Install {backup_dir / 'es.pre-apply'} back to {BINARY_PATH} as root:root mode 0755.",
             f"Install {backup_dir / 'es-runtime-support.pre-apply'} back to {RUNTIME_SUPPORT_PATH} as root:root mode 0755.",
-            "If the old ES refuses an es.json that was changed for the new ES, put back the copy that it last ran with, with its owner and mode, and take out of it again what was removed since, such as a caller or a grant.",
-            "If the old ES refuses the format of the installation database, put back the copy of the state.dir folder made before the deployment and run es state restore with the old ES before you start it (.docs/system_overview/configuration.md, ES, \"state\").",
+            "If the old ES refuses an es.json that was changed for the new ES, undo only that change in the current es.json and keep everything changed since. A copy from before the change shows what it was. Do not put the copy itself back.",
+            f"If the old ES refuses the format of the installation database, stop {service_unit}, keep the state.dir folder elsewhere for its record, put the copy of it made before the deployment in its place, and run es state restore with the old ES before you start it (.docs/system_overview/configuration.md, ES, \"state\").",
             f"Restart {service_unit} once after restoring the old binaries. Run systemctl reset-failed {service_unit} first: systemd can refuse a start after too many failed ones.",
         ],
     }

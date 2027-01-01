@@ -6680,8 +6680,10 @@ The required operator flow for this binary-deployment surface is:
    refuses (`.docs/system_overview/configuration.md`, ES, "state"). So before
    apply, stop `es.service`, copy the folder that `state.dir` in `es.json`
    names, and start `es.service` again: going back to the old binaries needs
-   that copy. It can also need the `es.json` that the old ES ran with: before
-   you change it for the new ES, copy it with its owner and mode (`cp -p`).
+   that copy. The old ES can also refuse an `es.json` that was changed for the
+   new ES. So copy `es.json` before that change (`cp -p`): to go back, undo only
+   that change in the current `es.json`, and the copy shows what it was. Do not
+   put the copy itself back.
    Check-only and apply both run the payload's three config checks on
    `/etc/execution-substrate/es.json`, `ags.json` and `egs.json` first. Each
    is a thin wrapper around its service's own `config.Load`
