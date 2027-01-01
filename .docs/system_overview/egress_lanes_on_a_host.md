@@ -27,14 +27,20 @@ others say. It keeps these, also without Docker's own walls:
 - Nothing connects to an endpoint from anywhere else, a program of the host
   included, and root too.
 - No frame passes from one run to another.
-- An answer from an endpoint goes out only when it comes from the account of its
+- A connection to an endpoint opens only with an answer from the account of its
   service. So no other program can wait there in its place, for example while
-  the service is down, and collect what the runs send.
+  the service is down, and collect what the runs send. All it can do is keep the
+  service from starting, by listening there first.
   The service has to open that address itself, as its account. A socket that
-  root opened for it, such as one of a systemd socket unit, answers nobody.
+  root opened for it, such as one of a systemd socket unit, answers nobody. While
+  its queue of new connections is full, further ones wait.
 - The account of the service opens connections only to the host's name
   resolvers, to port 443 of public addresses, and to the ports at `127.0.0.1`
   that its settings name.
+
+`TestEgressLanesHoldAsRoot` tries all of this with real connections, with both
+walls and with the rules alone. The same tries on the Remote Alpha box, against
+everything that it serves, come with WI-4e.
 
 A table can drop what another one accepts, but not the other way round. A host
 firewall that drops what comes in from unknown bridges has to let these bridges
@@ -58,7 +64,10 @@ through, and may leave the decision to this table.
 ```
 
 - `account` is the user that the service runs as. It has to exist, cannot be
-  root, and runs nothing else, because the rules know the service by it.
+  root, and runs nothing else, because the rules know the service by it. For the
+  same reason it has no line in `/etc/subuid`, and the unit of the service sets
+  `NoNewPrivileges=yes`: no program that the service starts may become another
+  user.
 - `endpoints` are the addresses where the service listens for runs. Each has a
   private network of its own, from `/16` to `/29`, which nothing else on the
   host or around it uses.
@@ -73,7 +82,8 @@ through, and may leave the decision to this table.
 - `check` changes nothing. It compares the rules in the kernel with what the
   kernel makes of the settings, and each network with its settings. More than
   one can run at the same time. While one runs, `apply` and `remove` stop
-  before they change anything.
+  before they change anything. Only root can open the lock for that,
+  `/run/execution-substrate-egress-lanes.lock`.
 - `remove` takes the networks, the rules and the unit away again.
 
 The unit `execution-substrate-egress-lanes.service` loads the rules when the
@@ -86,6 +96,16 @@ addition that loads the rules of the lanes again right after.
 - A run has neither `NET_ADMIN` nor `NET_RAW`. ES gives neither to any run. With
   `NET_ADMIN` a run could take the address of another run on its network. What
   it can reach would stay the same.
+- Docker is version 26 or newer. Some older releases ask the host's resolver for
+  a run on a closed network (CVE-2024-29018). No rule here can see that, because
+  Docker itself asks. `apply` and `check` refuse an older one.
+- Nobody reloads or restarts `nftables.service` while a run is going. Between
+  the moment when it empties all tables and the one when the rules of the lanes
+  are back, a run still has no way out of its network, but it reaches the other
+  ports of the host at its endpoint, and other programs of the host can reach
+  the endpoint or answer there.
+- TCP Fast Open is off for servers (`net.ipv4.tcp_fastopen`), as Linux ships it.
+  With it, the first bytes of a run could arrive before any answer leaves.
 - The host's resolvers are those in `/etc/resolv.conf` at the time of `apply`.
   When they change, the service can look up no name until `apply` runs again,
   and `check` says that the rules differ.

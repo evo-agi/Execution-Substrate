@@ -56,7 +56,9 @@ NOT_PUBLIC_V4 = (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
     "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
 )
-NOT_PUBLIC_V6 = ("::1/128", "::ffff:0:0/96", "fc00::/7", "fe80::/10", "ff00::/8")
+# In IPv6 all public addresses are in one range. These parts of it are not.
+PUBLIC_V6 = "2000::/3"
+NOT_PUBLIC_V6 = ("2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20")
 PRIVATE = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
 
@@ -70,6 +72,8 @@ class Layout:
     dropin: str = "nftables.service.d/execution-substrate-egress-lanes.conf"
     unit_dir: str = "/etc/systemd/system"
     resolvers: str = "/etc/resolv.conf"
+    subuid: str = "/etc/subuid"
+    lock: str = "/run/execution-substrate-egress-lanes.lock"
     table: str = "es_egress_lanes"
     # A bridge is this and the address of its endpoint in hexadecimal. The kernel
     # allows 15 characters.
@@ -143,7 +147,7 @@ def read_endpoint(where: str, value: object) -> Endpoint:
     return found
 
 
-def parse(text: str) -> tuple[Service, ...]:
+def parse(L: Layout, text: str) -> tuple[Service, ...]:
     try:
         schema, listed = fields("the settings", json.loads(text), "schema", "services")
     except json.JSONDecodeError as e:
@@ -152,6 +156,9 @@ def parse(text: str) -> tuple[Service, ...]:
         raise Failure(f"schema must be {json.dumps(SCHEMA)}")
     if not isinstance(listed, list) or not listed:
         raise Failure("services must name at least one service")
+    others = set()
+    with contextlib.suppress(FileNotFoundError), open(L.subuid, encoding="utf-8") as f:
+        others = {line.split(":")[0] for line in f}
     services = []
     for i, value in enumerate(listed):
         where = f"services[{i}]"
@@ -162,6 +169,8 @@ def parse(text: str) -> tuple[Service, ...]:
             raise Failure(f"{where}.account: there is no account {account!r}; create it first") from None
         if uid == 0:
             raise Failure(f"{where}.account must not be root, which no rule can hold")
+        if {account, str(uid)} & others:
+            raise Failure(f"{where}.account can take other user numbers, which no rule holds; take its line out of {L.subuid}")
         if not isinstance(endpoints, list) or not endpoints:
             raise Failure(f"{where}.endpoints must name at least one endpoint")
         services.append(Service(
@@ -186,7 +195,7 @@ def read_trusted(L: Layout, path: str) -> str:
         except FileNotFoundError:
             raise Failure(f"{place} does not exist") from None
         if stat.S_ISLNK(info.st_mode) or info.st_uid not in (0, L.uid) or (
-            info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
+            info.st_mode & 0o022 and not (stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX)
         ):
             raise Failure(f"{place} must belong to root, be no link, and be writable by nobody else")
         if place == "/":
@@ -224,6 +233,15 @@ def networks(L: Layout, *names: str) -> list[dict]:
     if done.returncode and "not found" not in done.stderr:
         raise Failure(f"Docker does not answer: {done.stderr.strip().splitlines()[0]}")
     return json.loads(done.stdout or "[]")
+
+
+def docker_problem(L: Layout) -> str:
+    version = run([L.docker, "version", "--format", "{{.Server.Version}}"]).stdout.strip()
+    # CVE-2024-29018. Older releases were repaired too, but not all of them.
+    major = version.partition(".")[0]
+    if major.isdecimal() and int(major) >= 26:
+        return ""
+    return f"Docker {version} can look up a name outside a closed network; install version 26 or newer"
 
 
 def network_problem(L: Layout, endpoint: Endpoint) -> str:
@@ -295,8 +313,12 @@ def rules_text(L: Layout, services: tuple[Service, ...]) -> str:
         "\tchain output {",
         "\t\ttype filter hook output priority filter - 20; policy accept;",
         # No other program can take the place of the service and get what a run
-        # sends.
-        *(f"\t\tip saddr {e.address} tcp sport {e.port} meta skuid != {s.uid} drop" for s in services for e in s.endpoints),
+        # sends. The kernel names no account for some packets, and "!=" lets those
+        # through: an answer that opens a connection while the queue of the
+        # listener is full, and what is left to send after the program closed its
+        # end. The first must not leave. The service needs the second.
+        *(f"\t\tip saddr {e.address} tcp sport {e.port} {rest}" for s in services for e in s.endpoints for rest in (
+            f"meta skuid {s.uid} goto service_{s.uid}", "tcp flags syn drop", f"meta skuid != {s.uid} drop")),
         *(f"\t\tmeta skuid {s.uid} goto service_{s.uid}" for s in services),
         "\t}",
     ]
@@ -309,6 +331,7 @@ def rules_text(L: Layout, services: tuple[Service, ...]) -> str:
             lines.append(f"\t\tip daddr 127.0.0.1 tcp dport {{ {', '.join(map(str, s.local_ports))} }} accept")
         lines += [
             f"\t\tip daddr {{ {', '.join(NOT_PUBLIC_V4)} }} drop",
+            f"\t\tip6 daddr != {PUBLIC_V6} drop",
             f"\t\tip6 daddr {{ {', '.join(NOT_PUBLIC_V6)} }} drop",
             "\t\ttcp dport 443 accept",
             "\t\tdrop",
@@ -408,14 +431,14 @@ def write_file(path: str, text: str, accept=lambda path: None) -> None:
 
 def problems(L: Layout, services: tuple[Service, ...]) -> list[str]:
     endpoints = [e for s in services for e in s.endpoints]
-    found = [unit_problem(L), rules_problem(L, rules_text(L, services)), *(network_problem(L, e) for e in endpoints)]
+    found = [docker_problem(L), unit_problem(L), rules_problem(L, rules_text(L, services)), *(network_problem(L, e) for e in endpoints)]
     names = {network_name(L, e) for e in endpoints}
     found += [f"the network {n['Name']} is not in the settings" for n in networks(L) if n["Name"] not in names]
     return [problem for problem in found if problem]
 
 
 def check(L: Layout) -> None:
-    services = parse(read_trusted(L, L.settings))
+    services = parse(L, read_trusted(L, L.settings))
     found = problems(L, services)
     for problem in found:
         print(f"problem: {problem}")
@@ -427,9 +450,11 @@ def check(L: Layout) -> None:
 
 
 def apply(L: Layout) -> None:
-    services = parse(read_trusted(L, L.settings))
+    services = parse(L, read_trusted(L, L.settings))
     endpoints = {network_name(L, e): e for s in services for e in s.endpoints}
     text = rules_text(L, services)
+    if problem := docker_problem(L):
+        raise Failure(problem)
     # The rules come first, and the new ones cover the networks to come. A
     # network that goes loses its runs before it loses its rules.
     for found in networks(L):
@@ -464,6 +489,18 @@ def remove(L: Layout) -> None:
     print("removed: the networks, the rules and the unit")
 
 
+def lock(L: Layout, how: int) -> None:
+    """Keeps other runs of this tool out until this one ends."""
+    file = os.open(L.lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    info = os.fstat(file)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != L.uid or info.st_mode & 0o077:
+        raise Failure(f"another account could hold {L.lock}; delete it once no other run of this tool is going")
+    try:
+        fcntl.flock(file, how | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Failure("another run of this tool is not done; wait for it") from None
+
+
 def main(argv: list[str], L: Layout = Layout()) -> int:
     parser = argparse.ArgumentParser(prog="egress_lanes.sh", description="The closed networks of agent runs.")
     parser.add_argument("command", choices=("apply", "check", "remove"))
@@ -472,13 +509,9 @@ def main(argv: list[str], L: Layout = Layout()) -> int:
         print("egress_lanes: run it with sudo", file=sys.stderr)
         return 1
     try:
-        folder = os.open(os.path.dirname(L.settings), os.O_RDONLY | os.O_DIRECTORY)
         # Two runs can be checked at the same time, but nothing may change then.
-        fcntl.flock(folder, (fcntl.LOCK_SH if command is check else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        lock(L, fcntl.LOCK_SH if command is check else fcntl.LOCK_EX)
         command(L)
-    except BlockingIOError:
-        print("egress_lanes: another run of this tool is not done; wait for it", file=sys.stderr)
-        return 1
     except (Failure, OSError, subprocess.TimeoutExpired) as e:
         print(f"egress_lanes: {e}", file=sys.stderr)
         return 1

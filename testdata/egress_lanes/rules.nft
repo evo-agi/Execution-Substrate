@@ -20,7 +20,11 @@ table inet es_egress_lanes {
 	}
 	chain output {
 		type filter hook output priority filter - 20; policy accept;
+		ip saddr 10.231.0.1 tcp sport 8080 meta skuid 1 goto service_1
+		ip saddr 10.231.0.1 tcp sport 8080 tcp flags syn drop
 		ip saddr 10.231.0.1 tcp sport 8080 meta skuid != 1 drop
+		ip saddr 10.231.1.1 tcp sport 8081 meta skuid 1 goto service_1
+		ip saddr 10.231.1.1 tcp sport 8081 tcp flags syn drop
 		ip saddr 10.231.1.1 tcp sport 8081 meta skuid != 1 drop
 		meta skuid 1 goto service_1
 	}
@@ -30,7 +34,8 @@ table inet es_egress_lanes {
 		ip6 daddr 2001:db8::53 meta l4proto { tcp, udp } th dport 53 accept
 		ip daddr 127.0.0.1 tcp dport { 8200, 8445 } accept
 		ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 } drop
-		ip6 daddr { ::1/128, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8 } drop
+		ip6 daddr != 2000::/3 drop
+		ip6 daddr { 2001::/23, 2001:db8::/32, 2002::/16, 3fff::/20 } drop
 		tcp dport 443 accept
 		drop
 	}
