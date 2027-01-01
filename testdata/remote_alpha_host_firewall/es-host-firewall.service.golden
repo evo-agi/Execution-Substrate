@@ -7,6 +7,11 @@ DefaultDependencies=no
 Wants=network-pre.target
 Before=network-pre.target docker.service nomad.service shutdown.target
 After=nftables.service
+# A restart or a reload of that service empties the tables of every program.
+# This unit does the same right after it, and so loads its own again.
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+StartLimitIntervalSec=0
 Conflicts=shutdown.target
 RequiresMountsFor=/etc/execution-substrate/host-firewall
 

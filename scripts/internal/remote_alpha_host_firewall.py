@@ -466,6 +466,11 @@ def render_unit(ruleset_path, nft_path):
             "Wants=network-pre.target",
             "Before=network-pre.target docker.service nomad.service shutdown.target",
             "After=nftables.service",
+            "# A restart or a reload of that service empties the tables of every program.",
+            "# This unit does the same right after it, and so loads its own again.",
+            "PartOf=nftables.service",
+            "ReloadPropagatedFrom=nftables.service",
+            "StartLimitIntervalSec=0",
             "Conflicts=shutdown.target",
             f"RequiresMountsFor={os.path.dirname(ruleset_path)}",
             "",
@@ -484,6 +489,40 @@ def render_unit(ruleset_path, nft_path):
             "",
         ]
     )
+
+
+def chains(text):
+    """Each chain of the firewall's tables in text that nft prints or reads, with
+    the place where it stands in the way of packets."""
+    found = {}
+    table = chain = None
+    for line in text.splitlines():
+        if match := re.fullmatch(rf"table ((?:inet|bridge) {TABLE}(?:_copy)?) {{", line):
+            table = match.group(1)
+        elif match := re.fullmatch(r"\tchain (\S+) {", line):
+            chain = f"table {table}, chain {match.group(1)}"
+            found[chain] = "no place of its own"
+        elif match := re.match(r"\t\t(type [^;]+);", line):
+            found[chain] = match.group(1)
+    return found
+
+
+def cmd_chains(args):
+    """Compare the loaded tables (``nft -s list table`` output on stdin) with the
+    ruleset in a file. Loading it gives the chains new rules and keeps them: one
+    that the ruleset lacks would stay, and one with another place refuses the
+    load. Exit 12 and name them when there are any."""
+    if len(args) != 1:
+        raise SettingsError("chains needs RULESET_PATH")
+    with open(args[0], encoding="utf-8") as handle:
+        wanted = chains(handle.read())
+    others = [
+        f"  {chain} ({place})"
+        for chain, place in chains(sys.stdin.read()).items()
+        if wanted.get(chain) != place
+    ]
+    print("\n".join(others), end="\n" if others else "")
+    return 12 if others else 0
 
 
 def cmd_render(_args):
@@ -1125,6 +1164,7 @@ COMMANDS = {
     "container-ipv6": cmd_container_ipv6,
     "probe-plan": cmd_probe_plan,
     "render": cmd_render,
+    "chains": cmd_chains,
     "render-unit": cmd_render_unit,
     "render-sshd": cmd_render_sshd,
     "sshd-expectations": cmd_sshd_expectations,

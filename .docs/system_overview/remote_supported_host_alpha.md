@@ -8265,15 +8265,19 @@ Scripts:
 What it owns, and nothing else:
 
 - nftables tables `inet es_host_firewall` and `bridge es_host_firewall`.
-  They get new rules in one transaction and keep their chains, so each packet
-  meets the rules from before or the new ones. Docker's, ufw's and every
-  other table stay as they are
+  A load gives them new rules in one transaction and keeps their chains, so
+  each packet meets the rules from before or the new ones. The undo step of
+  `--apply` makes them anew instead, and until it is done a copy of the old
+  rules in tables named `es_host_firewall_copy` refuses what they refuse.
+  Docker's, ufw's and every other table stay as they are
 - files it installs under `/etc/execution-substrate/host-firewall`
   (`es-host-firewall.nft` and its listing); it reads the settings file there
   and never writes it
 - unit `/etc/systemd/system/es-host-firewall.service`, which loads the
   installed ruleset at boot and then fails unless both tables exist (`nft -f`
-  succeeds on an empty file and loads nothing)
+  succeeds on an empty file and loads nothing). A restart or a reload of
+  `nftables.service`, and so an update of its package while it runs, empties
+  the tables of every program; this unit then loads its ruleset again
 - sshd drop-in `/etc/ssh/sshd_config.d/00-execution-substrate-host-access.conf`
 - a transient `es-host-firewall-rollback` timer and the records of an apply
   that awaits `--confirm`, under `/var/lib/es-host-firewall`. They are on
@@ -8331,11 +8335,11 @@ Rules (`execution-substrate.remote-alpha.host-firewall.v1`, golden file
   traffic and no Docker rule changes
 - named counters for every drop and for the kept-source connections
   (`host_to_vault_source_kept`); `--status` prints them. They go on counting
-  when the rules are loaded again
-- a rule that drops, or that leads to another chain, names one interface or
-  one network. The kernel looks up a list in a step of its own and can find
-  it empty while the rules change. Rules that accept may have lists: a packet
-  that misses one is dropped, and its sender repeats it
+  when the rules are loaded again, and start from 0 after an undo
+- a rule that drops, or that leads to another chain, has no list (`{ ... }`).
+  The kernel looks up a list in a step of its own and can find it empty while
+  rules with it come in. Rules that accept may have lists: a packet that
+  misses one is at worst dropped, as if it was lost on the way
 
 Settings:
 
@@ -8391,8 +8395,8 @@ Modes:
   source address Vault sees for the box's own connections), inbound SSH
   peers, listening sockets and what the firewall does to each, the ruleset,
   the drop-in, and every check `--apply` makes
-- `--apply`: the checks (the kernel accepts the ruleset with `nft -c`,
-  current SSH peers stay allowed, the Vault address is on a container
+- `--apply`: the checks (the kernel accepts the ruleset with `nft -c`, every
+  loaded chain of the tables is one of the ruleset, current SSH peers stay allowed, the Vault address is on a container
   interface, every bridge is a container interface, no
   container interface has a global or unique-local IPv6 address, every
   newly blocked listener is accepted, the sshd checks, no earlier apply
@@ -8412,13 +8416,15 @@ Modes:
   new-connection check
 - `--status`: read-only; whether both tables are loaded at all (an empty
   installed ruleset or listing counts as not installed), whether the
-  installed ruleset is loaded and unchanged, whether the drop-in matches the settings and `sshd -T` agrees,
+  installed ruleset is loaded and unchanged, whether every loaded chain is
+  one of it, whether the drop-in matches the settings and `sshd -T` agrees,
   the unit, a pending rollback, whether every bridge is still a container
   interface and no container interface has a global or unique-local IPv6
   address (so a bridge or an IPv6 network added after `--apply` shows up
   here, not only at the next `--apply`), the source Vault sees for the box
   and the counters. Exit 0 only when both tables are loaded, the installed
-  ruleset is not empty and is unchanged, and both host checks pass
+  ruleset is not empty and is unchanged, no other chain is loaded, and both
+  host checks pass
 - `--probe`: two short-lived containers from `PROBE_IMAGE` (never pulled);
   Vault, DNS and the internet must work, and the box's LAN services (at
   `PROBE_LAN_ADDRESS`, default `auto`: the source address of the default
@@ -8437,16 +8443,24 @@ console with `sudo bash scripts/remote_alpha_host_firewall.sh --rollback`,
 or by changing `SSH_SOURCES` and running `--apply` and then `--confirm` with
 `REMOTE_ALPHA_HOST_FIREWALL_CONFIRM_WITHOUT_NEW_SSH=1`.
 
-Host facts (`--plan`): interfaces, the default route, nftables.service,
-ufw, iptables, whether `br_netfilter` is active (read from
+Host facts (`--plan`): interfaces, the default route, whether
+`nftables.service` is enabled or running and what its restart does, ufw, iptables, whether `br_netfilter` is active (read from
 `/proc/sys/net/bridge/bridge-nf-call-iptables`, which exists whether it is
 a module or built in), every bridge and whether it is a container
 interface, the tables, the unit, the rollback timer and the source check.
 
 Known limits:
 
-- rules that an earlier version wrote have lists in more places. Their
-  replacement by `--apply` is the last load in which a packet can miss one
+- rules that an earlier version installed have lists in more places. A start
+  of the unit before `--confirm` loads them, and a packet can miss one then
+- a load keeps the chains of the tables. One that somebody added stays, and
+  one that stands at another type, hook or priority makes the load fail.
+  `--status` names both kinds and `--apply` refuses over them. `--rollback`
+  and then `--apply` takes them away; in between the box has no such rules
+- between the moment when `nftables.service` empties all tables and the load
+  by this unit the rules are missing. They stay away after a stop of that
+  service, and after a start of it by hand when its file begins with `flush
+  ruleset`, until this unit is restarted; `--status` says so
 - listener classification treats a UDP socket on a port in the ephemeral
   range as a client socket that only gets replies; a real UDP service on
   such a port is blocked like any other unlisted listener, and the
@@ -8480,14 +8494,15 @@ Validation:
 
 - rendering against the golden ruleset and invariants (including that the
   identity snat is the only address rewrite), settings and settings file
-  refusals, listener classification, SSH peer and bridge checks, the source
-  check against a local listener, and the apply/confirm/rollback order with
-  fakes
+  refusals, listener classification, SSH peer and bridge checks, chains that
+  the ruleset lacks, the source check against a local listener, and the
+  apply/confirm/rollback order with fakes
 - real-kernel tests in network namespaces load the rendered ruleset and
   check real traffic (LAN, containers, Vault, DNS, a Docker-style published
   port that must stay closed, IPv4 and, where the kernel has it, IPv6); one
   loads the rules again and again while the LAN and a container send what the
-  firewall refuses, of which nothing may arrive; one
+  firewall refuses, of which nothing may arrive, also with another program's
+  chains at the same place and when the undo step brings lists back; one
   turns `br_netfilter` off in the lab and sends forged-source IPv4, raw
   IPv6, VLAN-tagged and ARP frames between two containers, which must not
   arrive; they run `--apply`, `--confirm`,
@@ -8495,6 +8510,9 @@ Validation:
   the LAN interface created before `docker0`, the source check reports
   `REWRITTEN` to the LAN address without the firewall and `kept` with it;
   they need root and skip themselves without it
+- a test on the machine's own systemd restarts and reloads a service in the
+  place of `nftables.service` and checks that the unit loads after it each
+  time; it needs root and a running systemd
 - a real-sshd test checks the drop-in with `sshd -t` and `sshd -T`; it needs
   root, `sshd` and `ssh-keygen`
 - `--probe` on the box itself

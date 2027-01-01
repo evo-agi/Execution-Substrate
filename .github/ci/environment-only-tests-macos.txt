@@ -167,15 +167,17 @@ skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallHostVaultSou
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallHostVaultSource/ipv6
 skips-itself execution-substrate/scripts TestRemoteAlphaResetDisposableVaultKnowsItsOwnVault
 
-# The host firewall's real-kernel and real-sshd tests, for the reason that
-# environment-only-tests.txt gives: the first four build network namespaces
-# and load nftables, the fifth runs sshd -t, and all five need root. The
-# runner runs the tests without root.
+# The host firewall's tests on a real kernel, a real sshd and a real systemd,
+# for the reason that environment-only-tests.txt gives: the first four build
+# network namespaces and load nftables, the fifth runs sshd -t, the sixth
+# starts two units, and all six need root. The runner runs the tests without
+# root.
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallRealKernelApplyConfirmRollback
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallRealKernelBridgeIsolation
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallRealKernelLoads
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallRealKernelTraffic
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallSSHDDropInWithRealSSHD
+skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallUnitFollowsNFTablesService
 
 # The host firewall's --probe, which runs only on the box, keeps its drop
 # counters in a bash associative array. The runner's /bin/bash is 3.2, which

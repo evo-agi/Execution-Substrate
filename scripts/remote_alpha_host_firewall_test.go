@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -37,7 +38,6 @@ func hostFirewallBaseEnv(t *testing.T, fakeBin string, extra ...string) []string
 		"REMOTE_ALPHA_HOST_FIREWALL_DOCKER_DAEMON_JSON":    filepath.Join(dir, "absent-daemon.json"),
 		"REMOTE_ALPHA_HOST_FIREWALL_RESOLV_CONF":           filepath.Join(dir, "absent-resolv.conf"),
 		"REMOTE_ALPHA_HOST_FIREWALL_SYSTEMD_RESOLV_CONF":   filepath.Join(dir, "absent-systemd-resolv.conf"),
-		"REMOTE_ALPHA_HOST_FIREWALL_NFTABLES_CONF":         filepath.Join(dir, "absent-nftables.conf"),
 		"REMOTE_ALPHA_HOST_FIREWALL_SETTINGS_FILE":         filepath.Join(dir, "absent-settings.env"),
 	}
 	for key, value := range hostFirewallSSHDFixture(t, dir) {
@@ -284,28 +284,32 @@ func TestRemoteAlphaHostFirewallRulesetInvariants(t *testing.T) {
 			rules = append(rules, trimmed)
 		}
 	}
-	// Loading gives the chains that are there new rules. One that only an
-	// older version has would stay, and a base chain without rules does what
-	// its policy says: an input chain left by --rollback would drop everything.
-	var named []string
+	// Loading gives the chains that are there new rules and keeps them, so
+	// --apply refuses over a chain that the ruleset lacks or has elsewhere.
+	var places []string
 	for _, rule := range rules {
-		if strings.HasPrefix(rule, "chain ") || strings.HasPrefix(rule, "counter ") && strings.HasSuffix(rule, " {") {
-			named = append(named, strings.TrimSuffix(rule, " {"))
+		switch {
+		case strings.HasPrefix(rule, "chain "), strings.HasPrefix(rule, "counter ") && strings.HasSuffix(rule, " {"):
+			places = append(places, strings.TrimSuffix(rule, " {"))
+		case strings.HasPrefix(rule, "type "):
+			places[len(places)-1] += ": " + rule
 		}
 	}
 	if want := []string{
 		"counter container_to_private", "counter container_to_host", "counter into_container", "counter lan_to_host", "counter invalid_in", "counter host_to_vault_source_kept",
-		"chain input", "chain container_to_host", "chain lan_to_host", "chain forward", "chain container_egress", "chain host_to_vault_source",
-		"counter container_to_container", "chain forward",
-	}; !slices.Equal(named, want) {
-		t.Fatalf("the chains and counters changed: make the ruleset and the rollback file delete the ones that the other version lacks, then change this list\n got %q\nwant %q", named, want)
+		"chain input: type filter hook input priority filter - 10; policy drop;", "chain container_to_host", "chain lan_to_host",
+		"chain forward: type filter hook forward priority filter - 10; policy accept;", "chain container_egress",
+		"chain host_to_vault_source: type nat hook postrouting priority srcnat - 10; policy accept;",
+		"counter container_to_container", "chain forward: type filter hook forward priority filter - 10; policy accept;",
+	}; !slices.Equal(places, want) {
+		t.Fatalf("the chains or counters changed: a host with the version before needs a way to these that leaves no moment without rules; build it, then change this list\n got %q\nwant %q", places, want)
 	}
 	nat := 0
 	for _, rule := range rules {
 		// A packet can miss an entry of a list while the rules change. In a
-		// rule that accepts, this drops the packet, and its sender repeats it.
-		if strings.Contains(rule, "}") && rule != "}" && !strings.HasSuffix(rule, " accept") {
-			t.Errorf("a rule with a list may only accept: %q", rule)
+		// rule that accepts what is on the list, this drops the packet.
+		if strings.Contains(rule, "}") && rule != "}" && (!strings.HasSuffix(rule, " accept") || strings.Contains(rule, "!=")) || strings.Contains(rule, "@") {
+			t.Errorf("a rule with a list may only accept what is on it: %q", rule)
 		}
 		for _, statement := range []string{"masquerade", "dnat to", "redirect", "snat to", "dnat ip", "dnat ip6"} {
 			if strings.Contains(rule, statement) {
@@ -1264,7 +1268,10 @@ func TestRemoteAlphaHostFirewallRollbackScript(t *testing.T) {
 	want := strings.Join([]string{
 		"#!/bin/sh",
 		"# Restores the state from before es-host-firewall --apply.",
+		"# A copy of the old rules refuses what they refuse while the tables are made anew.",
+		"'" + nftPath + "' -f '" + filepath.Join(runDir, "rollback-copy.nft") + "'",
 		"'" + nftPath + "' -f '" + filepath.Join(runDir, "rollback.nft") + "'",
+		"'" + nftPath + "' -f '" + filepath.Join(runDir, "rollback-copy-off.nft") + "'",
 		"'" + rmPath + "' -f '" + dropIn + "'",
 		"if '" + systemctlPath + "' is-active --quiet 'ssh.service'; then '" + systemctlPath + "' reload 'ssh.service'; fi",
 		"'" + rmPath + "' -f '" + marker + "'",
@@ -1556,13 +1563,21 @@ fi
 if [[ "$1" == "-f" ]]; then
   if [[ -n "${FAKE_NFT_REMOVE_FAIL:-}" && "$2" == *remove.nft ]]; then echo "Error: Could not process rule" >&2; exit 1; fi
   if [[ -n "${FAKE_NFT_LOAD_FAIL:-}" ]] && grep -q "^table inet es_host_firewall {" "$2"; then echo "Error: Could not process rule" >&2; exit 1; fi
-  if grep -q "^table inet es_host_firewall {" "$2"; then cp "$2" "$state/loaded"; else rm -f "$state/loaded"; fi
+  for pair in es_host_firewall:loaded es_host_firewall_copy:loaded-copy; do
+    grep -Eq "^(flush|delete) table inet ${pair%%%%:*}$" "$2" || continue
+    if grep -q "^table inet ${pair%%%%:*} {" "$2"; then cp "$2" "$state/${pair#*:}"; else rm -f "$state/${pair#*:}"; fi
+  done
   exit 0
 fi
-if [[ "$1" == "list" && "$2" == "table" ]]; then [[ -f "$state/loaded" ]]; exit; fi
+if [[ "$1" == "list" && "$2" == "table" ]]; then
+  if [[ "$4" == *_copy ]]; then [[ -f "$state/loaded-copy" ]]; else [[ -f "$state/loaded" ]]; fi
+  exit
+fi
 if [[ "$1" == "-s" && "$2" == "list" ]]; then
-  [[ -f "$state/loaded" ]] || exit 1
-  if [[ "$4" == "inet" ]]; then sed -n '/^table inet es_host_firewall {/,/^}/p' "$state/loaded"; else sed -n '/^table bridge es_host_firewall {/,/^}/p' "$state/loaded"; fi
+  file="$state/loaded"
+  [[ "$5" == *_copy ]] && file="$state/loaded-copy"
+  [[ -f "$file" ]] || exit 1
+  sed -n "/^table $4 $5 {/,/^}/p" "$file"
   exit 0
 fi
 exit 0
@@ -1582,6 +1597,7 @@ echo "systemctl $*" >>%q
 case "$1" in
   show) cat "$state/timer" 2>/dev/null || echo dead ;;
   stop) [[ -n "${FAKE_SYSTEMCTL_STOP_FAIL:-}" ]] && exit 1; echo dead >"$state/timer" ;;
+  is-active) if [[ "$*" == *nftables.service* ]]; then [[ -n "${FAKE_SYSTEMCTL_NFTABLES_ACTIVE:-}" ]]; fi ;;
   is-enabled) if [[ "$*" == *nftables.service* ]]; then [[ -n "${FAKE_SYSTEMCTL_NFTABLES_ENABLED:-}" ]]; else [[ "$*" == *es-host-firewall.service* && -f "$state/enabled" ]]; fi ;;
   enable) touch "$state/enabled" ;;
   disable) rm -f "$state/enabled" ;;
@@ -1827,12 +1843,21 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 	if rollbackFile != "table inet es_host_firewall\ndelete table inet es_host_firewall\ntable bridge es_host_firewall\ndelete table bridge es_host_firewall\n" {
 		t.Fatalf("with no earlier tables the rollback file must only remove ours, got:\n%s", rollbackFile)
 	}
+	for name, want := range map[string]string{
+		"rollback-copy.nft":     strings.ReplaceAll(rollbackFile, "es_host_firewall", "es_host_firewall_copy"),
+		"rollback-copy-off.nft": strings.ReplaceAll(rollbackFile, "es_host_firewall", "es_host_firewall_copy"),
+	} {
+		if got := mustRead(t, filepath.Join(runDir, name)); got != want {
+			t.Fatalf("%s with no earlier tables:\n%s", name, got)
+		}
+	}
 	assertContainsAll(t, "apply records and timer", calls,
 		"install -d -m 0700 -o root -g root "+runDir,
 		"systemctl reset-failed es-host-firewall-rollback.service es-host-firewall-rollback.timer",
 		"--timer-property=AccuracySec=1s")
 	for path, wantMode := range map[string]os.FileMode{
 		filepath.Join(runDir, "rollback.sh"): 0o700, filepath.Join(runDir, "rollback.nft"): 0o600,
+		filepath.Join(runDir, "rollback-copy.nft"): 0o600, filepath.Join(runDir, "rollback-copy-off.nft"): 0o600,
 		filepath.Join(runDir, "candidate.nft"): 0o600, filepath.Join(runDir, "candidate-sshd.conf"): 0o600, dropIn: 0o644,
 	} {
 		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != wantMode {
@@ -1956,20 +1981,17 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 			t.Fatalf("%s: installed mode %v, want 0644 (err %v)", path, info, err)
 		}
 	}
-	for _, name := range []string{"candidate.nft", "candidate-sshd.conf", "rollback.nft", "applied.listing", "ssh-peers-at-apply", "rollback.sh", "sshd-previous.conf", "unconfirmed"} {
+	for _, name := range []string{"candidate.nft", "candidate-sshd.conf", "rollback.nft", "rollback-copy.nft", "rollback-copy-off.nft", "applied.listing", "ssh-peers-at-apply", "rollback.sh", "sshd-previous.conf", "unconfirmed"} {
 		if _, err := os.Stat(filepath.Join(runDir, name)); !os.IsNotExist(err) {
 			t.Fatalf("confirm must remove %s, stat err=%v", name, err)
 		}
 	}
 
 	// Status: installed and unchanged.
-	nftablesConf := filepath.Join(root, "nftables.conf")
-	writeFile(t, nftablesConf, []byte("flush ruleset\n"), 0o644)
-	statusEnv := hostFirewallEnvWith(env, "REMOTE_ALPHA_HOST_FIREWALL_NFTABLES_CONF="+nftablesConf, "FAKE_SYSTEMCTL_NFTABLES_ENABLED=1")
-	stdout, _, code = runHostFirewall(t, statusEnv, "--status")
+	stdout, _, code = runHostFirewall(t, env, "--status")
 	if code != 0 || !strings.Contains(stdout, "RESULT: installed and unchanged") || !strings.Contains(stdout, "host to Vault source: ") ||
 		!strings.Contains(stdout, "every bridge is a container interface: pass") || !strings.Contains(stdout, "no container interface has IPv6: pass") ||
-		!strings.Contains(stdout, "warning: nftables.service is enabled and flushes the whole ruleset when restarted") {
+		!strings.Contains(stdout, "every loaded chain is one of the ruleset: pass") {
 		t.Fatalf("status: exit %d\n%s", code, stdout)
 	}
 	// Host drift that --apply would refuse: a bridge that is not a container
@@ -2016,10 +2038,14 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 	}
 	rollbackFile = mustRead(t, filepath.Join(runDir, "rollback.nft"))
 	assertContainsAll(t, "rollback.nft with existing tables", rollbackFile,
-		// The tables keep their chains, as with the ruleset itself.
-		"table inet es_host_firewall\nflush table inet es_host_firewall\ntable bridge es_host_firewall\nflush table bridge es_host_firewall\ntable inet es_host_firewall {",
+		"table inet es_host_firewall\ndelete table inet es_host_firewall\ntable bridge es_host_firewall\ndelete table bridge es_host_firewall\ntable inet es_host_firewall {",
 		"table bridge es_host_firewall {", "10.0.0.30/32")
 	assertContainsNone(t, "rollback.nft with existing tables", rollbackFile, "10.0.0.31/32")
+	// Its copy is the same with another name.
+	named := regexp.MustCompile(`(?m)^((?:delete )?table (?:inet|bridge) es_host_firewall)( \{)?$`)
+	if got := mustRead(t, filepath.Join(runDir, "rollback-copy.nft")); got != named.ReplaceAllString(rollbackFile, "${1}_copy$2") {
+		t.Fatalf("the copy differs from the rollback file by more than the name of its tables:\n%s", got)
+	}
 	writeFile(t, filepath.Join(state, "established"), []byte("0 0 10.0.0.10:22 10.0.0.30:50000\n0 0 10.0.0.10:22 10.0.0.30:50010\n0 0 10.0.0.10:22 10.0.0.30:50020\n"), 0o644)
 	if _, stderr, code := runHostFirewall(t, append(append([]string{}, env2...), "FAKE_SYSTEMCTL_RESTART_FAIL=1"), "--confirm"); code != 1 || !strings.Contains(stderr, "install failed; restoring the previous files") {
 		t.Fatalf("confirm with failing restart: exit %d: %s", code, stderr)
@@ -2030,6 +2056,9 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 	}
 	if loadedNow := mustRead(t, filepath.Join(state, "loaded")); !strings.Contains(loadedNow, "10.0.0.30/32") || strings.Contains(loadedNow, "10.0.0.31/32") {
 		t.Fatalf("a failed confirm must restore the previous tables: %s", loadedNow)
+	}
+	if _, err := os.Stat(filepath.Join(state, "loaded-copy")); !os.IsNotExist(err) {
+		t.Fatalf("the copy of the old rules must go when they are back, stat err=%v", err)
 	}
 	writeFile(t, unitPath, []byte(normalUnit), 0o644)
 
@@ -2499,57 +2528,186 @@ func TestRemoteAlphaHostFirewallRollbackStopsTheRollbackTimer(t *testing.T) {
 	}
 }
 
-func TestRemoteAlphaHostFirewallNFTablesWarningNeedsEnabledUnitAndFlushingFile(t *testing.T) {
+// A restart of nftables.service removes every table, whatever its file says, and
+// an update of its package restarts it when it runs, also when it is not enabled.
+func TestRemoteAlphaHostFirewallNamesWhatNFTablesServiceDoes(t *testing.T) {
 	t.Parallel()
 	env, _, _, _ := confirmedHostFirewallFakes(t)
-	dir := t.TempDir()
-	flushing := filepath.Join(dir, "flushing.conf")
-	writeFile(t, flushing, []byte("flush ruleset\n"), 0o644)
-	other := filepath.Join(dir, "other.conf")
-	writeFile(t, other, []byte("#!/usr/sbin/nft -f\n"), 0o644)
-	const warning = "warning: nftables.service is enabled and flushes the whole ruleset when restarted"
-	const facts = " flushes the whole ruleset: restarting nftables.service would also drop these rules"
+	const effect = "its restart or reload empties the tables of every program; this firewall loads its own again right after, Docker only when it is restarted"
 	for _, tc := range []struct {
-		name        string
-		conf        string
-		enabled     bool
-		wantWarning bool
+		name   string
+		extra  []string
+		facts  string
+		warned bool
 	}{
-		{name: "enabled and flushing", conf: flushing, enabled: true, wantWarning: true},
-		{name: "enabled without flushing", conf: other, enabled: true, wantWarning: false},
-		{name: "disabled and flushing", conf: flushing, enabled: false, wantWarning: false},
+		{"neither enabled nor running", nil, "nftables.service: not in use\n", false},
+		{"enabled", []string{"FAKE_SYSTEMCTL_NFTABLES_ENABLED=1"}, "nftables.service: in use (" + effect + ")\n", true},
+		{"running", []string{"FAKE_SYSTEMCTL_NFTABLES_ACTIVE=1"}, "nftables.service: in use (" + effect + ")\n", true},
 	} {
-		extra := []string{"REMOTE_ALPHA_HOST_FIREWALL_NFTABLES_CONF=" + tc.conf}
-		if tc.enabled {
-			extra = append(extra, "FAKE_SYSTEMCTL_NFTABLES_ENABLED=1")
+		env := hostFirewallEnvWith(env, tc.extra...)
+		stdout, stderr, code := runHostFirewall(t, env, "--status")
+		if code != 0 || strings.Contains(stdout, "warning: nftables.service is in use: "+effect+"\n") != tc.warned || strings.Contains(stdout, "nftables.service") != tc.warned {
+			t.Errorf("%s: --status, exit %d\n%s%s", tc.name, code, stdout, stderr)
 		}
-		statusEnv := hostFirewallEnvWith(env, extra...)
-		statusOut, stderr, code := runHostFirewall(t, statusEnv, "--status")
-		if code != 0 || !strings.Contains(statusOut, "RESULT: installed and unchanged") {
-			t.Fatalf("%s status: exit %d\n%s\n%s", tc.name, code, statusOut, stderr)
+		if stdout, stderr, code := runHostFirewall(t, env, "--plan"); code != 0 || !strings.Contains(stdout, tc.facts) {
+			t.Errorf("%s: --plan, exit %d\n%s%s", tc.name, code, stdout, stderr)
 		}
-		planOut, stderr, code := runHostFirewall(t, statusEnv, "--plan")
-		if code != 0 {
-			t.Fatalf("%s plan: exit %d\n%s\n%s", tc.name, code, planOut, stderr)
+	}
+}
+
+// TestRemoteAlphaHostFirewallUnitFollowsNFTablesService runs the unit on the
+// machine's own systemd, with a program that only writes down what it is asked
+// for in nft's place, and another service in the place of nftables.service.
+func TestRemoteAlphaHostFirewallUnitFollowsNFTablesService(t *testing.T) {
+	t.Parallel()
+	if _, err := os.Stat("/run/systemd/system"); err != nil || os.Geteuid() != 0 {
+		t.Skip("needs root and a running systemd")
+	}
+	dir := t.TempDir()
+	calls := filepath.Join(dir, "calls")
+	writeExecutable(t, dir, "nft", fmt.Sprintf("#!/bin/sh\necho \"$*\" >>%[1]s/calls\n[ \"$*\" != \"theirs start\" ] || [ ! -e %[1]s/broken ]\n", dir))
+	nft := filepath.Join(dir, "nft")
+	name := fmt.Sprintf("es-host-firewall-test-%d", os.Getpid())
+	ours, theirs := name+".service", name+"-nftables.service"
+	unit, code := runHostFirewallPython(t, hostFirewallBaseEnv(t, ""), "", "render-unit", filepath.Join(dir, "rules"), nft)
+	if code != 0 {
+		t.Fatalf("render-unit: exit %d\n%s", code, unit)
+	}
+	systemctl := func(args ...string) error {
+		cmd := exec.Command("systemctl", args...)
+		cmd.Dir = executionSubstrateRepoRoot
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("systemctl %q: %w: %s", args, err, out)
 		}
-		if strings.Contains(statusOut, warning) != tc.wantWarning {
-			t.Fatalf("%s status warning presence: %v\n%s", tc.name, !tc.wantWarning, statusOut)
+		return nil
+	}
+	t.Cleanup(func() {
+		_ = systemctl("stop", theirs, ours)
+		for _, unit := range []string{ours, theirs} {
+			_ = os.Remove(filepath.Join("/run/systemd/system", unit))
 		}
-		if tc.wantWarning {
-			if !strings.Contains(planOut, "nftables.service: enabled and "+tc.conf+facts) {
-				t.Fatalf("%s plan warning missing:\n%s", tc.name, planOut)
+		_ = systemctl("daemon-reload")
+		_ = systemctl("reset-failed", theirs, ours)
+	})
+	writeFile(t, filepath.Join("/run/systemd/system", ours), []byte(strings.ReplaceAll(unit, "nftables.service", theirs)), 0o644)
+	writeFile(t, filepath.Join("/run/systemd/system", theirs), []byte(fmt.Sprintf(
+		"[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=%[1]s theirs start\nExecReload=%[1]s theirs reload\nExecStop=%[1]s theirs stop\n", nft)), 0o644)
+	load := "-f " + filepath.Join(dir, "rules") + "\n"
+	start := load + "list table inet es_host_firewall\nlist table bridge es_host_firewall\n"
+	for _, args := range [][]string{{"daemon-reload"}, {"start", theirs, ours}} {
+		if err := systemctl(args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := mustRead(t, calls); got != "theirs start\n"+start {
+		t.Fatalf("at the start: %q", got)
+	}
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		broken bool
+		want   string
+	}{
+		{"a reload", []string{"reload", theirs}, false, "theirs reload\n" + load},
+		{"a restart", []string{"restart", theirs}, false, "theirs stop\ntheirs start\n" + start},
+		{"what an update of the package does", []string{"try-restart", theirs}, false, "theirs stop\ntheirs start\n" + start},
+		// More starts than systemd allows a unit in a short time.
+		{"one restart more", []string{"restart", theirs}, false, "theirs stop\ntheirs start\n" + start},
+		{"a restart that fails", []string{"restart", theirs}, true, "theirs stop\ntheirs start\n" + start},
+		{"one more of these", []string{"restart", theirs}, true, start},
+		{"a restart of its own", []string{"restart", ours}, false, start},
+	} {
+		if err := os.Remove(calls); err != nil {
+			t.Fatal(err)
+		}
+		if tc.broken {
+			writeFile(t, filepath.Join(dir, "broken"), nil, 0o644)
+		}
+		if err := systemctl(tc.args...); (err != nil) != tc.broken {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+		// systemctl does not wait for the unit that follows.
+		for range 100 {
+			if readIfExists(calls) == tc.want {
+				break
 			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if got := readIfExists(calls); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Loading the ruleset keeps the chains of its tables. One that it lacks would
+// stay with what its policy says, and one with another place refuses the load.
+func TestRemoteAlphaHostFirewallRefusesChainsThatTheRulesetLacks(t *testing.T) {
+	t.Parallel()
+	env, state, _, listing := confirmedHostFirewallFakes(t)
+	loaded := filepath.Join(state, "loaded")
+	rules, recorded := mustRead(t, loaded), mustRead(t, listing)
+	const wanted = "type filter hook input priority filter - 10; policy drop;"
+	const bridge = "table bridge es_host_firewall {\n"
+	for _, tc := range []struct{ name, old, new, want string }{
+		{"one chain more", "\tchain input {", "\tchain more {\n\t\ttype filter hook input priority filter + 5; policy drop;\n\t}\n\n\tchain input {",
+			"  table inet es_host_firewall, chain more (type filter hook input priority filter + 5)\n"},
+		{"one more that no packet enters by itself", "\tchain input {", "\tchain more {\n\t}\n\n\tchain input {",
+			"  table inet es_host_firewall, chain more (no place of its own)\n"},
+		{"another priority", wanted, "type filter hook input priority filter - 20; policy drop;",
+			"  table inet es_host_firewall, chain input (type filter hook input priority filter - 20)\n"},
+		{"another hook", wanted, "type filter hook output priority filter - 10; policy drop;",
+			"  table inet es_host_firewall, chain input (type filter hook output priority filter - 10)\n"},
+		{"in the table for bridges", bridge, bridge + "\tchain input {\n\t\t" + wanted + "\n\t}\n",
+			"  table bridge es_host_firewall, chain input (type filter hook input priority filter - 10)\n"},
+		{"what is left of a copy", "", "table bridge es_host_firewall_copy {\n\tchain forward {\n\t\ttype filter hook forward priority filter - 10; policy accept;\n\t}\n}\n",
+			"  table bridge es_host_firewall_copy, chain forward (type filter hook forward priority filter - 10)\n"},
+	} {
+		if tc.old == "" {
+			writeFile(t, loaded+"-copy", []byte(tc.new), 0o644)
 		} else {
-			if strings.Contains(planOut, "flushes the whole ruleset") {
-				t.Fatalf("%s plan must not warn about flushing:\n%s", tc.name, planOut)
+			if strings.Count(rules, tc.old) != 1 || strings.Count(recorded, tc.old) != 1 {
+				t.Fatalf("%s: %q is not there once", tc.name, tc.old)
 			}
-			if tc.enabled && !strings.Contains(planOut, "nftables.service: enabled\n") {
-				t.Fatalf("%s plan must say enabled without flushing:\n%s", tc.name, planOut)
+			writeFile(t, loaded, []byte(strings.Replace(rules, tc.old, tc.new, 1)), 0o644)
+			// --confirm may have recorded that chain.
+			writeFile(t, listing, []byte(strings.Replace(recorded, tc.old, tc.new, 1)), 0o644)
+		}
+		want := "every loaded chain is one of the ruleset: FAIL (--apply cannot take these away; run --rollback, then --apply)\n" + tc.want
+		for _, mode := range []string{"--status", "--plan", "--apply"} {
+			before := readCalls(t, state)
+			stdout, stderr, code := runHostFirewall(t, env, mode)
+			if code != 1 || !strings.Contains(stdout, want) || mode == "--status" && !strings.Contains(stdout, "loaded tables: match the installed ruleset") {
+				t.Errorf("%s: %s, exit %d\n%s%s", tc.name, mode, code, stdout, stderr)
 			}
-			if !tc.enabled && !strings.Contains(planOut, "nftables.service: not enabled\n") {
-				t.Fatalf("%s plan must say not enabled:\n%s", tc.name, planOut)
+			if calls := strings.TrimPrefix(readCalls(t, state), before); strings.Contains(calls, "nft -f") || strings.Contains(calls, "systemd-run") {
+				t.Errorf("%s: %s changed something:\n%s", tc.name, mode, calls)
 			}
 		}
+		if err := os.RemoveAll(loaded + "-copy"); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, loaded, []byte(rules), 0o644)
+		writeFile(t, listing, []byte(recorded), 0o644)
+	}
+	// A chain that is missing comes with the load, and the policy is set by it.
+	for name, text := range map[string]string{
+		"a chain is missing": strings.Replace(rules, "\tchain input {\n\t\t"+wanted+"\n", "", 1),
+		"another policy":     strings.Replace(rules, wanted, strings.Replace(wanted, "drop", "accept", 1), 1),
+	} {
+		writeFile(t, loaded, []byte(text), 0o644)
+		if stdout, stderr, code := runHostFirewall(t, env, "--plan"); code != 0 || text == rules {
+			t.Errorf("%s: --plan, exit %d\n%s%s", name, code, stdout, stderr)
+		}
+	}
+	// The way out that the message names.
+	writeFile(t, loaded, []byte(rules), 0o644)
+	writeFile(t, loaded+"-copy", []byte(rules), 0o644)
+	if stdout, stderr, code := runHostFirewall(t, env, "--rollback"); code != 0 {
+		t.Fatalf("--rollback: exit %d\n%s%s", code, stdout, stderr)
+	}
+	if left, err := filepath.Glob(loaded + "*"); err != nil || len(left) != 0 {
+		t.Errorf("--rollback leaves %q, %v", left, err)
 	}
 }
 
@@ -3350,101 +3508,14 @@ while time.monotonic() < end:
             pass
 `
 
-// TestRemoteAlphaHostFirewallRealKernelLoads loads the rules again and again
-// while every machine of the lab sends what the firewall refuses.
-func TestRemoteAlphaHostFirewallRealKernelLoads(t *testing.T) {
-	// Not parallel: the lab calls t.Setenv and uses the same fixed namespace names.
-	l := newHostFirewallLab(t)
-	l.keepFramesFromIPRules()
-	dir := t.TempDir()
-	rules := filepath.Join(dir, "rules.nft")
-	writeFile(t, rules, []byte(hostFirewallRun(t, hostFirewallBaseEnv(t, ""), "--render")), 0o600)
-	// Another program's chains at the same place, in which a packet spends
-	// most of its time. Made anew after each load, they stand between the
-	// firewall's chains and any new ones of the next load.
-	other := &strings.Builder{}
-	for _, chain := range [][2]string{{"inet", "input"}, {"inet", "forward"}, {"bridge", "forward"}} {
-		name := chain[0] + " other_" + chain[1]
-		fmt.Fprintf(other, "table %[1]s\ndelete table %[1]s\ntable %[1]s {\n\tchain long {\n%[3]s\t}\n\tchain c {\n\t\ttype filter hook %[2]s priority filter - 10; policy accept;\n%[4]s\t}\n}\n",
-			name, chain[1], strings.Repeat("\t\tmeta mark 1 accept\n", 200), strings.Repeat("\t\tjump long\n", 200))
-	}
-	slow := filepath.Join(dir, "other.nft")
-	writeFile(t, slow, []byte(other.String()), 0o600)
-
-	// Who sends where, and the machine that counts what arrived.
-	paths := []struct{ name, from, to, at, hook string }{
-		{"a container to the home network", "c1", "10.0.0.1", "lan", "prerouting"},
-		{"a container to another", "c1", "172.17.0.3", "c2", "prerouting"},
-		{"a container to the box", "c1", "10.0.0.10", "box", "input"},
-		{"the home network to a container", "lan", "172.17.0.2", "c1", "prerouting"},
-		{"the home network to the box", "lan", "10.0.0.10", "box", "input"},
-	}
-	port := 7000
-	// What arrived on each path while the script ran in the box.
-	arrived := func(seconds, script string) (counts []int) {
-		t.Helper()
-		port += 10
-		var senders []*exec.Cmd
-		for i, p := range paths {
-			l.run("ip", "netns", "exec", l.ns(p.at), "nft", fmt.Sprintf(
-				"table inet arrived%[1]d { counter n { }; chain c { type filter hook %[2]s priority 100; udp dport %[1]d counter name n; }; }", port+i, p.hook))
-			cmd := exec.Command("ip", "netns", "exec", l.ns(p.from), "python3", "-I", "-c", hostFirewallLabSender, p.to, fmt.Sprint(port+i), seconds)
-			cmd.Dir = executionSubstrateRepoRoot
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			senders = append(senders, cmd)
-		}
-		l.run("ip", "netns", "exec", l.ns("box"), "/bin/sh", "-c", script, "sh", rules, slow)
-		for i, p := range paths {
-			if err := senders[i].Wait(); err != nil {
-				t.Fatal(err)
-			}
-			listing := l.run("ip", "netns", "exec", l.ns(p.at), "nft", "list", "counter", "inet", fmt.Sprintf("arrived%d", port+i), "n")
-			_, after, _ := strings.Cut(listing, "packets ")
-			n := 0
-			if _, err := fmt.Sscan(after, &n); err != nil {
-				t.Fatalf("no number of packets in %q: %v", listing, err)
-			}
-			counts = append(counts, n)
-		}
-		return counts
-	}
-	for i, n := range arrived("0.3", "true") {
-		if n == 0 {
-			t.Fatalf("without the firewall nothing came from %s, so this test shows nothing", paths[i].name)
-		}
-	}
-	l.run("ip", "netns", "exec", l.ns("box"), "nft", "-f", rules)
-	for _, round := range []struct{ name, script string }{
-		{"the rules were loaded", `end=$(($(date +%s) + 4)); while [ $(date +%s) -lt $end ]; do nft -f "$1" || exit; done`},
-		{"the rules were loaded, with another program's chains between", `end=$(($(date +%s) + 4)); while [ $(date +%s) -lt $end ]; do nft -f "$1" && nft -f "$2" || exit; done`},
-	} {
-		for i, n := range arrived("5", round.script) {
-			if n != 0 {
-				t.Errorf("%d packets went from %s while %s", n, paths[i].name, round.name)
-			}
-		}
-	}
-	// The counters go on over a load.
-	before := l.counter("inet", "container_to_private")
-	l.run("ip", "netns", "exec", l.ns("box"), "nft", "-f", rules)
-	if after := l.counter("inet", "container_to_private"); before == "0" || after != before {
-		t.Errorf("the counter of refused packets went from %s to %s with a load", before, after)
-	}
-}
-
-func TestRemoteAlphaHostFirewallRealKernelApplyConfirmRollback(t *testing.T) {
-	// Not parallel: the lab calls t.Setenv and uses the same fixed namespace names.
-	l := newHostFirewallLab(t)
-	l.startLabServers()
-	box := l.ns("box")
-
-	// Real nft, ss and ip in the box namespace; fake systemctl and
-	// systemd-run that keep state in files, so no host unit is touched.
+// tool gives what runs the whole script in the box: real nft, ss and ip there,
+// fake systemctl and systemd-run that keep state in files, so no host unit is
+// touched.
+func (l *hostFirewallLab) tool() (env []string, state, root string, inBox func(env []string, args ...string) (string, string, int)) {
+	t := l.t
+	t.Helper()
 	fakeBin := t.TempDir()
-	state := t.TempDir()
-	root := t.TempDir()
+	state, root = t.TempDir(), t.TempDir()
 	unitPath := filepath.Join(root, "es-host-firewall.service")
 	writeExecutable(t, fakeBin, "sshd", hostFirewallFakeSSHD)
 	writeExecutable(t, fakeBin, "systemd-run", fmt.Sprintf(`#!/bin/bash
@@ -3467,14 +3538,14 @@ case "$1" in
   *) exit 0 ;;
 esac
 `, state, unitPath))
-	env := hostFirewallBaseEnv(t, fakeBin,
+	env = hostFirewallBaseEnv(t, fakeBin,
 		"REMOTE_ALPHA_HOST_FIREWALL_STATE_DIR="+filepath.Join(root, "state"),
 		"REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR="+filepath.Join(root, "run"),
 		"REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH="+unitPath,
 	)
-	inBox := func(env []string, args ...string) (string, string, int) {
+	inBox = func(env []string, args ...string) (string, string, int) {
 		t.Helper()
-		cmd := exec.Command("ip", append([]string{"netns", "exec", box, "/bin/bash", remoteAlphaHostFirewallScript()}, args...)...)
+		cmd := exec.Command("ip", append([]string{"netns", "exec", l.ns("box"), "/bin/bash", remoteAlphaHostFirewallScript()}, args...)...)
 		cmd.Dir = executionSubstrateRepoRoot
 		cmd.Env = env
 		var stdout, stderr strings.Builder
@@ -3488,6 +3559,138 @@ esac
 		}
 		return stdout.String(), stderr.String(), code
 	}
+	return env, state, root, inBox
+}
+
+// TestRemoteAlphaHostFirewallRealKernelLoads loads the rules again and again
+// while every machine of the lab sends what the firewall refuses.
+func TestRemoteAlphaHostFirewallRealKernelLoads(t *testing.T) {
+	// Not parallel: the lab calls t.Setenv and uses the same fixed namespace names.
+	l := newHostFirewallLab(t)
+	l.keepFramesFromIPRules()
+	dir := t.TempDir()
+	rules := filepath.Join(dir, "rules.nft")
+	writeFile(t, rules, []byte(hostFirewallRun(t, hostFirewallBaseEnv(t, ""), "--render")), 0o600)
+	// Another program's chains at the same place, in which a packet spends
+	// most of its time. Made anew after each load, they stand between the
+	// firewall's chains and any new ones of the next load.
+	other := &strings.Builder{}
+	for _, chain := range [][2]string{{"inet", "input"}, {"inet", "forward"}, {"bridge", "forward"}} {
+		name := chain[0] + " other_" + chain[1]
+		fmt.Fprintf(other, "table %[1]s\ndelete table %[1]s\ntable %[1]s {\n\tchain long {\n%[3]s\t}\n\tchain c {\n\t\ttype filter hook %[2]s priority filter - 10; policy accept;\n%[4]s\t}\n}\n",
+			name, chain[1], strings.Repeat("\t\tmeta mark 1 accept\n", 200), strings.Repeat("\t\tjump long\n", 200))
+	}
+	slow := filepath.Join(dir, "other.nft")
+	writeFile(t, slow, []byte(other.String()), 0o600)
+
+	// The firewall drops ARP between containers, so what the kernel knows of a
+	// neighbour must not age.
+	_, mac, _ := strings.Cut(l.run("ip", "-n", l.ns("c2"), "-o", "link", "show", "eth0"), "link/ether ")
+	l.run("ip", "-n", l.ns("c1"), "neigh", "replace", "172.17.0.3", "lladdr", strings.Fields(mac)[0], "dev", "eth0", "nud", "permanent")
+
+	// Who sends where, and the machine that counts what arrived.
+	paths := []struct{ name, from, to, at, hook string }{
+		{"a container to the home network", "c1", "10.0.0.1", "lan", "prerouting"},
+		{"a container to another", "c1", "172.17.0.3", "c2", "prerouting"},
+		{"a container to the box", "c1", "10.0.0.10", "box", "input"},
+		{"the home network to a container", "lan", "172.17.0.2", "c1", "prerouting"},
+		{"the home network to the box", "lan", "10.0.0.10", "box", "input"},
+	}
+	port := 7000
+	count := func(ns, family string, port int) (n int) {
+		t.Helper()
+		listing := l.run("ip", "netns", "exec", l.ns(ns), "nft", "list", "counter", family, fmt.Sprintf("arrived%d", port), "n")
+		_, after, _ := strings.Cut(listing, "packets ")
+		if _, err := fmt.Sscan(after, &n); err != nil {
+			t.Fatalf("no number of packets in %q: %v", listing, err)
+		}
+		return n
+	}
+	// What arrived on each path while the script ran in the box, which sees
+	// every packet before the firewall does.
+	arrived := func(seconds, script string, args ...string) (counts []int) {
+		t.Helper()
+		port += 10
+		var senders []*exec.Cmd
+		family := map[string]string{"c1": "bridge", "lan": "ip"}
+		for i, p := range paths {
+			l.run("ip", "netns", "exec", l.ns(p.at), "nft", fmt.Sprintf(
+				"table inet arrived%[1]d { counter n { }; chain c { type filter hook %[2]s priority 100; udp dport %[1]d counter name n; }; }", port+i, p.hook))
+			l.run("ip", "netns", "exec", l.ns("box"), "nft", fmt.Sprintf(
+				"table %[2]s arrived%[1]d { counter n { }; chain c { type filter hook prerouting priority -350; udp dport %[1]d counter name n; }; }", port+i, family[p.from]))
+			cmd := exec.Command("ip", "netns", "exec", l.ns(p.from), "python3", "-I", "-c", hostFirewallLabSender, p.to, fmt.Sprint(port+i), seconds)
+			cmd.Dir = executionSubstrateRepoRoot
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			senders = append(senders, cmd)
+		}
+		l.run(append([]string{"ip", "netns", "exec", l.ns("box"), "/bin/sh", "-c", script, "sh", rules, slow}, args...)...)
+		for i, p := range paths {
+			if err := senders[i].Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if sent := count("box", family[p.from], port+i); sent < 1000 {
+				t.Errorf("only %d packets came from %s, so this round shows nothing", sent, p.name)
+			}
+			counts = append(counts, count(p.at, "inet", port+i))
+		}
+		return counts
+	}
+	for i, n := range arrived("0.3", "true") {
+		if n == 0 {
+			t.Fatalf("without the firewall nothing came from %s, so this test shows nothing", paths[i].name)
+		}
+	}
+	// Before --apply the box has rules of an earlier version, with a list in
+	// a rule that drops. The undo step brings them back.
+	single := regexp.MustCompile(`(?m)^\t\tip daddr (\S+) counter name "container_to_private" drop\n`)
+	var networks []string
+	old := single.ReplaceAllStringFunc(mustRead(t, rules), func(rule string) string {
+		networks = append(networks, single.FindStringSubmatch(rule)[1])
+		return ""
+	})
+	old = strings.Replace(old, "\t\tip6 daddr ::1/128 ", "\t\tip daddr { "+strings.Join(networks, ", ")+" } counter name \"container_to_private\" drop\n\t\tip6 daddr ::1/128 ", 1)
+	earlier := filepath.Join(dir, "earlier.nft")
+	writeFile(t, earlier, []byte(old), 0o600)
+	l.run("ip", "netns", "exec", l.ns("box"), "nft", "-f", earlier)
+	env, _, root, inBox := l.tool()
+	if stdout, stderr, code := inBox(append(env, "REMOTE_ALPHA_HOST_FIREWALL_ACCEPT_BLOCKED_LISTENERS=tcp/5900"), "--apply"); code != 0 {
+		t.Fatalf("--apply: exit %d\n%s%s", code, stdout, stderr)
+	}
+	for _, round := range []struct{ name, script string }{
+		{"the rules were loaded", `nft -f "$1"`},
+		{"the rules were loaded, with another program's chains between", `nft -f "$1" && nft -f "$2"`},
+		{"the undo step brought the rules of an earlier version back", `nft -f "$1" && nft -f "$2" && sh "$3"`},
+	} {
+		script := `end=$(($(date +%s) + 4)); while [ $(date +%s) -lt $end ]; do ` + round.script + ` || exit; done`
+		for i, n := range arrived("5", script, filepath.Join(root, "run", "rollback.sh")) {
+			if n != 0 {
+				t.Errorf("%d packets went from %s while %s", n, paths[i].name, round.name)
+			}
+		}
+	}
+	if loaded := l.run("ip", "netns", "exec", l.ns("box"), "nft", "list", "ruleset"); len(networks) < 5 || !strings.Contains(loaded, "ip daddr { "+networks[0]+", ") || strings.Contains(loaded, "es_host_firewall_copy") {
+		t.Errorf("the undo step left other rules than those of the earlier version:\n%s", loaded)
+	}
+	l.run("ip", "netns", "exec", l.ns("box"), "nft", "-f", rules)
+	// A few packets for the counters.
+	arrived("0.3", "true")
+	// The counters go on over a load.
+	before := l.counter("inet", "container_to_private")
+	l.run("ip", "netns", "exec", l.ns("box"), "nft", "-f", rules)
+	if after := l.counter("inet", "container_to_private"); before == "0" || after != before {
+		t.Errorf("the counter of refused packets went from %s to %s with a load", before, after)
+	}
+}
+
+func TestRemoteAlphaHostFirewallRealKernelApplyConfirmRollback(t *testing.T) {
+	// Not parallel: the lab calls t.Setenv and uses the same fixed namespace names.
+	l := newHostFirewallLab(t)
+	l.startLabServers()
+	box := l.ns("box")
+	env, state, root, inBox := l.tool()
+	unitPath := filepath.Join(root, "es-host-firewall.service")
 
 	// The lab's VNC-like listener on 5900 would become unreachable: plan and
 	// apply refuse until it is accepted.
@@ -3569,6 +3772,15 @@ esac
 	if stdout, _, code := inBox(env, "--status"); code != 0 {
 		t.Fatalf("status after reload: %d\n%s", code, stdout)
 	}
+	// It does not take a chain away, so that is named, and --apply refuses.
+	l.run("ip", "netns", "exec", box, "nft", "add chain inet es_host_firewall more { type filter hook input priority filter + 5; policy drop; }")
+	l.run("ip", "netns", "exec", box, "nft", "-f", filepath.Join(root, "state", "es-host-firewall.nft"))
+	for _, mode := range []string{"--status", "--apply"} {
+		if stdout, _, code := inBox(env, mode); code != 1 || !strings.Contains(stdout, "run --rollback, then --apply)\n  table inet es_host_firewall, chain more (type filter hook input priority filter + 5)\n") {
+			t.Fatalf("%s with one chain more: %d\n%s", mode, code, stdout)
+		}
+	}
+	l.run("ip", "netns", "exec", box, "nft", "delete chain inet es_host_firewall more")
 
 	// A crash that left both installed files empty, then a boot (RT07-1):
 	// nothing is loaded, --status says so, and the unit's own lines fail
@@ -3641,7 +3853,7 @@ func TestRemoteAlphaHostFirewallDocsContract(t *testing.T) {
 	assertContainsAll(t, "host network boundary slice standing rules", slice,
 		"INF-01 (containers reach the home LAN), INF-13 (ES and AGS listeners open to the whole LAN) and INF-23",
 		"`scripts/remote_alpha_host_firewall.sh`",
-		"It owns only the nftables tables `inet es_host_firewall` and `bridge es_host_firewall`",
+		"It owns only the nftables tables `inet es_host_firewall` and `bridge es_host_firewall` (and a copy of them while an undo runs)",
 		"It never touches Docker's, ufw's or other rules, other sshd files, Vault, Nomad or ES, and reads no secrets.",
 		"an identity snat ahead of Docker's masquerade rule",
 		"It is the ruleset's only address rewrite.",
@@ -3653,12 +3865,17 @@ func TestRemoteAlphaHostFirewallDocsContract(t *testing.T) {
 	assertContainsAll(t, "host firewall docs section", section,
 		"`execution-substrate.remote-alpha.host-firewall.v1`",
 		"`testdata/remote_alpha_host_firewall/ruleset.golden.nft`",
-		"They get new rules in one transaction and keep their chains, so each packet meets the rules from before or the new ones.",
-		"a rule that drops, or that leads to another chain, names one interface or one network.",
-		"Rules that accept may have lists: a packet that misses one is dropped, and its sender repeats it",
-		"They go on counting when the rules are loaded again",
-		"rules that an earlier version wrote have lists in more places. Their replacement by `--apply` is the last load in which a packet can miss one",
-		"one loads the rules again and again while the LAN and a container send what the firewall refuses, of which nothing may arrive",
+		"A load gives them new rules in one transaction and keeps their chains, so each packet meets the rules from before or the new ones.",
+		"The undo step of `--apply` makes them anew instead, and until it is done a copy of the old rules in tables named `es_host_firewall_copy` refuses what they refuse.",
+		"A restart or a reload of `nftables.service`, and so an update of its package while it runs, empties the tables of every program; this unit then loads its ruleset again",
+		"a rule that drops, or that leads to another chain, has no list (`{ ... }`).",
+		"Rules that accept may have lists: a packet that misses one is at worst dropped, as if it was lost on the way",
+		"They go on counting when the rules are loaded again, and start from 0 after an undo",
+		"rules that an earlier version installed have lists in more places. A start of the unit before `--confirm` loads them, and a packet can miss one then",
+		"every loaded chain of the tables is one of the ruleset",
+		"`--status` names both kinds and `--apply` refuses over them. `--rollback` and then `--apply` takes them away; in between the box has no such rules",
+		"They stay away after a stop of that service, and after a start of it by hand when its file begins with `flush ruleset`, until this unit is restarted; `--status` says so",
+		"one loads the rules again and again while the LAN and a container send what the firewall refuses, of which nothing may arrive, also with another program's chains at the same place and when the undo step brings lists back",
 		"input, default drop, at priority `filter - 10`",
 		"from container interfaces (`CONTAINER_INTERFACES`, default `docker0 br-* nomad`): only `VAULT_ADDRESS:VAULT_PORT` (default `172.17.0.1:8200`)",
 		"no new connection into a container is forwarded, published ports (Docker DNAT) included",
@@ -3667,7 +3884,7 @@ func TestRemoteAlphaHostFirewallDocsContract(t *testing.T) {
 		"which loads the installed ruleset at boot and then fails unless both tables exist (`nft -f` succeeds on an empty file and loads nothing)",
 		"is written to a temporary file, flushed to disk, renamed into place, and its directory flushed, so a crash or power cut leaves the old file or the new one, never an empty one.",
 		"whether both tables are loaded at all (an empty installed ruleset or listing counts as not installed)",
-		"Exit 0 only when both tables are loaded, the installed ruleset is not empty and is unchanged, and both host checks pass",
+		"Exit 0 only when both tables are loaded, the installed ruleset is not empty and is unchanged, no other chain is loaded, and both host checks pass",
 		"whether every bridge is still a container interface and no container interface has a global or unique-local IPv6 address (so a bridge or an IPv6 network added after `--apply` shows up here, not only at the next `--apply`)",
 		"a bridge created after `--apply` that is not a container interface (for example a libvirt bridge) loses every frame between its ports",
 		"the Vault address is on a container interface, every bridge is a container interface",
