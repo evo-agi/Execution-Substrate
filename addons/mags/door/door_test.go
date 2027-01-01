@@ -658,6 +658,45 @@ func TestTooManyQuestions(t *testing.T) {
 	}
 }
 
+func TestTooManyIdentitiesOfOneRun(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, func(f *fixture) {
+		for i := range 2 {
+			f.platform.runs[fmt.Sprintf("identity.%d", i)] = f.platform.runs[f.identity]
+		}
+	})
+	arrived, end := make(chan struct{}), make(chan struct{})
+	f.answerWith(func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		<-end
+		streams(startEvent+deltaEvent+stopEvent)(w, r)
+	})
+	answers := make(chan int, 2)
+	for i := range 2 {
+		r := f.request(strings.NewReader(smallBody))
+		r.Header.Set("X-Api-Key", fmt.Sprintf("identity.%d", i))
+		go func() {
+			status, _, _, _ := f.do(r)
+			answers <- status
+		}()
+		<-arrived
+	}
+	time.Sleep(time.Second) // the limit of questions about unknown identities
+	if status, _, body, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 429 || !strings.Contains(body, tooManyRequests+": this run uses too many run identities at the same time; use one of them") {
+		t.Errorf("a third identity: %d %s, %v", status, body, err)
+	}
+	if got := f.door.RefusedRunIdentities(); got != 1 {
+		t.Errorf("%d refused identities", got)
+	}
+	close(end)
+	for range 2 {
+		if status := <-answers; status != 200 {
+			t.Errorf("a request in progress: %d", status)
+		}
+	}
+}
+
 // A run has one budget, however many identities it shows.
 func TestTwoIdentitiesOfOneRunShareItsBudget(t *testing.T) {
 	t.Parallel()
@@ -949,14 +988,30 @@ func TestAKeyThatMAGSCannotUse(t *testing.T) {
 	}
 }
 
+// A ledger that MAGS does not take as the run's own is never one that it cannot
+// read for the moment: the run is not told to try again.
 func TestADamagedLedger(t *testing.T) {
 	t.Parallel()
 
+	first := func(version, scope string) string {
+		return fmt.Sprintf(`{"schema":{"name":"model-access-governance.spend-ledger","version":"%s"},"run":{"id":"%s","address":"127.0.0.1"},"scope":"%s","expires_at":"2026-12-23T13:00:00Z"}`+"\n", version, runID, scope)
+	}
+	for name, text := range map[string]string{
+		"a line that is none": "x\n", "another format": first("v2", "agents"), "another scope": first("v1", "research"),
+	} {
+		f := newFixture(t)
+		if err := os.WriteFile(f.ledgerPath(), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.refuses(name, f.request(strings.NewReader(smallBody)), 403, "permission_error", spendRecordUnavailable)
+	}
 	f := newFixture(t)
-	if err := os.WriteFile(f.ledgerPath(), []byte("x\n"), 0o600); err != nil {
+	if err := os.WriteFile(f.ledgerPath(), []byte(first("v1", "agents")), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	f.refuses("a damaged ledger", f.request(strings.NewReader(smallBody)), 403, "permission_error", spendRecordUnavailable)
+	if status, _, answer, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
+		t.Errorf("the run's own: %d %s %v", status, answer, err)
+	}
 }
 
 func TestALedgerThatCannotBeWritten(t *testing.T) {

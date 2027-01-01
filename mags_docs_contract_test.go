@@ -45,7 +45,7 @@ var magsConfigurationText = []string{
 	"- To take a key away, delete the secret, with `scripts/vault_setup.sh delete-secret mags/agent-runs`. MAGS then refuses every request that needs it with `vendor_key_unavailable`, and says that it is not ready.",
 	"- There is no file, variable or command that gives MAGS a key.",
 	"### How much `state.max_bytes` must allow",
-	"A run may write a ledger of up to 40 MiB, so MAGS counts that much for each run whose `expires_at` has not passed. It counts the real size for each other run. It begins no new ledger, and refuses that run with `spend_record_unavailable`, when the total would pass `state.max_bytes`. For example, 4 GiB is room for about 100 runs at the same time.",
+	"A run may write a ledger of up to 40 MiB, so MAGS counts that much for each run whose `expires_at` has not passed. It counts the real size for each other run. It begins no new ledger, and refuses that run with `spend_record_unavailable`, when the total would pass `state.max_bytes`. While one more would not fit, MAGS says that it is not ready. For example, 4 GiB is room for about 100 runs at the same time.",
 	"- MAGS deletes nothing. Remove the file `<state.dir>/<run ID>.jsonl` only after the `expires_at` in its first line. Until then the run would get its cap once more.",
 	"- After a restart or a failed write MAGS writes a run's ledger anew before it goes on, so for a moment that ledger is there twice. Leave that room on the disk.",
 }

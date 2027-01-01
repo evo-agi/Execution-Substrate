@@ -27,6 +27,12 @@ const (
 	// and maxQuestionsPerClient how many of them one address may cause.
 	maxQuestions          = 8
 	maxQuestionsPerClient = 2
+	// maxIdentitiesPerRun is for how many identities of one run MAGS has
+	// questions at a time. The platform takes a number of questions from MAGS
+	// for all runs together, and one run must not take those of the others. A
+	// run has one identity, and a second one for a while if its runtime renews
+	// it.
+	maxIdentitiesPerRun = 2
 	// logPause is the shortest time between two log lines about questions
 	// without an answer. A run can cause such questions.
 	logPause = time.Second
@@ -42,6 +48,9 @@ var (
 	// ErrTooManyQuestions refuses an identity that MAGS does not know while
 	// too many others are asked about.
 	ErrTooManyQuestions = errors.New("too many questions about unknown run identities")
+	// ErrTooManyIdentities refuses an identity of a run while there are
+	// questions about maxIdentitiesPerRun others of it.
+	ErrTooManyIdentities = errors.New("too many identities of one run at the same time")
 )
 
 // Asker asks about a run (runlookup.Client).
@@ -115,6 +124,9 @@ type entry struct {
 }
 
 func (e *entry) known() bool { return e.run.Active }
+
+// asking reports whether a question about the identity is open or will be.
+func (e *entry) asking() bool { return e.watched || e.question != nil }
 
 // final reports whether no answer changes anything about the entry any more.
 func (e *entry) final(now time.Time) bool {
@@ -202,6 +214,9 @@ func (r *Runs) Begin(ctx context.Context, identity string, scope Scope, address 
 		e = &entry{uses: map[*Use]struct{}{}, changed: make(chan struct{}, 1)}
 	}
 	if e.question == nil && e.stale(now) {
+		if !r.mayAsk(e) {
+			return nil, ErrTooManyIdentities
+		}
 		if err := r.ask(e, identity, scope, address, now); err != nil {
 			return nil, err
 		}
@@ -221,6 +236,9 @@ func (r *Runs) Begin(ctx context.Context, identity string, scope Scope, address 
 	if err := e.judge(scope, r.now()); err != nil {
 		return nil, err
 	}
+	if !r.mayAsk(e) {
+		return nil, ErrTooManyIdentities
+	}
 	use := &Use{Run: e.run, scope: scope, runs: r, entry: e}
 	use.ctx, use.cancel = context.WithCancelCause(ctx)
 	e.uses[use] = struct{}{}
@@ -229,6 +247,21 @@ func (r *Runs) Begin(ctx context.Context, identity string, scope Scope, address 
 		r.wait.Go(func() { r.watch(e, identity) })
 	}
 	return use, nil
+}
+
+// mayAsk reports whether the run of the entry leaves room for questions about
+// this identity of it.
+func (r *Runs) mayAsk(e *entry) bool {
+	if !e.known() || e.asking() {
+		return true
+	}
+	others := 0
+	for _, other := range r.entries {
+		if other.known() && other.run.RunID == e.run.RunID && other.asking() {
+			others++
+		}
+	}
+	return others < maxIdentitiesPerRun
 }
 
 // ask sends a question whose answer comes at once. It goes on when the request

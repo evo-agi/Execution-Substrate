@@ -37,6 +37,7 @@ type platform struct {
 	err      error                       // instead of an answer
 	latency  time.Duration
 	noWait   bool // it does not know wait
+	places   int  // how many questions it takes at a time, 0 for any number
 	changed  chan struct{}
 	asked    []time.Duration // the wait of each question
 	about    map[string]int  // the number of questions about each identity
@@ -95,6 +96,9 @@ func (p *platform) Ask(ctx context.Context, identity string, wait time.Duration)
 	defer p.mu.Unlock()
 	p.asked, p.at = append(p.asked, wait), append(p.at, time.Now())
 	p.about[identity]++
+	if p.places > 0 && p.underWay >= p.places {
+		return runlookup.Answer{}, errAway
+	}
 	p.underWay++
 	defer func() { p.underWay-- }()
 	if wait > 0 {
@@ -536,6 +540,55 @@ func TestAnOwnerWhoAllowsNoTimeWithoutAnAnswer(t *testing.T) {
 	})
 }
 
+// The owner's time counts only once a question got no answer, so a run can go on
+// for longer than a short one. These are the limits in
+// model_access_governance.md, section 3: what begins while the last answer is
+// fresh asks a question that may be held back, and waits for that answer.
+func TestHowLongARunGoesOnWhileNobodyAnswers(t *testing.T) {
+	const timeout = 5 * time.Second // run_lookup.timeout_seconds
+	longest := freshFor + runlookup.MaxWait + timeout
+	if longest != 30*time.Second+timeout {
+		t.Fatalf("the page says 30 seconds and the time limit, and here it is %v", longest)
+	}
+	for _, test := range []struct{ owner, want time.Duration }{
+		{0, longest}, {10 * time.Second, longest}, {longest, longest}, {longest + time.Second, longest + time.Second}, {5 * time.Minute, 5 * time.Minute},
+	} {
+		t.Run(test.owner.String(), func(t *testing.T) {
+			inBubble(t, func(t *testing.T) {
+				p, _ := begin(t)
+				runs := New(timed{p, timeout}, time.Now)
+				defer runs.Close()
+				scope := Scope{Name: coding.Name, MaxAnswerAge: test.owner}
+				serves(t, runs, scope).End()
+				synctest.Wait()
+				p.stop(identity)
+				p.slow(2 * time.Hour)
+				time.Sleep(freshFor)
+				use := serves(t, runs, scope)
+				defer use.End()
+				time.Sleep(test.want - freshFor - time.Nanosecond)
+				alive(t, use, "a moment before")
+				time.Sleep(time.Nanosecond)
+				cut(t, use, "at the end", ErrNoAnswer)
+				refuses(t, runs, identity, scope, ErrNoAnswer)
+			})
+		})
+	}
+}
+
+// timed gives up a question as runlookup.Client does: after its wait and the
+// time limit of an answer.
+type timed struct {
+	*platform
+	timeout time.Duration
+}
+
+func (p timed) Ask(ctx context.Context, identity string, wait time.Duration) (runlookup.Answer, error) {
+	ctx, cancel := context.WithTimeout(ctx, wait+p.timeout)
+	defer cancel()
+	return p.platform.Ask(ctx, identity, wait)
+}
+
 // The end of a run counts also while nobody answers.
 func TestTheEndComesBeforeTheOwnersTime(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
@@ -633,11 +686,123 @@ func TestQuestionsAboutUnknownIdentitiesAreLimited(t *testing.T) {
 
 // Each question costs the platform work and a line in the log, so quick answers
 // do not make room for more of them.
+func TestARunHasQuestionsAboutTwoIdentitiesAtATime(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
+		p, runs := begin(t)
+		p.start("second", "run-1", coding.Name, time.Hour)
+		p.start("third", "run-1", coding.Name, time.Hour)
+		p.start("other", "run-2", coding.Name, time.Hour)
+		start := func(identity string) *Use {
+			t.Helper()
+			use, err := runs.Begin(t.Context(), identity, coding, address)
+			if err != nil {
+				t.Fatalf("%s: %v", identity, err)
+			}
+			return use
+		}
+		const moment = time.Millisecond
+		first, second := start(identity), start("second")
+		time.Sleep(pause + moment)
+		refuses(t, runs, "third", coding, ErrTooManyIdentities)
+		start(identity).End()
+		time.Sleep(pause + moment)
+		start("other").End()
+
+		// While it is refused, MAGS asks nothing about it.
+		time.Sleep(time.Minute)
+		alive(t, first, "beside a third identity")
+		alive(t, second, "beside a third identity")
+		asked := p.about["third"]
+		refuses(t, runs, "third", coding, ErrTooManyIdentities)
+		if asked != 1 || p.about["third"] != 1 {
+			t.Errorf("%d and %d questions about the third identity, want 1", asked, p.about["third"])
+		}
+
+		// The last question about another one makes room with its end.
+		first.End()
+		time.Sleep(runlookup.MaxWait + moment)
+		start("third").End()
+		second.End()
+
+		// Questions whose answers come at once count too.
+		time.Sleep(time.Minute)
+		p.slow(time.Second)
+		results := make(chan error, 3)
+		for _, identity := range []string{identity, "second", "third"} {
+			go func() {
+				use, err := runs.Begin(t.Context(), identity, coding, address)
+				if err == nil {
+					defer use.End()
+				}
+				results <- err
+			}()
+		}
+		synctest.Wait()
+		if open := p.open(); open != 2 {
+			t.Errorf("%d questions about three identities of one run, want 2", open)
+		}
+		refused := 0
+		for range 3 {
+			if err := <-results; err == ErrTooManyIdentities {
+				refused++
+			} else if err != nil {
+				t.Error(err)
+			}
+		}
+		if refused != 1 {
+			t.Errorf("%d of three identities refused, want 1", refused)
+		}
+	})
+}
+
+// The platform takes 256 questions at a time from MAGS, for all runs of all
+// scopes. However many identities one run has, 254 others get their answers.
+func TestOneRunTakesNoQuestionsOfTheOthers(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
+		p, runs := begin(t)
+		p.places = 256
+		strict := Scope{Name: coding.Name} // cut off as soon as one answer is missing
+		served := 0
+		for i := range 300 {
+			identity := fmt.Sprintf("greedy.%d", i)
+			p.start(identity, "run-greedy", coding.Name, time.Hour)
+			if use, err := runs.Begin(t.Context(), identity, strict, address); err == nil {
+				defer use.End()
+				served++
+			} else if err != ErrTooManyIdentities {
+				t.Fatalf("identity %d: %v", i, err)
+			}
+			time.Sleep(pause + time.Millisecond)
+		}
+		if served != 2 {
+			t.Errorf("%d identities of one run served at a time, want 2", served)
+		}
+		var uses []*Use
+		for i := range 254 {
+			identity := fmt.Sprintf("other.%d", i)
+			p.start(identity, fmt.Sprintf("run-other-%d", i), coding.Name, time.Hour)
+			use, err := runs.Begin(t.Context(), identity, strict, netip.AddrFrom4([4]byte{172, 31, 2, byte(i)}))
+			if err != nil {
+				t.Fatalf("run %d beside the greedy one: %v", i, err)
+			}
+			defer use.End()
+			uses = append(uses, use)
+			time.Sleep(pause / 4)
+		}
+		time.Sleep(time.Minute)
+		for _, use := range uses {
+			alive(t, use, use.Run.RunID)
+		}
+	})
+}
+
 func TestQuickAnswersMakeNoRoomForAFlood(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
 		p, runs := begin(t)
 		number := 0
 		flood := func(address string) {
+			// A place that is free from this moment on is free first.
+			synctest.Wait()
 			number++
 			_, _ = runs.Begin(t.Context(), fmt.Sprintf("identity.%d", number), coding, netip.MustParseAddr(address))
 		}
