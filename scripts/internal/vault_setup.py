@@ -1435,12 +1435,14 @@ def ensure_role(L: Layout, vault: Vault, service: Service) -> None:
     if role_is_as_wanted(L, vault, service):
         return
     # The file's time says for every later run when this was: see
-    # wait_for_old_logins. Before the role, in case the run is cut off here.
-    os.utime(login_files(L, service)[1])
+    # wait_for_old_logins. Before the role too, in case the run is cut off.
+    note_the_time = functools.partial(os.utime, login_files(L, service)[1])
+    note_the_time()
     # Vault keeps what a second write does not mention, so an old role goes.
     path = f"auth/cert/certs/{service.name}"
     vault.call("DELETE", path)
     vault.call("POST", path, role_document(L, service))
+    note_the_time()
     say(f"role {service.name} written")
 
 
