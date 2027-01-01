@@ -31,7 +31,7 @@ add-on allows a run is written in the add-on's own configuration, under the
 name of a scope.
 
 So a program that needs neither call is no add-on. It needs no entry here, only
-a lane with an exit of the type `service`
+a lane with an endpoint of the type `service`
 (`.docs/system_overview/egress_lanes.md`, section 5).
 
 ## 3. What the owner configures
@@ -54,8 +54,8 @@ ES has a list `addons`, which may be empty or left out:
 }
 ```
 
-- `name` is what the `name` in a lane's exit refers to: 1 to 63 lower-case
-  letters, digits and hyphens, with no hyphen at either end.
+- `name` is what the `name` in a lane's endpoint refers to: 1 to 63
+  lower-case letters, digits and hyphens, with no hyphen at either end.
 - `health_url` is the whole `https` address of the add-on's health answer.
 - `spiffe_id` is who the add-on is, in both directions: the server certificate
   at `health_url` must carry it, and so must the client certificate of a caller
@@ -70,9 +70,9 @@ caller, and one that an entry of `authorization.allowed_spiffe_path_prefixes`
 admits. An add-on faces runs, so it must never be able to submit, read or
 cancel one.
 
-A lane names the add-on and one scope in its exit: `"name": "mags", "scope":
-"anthropic-coding"` (`.docs/system_overview/egress_lanes.md`, section 5). A
-scope is a name that the add-on's own configuration
+A lane names the add-on and one scope in its endpoint: `"name": "mags",
+"scope": "anthropic-coding"` (`.docs/system_overview/egress_lanes.md`, section
+5). A scope is a name that the add-on's own configuration
 gives a meaning to, with the same rule as `name`. ES hands it on unread.
 
 ## 4. Before a run: is the add-on ready?
@@ -274,18 +274,18 @@ bring an identity in another form, and no add-on changes.
 - An add-on that breaks the rules of section 7 can serve a run that ES has
   stopped. The add-on's own tests hold it to them, not ES.
 - Every process of a run can use its identity, and a run can give it away: in a
-  request to the exit, in its output, or in any other way that data leaves a
-  run. The rules of section 7 limit what it is worth then, not the leak. The
-  table below says what is left.
+  request to the endpoint, in its output, or in any other way that data
+  leaves a run. The rules of section 7 limit what it is worth then, not the
+  leak. The table below says what is left.
 - An add-on that is taken over can use the identities of the runs that call it,
   while they last. It can ask about them, and nothing else, at ES.
 
 ### A run identity that was given away
 
 The first run is the one that the identity names. The other run got the identity
-from it. It can use it only from a lane whose exit serves the scope of the first
-run (section 7, rule 1, and `.docs/system_overview/egress_lanes.md`, section 4,
-item 5).
+from it. It can use it only from a lane whose endpoint serves the scope of
+the first run (section 7, rule 1, and `.docs/system_overview/egress_lanes.md`,
+section 4, item 5).
 
 | The first run | Is the other run served? | Does it show? |
 | --- | --- | --- |
