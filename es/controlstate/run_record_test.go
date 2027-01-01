@@ -1582,6 +1582,21 @@ func TestRunRecordsWithValuesTheSchemaShouldForbidAreNotRead(t *testing.T) {
 	})
 }
 
+// ES opens no database whose run records it cannot read: without them it would
+// not know who may ask about a run.
+func TestADatabaseWhoseRunRecordsCannotBeReadIsNotOpened(t *testing.T) {
+	ctx := context.Background()
+	store, fail := failingStore(t)
+	fail.query, fail.queryErr = loadRunsSQL, errors.New("the run records cannot be read")
+	if err := store.verify(ctx, schemaVersion, schema); err == nil || !strings.Contains(err.Error(), "the run records cannot be read") {
+		t.Fatalf("opening without the run records: %v, want the error of the read", err)
+	}
+	fail.queryErr = nil
+	if err := store.verify(ctx, schemaVersion, schema); err != nil {
+		t.Fatalf("control: opening with the run records: %v", err)
+	}
+}
+
 // Every run record function answers ErrClosed after Close and refuses a
 // context that has already ended, as the writes of a decision do.
 func TestRunRecordFunctionsAfterCloseAndOnAnEndedContext(t *testing.T) {
@@ -1827,8 +1842,8 @@ func TestRunAnswersWhileAWriteWaitsForTheDisk(t *testing.T) {
 			}()
 			select {
 			case <-answered:
-			case <-time.After(60 * time.Second):
-				t.Error("Run did not answer within 60 s while a write waited")
+			case <-time.After(20 * time.Second):
+				t.Error("Run did not answer within 20 s while a write waited")
 			}
 			close(goOn)
 			<-answered

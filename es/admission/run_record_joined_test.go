@@ -728,8 +728,8 @@ func TestRunRecordJoinedRoutesAnswerWhileTheDatabaseIsBusy(t *testing.T) {
 	}()
 	select {
 	case <-answered:
-	case <-time.After(60 * time.Second):
-		t.Error("the routes did not answer within 60 s while the database was busy")
+	case <-time.After(20 * time.Second):
+		t.Error("the routes did not answer within 20 s while the database was busy")
 	}
 	select {
 	case err := <-waits:

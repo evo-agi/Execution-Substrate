@@ -1017,8 +1017,8 @@ func TestRunRecordRoutesAnswerWhileAHandoffWaitsForTheDisk(t *testing.T) {
 	}()
 	select {
 	case <-answered:
-	case <-time.After(60 * time.Second):
-		t.Fatal("the routes did not answer within 60 s while a handoff waited")
+	case <-time.After(20 * time.Second):
+		t.Fatal("the routes did not answer within 20 s while a handoff waited")
 	}
 	if record, _ := records.stored(locator.RunID); record.Handoff != controlstate.HandoffNotConfirmed {
 		t.Fatalf("control: the handoff is stored as %s before the disk went on", record.Handoff)

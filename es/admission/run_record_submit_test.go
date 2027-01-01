@@ -1134,8 +1134,8 @@ func TestSubmitAnswersWhileTheHandoffWaitsForTheDisk(t *testing.T) {
 			var got outcome
 			select {
 			case got = <-done:
-			case <-time.After(60 * time.Second):
-				t.Fatal("Submit did not answer within 60 s while the handoff waited")
+			case <-time.After(20 * time.Second):
+				t.Fatal("Submit did not answer within 20 s while the handoff waited")
 			}
 			select {
 			case <-entered:
