@@ -2320,7 +2320,7 @@ func TestVaultSetupGivesTheKeyToNoOtherProgram(t *testing.T) {
 	var got atomic.Int32
 	impostor := func(sealed bool) (leave func()) {
 		server := &http.Server{ErrorLog: log.New(io.Discard, "", 0), Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if body, _ := io.ReadAll(r.Body); bytes.Contains(body, []byte(h.key)) {
+			if body, _ := io.ReadAll(r.Body); bytes.Contains(body, []byte(h.key)) || bytes.Contains(body, []byte("a-vendor-key")) {
 				got.Add(1)
 			}
 			fmt.Fprintf(w, `{"sealed": %t, "nonce": "", "otp": ""}`, sealed)
@@ -2342,17 +2342,28 @@ func TestVaultSetupGivesTheKeyToNoOtherProgram(t *testing.T) {
 	}
 
 	// It comes while the operator types the key.
-	for _, action := range []string{"unseal", "configure"} {
+	typesSecret := [2]string{"Secret es/token (", "a-vendor-key\n"}
+	for _, action := range []string{"unseal", "configure", "put-secret es/token"} {
 		h.systemctl(t, "stop")
 		h.systemctl(t, "start")
+		var before [][2]string
+		if strings.HasPrefix(action, "put-secret") {
+			h.run(t, "unseal", [2]string{"paste): ", h.key + "\n"}).requireOpen(t)
+			before = append(before, typesSecret)
+		}
 		leave := impostor(action == "unseal")
-		h.run(t, action, [2]string{"paste): ", "! systemd/systemctl.py stop vault.service; until [ -e taken ]; do sleep 0.05; done; rm taken"}, [2]string{"", h.key + "\n"}).
+		h.run(t, action, append(before, [2]string{"paste): ", "! systemd/systemctl.py stop vault.service; until [ -e taken ]; do sleep 0.05; done; rm taken"}, [2]string{"", h.key + "\n"})...).
 			requireFailure(t, fmt.Sprintf("vault setup: vault.service no longer runs at https://127.0.0.1:%d as this script starts it, so somebody else could get the unseal key. It was not sent: run this again", h.layout["port"]))
 		leave()
 	}
 
+	// It is there before, says that it is open, and the unit does not run.
+	leave := impostor(false)
+	h.run(t, "put-secret es/token").requireFailure(t, "vault setup: Vault is not open: run this script's action unseal")
+	leave()
+
 	// It is there before, and the unit does not run.
-	leave := impostor(true)
+	leave = impostor(true)
 	defer func() { leave() }()
 	noStart := "vault setup: systemctl.py start failed: the program ended before it was ready"
 	h.run(t, "unseal").requireFailure(t, noStart)
@@ -2387,7 +2398,7 @@ func TestVaultSetupGivesTheKeyToNoOtherProgram(t *testing.T) {
 	leave()
 	h.configure(t).requireGood(t)
 	if got.Load() != 0 {
-		t.Errorf("the other program got the unseal key %d times", got.Load())
+		t.Errorf("the other program got the unseal key or the secret %d times", got.Load())
 	}
 }
 
