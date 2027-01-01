@@ -1780,6 +1780,10 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 			f.answerWith(func(w http.ResponseWriter, _ *http.Request) { w.Header().Set("Content-Encoding", vendorKey) })
 			hello(f)
 		}, []string{"anthropic-messages answered with status 200 and with a content encoding: true; MAGS cannot pass that on"}},
+		{"an answer that is not the last", func(f *fixture) {
+			f.answerWith(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusSwitchingProtocols) })
+			hello(f)
+		}, []string{"anthropic-messages answered with status 101 and with a content encoding: false; MAGS cannot pass that on"}},
 		{"an answer that is not HTTP", func(f *fixture) {
 			f.answerWith(func(w http.ResponseWriter, _ *http.Request) {
 				connection, _, err := http.NewResponseController(w).Hijack()
