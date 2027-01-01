@@ -73,6 +73,7 @@ type platform struct {
 	changed chan struct{}
 	asked   int
 	latency time.Duration // of an answer that is not held back
+	way     time.Duration // the same of one that is, once there is an answer
 	noWait  bool          // holds back no answer
 	// waiting is how many questions wait for the end of a run, and most how many
 	// there have been at once.
@@ -102,7 +103,13 @@ func (p *platform) Ask(ctx context.Context, identity string, wait time.Duration)
 	} else {
 		p.waiting++
 		p.most = max(p.most, p.waiting)
-		defer func() { p.waiting-- }()
+		defer func() {
+			p.waiting--
+			way := p.way
+			p.mu.Unlock()
+			time.Sleep(way)
+			p.mu.Lock()
+		}()
 	}
 	for {
 		answer, err, changed := p.runs[identity], p.err, p.changed
@@ -1435,6 +1442,63 @@ func TestARunThatHangsUpPaysInFull(t *testing.T) {
 	}
 }
 
+// waitsForTheDisk makes the store take longer for each request from now on than
+// an answer about a run counts behind it.
+func (f *fixture) waitsForTheDisk() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.looks = 600 * time.Millisecond // twice before it has the ledger of a run that it knows
+}
+
+// Nobody hears of the end of a run while the store waits for the disk. So
+// nothing goes to the vendor before the platform has said anew that the run is
+// active.
+func TestARunThatEndsWhileTheDiskIsSlow(t *testing.T) {
+	t.Parallel()
+
+	ended := func(p *platform) { clear(p.runs) }
+	silent := func(p *platform) { p.err = errors.New("nobody answers") }
+	for _, test := range []struct {
+		name       string
+		meanwhile  func(*platform)
+		status     int
+		kind, code string
+	}{
+		{"it ends", ended, 403, "permission_error", runIdentityRefused},
+		{"nobody answers any more", silent, 503, "api_error", runLookupUnavailable},
+		{"it goes on", func(*platform) {}, 200, "", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newFixture(t, func(f *fixture) {
+				f.scope.MaxAnswerAge = 0
+				f.platform.way = 300 * time.Millisecond
+			})
+			if status, _, body, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
+				t.Fatalf("before: %d %s, %v", status, body, err)
+			}
+			f.last(1)
+			f.waitsForTheDisk()
+			meanwhile := time.AfterFunc(300*time.Millisecond, func() { f.platform.set(func() { test.meanwhile(f.platform) }) })
+			defer meanwhile.Stop()
+			if test.status == 200 {
+				if status, _, body, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
+					t.Errorf("%d %s, %v", status, body, err)
+				}
+				return
+			}
+			f.refuses("behind the disk", f.request(strings.NewReader(smallBody)), test.status, test.kind, test.code)
+			if records := f.ledger(); len(records) != 2 {
+				t.Errorf("ledger %+v", records)
+			}
+			if got := f.door.RefusedRunIdentities(); got != 1 {
+				t.Errorf("%d refused identities", got)
+			}
+		})
+	}
+}
+
 // Without a body, MAGS learns of it while it still finds out about the run.
 func TestARunThatHangsUpIsNotRefused(t *testing.T) {
 	t.Parallel()
@@ -1495,21 +1559,41 @@ func TestABodyThatComesTooSlowly(t *testing.T) {
 	}
 }
 
-// The time until the platform answers is not taken from the run's.
+// The time until the platform answers, and until the store has the ledger, is
+// not taken from the run's.
 func TestTheQuestionTakesNoTimeFromTheBody(t *testing.T) {
 	t.Parallel()
 
-	f := newFixture(t)
-	f.doors.limits.body = 2 * time.Second
-	f.platform.set(func() { f.platform.latency = 1500 * time.Millisecond })
-	body, late := io.Pipe()
-	go func() {
-		time.Sleep(2500 * time.Millisecond)
-		_, _ = io.WriteString(late, smallBody)
-		late.Close()
-	}()
-	if status, _, _, err := f.do(f.request(body)); err != nil || status != 200 {
-		t.Fatalf("%d, %v", status, err)
+	for name, test := range map[string]struct {
+		slow  bool          // the disk, so that there is a question behind it
+		comes time.Duration // the body
+	}{
+		"before the ledger": {false, 2500 * time.Millisecond},
+		"behind the ledger": {true, 3500 * time.Millisecond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newFixture(t)
+			f.doors.limits.body = 2 * time.Second
+			if test.slow {
+				if status, _, _, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
+					t.Fatalf("before: %d, %v", status, err)
+				}
+				f.last(1)
+				f.waitsForTheDisk()
+			}
+			f.platform.set(func() { f.platform.latency = 1500 * time.Millisecond })
+			body, late := io.Pipe()
+			go func() {
+				time.Sleep(test.comes)
+				_, _ = io.WriteString(late, smallBody)
+				late.Close()
+			}()
+			if status, _, _, err := f.do(f.request(body)); err != nil || status != 200 {
+				t.Fatalf("%d, %v", status, err)
+			}
+		})
 	}
 }
 
