@@ -734,7 +734,7 @@ remain outside this candidate.
 | --- | --- | --- |
 | Long-term request DTO and submit receipt vocabulary | `reopened seam` | The reliable keyed-submit public opt-in/versioning tranche selects the shape class for the future reliable submit path: existing `POST /v1/executions:submit` route, additive narrow reliable-submit producer sub-contract, producer preflight plus structural body discrimination, and a submit-specific reliable request family distinct from `PrepareRequest`. The private reliable request schema `execution-substrate.reliable-submit-request/v1` and nested `reliable_submit.contract = execution-substrate.reliable-submit/v1` are selected for the private request shape; the public keyed request names both in `schema` objects instead. Section 18 of [the submit and recovery contract](submit_idempotency_correlation_and_recovery.md) selects the public outcome and error vocabulary, the recovery mode (resend, no query route) and most of the 202 answer's fields; the receipt's fields stay open there (section 17); none of them is implemented yet. |
 | Long-term role of `POST /v1/executions:prepare` | `reopened seam` | `:prepare` remains active today, but whether it survives unchanged as part of a later public execution model remains open. |
-| Long-term ES admission policy model | `reopened seam` | C6 proves only a replaceable ES-owned policy seam and one built-in bounded content policy. The [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record) accepts three additions, each in its own change: Cedar rules that ES evaluates itself, rules that the owner signs and an ES-owned record of each admission decision, which may come while ES still decides by v0; none of them is implemented. What that record leaves open stays open, and so do customer policy distribution, EGS policy redesign and the audit model. An external policy service stays excluded. |
+| Long-term ES admission policy model | `reopened seam` | C6 proves only a replaceable ES-owned policy seam and one built-in bounded content policy. The [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record) accepts three additions, each in its own change: Cedar rules that ES evaluates itself, rules that the owner signs and an ES-owned record of each admission decision. The record is implemented, for v0's decisions ([contracts](contracts.md), section 5C); the two kinds of rules are not. What that decision record leaves open stays open, and so do customer policy distribution, EGS policy redesign and the audit model. An external policy service stays excluded. |
 | Runtime-profile selection vocabulary and whether it remains annotation based | `reopened seam` | The current annotation plus profile name are compatibility edges, not the final ES runtime-selection model. |
 | Lifecycle vocabulary beyond the current projection | `reopened seam` | Current public status remains centered on the bounded Nomad-backed projection; any richer lifecycle vocabulary must be re-derived before becoming public contract. |
 | Internal execution-locator and projected-allocation policies | `reopened seam` | `run_id -> exec-<run_id>` and single-allocation selection remain active current-slice lookup mechanics, not settled lifecycle architecture. |
@@ -756,8 +756,10 @@ remain outside this candidate.
   regex config, signed policy bundles, external policy decision service, or
   durable policy-decision storage by drift. What the Workstream D decision
   record accepts comes in its own changes and under that record's conditions.
-  The stored record of ES's admission decisions is one of these: it may come
-  while ES still decides by v0, and then records v0's decisions.
+  The record of ES's admission decisions is one of these
+  ([contracts](contracts.md), section 5C): it records v0's decisions, and what
+  an entry says has no part in them. Do not let ES decide anything by what an
+  entry says, and do not add to the record what a run did.
 - Do not let configurable inputs for built-in ES policies become evaluator
   injection, arbitrary regex/glob/shell-expression configuration,
   customer-authored policy bundles, request-supplied entries, CP-defined ES
@@ -1019,7 +1021,7 @@ protects proof configuration.
 | Category | Exact field and type | Protected fact | Writers | Readers | Lifetime |
 | --- | --- | --- | --- | --- | --- |
 | Lock | `es/admission:Service.mu:sync.RWMutex` | `trustModel *egscontract.RuntimeTrustPolicy` and `trustModelSequence int64`, the newest trust model the Service accepted; `trustSequence int64`, `trustLists [32]byte`, `trustListsKnown bool`, `trustFloorRevision int64`, `trustFloorStale bool` and `trustFloorUnconfirmed bool`, the Service's copy of the trust floor its installation database stores (`.docs/system_overview/contracts.md`, section 8, "Trust floor"); verified startup state; and the order of a trust load or an admission's acceptance against the install of the one-shot operational view | `Service.acceptTrustModel`, called by `Service.Initialize` and `Service.currentTrustModel` under the lock; `Service.holdTrustFloor`, called by `Service.acceptTrustModel` and, through `Service.holdTrustFloorOf`, by `Service.installOperationalAdmission` and `Service.confirmOperationalAdmission` under the lock; `NewService`, which sets `trustFloorUnconfirmed` in the Service it makes, and `Service.confirmTrustFloor`, called by `NewService`, both before the Service is shared; `Service.setTrustFloor`, called by `NewService` and `Service.confirmTrustFloor` before the Service is shared and by `Service.holdTrustFloor`; `Service.Close`, which marks the floor to be read again, under the lock; `Service.Initialize` | `Service.acceptTrustModel`, `Service.confirmTrustFloor`, `Service.holdTrustFloor`, `Service.installOperationalAdmission` | Admission service instance |
-| Lock | `es/controlstate:sqliteStore.mu:sync.Mutex` | The one connection to the installation database, which holds the database's lock for as long as it is open, and its closed state | `sqliteStore.Close` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.verify` | One open installation database, one ES process |
+| Lock | `es/controlstate:sqliteStore.mu:sync.Mutex` | The one connection to the installation database, which holds the database's lock for as long as it is open, its closed state, `decisionFailure error`, why the record of admission decisions did not take an entry, which stops further entries after one of unknown outcome, and `entriesOf map[string]int64`, how many entries of that record each caller has | `sqliteStore.Close`; `sqliteStore.AppendDecision`, which writes `decisionFailure` and `entriesOf`; `sqliteStore.CheckDecisionRecord`, which writes `decisionFailure`; `sqliteStore.TrimDecisions` and `sqliteStore.verify`, which write `entriesOf` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.ConfirmFloor`, `sqliteStore.AppendDecision`, `sqliteStore.CheckDecisionRecord`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.upgrade`, `sqliteStore.verify` | One open installation database, one ES process |
 | Lock | `es/admission/internal/admissionstate:state.mu:sync.RWMutex` | The one-shot operational view of one Service, its monotonic withdrawal and supersession latches, and the last confirmation time | `State.Install`, `State.Withdraw`, `State.Confirm` | `State.Commissioned`, `State.Installable`, `State.Confirmable`, `State.Current`, `State.Inspect` | Admission service instance |
 | Lock | `es/app:App.mu:sync.RWMutex` | `started bool`, `listener net.Listener` | `App.Start` writes both. `App.Shutdown` writes `started`. | `App.Started` reads `started`. `App.Addr` reads `listener`. | App instance |
 | Lock | `es/runtimehelper:helperServer.mu:sync.RWMutex` | `token cachedToken` | `helperServer.fetchAndStoreToken` | `helperServer.currentToken` | Runtime-helper process |
@@ -1100,9 +1102,14 @@ package map, `reservedRuntimeEnvKeys`, is static lookup vocabulary. There is no 
 follows three invocation-local references into the existing descriptor tree:
 `handoffOwner.stage`, `liveSender.owner`, and `liveSender.self`. They retain
 the held stage for revalidation and do not introduce a stage registry. It also
-finds four maps of the lookup of a run: `Reader.algorithms`, which is static,
-`Reader.newest`, `Watch.newest` and `Watch.waiting`. They hold what Nomad
-answered last and who waits for its next answer, and no admission reads them.
+finds one map, `sqliteStore.entriesOf`: how many entries each caller has in the
+record of admission decisions. The stored record is what counts: `sqliteStore.verify`
+counts it anew each time the database is opened, and ES holds the database's
+lock while it is open. The map says only whether the record has room for one
+more entry of a caller, and is no claim, lease or run state. The lookup of a
+run has four more: `Reader.algorithms`, which is static, `Reader.newest`,
+`Watch.newest` and `Watch.waiting`. They hold what Nomad answered last and who
+waits for its next answer, and no admission reads them.
 SQLite owns committed claim, progress, key and grant/use state.
 The private primitives protect handle and invocation lifetimes and one-use
 consumption. Reference carriers convey those same protections without
@@ -1154,7 +1161,8 @@ Production source inventories therefore reject every `unix.Flock` but the one
 reviewed call in `claimRunRoot`, which locks a single keyed run root for one
 attempt and couples no roots, any unreviewed
 package-level mutable map or synchronization object, any map beside a
-synchronization field, and the exact normalized token set
+synchronization field except `sqliteStore.entriesOf` (§7.4), and the exact
+normalized token set
 `.execution-substrate-namespace-lease-v1`, `namespacelease`,
 `namespaceregistry`, `stagingregistry`, `resultsregistry`,
 `processlifetimelease`, `rootpair`, `mutationpoison`, and `poisonstate`.

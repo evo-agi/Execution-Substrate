@@ -106,7 +106,7 @@ func TestWorkstreamFF1NamedWorkloadIdentityDecisionIsDocumented(t *testing.T) {
 
 func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 	lifecycleRaw := mustRead(t, ".docs/execution_lifecycle/contracts.md")
-	grants := compactDocSection(t, lifecycleRaw, "## 5B. Workload grants contract", "## 6. Submit contract")
+	grants := compactDocSection(t, lifecycleRaw, "## 5B. Workload grants contract", "## 5C. Admission decision record contract")
 
 	assertContainsAll(t, "workload grants status", grants,
 		"The network part of this contract is implemented: WI-2 landed it.",
@@ -127,7 +127,7 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 		"The caller principal comes only from the client certificate of the connection the request arrived on, never from the request body, the evidence or a header. ES's server accepts each TLS connection through caller authentication, which does the connection's TLS handshake itself, verifying the client's certificate chain, and hands the connection's TLS state to no other code: a request carries none, and no other package can read or change the certificates the handshake verified. It resumes no TLS session, so every connection's chain comes from that connection's own full handshake, and it refuses a server configuration that names no client CAs or that sets a callback that sees or decides the verified chains, during the handshake or when a session is saved or resumed. Caller authentication keeps the connection with its requests under a context key no other package can set and reads the caller from that state. Only caller authentication can make such a connection caller, and admission takes no other kind. Admission keeps the caller in a type whose fields only its own small package can set, and that package builds one only from a connection caller or from the caller a private reliable submit delivery is bound to (step 1 of the decision below). So the Go compiler, not a test, keeps a value from a request, a header, the evidence, configuration or a built connection state from becoming a connection's caller, and keeps code elsewhere from reaching the certificates it is read from.",
 		"Guard tests check what the compiler cannot see: by type, that only ES's server setup accepts connections through caller authentication and hands them to it, and only the ES API reads a caller from one; and that admission builds a delivery's caller in one place, from the peer its handoff authenticated, and the run submitter of the jobs reliable submit expiry projects in one other, from the one caller the private path accepts deliveries from. Outside those checks are reflection, unsafe and cgo, whose imports the import inventory pins file by file; edits to caller authentication (`internal/callerauth` and the packages below it), to that small package and to ES's server setup (which CAs it trusts and which listener it serves), which are reviewed as the trust root; and moving one real caller to where another belongs, so any edit to how a request's or a delivery's caller is chosen is an auditor-reviewed change;",
 		"`runtime_profile` (the effective profile name, `static-script/default` when the request names none)",
-		"The publisher principal is the one `claims.package.publication` claim ES admission reads, and only as this match fact: it does not become ES request or response grammar, and no other publication claim reaches admission.",
+		"The publisher principal is the one `claims.package.publication` claim ES admission reads, as this match fact and as the publisher the record of admission decisions names (section 5C): it does not become ES request or response grammar, and no other publication claim reaches admission.",
 		"ES startup refuses: more than 32 rules; a duplicate rule ID; two rules with the same five match fields, so at most one rule matches a run;",
 		"a principal with fewer than two path segments; a principal that is a workload identity, since workload identities are never callers; a `caller_principal` that `authorization.allowed_spiffe_path_prefixes` does not admit, since ES would refuse that caller before admission;",
 		"a lane other than `unrestricted`, or `unrestricted` with `reaches_workload_vault=false`, before WI-4;",
@@ -142,7 +142,7 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 		"A request that names a runtime profile ES does not support gets no grant decision: the runtime-profile check refuses it with `400 unsupported_runtime_profile`, as it does without grants.",
 		"That refusal comes at the grant step, before the content policies, so such a request reads no payload, whoever the caller is.",
 		"A request selects the default profile only by naming none: the runtime-profile annotation does not accept `static-script/default`.",
-		"The decision holds the matching rule ID, the effective identity name and the effective lane name. These are safe, non-secret values. Until WI-3, nothing reads them: the only lane, `unrestricted`, is realized as the network mode signed `network_access` already selects.",
+		"The decision holds the matching rule ID, the effective identity name and the effective lane name. These are safe, non-secret values. Until WI-3, nothing acts on them: the only lane, `unrestricted`, is realized as the network mode signed `network_access` already selects.",
 		"The effective lane is none when signed `network_access` is false, whatever the rule grants.",
 		"ES finds the rule whose five match fields equal the run's facts: the publisher principal and signer key ID from the verified evidence, with surrounding white space removed; the caller principal ES authenticated for the request; the artifact type; and the effective runtime profile, as the runtime-profile check resolves it.",
 		"A private reliable submit delivery, which has no public listener yet, matches on the caller its claim is bound to, the authenticated peer of its handoff (for a synthetic replay, the caller fact the replay is bound to), and on no other. A request or delivery that carries no authenticated ES caller matches no rule.",
@@ -156,7 +156,7 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 	assertContainsAll(t, "workload grants temporary edge and its removal condition", grants,
 		"While any rule grants the lane `unrestricted`, readiness reports `workload_egress_unrestricted=true`. This is a `Temporary compatibility edge`",
 		"a granted run reaches the internet without an egress filter of its own, through the host firewall on the Remote Supported Host Alpha box and through the full `bridge` network on supported-local hosts.",
-		"WI-4 removes the value, and from then on ES startup refuses a configuration that uses it. Four tests in `es/config` are the trigger. While ES still accepts `unrestricted`, they fail once an egress lane gains a field; once ES accepts another lane named by one of the tests' sample names, alone or listed in any other configuration list as well, or by any string written in ES's source; once any code keeps the grant decision; or once any non-test Go code other than the grant validation in `es/config` and the grant code in admission reads a lane.",
+		"WI-4 removes the value, and from then on ES startup refuses a configuration that uses it. Four tests in `es/config` are the trigger. While ES still accepts `unrestricted`, they fail once an egress lane gains a field; once ES accepts another lane named by one of the tests' sample names, alone or listed in any other configuration list as well, or by any string written in ES's source; once any code keeps the decision that a call of `decideWorkloadGrants` returns; or once any non-test Go code other than the grant validation in `es/config` and the grant code in admission reads a field that holds a lane. The code that hands a run's lane to the record of admission decisions, which only stores it, is pinned word for word. The check for code that reads a lane looks for the names of those fields in the source: code that prints, encodes or compares a whole value that holds a lane, such as an entry of the record, passes it.",
 	)
 
 	assertContainsAll(t, "workload grants guardrails", grants,
@@ -229,7 +229,7 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 		"Workload grants (`.docs/execution_lifecycle/contracts.md`, section 5B) read one of them, `claims.package.publication.invoker.principal`, as an exact-match fact against ES configuration; that read adds nothing to ES request or response grammar, and no other publication claim reaches ES admission.",
 	)
 	assertContainsAll(t, "shared kernel classification row for publication claims", compactText(mustRead(t, ".docs/system_overview/shared_kernel.md")),
-		"ES admission reads one of them, `invoker.principal`, only as an exact-match workload grant fact (`.docs/execution_lifecycle/contracts.md`, section 5B). |",
+		"ES admission reads one of them, `invoker.principal`, only as an exact-match workload grant fact and as the publisher that the record of admission decisions names (`.docs/execution_lifecycle/contracts.md`, sections 5B and 5C). |",
 	)
 	callerAuth := compactDocSection(t, contractsRaw, "## 3A. Caller Authentication Contract", "## 4. Workload-Zone Vault Runtime-Config Contract")
 	assertContainsAll(t, "caller authentication workload rule", callerAuth,
@@ -361,7 +361,7 @@ var f1StatusSentences = []struct {
 		[]string{"identity grants (WI-3)"}},
 	{".docs/execution_lifecycle/contracts.md", "- Until WI-3, ES startup refuses `workload_identities` and a rule's `workload_identity` as unknown keys, so no configuration can name an identity that ES would not give.",
 		[]string{"identity grants (WI-3)"}},
-	{".docs/execution_lifecycle/contracts.md", "Until WI-3, nothing reads them: the only lane, `unrestricted`, is realized as the network mode signed `network_access` already selects.",
+	{".docs/execution_lifecycle/contracts.md", "Until WI-3, nothing acts on them: the only lane, `unrestricted`, is realized as the network mode signed `network_access` already selects.",
 		[]string{"identity grants (WI-3)"}},
 	{".docs/execution_lifecycle/es_execution_admission_model.md", "It adds two built-in ES policies that read owner grants from ES deployment/admin config, `admission_policy.workload_grants`: `execution-substrate.admission.network-grant/v1` (reason code `network_access_not_granted`, implemented by WI-2) and `execution-substrate.admission.workload-identity-grant/v1` (reason code `workload_identity_not_granted`, lands with WI-3).",
 		[]string{"identity grants (WI-3)"}},
