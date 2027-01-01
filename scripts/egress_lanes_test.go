@@ -1408,22 +1408,44 @@ func (l *egressLab) seesWhatIsWrong() {
 	}
 }
 
-// egressHammer begins connections as fast as it can until it is told to stop.
+// egressHammer begins connections, or sends packets, as fast as it can until it
+// is told to stop.
 const egressHammer = `
 import select, socket, sys
+kind, to = sys.argv[1], (sys.argv[2], int(sys.argv[3]))
+one = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 print("ready", flush=True)
 while not select.select([sys.stdin], [], [], 0)[0]:
     for _ in range(50):
-        with socket.socket() as s:
-            s.setblocking(False)
-            try: s.connect((sys.argv[1], int(sys.argv[2])))
-            except BlockingIOError: pass
+        try:
+            if kind == "udp": one.sendto(b"x", to)
+            else:
+                with socket.socket() as s:
+                    s.setblocking(False)
+                    s.connect(to)
+        except OSError: pass
 print("done")
 `
 
+// egressCounter says how many packets came to an address until it is asked. It
+// loses some when there are many.
+const egressCounter = `
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind((sys.argv[1], int(sys.argv[2])))
+s.setblocking(False)
+print("ready", flush=True)
+sys.stdin.readline()
+count = 0
+try:
+    while s.recv(1): count += 1
+except BlockingIOError: print(count)
+`
+
 // nftables.service empties all tables of the host each time that it starts,
-// reloads or stops. Nothing gets through meanwhile. This takes place in network
-// namespaces of its own, because it empties all tables there too.
+// reloads or stops. Nothing gets through meanwhile, on any way that the rules
+// close. This takes place in network namespaces of its own, because it empties
+// all tables there too.
 func TestEgressLanesHoldWhileNftablesLoadsAsRoot(t *testing.T) {
 	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
 		t.Skip("needs root on Linux, with nftables")
@@ -1464,46 +1486,103 @@ func TestEgressLanesHoldWhileNftablesLoadsAsRoot(t *testing.T) {
 	}
 
 	l := &egressLab{t: t, id: fmt.Sprintf("egm%d", os.Getpid())}
-	other := l.id + "b"
-	for _, space := range []string{l.id, other} {
-		l.run("ip", "netns", "add", space)
-		t.Cleanup(func() { _ = hostCommand("ip", "netns", "delete", space).Run() })
-		l.run("ip", "-n", space, "link", "set", "lo", "up")
+	host, machine := []string{"ip", "netns", "exec", l.id}, []string{"ip", "netns", "exec", l.id + "b"}
+	run, otherRun := []string{"ip", "netns", "exec", l.id + "c"}, []string{"ip", "netns", "exec", l.id + "d"}
+	for _, space := range [][]string{host, machine, run, otherRun} {
+		l.run("ip", "netns", "add", space[3])
+		t.Cleanup(func() { _ = hostCommand("ip", "netns", "delete", space[3]).Run() })
+		l.run("ip", "-n", space[3], "link", "set", "lo", "up")
 	}
-	for _, arguments := range []string{
-		"-n " + l.id + " link add uplink type veth peer name uplink netns " + other,
-		"-n " + l.id + " link add " + bridge[1] + " type bridge",
-		"-n " + l.id + " address add 10.231.0.1/24 dev " + bridge[1],
-		"-n " + l.id + " address add 10.251.213.1/30 dev uplink",
-		"-n " + other + " address add " + egressNeighbour + "/30 dev uplink",
-		"-n " + l.id + " link set " + bridge[1] + " up", "-n " + l.id + " link set uplink up", "-n " + other + " link set uplink up",
-		"-n " + other + " route add default via 10.251.213.1",
+	l.run("ip", "-n", l.id, "link", "add", bridge[1], "type", "bridge")
+	l.run("ip", "-n", l.id, "address", "add", "10.231.0.1/24", "dev", bridge[1])
+	l.run("ip", "-n", l.id, "link", "set", bridge[1], "up")
+	for _, link := range []struct {
+		to                      []string
+		name, here, there, past string
+	}{
+		{machine, "uplink", "address add 10.251.213.1/30 dev uplink", egressNeighbour + "/30", "10.251.213.1"},
+		{run, "run", "link set run master " + bridge[1], "10.231.0.2/24", "10.231.0.1"},
+		{otherRun, "other", "link set other master " + bridge[1], "10.231.0.3/24", "10.231.0.1"},
 	} {
-		l.run("ip", strings.Fields(arguments)...)
+		l.run("ip", "-n", l.id, "link", "add", link.name, "type", "veth", "peer", "name", "eth0", "netns", link.to[3])
+		l.run("ip", append([]string{"-n", l.id}, strings.Fields(link.here)...)...)
+		l.run("ip", "-n", l.id, "link", "set", link.name, "up")
+		l.run("ip", "-n", link.to[3], "address", "add", link.there, "dev", "eth0")
+		l.run("ip", "-n", link.to[3], "link", "set", "eth0", "up")
+		l.run("ip", "-n", link.to[3], "route", "add", "default", "via", link.past)
 	}
-	host, machine := []string{"ip", "netns", "exec", l.id}, []string{"ip", "netns", "exec", other}
+	// The rules drop the question for a hardware address too. So the run knows
+	// the one of the other.
+	l.run("ip", "-n", otherRun[3], "link", "set", "eth0", "address", "02:00:00:00:00:03")
+	l.run("ip", "-n", run[3], "neighbour", "add", "10.231.0.3", "lladdr", "02:00:00:00:00:03", "dev", "eth0")
+	// The host would forward, and its rules for IP packets do not see what one
+	// run sends to another. So each way meets one chain.
+	l.run(host[0], append(host[1:4:4], "/bin/sh", "-c", `echo 1 >/proc/sys/net/ipv4/ip_forward
+for f in /proc/sys/net/bridge/bridge-nf-call-*; do [ ! -e "$f" ] || echo 0 >"$f"; done`)...)
 	service := append(host[:4:4], "setpriv", "--reuid", "1", "--regid", "1", "--clear-groups")
 	l.serve(0, service, "10.231.0.1", "8080", "service")
-	l.serve(0, machine, egressNeighbour, "443", "neighbour")
 
-	// tries counts on the other machine which packets got through while the
-	// commands ran again and again: one that begins a connection to a neighbour,
-	// and an answer from the endpoint.
-	tries := func(commands ...string) (ofService, fromEndpoint string) {
-		t.Helper()
-		l.run(machine[0], append(machine[1:4:4], "/usr/sbin/nft", "flush ruleset; table inet t { chain c { type filter hook prerouting priority 0; tcp dport 443 counter; tcp sport 8080 counter; }; }")...)
-		first := l.talk(service, "ready", egressHammer, egressNeighbour, "443")
-		second := l.talk(machine, "ready", egressHammer, "10.231.0.1", "8080")
-		l.run(host[0], append(host[1:4:4], "/bin/sh", "-ec", "for i in $(seq 40); do\n"+strings.Join(commands, "\n")+"\ndone")...)
-		first()
-		second()
-		counted := regexp.MustCompile(`packets ([0-9]+)`).FindAllStringSubmatch(l.run(machine[0], append(machine[1:4:4], "/usr/sbin/nft", "list", "ruleset")...), -1)
-		return counted[0][1], counted[1][1]
+	ways := []struct {
+		name          string
+		from, to      []string
+		address, port string
+	}{
+		{"the service to a neighbour", service, machine, egressNeighbour, "443"},
+		{"a run to a neighbour", run, machine, egressNeighbour, "9000"},
+		{"a run to the host", run, host, "10.231.0.1", "9000"},
+		{"a run to another", run, otherRun, "10.231.0.3", "9000"},
 	}
+	names := []string{}
+	for _, way := range ways {
+		names = append(names, way.name)
+	}
+	names = append(names, "the endpoint to another machine, which began connections")
+	// through says how many packets went each of these ways while the script ran.
+	through := func(script string) (counts []string) {
+		t.Helper()
+		l.run(machine[0], append(machine[1:4:4], "/usr/sbin/nft", "flush ruleset; table inet t { chain c { type filter hook prerouting priority 0; tcp sport 8080 counter; }; }")...)
+		var counters, hammers []func() string
+		for _, way := range ways {
+			counters = append(counters, l.talk(way.to, "ready", egressCounter, way.address, way.port))
+			hammers = append(hammers, l.talk(way.from, "ready", egressHammer, "udp", way.address, way.port))
+		}
+		hammers = append(hammers, l.talk(machine, "ready", egressHammer, "tcp", "10.231.0.1", "8080"))
+		l.run(host[0], append(host[1:4:4], "/bin/sh", "-ec", script)...)
+		for _, stop := range hammers {
+			stop()
+		}
+		for _, count := range counters {
+			counts = append(counts, count())
+		}
+		counted := regexp.MustCompile(`packets ([0-9]+)`).FindStringSubmatch(l.run(machine[0], append(machine[1:4:4], "/usr/sbin/nft", "list", "ruleset")...))
+		return append(counts, counted[1])
+	}
+	again := func(commands ...string) string {
+		return "end=$(($(date +%s) + 4)); while [ $(date +%s) -lt $end ]; do\n" + strings.Join(commands, "\n") + "\ndone"
+	}
+	// Another program's chains at the same place, in which a packet spends most
+	// of its time. Made anew after each load, they stand between the chains of
+	// the lanes and the new ones of the next load.
+	other := &strings.Builder{}
+	for _, chain := range []string{"inet input", "inet forward", "inet output", "bridge forward"} {
+		family, hook, _ := strings.Cut(chain, " ")
+		fmt.Fprintf(other, "table %s other_%s {\n\tchain long {\n%s\t}\n\tchain c {\n\t\ttype filter hook %[2]s priority filter - 20; policy accept;\n%[4]s\t}\n}\n",
+			family, hook, strings.Repeat("\t\tmeta mark 1 accept\n", 200), strings.Repeat("\t\tjump long\n", 200))
+	}
+	writeFile(t, filepath.Join(folder, "other.nft"), []byte(other.String()), 0o600)
+	between := "/usr/sbin/nft -f " + filepath.Join(folder, "other.nft")
+
 	start, reload, stop := commands["ExecStart"], commands["ExecReload"], commands["ExecStop"]
 	l.run(host[0], append(host[1:4:4], "/bin/sh", "-c", start)...)
-	if ofService, fromEndpoint := tries(start, reload, stop); ofService != "0" || fromEndpoint != "0" {
-		t.Errorf("while nftables loaded its rules, %s packets of the service got to a neighbour, and %s from the endpoint to another machine", ofService, fromEndpoint)
+	for _, round := range []struct{ name, script string }{
+		{"nftables loaded its rules", again(start, reload, stop)},
+		{"nftables loaded its rules, with another program's chains between", again(start, between, reload, between, stop, between)},
+	} {
+		for i, count := range through(round.script) {
+			if count != "0" {
+				t.Errorf("while %s, %s packets went from %s", round.name, count, names[i])
+			}
+		}
 	}
 	for _, table := range []string{"inet filter", "inet es_egress_lanes", "bridge es_egress_lanes"} {
 		if tables := l.run(host[0], append(host[1:4:4], "/usr/sbin/nft", "list", "tables")...); strings.Contains(tables, "table "+table) == (table == "inet filter") {
@@ -1511,8 +1590,10 @@ func TestEgressLanesHoldWhileNftablesLoadsAsRoot(t *testing.T) {
 		}
 	}
 	// One after the other, they let packets through. So this test can see it.
-	if ofService, fromEndpoint := tries("/usr/sbin/nft -f "+file["host_rules"], "/usr/sbin/nft -f "+file["rules"]); ofService == "0" || fromEndpoint == "0" {
-		t.Errorf("with two steps in place of one, %s packets of the service got to a neighbour, and %s from the endpoint to another machine", ofService, fromEndpoint)
+	for i, count := range through(again("/usr/sbin/nft -f "+file["host_rules"], "/usr/sbin/nft -f "+file["rules"])) {
+		if count == "0" {
+			t.Errorf("with two steps in place of one, no packet went from %s, so this test shows nothing", names[i])
+		}
 	}
 	// The host keeps its own rules when those of the lanes do not load.
 	writeFile(t, file["rules"], []byte("broken {"), 0o600)

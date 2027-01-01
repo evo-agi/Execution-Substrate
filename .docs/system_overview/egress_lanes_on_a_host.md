@@ -110,11 +110,22 @@ host starts, before Docker and Nomad.
 `nftables.service` empties every table of the host when it starts, reloads or
 stops. So `apply` gives that unit an addition with other commands. Each of them
 brings the rules of the lanes back in the same step in which it empties the
-tables, and the kernel takes such a step as a whole or not at all. No rule that
-drops something looks it up in a list, because in that moment the kernel can
-miss what is on a list. `TestEgressLanesHoldWhileNftablesLoadsAsRoot` begins
-connections as fast as it can while these commands run again and again, and no
-packet gets through.
+tables, and the kernel takes such a step as a whole or not at all. But a packet
+can be on its way through the rules at that moment. So two things hold for them:
+
+- No rule that drops something looks it up in a list, because in that moment
+  the kernel can miss what is on a list.
+- Each chain that meets packets stands there twice, one right behind the other.
+  In that moment the kernel has the old chains beside the new ones, and a packet
+  can pass a new one before its rules count and the old one after its rules
+  stopped counting. The second new chain then drops it. Only such packets meet
+  a rule of the second one that drops them.
+
+`TestEgressLanesHoldWhileNftablesLoadsAsRoot` sends packets and begins
+connections as fast as it can while these commands run again and again, also
+with another program's long rules in between, and nothing gets through. What
+stays possible is a packet that the kernel holds up between two chains for as
+long as it takes to load all the rules.
 
 - `apply` and `check` refuse a host where the unit has other commands than on
   Ubuntu, where somebody else changes them too, or where the rules in
