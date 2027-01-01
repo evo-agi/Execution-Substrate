@@ -288,6 +288,29 @@ bring an identity in another form, and no add-on changes.
 - Every process of a run can use its identity, and a run can give it away: in a
   request to the endpoint, in its output, or in any other way that data
   leaves a run. The rules of section 7 limit what it is worth then, not the
-  leak. This page does not say how far they do.
+  leak. The tables below say what is left.
 - An add-on that is taken over can use the identities of the runs that call it,
   while they last. It can ask about them, and nothing else, at ES.
+
+### A run identity that was given away
+
+The first run is the one that the identity names. The other run got the identity
+from it. It can use it only from a lane whose endpoint serves the scope of
+the first run (section 7, rule 1, and `.docs/system_overview/egress_lanes.md`,
+section 4, item 5).
+
+| The first run | Is the other run served? | Does it show? |
+| --- | --- | --- |
+| has used the add-on | No, at no other address | Yes: the add-on refuses the other run and says why |
+| has used it and has ended, and the other run was given its address | Yes, for the time below | It can stay unseen: nobody is refused |
+| has not used it yet, and calls later | Yes, until the first run has ended, and then for the time below | Once it calls: the add-on refuses the first run and says why |
+| never uses it | Yes, as in the line above | It can stay unseen: nobody is refused. The add-on's record has the other run's address, but ES keeps no record of the address that a run had |
+
+| After the first run has ended | The identity still works |
+| --- | --- |
+| while ES answers | for up to 15 seconds (section 7, rules 2 and 3) |
+| while ES gives no answer | until the last answer is as old as the owner allows. When the owner allows less than 30 seconds and the time that the add-on waits for an answer, it can be that long (section 7, rules 2, 3 and 5) |
+
+It never works past the `expires_at` of the first run. What the other run uses
+counts toward the limits that the add-on has for the first run. Its own limits
+stay beside them.
