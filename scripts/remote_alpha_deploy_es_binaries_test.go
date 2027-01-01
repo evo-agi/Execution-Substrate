@@ -881,13 +881,16 @@ func requireESBinaryDeploymentBackup(t *testing.T, summary map[string]any, fixtu
 			"pre_apply_runtime_support_copy": runtimeSupport,
 			"rollback_notes": []any{
 				"These notes put back ES alone. They may not be enough when EGS, AGS, egs.json or ags.json changed too. Never put an older egs.json or ags.json back (" + esBinaryDeploymentRevocationRunbook + ").",
+				"First keep a copy of " + fixture.LiveESBinaryPath + ", " + fixture.LiveRuntimePath + " and " + fixture.ConfigPath + ", with owner and mode (cp -p). To keep the new ES after all, stop es.service, put these three back, and the new ES's state.dir folder too if you replaced it, and restart as the last note says.",
 				"Install " + es + " back to " + fixture.LiveESBinaryPath + " as root:root mode 0755.",
 				"Install " + runtimeSupport + " back to " + fixture.LiveRuntimePath + " as root:root mode 0755.",
-				"If the old ES refuses the current es.json, its log names what it refuses: take only that out, with whatever it limits, such as a caller, a grant or a client CA, and put nothing in its place. If the file does not have what the log names, add only that: a copy of es.json from before it was changed for the new ES shows it. Do not put that copy itself back. Nobody may be allowed more than the current es.json allows: where that is not possible, keep the new ES.",
+				"If the old ES refuses the current es.json, its log names what it refuses: take only that out, with whatever it limits, such as a caller, a grant or a client CA, and put nothing in its place. If the file does not have what the log names, add only that, and only if it gives no caller and no run anything that they do not have under the new ES: a copy of es.json from before it was changed for the new ES shows it. runtime_config, workload_vault_auth and execution.spire_workload_api_socket_path give runs the shared workload identity: do not add them if the new ES gives runs none. Do not put that copy itself back. Nobody, and no run, may get more than under the new ES with the current es.json: where that is not possible, keep the new ES, as the second note says.",
 				"If the old ES refuses the format of the installation database, stop es.service, keep the state.dir folder elsewhere for its record, put the copy of it made before the deployment in its place, and run es state restore with the old ES before you start it (.docs/system_overview/configuration.md, ES, \"state\").",
 				"Restart es.service once after restoring the old binaries. Run systemctl reset-failed es.service first: systemd can refuse a start after too many failed ones.",
 			},
 		}
+	} else if made, _ := filepath.Glob(filepath.Join(filepath.Dir(fixture.StateDir), "backup-root", "es-binary-deployment-*")); len(made) != 0 {
+		t.Fatalf("the summary names no backup, but apply made %v", made)
 	}
 	if !reflect.DeepEqual(backup, want) {
 		t.Fatalf("the summary's backup is\n%q\nwant\n%q", backup, want)
@@ -1564,6 +1567,9 @@ func TestRemoteAlphaESBinaryDeploymentStopsOnAConfigTheNewBinariesRefuse(t *test
 					}
 				}
 				payload := parseESBinaryDeploymentOutput(t, report)
+				if mode == "apply" {
+					requireESBinaryDeploymentBackup(t, payload, fixture)
+				}
 				found := false
 				for _, raw := range payload["blockers"].([]any) {
 					blocker := raw.(map[string]any)

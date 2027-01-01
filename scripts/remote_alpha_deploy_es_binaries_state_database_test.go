@@ -154,6 +154,9 @@ func TestRemoteAlphaESBinaryDeploymentStopsWithoutTheInstallationDatabase(t *tes
 					}
 				}
 				payload := parseESBinaryDeploymentOutput(t, report)
+				if mode == "apply" {
+					requireESBinaryDeploymentBackup(t, payload, fixture)
+				}
 				validation := nestedMap(t, payload, "validation")
 				if es := nestedMap(t, nestedMap(t, validation, "config_checks"), "es"); es["classification"] != tc.esConfigCheck {
 					t.Fatalf("%s: esconfigcheck is %v, want %s", mode, es, tc.esConfigCheck)

@@ -144,6 +144,9 @@ func TestRemoteAlphaESBinaryDeploymentStopsOnARevokedDigestTheNewESRefuses(t *te
 					report = summary
 				}
 				payload := parseESBinaryDeploymentOutput(t, report)
+				if mode == "apply" {
+					requireESBinaryDeploymentBackup(t, payload, fixture)
+				}
 
 				if tc.scope == "" {
 					egs := nestedMap(t, nestedMap(t, nestedMap(t, payload, "validation"), "config_checks"), "egs")
