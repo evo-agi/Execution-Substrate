@@ -194,12 +194,13 @@ skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstr
 # in /proc, which macOS does not have, so they skip themselves. go.yml runs
 # them, those whose names end with AsRoot as root.
 skips-itself execution-substrate/scripts TestVaultSetupChecksOwnersAsRoot
+skips-itself execution-substrate/scripts TestVaultSetupEndsWhatADeletionLeft
 skips-itself execution-substrate/scripts TestVaultSetupFindsAndRepairs
 skips-itself execution-substrate/scripts TestVaultSetupFindsOtherRightsAndSettings
 skips-itself execution-substrate/scripts TestVaultSetupFromEmpty
 skips-itself execution-substrate/scripts TestVaultSetupGivesTheKeyToNoOtherProgram
 skips-itself execution-substrate/scripts TestVaultSetupGivesVaultItsDataFolderAsRoot
-skips-itself execution-substrate/scripts TestVaultSetupGoesOnWhileAServiceWrapsItsAnswers
+skips-itself execution-substrate/scripts TestVaultSetupGoesOnWhileOthersHaveAnswersWrapped
 skips-itself execution-substrate/scripts TestVaultSetupInitGoesBack
 skips-itself execution-substrate/scripts TestVaultSetupKeepsTheSecretsOfAnAddOn
 skips-itself execution-substrate/scripts TestVaultSetupKeepsToItsSigningKeys
@@ -217,6 +218,7 @@ skips-itself execution-substrate/scripts TestVaultSetupRefusesSharedAccountsAsRo
 skips-itself execution-substrate/scripts TestVaultSetupRemovesEverySecretOfAnAddOn
 skips-itself execution-substrate/scripts TestVaultSetupRenewsCertificates
 skips-itself execution-substrate/scripts TestVaultSetupReplacesASecretForGood
+skips-itself execution-substrate/scripts TestVaultSetupSaysThatASecretIsStoredBeforeItFails
 skips-itself execution-substrate/scripts TestVaultSetupSeesThatVaultCannotReadItsFilesAsRoot
 skips-itself execution-substrate/scripts TestVaultSetupStopsWhileItWaits
 skips-itself execution-substrate/scripts TestVaultSetupStoresNothingWhenItIsStoppedAtTheSecret
