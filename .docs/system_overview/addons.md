@@ -308,7 +308,7 @@ section 4, item 5).
 
 | After the first run has ended | The identity still works |
 | --- | --- |
-| while ES answers | for up to 15 seconds (section 7, rules 2 and 3) |
+| while ES answers | for up to 15 seconds, and for the time that two answers of ES take: the last that called the run active, and the first that does not (section 7, rules 2 and 3) |
 | while ES gives no answer | until the last answer is as old as the owner allows. When the owner allows less than 30 seconds and the time that the add-on waits for an answer, it can be that long (section 7, rules 2, 3 and 5) |
 
 It never works past the `expires_at` of the first run. What the other run uses
