@@ -11,7 +11,7 @@ import (
 // runHandoffs stores how the handoffs of runs went, beside the requests that
 // find it out. However long such a write takes, it keeps no submitter from the
 // ID of a run that Nomad has confirmed and holds up no answer about a run. Until
-// ES knows that a handoff is stored, the record says "not confirmed".
+// ES knows that a handoff is stored, it takes the handoff as not confirmed.
 type runHandoffs struct {
 	mu sync.Mutex
 	// waiting has the ID of each run whose handoff is being stored.
