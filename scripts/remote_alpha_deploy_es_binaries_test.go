@@ -14,6 +14,7 @@ import (
 
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/ownerpolicy/ownerpolicytest"
 )
 
 type esBinaryDeploymentFixture struct {
@@ -186,14 +187,13 @@ echo "%s config accepted"
 		},
 		"state": map[string]any{"dir": stateDir},
 	}
-	// The new ES's own installation database. The running ES has it open, which
-	// it has not without an owner policy.
+	// The installation database, with an owner policy: the running ES has it
+	// open, and no ES runs on one without.
 	if err := os.Mkdir(stateDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := esapp.InitState(context.Background(), esconfig.Config{State: esconfig.StateConfig{Dir: stateDir}}, 0); err != nil {
-		t.Fatal(err)
-	}
+	initStateDatabase(t, stateDir)
+	ownerpolicytest.Install(t, stateDir, ownerpolicytest.PermitEverything)
 	if err := os.Symlink(filepath.Join(stateDir, "es-state.sqlite3"), procDatabasePath); err != nil {
 		t.Fatal(err)
 	}
@@ -226,6 +226,15 @@ echo "%s config accepted"
 		ProcDatabasePath: procDatabasePath,
 		ConfigCheckLog:   configCheckLog,
 		StateDir:         stateDir,
+	}
+}
+
+// initStateDatabase makes an installation database in dir as es state init does,
+// so without an owner policy.
+func initStateDatabase(t *testing.T, dir string) {
+	t.Helper()
+	if _, err := esapp.InitState(context.Background(), esconfig.Config{State: esconfig.StateConfig{Dir: dir}}, 0); err != nil {
+		t.Fatal(err)
 	}
 }
 
