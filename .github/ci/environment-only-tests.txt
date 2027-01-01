@@ -277,6 +277,12 @@ skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerI
 # "Test".
 skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESDropRetiredProfileKeepsTheOwnerAsRoot
 
+# Scripts package: the ES upgrade's narrow-config writes es.json again with the
+# owner and group it had, as drop-retired-profile does
+# (scripts/remote_alpha_upgrade_es_narrow_config_test.go). Giving the file to
+# another account needs root, so the test skips itself in the step "Test".
+skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESNarrowConfigKeepsTheOwnerAsRoot
+
 # Scripts package: the host updates refuse a host where one of Nomad's or the
 # update window's files or folders is not root's alone
 # (scripts/remote_alpha_host_updates_layout_test.go). Giving them to another

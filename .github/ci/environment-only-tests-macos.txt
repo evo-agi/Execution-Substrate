@@ -256,6 +256,9 @@ skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerI
 # root.
 skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESDropRetiredProfileKeepsTheOwnerAsRoot
 
+# The same test of narrow-config. go.yml runs it as root.
+skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESNarrowConfigKeepsTheOwnerAsRoot
+
 # The test that the host updates refuse a host where one of Nomad's or the
 # update window's files or folders is not root's alone gives them to another
 # account, which needs root. The macOS runner runs the tests without root, so

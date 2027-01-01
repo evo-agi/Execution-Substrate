@@ -31,6 +31,16 @@ host steps:
                   (root) back up the installed es.json and take the runtime
                   profile current ES no longer has out of it, with the
                   workload grants for that profile and nothing else
+  narrow-config   (root) before an older ES comes back: put a changed copy of
+                  the installed es.json in its place, and only if all that
+                  the copy does is take out callers, workload grants, egress
+                  lanes or the agent runtime profile; refuse any other
+                  difference and name it
+  put-back-state  (root) put a copy of ES's installation database in place of
+                  the one in use, for the ES that is installed now: with ES
+                  stopped, run that ES's es state restore on the copy first,
+                  and put nothing in place when it fails or when the trust
+                  floor it is given is below one this host has used
 
 and the host-independent pieces they are built on:
 
@@ -46,9 +56,9 @@ and the host-independent pieces they are built on:
   restore         put every file of such a backup back exactly, with the
                   same refusal as rollback
 
-apply, rollback, restore and drop-retired-profile hold the user identity
-helper's lock from their first read of es.json to their last write, and refuse
-while another run holds it.
+apply, rollback, restore, drop-retired-profile, narrow-config and
+put-back-state hold the user identity helper's lock from their first read of
+es.json to their last write, and refuse while another run holds it.
 
 Everything refuses what it does not recognise rather than guess. Nothing
 prints key or token material.
@@ -68,6 +78,7 @@ import pwd
 import re
 import shutil
 import signal
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -736,8 +747,8 @@ def take_user_identity_lock():
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(fd)
-        raise Refusal(f"another apply, rollback, restore or drop-retired-profile of this upgrade, a run of the user "
-                      f"identity helper "
+        raise Refusal(f"another apply, rollback, restore, drop-retired-profile, narrow-config or put-back-state of "
+                      f"this upgrade, a run of the user identity helper "
                       f"(scripts/remote_alpha_user_identity.sh), of the signing key rotation "
                       f"(scripts/remote_alpha_rotate_signing_keys.sh), of the service upgrade "
                       f"(scripts/remote_alpha_upgrade_service.sh), of the host updates "
@@ -891,6 +902,7 @@ def cmd_provision_key(args):
 ES_CONFIG = "/etc/execution-substrate/es.json"
 ES_CONFIG_MODE = 0o640  # root:es
 AGS_CONFIG = "/etc/execution-substrate/ags.json"
+EGS_CONFIG = "/etc/execution-substrate/egs.json"
 ES_BINARY = "/usr/local/lib/execution-substrate/bin/es"
 RUNTIME_SUPPORT = "/usr/local/bin/es-runtime-support"
 BINARY_MODE = 0o755  # root:root
@@ -2281,6 +2293,257 @@ def cmd_drop_retired_profile(args):
     say(json.dumps(report))
 
 
+# What a changed es.json may take out of the installed one, and nothing else
+# may differ: an entry of one of these lists, or this whole block. ES refuses
+# whatever they do not allow (.docs/execution_lifecycle/contracts.md, section
+# 5B, for the grants), so without one of them a caller or a run gets less. Any
+# other setting can be a limit, a key or an address, so leaving it out, adding
+# it or changing it is refused, and so is one that this tool does not know.
+NARROWING_LISTS = {
+    ("authorization", "allowed_spiffe_path_prefixes"): ("caller", None),
+    ("admission_policy", "workload_grants", "rules"): ("workload grant", "id"),
+    ("admission_policy", "workload_grants", "egress_lanes"): ("egress lane", "name"),
+}
+NARROWING_BLOCK = ("execution", "runtime_profiles", "agent")
+_ABSENT = object()
+
+
+def read_config(shown, path):
+    """(bytes, stat) of a config that Go reads as json.loads does."""
+    try:
+        data, st = read_regular_file(path)
+        trust_view(data)
+    except (OSError, ValueError, Refusal) as exc:
+        raise Refusal(f"cannot read {shown} ({exc}); nothing was changed")
+    return data, st
+
+
+def canonical_json(value):
+    """One text for equal JSON values. Python's == takes 1, 1.0 and true for
+    the same."""
+    return json.dumps(value, sort_keys=True)
+
+
+def config_differences(now, then, path=()):
+    """(taken, other): what then, a changed copy of the es.json now, takes out
+    as the tables above allow, as (name, path, value), and the name of every
+    other difference."""
+    if now is not _ABSENT and then is not _ABSENT and canonical_json(now) == canonical_json(then):
+        return [], []
+    name = ".".join(key if _GO_FIELD_KEY.match(key) else repr(key) for key in path)
+    # Go reads null as the setting left out.
+    before, after = (None if value is _ABSENT else value for value in (now, then))
+    if path in NARROWING_LISTS and all(value is None or isinstance(value, list) for value in (before, after)):
+        what, label = NARROWING_LISTS[path]
+
+        def named(entry):
+            return f"the {what} {entry[label]!r}" if isinstance(entry, dict) and label in entry else f"the {what} {entry!r}"
+
+        had, has = ({canonical_json(entry) for entry in value or []} for value in (before, after))
+        return ([(named(entry), name, entry) for entry in before or [] if canonical_json(entry) not in has],
+                [f"{named(entry)} (es.json does not have it exactly so)" for entry in after or []
+                 if canonical_json(entry) not in had])
+    if path == NARROWING_BLOCK and after is None:
+        return ([] if before is None else [(name, name, before)]), []
+    leads_to_one = any(len(path) < len(known) and known[:len(path)] == path for known in (*NARROWING_LISTS, NARROWING_BLOCK))
+    if all(isinstance(value, dict) or value is None and leads_to_one for value in (before, after)):
+        taken, other = [], []
+        for key in sorted({*(before or {}), *(after or {})}):
+            more_taken, more_other = config_differences((before or {}).get(key, _ABSENT), (after or {}).get(key, _ABSENT),
+                                                        path + (key,))
+            taken += more_taken
+            other += more_other
+        return taken, other
+    how = "es.json does not have it" if now is _ABSENT else "left out" if then is _ABSENT else "changed"
+    return [], [f"{name} ({how})"]
+
+
+def unused_name(before, after=""):
+    """before, the UTC time and after, as a path that nothing has. An older ES
+    names one setting at a time, so a second run can come within the second."""
+    while True:
+        path = f"{before}{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}{after}"
+        if not os.path.lexists(path):
+            return path
+        time.sleep(0.1)
+
+
+def cmd_narrow_config(args):
+    """Put a changed copy of the installed es.json in its place when all it
+    does is take callers, workload grants, egress lanes or the agent runtime
+    profile out. The comparison is with the file as it is now, so a copy from
+    before the owner limited something is refused. This restarts nothing."""
+    if not args.dry_run:
+        take_user_identity_lock()
+    path = host(ES_CONFIG)
+    now, st = read_config(ES_CONFIG, path)
+    then, source_st = read_config(args.source, args.source)
+    if os.path.samestat(st, source_st):
+        raise Refusal(f"{args.source} is {ES_CONFIG} itself, so there is nothing to compare it with; change a copy of it; "
+                      "nothing was changed")
+    try:
+        taken, other = config_differences(json.loads(now), json.loads(then))
+    except RecursionError:
+        raise Refusal(f"{args.source} is nested too deeply to compare; nothing was changed")
+    if other:
+        more = f" and {len(other) - 5} more" if len(other) > 5 else ""
+        raise Refusal(f"{args.source} differs from {ES_CONFIG} in more than what may be taken out: {', '.join(other[:5])}"
+                      f"{more}; nothing was changed. Only a whole caller, workload grant or egress lane, or the whole agent "
+                      "runtime profile, may go. If the older ES does not start on such a file, keep the newer ES")
+    report = {"changes": [f"{name} (taken out)" for name, _, _ in taken]}
+    if taken and not args.dry_run:
+        report["backup_dir"] = unused_name(backup_root_ready() + "/", "-narrow-config")
+        # What was taken out, and not the older es.json: no one can put that
+        # back by mistake.
+        os.mkdir(report["backup_dir"], 0o700)
+        with open(os.path.join(report["backup_dir"], "taken-out.json"), "x", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(render_json([{"from": where, "value": value} for _, where, value in taken]))
+            handle.flush()
+            os.fsync(handle.fileno())
+        atomic_replace(path, then, st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
+    say(json.dumps(report))
+
+
+# ES's installation database (es/controlstate) and the files that SQLite can
+# leave beside it.
+STATE_DATABASE = "es-state.sqlite3"
+STATE_FILES = tuple(STATE_DATABASE + end for end in ("", "-journal", "-wal", "-shm"))
+
+
+def copy_state_files(source, folder):
+    """Copy the installation database in source into folder, following no
+    link: ES's user owns source and could put one there."""
+    for name in STATE_FILES:
+        try:
+            fd = os.open(os.path.join(source, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            if name == STATE_DATABASE:
+                raise Refusal(f"{source} has no {STATE_DATABASE}; nothing was changed")
+            continue
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise Refusal(f"{os.path.join(source, name)} is not a regular file; nothing was changed")
+        with os.fdopen(fd, "rb") as handle, open(os.path.join(folder, name), "xb") as out:
+            os.fchmod(out.fileno(), 0o600)
+            shutil.copyfileobj(handle, out)
+            out.flush()
+            os.fsync(out.fileno())
+
+
+def trust_floor_in(source):
+    """The trust floor that the installation database in source holds. SQLite
+    may have to take an unfinished write back first, so it reads a copy."""
+    with tempfile.TemporaryDirectory(dir=backup_root_ready(), prefix="trust-floor-") as folder:
+        copy_state_files(source, folder)
+        with contextlib.closing(sqlite3.connect(os.path.join(folder, STATE_DATABASE))) as database:
+            return int(database.execute("SELECT value FROM es_floor WHERE name = 'egs_trust_sequence'").fetchone()[0])
+
+
+def refuse_shared_parents(folder):
+    """Root works beside folder by name, so nobody else may be able to swap
+    what stands there. ES accepts a parent of its own user's; this doesn't."""
+    while folder != "/":
+        folder = os.path.dirname(folder)
+        st = os.lstat(folder)
+        if (not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, root_ids()[0])
+                or st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX):
+            raise Refusal(f"{folder}, above state.dir, must be a folder of root's that no one else can write: "
+                          "root works in it here; nothing was changed")
+
+
+def refuse_running_es():
+    state = run(["systemctl", "is-active", "es"]).stdout.strip()
+    if state not in ("inactive", "failed"):
+        raise Refusal(f"es.service is {state!r}: stop it first; nothing was changed")
+
+
+def cmd_put_back_state(args):
+    """Put a copy of the installation database in place of the one in state.dir,
+    for the ES that is installed now. That ES applies the restore rule to the
+    copy (es state restore) before the copy gets the folder's name, so ES can't
+    start on a database that was put back without it. The database that was in
+    use stays beside it. This starts nothing."""
+    take_user_identity_lock()
+    doc = json.loads(read_config(ES_CONFIG, host(ES_CONFIG))[0])
+    state_dir = doc["state"].get("dir") if isinstance(doc.get("state"), dict) else None
+    if not isinstance(state_dir, str) or not clean_absolute(state_dir):
+        raise Refusal(f"{ES_CONFIG} does not set state.dir to a clean absolute path; nothing was changed")
+    publication = json.loads(read_config(EGS_CONFIG, host(EGS_CONFIG))[0]).get("publication")
+    revision = publication.get("update_revision") if isinstance(publication, dict) else None
+    if type(revision) is not int:
+        raise Refusal(f"{EGS_CONFIG} has no whole number in publication.update_revision; nothing was changed")
+    folder, uid, gid = host(state_dir), *user_ids(ES_USER)
+    stage = None
+    try:
+        refuse_running_es()
+        refuse_shared_parents(folder)
+        for path in (folder, args.source):
+            if not stat.S_ISDIR(os.lstat(path).st_mode):
+                raise Refusal(f"{path} is not a folder; nothing was changed")
+        if os.path.samefile(folder, args.source):
+            raise Refusal(f"{args.source} is state.dir itself; nothing was changed")
+        try:
+            floor = trust_floor_in(folder)
+        except (sqlite3.Error, TypeError, ValueError) as exc:
+            raise Refusal(f"cannot read the trust floor of the database in {state_dir} ({exc}); nothing was changed")
+        for value, where in ((floor, f"the trust floor of the database in {state_dir}"),
+                             (revision, f"publication.update_revision in {EGS_CONFIG}")):
+            if args.trust_floor < value:
+                raise Refusal(f"--trust-floor {args.trust_floor} is below {value}, {where}: give the highest "
+                              "publication.update_revision that EGS ever had on this host; nothing was changed")
+        # Beside state.dir, so that one rename moves the folder.
+        stage = tempfile.mkdtemp(prefix=f"{os.path.basename(folder)}.putting-back-", dir=os.path.dirname(folder))
+        os.chown(stage, root_ids()[0], gid)
+        os.chmod(stage, 0o750)
+        new, config = os.path.join(stage, "state"), os.path.join(stage, "es.json")
+        os.mkdir(new, 0o700)
+        copy_state_files(args.source, new)
+        # The folder last: once ES's user has it, that user can put a link in it.
+        for path in (*(entry.path for entry in os.scandir(new)), new):
+            os.chown(path, uid, gid, follow_symlinks=False)
+        doc["state"]["dir"] = new
+        write_new_file(config, render_json(doc))
+        os.chown(config, root_ids()[0], gid)
+        os.chmod(config, ES_CONFIG_MODE)
+        as_es = [] if test_mode() else ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--"]
+        done = run([*as_es, host(ES_BINARY), "state", "restore", "-config", config, "-trust-floor", str(args.trust_floor)],
+                   timeout=600)
+        if done.returncode != 0:
+            raise Refusal(f"es state restore of the installed ES failed on a copy of {args.source}: "
+                          f"{(done.stderr or done.stdout).strip()[:400]}; nothing was changed")
+        kept = unused_name(f"{folder}.replaced-")
+        refuse_running_es()
+        # A signal between the two renames would leave no folder in place.
+        ignore_interrupts()
+        os.rename(folder, kept)
+        try:
+            os.rename(new, folder)
+        except OSError as exc:
+            try:
+                os.rename(kept, folder)
+            except OSError:
+                raise Refusal(f"{state_dir} is missing now ({exc}), and ES does not start without it: rename {kept} to {folder}")
+            raise
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Refusal(f"cannot put {args.source} in the place of {state_dir} ({exc}); nothing was changed")
+    finally:
+        if stage is not None:
+            shutil.rmtree(stage, ignore_errors=True)
+    dir_fd = os.open(os.path.dirname(folder), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+    say(json.dumps({"state_dir": folder, "replaced": kept, "es": done.stdout.strip()}))
+
+
+def trust_floor_argument(text):
+    if not re.fullmatch("0|[1-9][0-9]{0,18}", text, re.ASCII):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number from 0")
+    return int(text)
+
+
 # --- go build info ---
 # Go build info, read from a binary without running it: the Go version, the
 # main package and the build settings, as `go version -m` prints them. The
@@ -3294,6 +3557,16 @@ def main(argv):
     dp = sub.add_parser("drop-retired-profile")
     dp.add_argument("--dry-run", action="store_true")
     dp.set_defaults(func=cmd_drop_retired_profile)
+
+    nc = sub.add_parser("narrow-config")
+    nc.add_argument("--from", dest="source", required=True)
+    nc.add_argument("--dry-run", action="store_true")
+    nc.set_defaults(func=cmd_narrow_config)
+
+    ps = sub.add_parser("put-back-state")
+    ps.add_argument("--from", dest="source", required=True)
+    ps.add_argument("--trust-floor", type=trust_floor_argument, required=True)
+    ps.set_defaults(func=cmd_put_back_state)
 
     bd = sub.add_parser("build")
     bd.add_argument("--out", required=True)

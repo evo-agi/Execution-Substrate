@@ -1,0 +1,643 @@
+package scripts_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+const (
+	putBackStateDir       = "var/lib/es-state"
+	putBackStateESBinary  = "usr/local/lib/execution-substrate/bin/es"
+	putBackStateEGSConfig = "etc/execution-substrate/egs.json"
+)
+
+// putBackStateHost is a host whose ES is stopped. Its database has the trust
+// floor 9, EGS serves the revision 12, and copy is a copy of the database from
+// before, with the floor 3.
+type putBackStateHost struct {
+	*upgradeHost
+	copy string
+	// config is a config of its own for `es state` commands of the test.
+	config string
+}
+
+// buildES builds ES of this tree for the machine running the test.
+func buildES(t *testing.T) []byte {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "es")
+	cmd := exec.Command("go", "build", "-o", out, "execution-substrate/cmd/es")
+	cmd.Dir, cmd.Env = executionSubstrateRepoRoot, append(os.Environ(), "CGO_ENABLED=0")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build es: %v\n%s", err, output)
+	}
+	return []byte(mustReadBinary(t, out))
+}
+
+func mustReadBinary(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func newPutBackStateHost(t *testing.T, es []byte) *putBackStateHost {
+	t.Helper()
+	doc := narrowESConfig(t)
+	doc["state"] = map[string]any{"dir": "/" + putBackStateDir}
+	h := &putBackStateHost{upgradeHost: dropProfileHost(t, jsonText(t, doc)), copy: filepath.Join(t.TempDir(), "es-state")}
+	h.write(putBackStateEGSConfig, `{"publication": {"update_revision": 12}}`, 0o640)
+	h.mkdir("usr/local/lib/execution-substrate/bin", 0o755)
+	h.write(putBackStateESBinary, string(es), 0o755)
+	h.mkdir("var/lib", 0o755)
+	h.mkdir(putBackStateDir, 0o700)
+
+	h.bin = t.TempDir()
+	h.setES("inactive")
+	fake := "#!/bin/sh\n[ \"$*\" = 'is-active es' ] || { echo \"unexpected: $*\" >&2; exit 2; }\ncat \"$FAKE_STATE/es-is\"\n"
+	if err := os.WriteFile(filepath.Join(h.bin, "systemctl"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	doc["state"] = map[string]any{"dir": h.path(putBackStateDir)}
+	h.config = narrowConfigCopy(t, jsonText(t, doc))
+	h.es("init", "3")
+	if err := os.CopyFS(h.copy, os.DirFS(h.path(putBackStateDir))); err != nil {
+		t.Fatal(err)
+	}
+	h.es("restore", "9")
+	return h
+}
+
+// setES makes the fake systemctl say that es.service is in this state.
+func (h *putBackStateHost) setES(state string) { h.mark("es-is", state+"\n") }
+
+// es runs an `es state` command on the host's database.
+func (h *putBackStateHost) es(command, floor string) {
+	h.t.Helper()
+	cmd := exec.Command(h.path(putBackStateESBinary), "state", command, "-config", h.config, "-trust-floor", floor)
+	cmd.Dir = h.state
+	if out, err := cmd.CombinedOutput(); err != nil {
+		h.t.Fatalf("es state %s: %v\n%s", command, err, out)
+	}
+}
+
+// python runs code against a database, as a program of its own.
+func python(t *testing.T, code string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("python3", append([]string{"-I", "-c", code}, args...)...)
+	cmd.Dir = t.TempDir()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("python: %v\n%s", err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// stateOf is the epoch and the trust floor in the database of folder.
+func stateOf(t *testing.T, folder string) string {
+	t.Helper()
+	return python(t, `
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+floor, = db.execute("SELECT value FROM es_floor WHERE name = 'egs_trust_sequence'").fetchone()
+epoch, = db.execute("SELECT epoch FROM es_installation").fetchone()
+print(f"epoch {epoch}, floor {floor}")
+`, filepath.Join(folder, esStateDatabaseName(t)))
+}
+
+// crashed leaves the database in folder as a crash in the middle of a write
+// does: the file already has the floor 99, and the file beside it holds what
+// takes that back.
+func crashed(t *testing.T, folder string) {
+	t.Helper()
+	name := filepath.Join(folder, esStateDatabaseName(t))
+	python(t, `
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("PRAGMA cache_size = 1")
+db.execute("BEGIN IMMEDIATE")
+for name, in db.execute("SELECT name FROM sqlite_schema WHERE type = 'trigger'").fetchall():
+    db.execute(f"DROP TRIGGER {name}")
+db.execute("UPDATE es_floor SET value = 99 WHERE name = 'egs_trust_sequence'")
+db.execute("CREATE TABLE filler (data)")
+for _ in range(200):
+    db.execute("INSERT INTO filler VALUES (randomblob(4000))")
+os._exit(0)
+`, name)
+	alone := filepath.Join(t.TempDir(), filepath.Base(name))
+	if err := os.WriteFile(alone, []byte(mustReadBinary(t, name)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(name + "-journal"); err != nil || info.Size() == 0 {
+		t.Fatalf("the crash left no journal: %v", err)
+	}
+	if got := python(t, `
+import sqlite3, sys
+try:
+    print(sqlite3.connect(sys.argv[1]).execute("SELECT value FROM es_floor WHERE name = 'egs_trust_sequence'").fetchone()[0])
+except sqlite3.DatabaseError:
+    print("damaged")
+`, alone); got == "9" || got == "3" {
+		t.Fatalf("without its journal the database still has the floor %s, so this crash shows nothing", got)
+	}
+}
+
+func filesIn(t *testing.T, folder string) map[string]string {
+	t.Helper()
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{}
+	for _, entry := range entries {
+		files[entry.Name()] = mustReadBinary(t, filepath.Join(folder, entry.Name()))
+	}
+	return files
+}
+
+type putBackStateReport struct {
+	StateDir string `json:"state_dir"`
+	Replaced string `json:"replaced"`
+	ES       string `json:"es"`
+}
+
+func (h *putBackStateHost) putBack(args ...string) putBackStateReport {
+	h.t.Helper()
+	stdout, stderr, code := h.run(append([]string{"put-back-state"}, args...)...)
+	if code != 0 || stderr != "" {
+		h.t.Fatalf("put-back-state exited %d: %s", code, stderr)
+	}
+	var report putBackStateReport
+	if err := json.Unmarshal([]byte(stdout), &report); err != nil {
+		h.t.Fatalf("put-back-state printed %q: %v", stdout, err)
+	}
+	return report
+}
+
+// An ES that starts on a copy of the database as it is accepts EGS's answers
+// from the day of the copy. So the copy gets the folder's name only after the
+// installed ES applied the restore rule to it.
+func TestRemoteAlphaUpgradeESPutBackState(t *testing.T) {
+	es := buildES(t)
+	for _, c := range []struct {
+		name string
+		edit func(t *testing.T, h *putBackStateHost)
+	}{
+		{"as it is", func(*testing.T, *putBackStateHost) {}},
+		{"after a failed start", func(_ *testing.T, h *putBackStateHost) { h.setES("failed") }},
+		{"both in the middle of a write", func(t *testing.T, h *putBackStateHost) {
+			crashed(t, h.copy)
+			crashed(t, h.path(putBackStateDir))
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newPutBackStateHost(t, es)
+			c.edit(t, h)
+			inUse, copied := filesIn(t, h.path(putBackStateDir)), filesIn(t, h.copy)
+			config := mustRead(t, h.path(dropProfileESConfig))
+
+			report := h.putBack("--from", h.copy, "--trust-floor", "12")
+			if want := "epoch 1 to 2, trust floor sequence 12 (restored 3, given 12); "; !strings.HasPrefix(report.ES, "es state restore: installation ") ||
+				!strings.Contains(report.ES, want) || !strings.Contains(report.ES, "restart EGS before you start ES") {
+				t.Errorf("ES said %q, want %q and what to do with EGS", report.ES, want)
+			}
+			if !regexp.MustCompile(`^`+regexp.QuoteMeta(h.path(putBackStateDir))+`\.replaced-\d{8}T\d{6}Z$`).MatchString(report.Replaced) || report.StateDir != h.path(putBackStateDir) {
+				t.Errorf("the report names %+v", report)
+			}
+			if got := filesIn(t, report.Replaced); !reflect.DeepEqual(got, inUse) {
+				t.Error("the folder that was in use is not kept as it was")
+			}
+			if got := filesIn(t, h.copy); !reflect.DeepEqual(got, copied) {
+				t.Error("the copy was changed")
+			}
+			if got := stateOf(t, h.path(putBackStateDir)); got != "epoch 2, floor 12" {
+				t.Errorf("the database in place has %s", got)
+			}
+			if got := mustRead(t, h.path(dropProfileESConfig)); got != config {
+				t.Error("es.json was changed")
+			}
+			if folder, file := modeOf(t, h.path(putBackStateDir)), modeOf(t, filepath.Join(h.path(putBackStateDir), esStateDatabaseName(t))); folder != 0o700 || file != 0o600 {
+				t.Errorf("the folder is %04o and the database %04o, want 0700 and 0600", folder, file)
+			}
+			names, err := os.ReadDir(h.path("var/lib"))
+			if err != nil || len(names) != 2 {
+				t.Errorf("beside the two folders there is more: %v (%v)", names, err)
+			}
+			if left, err := os.ReadDir(h.path("var/backups/execution-substrate-es-upgrade")); err != nil || len(left) != 0 {
+				t.Errorf("a copy of the database stayed behind: %v (%v)", left, err)
+			}
+
+			// The newer ES's database goes back the same way.
+			again := h.putBack("--from", report.Replaced, "--trust-floor", "13")
+			if got := stateOf(t, h.path(putBackStateDir)); got != "epoch 3, floor 13" {
+				t.Errorf("after the way back to the newer ES: %s (%s)", got, again.ES)
+			}
+		})
+	}
+}
+
+// Whatever stops the command leaves the database in use where it is.
+func TestRemoteAlphaUpgradeESPutBackStateRefusals(t *testing.T) {
+	es := buildES(t)
+	database := esStateDatabaseName(t)
+	remove := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.Rename(path, path+".real"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(path+".real", path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setState := func(value any) func(*testing.T, *putBackStateHost) []string {
+		return func(t *testing.T, h *putBackStateHost) []string {
+			doc := narrowESConfig(t)
+			if doc["state"] = value; value == nil {
+				delete(doc, "state")
+			}
+			h.write(dropProfileESConfig, jsonText(t, doc), 0o640)
+			return nil
+		}
+	}
+	setEGS := func(config string) func(*testing.T, *putBackStateHost) []string {
+		return func(_ *testing.T, h *putBackStateHost) []string {
+			h.write(putBackStateEGSConfig, config, 0o640)
+			return nil
+		}
+	}
+	// installES puts a program in ES's place that runs script, with the real
+	// ES as $real and the new database's folder as $new.
+	installES := func(script string) func(*testing.T, *putBackStateHost) []string {
+		return func(t *testing.T, h *putBackStateHost) []string {
+			real := filepath.Join(t.TempDir(), "es")
+			if err := os.WriteFile(real, es, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			h.write(putBackStateESBinary, fmt.Sprintf("#!/bin/sh\nset -e\nreal='%s'\nnew=\"$(dirname \"$4\")/state\"\n%s\n", real, script), 0o755)
+			return nil
+		}
+	}
+	const noState = "es.json does not set state.dir to a clean absolute path"
+	const noRevision = "egs.json has no whole number in publication.update_revision"
+	for _, c := range []struct {
+		name string
+		// edit may return other options for the command.
+		edit func(t *testing.T, h *putBackStateHost) []string
+		want string
+	}{
+		{"ES runs", func(_ *testing.T, h *putBackStateHost) []string { h.setES("active"); return nil }, "es.service is 'active': stop it first"},
+		{"ES starts", func(_ *testing.T, h *putBackStateHost) []string { h.setES("activating"); return nil }, "es.service is 'activating': stop it first"},
+		{"ES was started meanwhile", installES(`"$real" "$@"; echo active > "$FAKE_STATE/es-is"`), "es.service is 'active': stop it first"},
+		{"no systemctl", func(t *testing.T, h *putBackStateHost) []string {
+			h.bin = t.TempDir()
+			if _, err := exec.LookPath("systemctl"); err != nil {
+				return nil
+			}
+			h.env["PATH"] = h.bin // this machine has one of its own
+			python, err := exec.LookPath("python3")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(python, filepath.Join(h.bin, "python3")); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		}, "'systemctl'"},
+		{"a floor below the database's", func(_ *testing.T, h *putBackStateHost) []string {
+			h.write(putBackStateEGSConfig, `{"publication": {"update_revision": 1}}`, 0o640)
+			return []string{"--from", h.copy, "--trust-floor", "8"}
+		}, "--trust-floor 8 is below 9, the trust floor of the database in /var/lib/es-state: give the highest publication.update_revision that EGS ever had on this host"},
+		{"a floor below what EGS serves", func(_ *testing.T, h *putBackStateHost) []string {
+			return []string{"--from", h.copy, "--trust-floor", "11"}
+		}, "--trust-floor 11 is below 12, publication.update_revision in /etc/execution-substrate/egs.json"},
+		{"no egs.json", func(t *testing.T, h *putBackStateHost) []string { remove(t, h.path(putBackStateEGSConfig)); return nil }, "cannot read /etc/execution-substrate/egs.json ("},
+		{"egs.json publishes nothing", setEGS(`{}`), noRevision},
+		{"egs.json's revision is text", setEGS(`{"publication": {"update_revision": "12"}}`), noRevision},
+		{"egs.json's revision is true", setEGS(`{"publication": {"update_revision": true}}`), noRevision},
+		{"no es.json", func(t *testing.T, h *putBackStateHost) []string { remove(t, h.path(dropProfileESConfig)); return nil }, "cannot read /etc/execution-substrate/es.json ("},
+		{"es.json without state", setState(nil), noState},
+		{"es.json without state.dir", setState(map[string]any{}), noState},
+		{"a relative state.dir", setState(map[string]any{"dir": "var/lib/es-state"}), noState},
+		{"no folder in use", func(t *testing.T, h *putBackStateHost) []string { remove(t, h.path(putBackStateDir)); return nil }, "No such file or directory"},
+		{"no database in use", func(t *testing.T, h *putBackStateHost) []string {
+			remove(t, filepath.Join(h.path(putBackStateDir), database))
+			return nil
+		}, "/var/lib/es-state has no " + database},
+		{"the folder in use is a link", func(t *testing.T, h *putBackStateHost) []string { link(t, h.path(putBackStateDir)); return nil }, "/var/lib/es-state is not a folder"},
+		{"a folder above state.dir that others can write", func(t *testing.T, h *putBackStateHost) []string {
+			if err := os.Chmod(h.path("var"), 0o775); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		}, "/var, above state.dir, must be a folder of root's that no one else can write"},
+		{"a link above state.dir", func(t *testing.T, h *putBackStateHost) []string { link(t, h.path("var/lib")); return nil }, "/var/lib, above state.dir, must be a folder of root's"},
+		{"a database in use whose floor is text", func(t *testing.T, h *putBackStateHost) []string {
+			remove(t, filepath.Join(h.path(putBackStateDir), database))
+			python(t, `
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("CREATE TABLE es_floor (name, value)")
+    db.execute("INSERT INTO es_floor VALUES ('egs_trust_sequence', 'nine')")
+`, filepath.Join(h.path(putBackStateDir), database))
+			return nil
+		}, "cannot read the trust floor of the database in /var/lib/es-state (invalid literal"},
+		{"a damaged database in use", func(t *testing.T, h *putBackStateHost) []string {
+			h.write(putBackStateDir+"/"+database, strings.Repeat("x", 5000), 0o600)
+			return nil
+		}, "cannot read the trust floor of the database in /var/lib/es-state (file is not a database)"},
+		{"a database in use without a floor", func(t *testing.T, h *putBackStateHost) []string {
+			remove(t, filepath.Join(h.path(putBackStateDir), database))
+			python(t, `import sqlite3, sys; sqlite3.connect(sys.argv[1]).execute("CREATE TABLE es_floor (name, value)")`, filepath.Join(h.path(putBackStateDir), database))
+			return nil
+		}, "cannot read the trust floor of the database in /var/lib/es-state ("},
+		{"the folder in use as the copy", func(_ *testing.T, h *putBackStateHost) []string {
+			return []string{"--from", h.path(putBackStateDir) + "/.", "--trust-floor", "12"}
+		}, "is state.dir itself"},
+		{"no copy", func(t *testing.T, h *putBackStateHost) []string { remove(t, h.copy); return nil }, "No such file or directory"},
+		{"the copy is a file", func(t *testing.T, h *putBackStateHost) []string {
+			return []string{"--from", filepath.Join(h.copy, database), "--trust-floor", "12"}
+		}, database + " is not a folder"},
+		{"the copy is a link", func(t *testing.T, h *putBackStateHost) []string { link(t, h.copy); return nil }, "es-state is not a folder"},
+		{"no database in the copy", func(t *testing.T, h *putBackStateHost) []string {
+			remove(t, filepath.Join(h.copy, database))
+			return nil
+		}, "has no " + database},
+		{"a link in the copy", func(t *testing.T, h *putBackStateHost) []string {
+			link(t, filepath.Join(h.copy, database))
+			return nil
+		}, "cannot put "},
+		{"a folder in the database's place", func(t *testing.T, h *putBackStateHost) []string {
+			remove(t, filepath.Join(h.copy, database))
+			if err := os.Mkdir(filepath.Join(h.copy, database), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		}, database + " is not a regular file"},
+		{"a pipe in the database's place", func(t *testing.T, h *putBackStateHost) []string {
+			remove(t, filepath.Join(h.copy, database))
+			if err := syscall.Mkfifo(filepath.Join(h.copy, database), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		}, database + " is not a regular file"},
+		{"ES refuses the copy", func(t *testing.T, h *putBackStateHost) []string {
+			if err := os.WriteFile(filepath.Join(h.copy, database), []byte(strings.Repeat("x", 5000)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		}, "es state restore of the installed ES failed on a copy of "},
+		{"ES stops after the restore", installES(`"$real" "$@"; exit 7`), "es state restore of the installed ES failed on a copy of "},
+		// At this moment the folder of state.dir is the one with the floor 9,
+		// and the copy is under no name that es.json knows.
+		{"ES looks around", installES(`[ "$1 $2 $3 $5 $6" = 'state restore -config -trust-floor 12' ]; test -s "$new/` + database + `"; ` +
+			`test -d "$FAKE_HOST_ROOT/` + putBackStateDir + `"; ls "$FAKE_HOST_ROOT/var/lib" >&2; exit 1`), "es-state\nes-state.putting-back-"},
+		{"no ES", func(t *testing.T, h *putBackStateHost) []string { remove(t, h.path(putBackStateESBinary)); return nil }, "No such file or directory"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newPutBackStateHost(t, es)
+			args := c.edit(t, h)
+			if args == nil {
+				args = []string{"--from", h.copy, "--trust-floor", "12"}
+			}
+			before := h.snapshot()
+			stdout, stderr, code := h.run(append([]string{"put-back-state"}, args...)...)
+			if code != 1 || stdout != "" || !strings.HasPrefix(stderr, "remote alpha ES upgrade refused: ") || !strings.HasSuffix(stderr, "nothing was changed\n") {
+				t.Errorf("exit %d, stdout %q, stderr %q, want a refusal that changed nothing", code, stdout, stderr)
+			}
+			if !strings.Contains(strings.ReplaceAll(stderr, h.root, ""), c.want) {
+				t.Errorf("the refusal is %q, want %q in it", stderr, c.want)
+			}
+			after := h.snapshot()
+			for _, shared := range []string{"var/backups", "var/backups/execution-substrate-es-upgrade", "run", dropProfileLock} {
+				delete(before, shared)
+				delete(after, shared)
+			}
+			if !reflect.DeepEqual(after, before) {
+				t.Errorf("the host changed: before %v, after %v", before, after)
+			}
+		})
+	}
+
+	for _, floor := range []string{"", "-1", "+12", "012", "1_2", "12.0", "twelve", "\u0661\u0662", "99999999999999999999"} {
+		h := newPutBackStateHost(t, es)
+		if _, stderr, code := h.run("put-back-state", "--from", h.copy, "--trust-floor="+floor); code != 2 || !strings.Contains(stderr, "is not a whole number from 0") {
+			t.Errorf("--trust-floor %q: exit %d, %q", floor, code, stderr)
+		}
+	}
+	h := newPutBackStateHost(t, es)
+	if _, stderr, code := h.run("put-back-state", "--from", h.copy); code != 2 || !strings.Contains(stderr, "--trust-floor") {
+		t.Errorf("without --trust-floor: exit %d, %q", code, stderr)
+	}
+}
+
+// putBackStateDriver runs the tool with one of its parts replaced.
+const putBackStateDriver = `
+import importlib.util, os, signal, sys
+tool, how = sys.argv[1:3]
+spec = importlib.util.spec_from_file_location("upgrade", tool)
+up = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(up)
+rename, renames = os.rename, []
+
+def watched(source, target):
+    renames.append(target)
+    if how == "second rename fails" and len(renames) == 2 or how == "every later rename fails" and len(renames) > 1:
+        raise OSError("no")
+    rename(source, target)
+    if how == "signals":
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            os.kill(os.getpid(), signum)
+os.rename = watched
+if how == "as root":
+    ids = os.getuid(), os.getgid()
+    up.test_mode, up.root_ids, up.user_ids = (lambda: False), (lambda: ids), (lambda name: ids if name == "es" else None)
+    chown = os.chown
+
+    def told(path, uid, gid, **options):
+        with open(os.path.join(os.environ["FAKE_STATE"], "chown"), "a") as log:
+            print(os.path.basename(path), options, file=log)
+        chown(path, uid, gid, **options)
+    os.chown = told
+if how == "another account's parents":
+    up.root_ids = lambda: (os.getuid() + 1, os.getgid())
+sys.exit(up.main(sys.argv[3:]))
+`
+
+func TestRemoteAlphaUpgradeESPutBackStateExchange(t *testing.T) {
+	es := buildES(t)
+	drive := func(t *testing.T, h *putBackStateHost, how string) (string, int) {
+		t.Helper()
+		cmd := exec.Command("python3", "-I", "-B", "-c", putBackStateDriver, repoPath(upgradeESPython), how,
+			"--host-root", h.root, "put-back-state", "--from", h.copy, "--trust-floor", "12")
+		cmd.Dir, cmd.Env = h.state, h.environ()
+		out, _ := cmd.CombinedOutput()
+		return string(out), cmd.ProcessState.ExitCode()
+	}
+	t.Run("the second rename fails", func(t *testing.T) {
+		h := newPutBackStateHost(t, es)
+		inUse := filesIn(t, h.path(putBackStateDir))
+		if out, code := drive(t, h, "second rename fails"); code != 1 || !strings.Contains(out, "nothing was changed") {
+			t.Errorf("exit %d: %s", code, out)
+		}
+		if got := filesIn(t, h.path(putBackStateDir)); !reflect.DeepEqual(got, inUse) {
+			t.Error("the database in use is not back")
+		}
+	})
+	t.Run("the way back fails too", func(t *testing.T) {
+		h := newPutBackStateHost(t, es)
+		inUse := filesIn(t, h.path(putBackStateDir))
+		out, code := drive(t, h, "every later rename fails")
+		named := regexp.MustCompile(`refused: /var/lib/es-state is missing now \(no\), and ES does not start without it: rename (\S+) to (\S+)\n$`).FindStringSubmatch(out)
+		if code != 1 || named == nil || named[2] != h.path(putBackStateDir) || strings.Contains(out, "nothing was changed") {
+			t.Fatalf("exit %d: %s", code, out)
+		}
+		if got := filesIn(t, named[1]); !reflect.DeepEqual(got, inUse) {
+			t.Error("the folder that the refusal names is not the one that was in use")
+		}
+	})
+	t.Run("signals between the renames", func(t *testing.T) {
+		h := newPutBackStateHost(t, es)
+		if out, code := drive(t, h, "signals"); code != 0 {
+			t.Errorf("exit %d: %s", code, out)
+		}
+		if got := stateOf(t, h.path(putBackStateDir)); got != "epoch 2, floor 12" {
+			t.Errorf("the database in place has %s", got)
+		}
+	})
+	t.Run("a parent of another account", func(t *testing.T) {
+		h := newPutBackStateHost(t, es)
+		how := "another account's parents"
+		if os.Geteuid() == 0 {
+			how = "as it is"
+			if err := os.Chown(h.path("var/lib"), 1, 1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if out, code := drive(t, h, how); code != 1 || !strings.Contains(out, "/var/lib, above state.dir, must be a folder of root's") {
+			t.Errorf("exit %d: %s", code, out)
+		}
+	})
+	// ES holds the database to its own user, so on a host ES runs as es. The
+	// fake setpriv stands in for the change of the account.
+	t.Run("as ES's user", func(t *testing.T) {
+		h := newPutBackStateHost(t, es)
+		fake := "#!/bin/sh\necho \"$*\" > \"$FAKE_STATE/setpriv\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(h.bin, "setpriv"), []byte(fake), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if out, code := drive(t, h, "as root"); code != 0 {
+			t.Fatalf("exit %d: %s", code, out)
+		}
+		want := fmt.Sprintf("--reuid=%d --regid=%d --init-groups -- %s state restore -config ", os.Getuid(), os.Getgid(), h.path(putBackStateESBinary))
+		if got := mustRead(t, filepath.Join(h.state, "setpriv")); !strings.HasPrefix(got, want) {
+			t.Errorf("setpriv got %q, want %q", got, want)
+		}
+		// Once ES's user has the folder, that user can put a link in it.
+		if got, want := mustRead(t, filepath.Join(h.state, "chown")), "\nes-state.sqlite3 {'follow_symlinks': False}\nstate {'follow_symlinks': False}\n"; !strings.Contains(got, want) {
+			t.Errorf("the new folder got its owner in this order:\n%s\nwant %q in it", got, want)
+		}
+	})
+}
+
+// The helper that revokes a user writes es.json under the same lock, and only
+// one way back runs at a time.
+func TestRemoteAlphaUpgradeESPutBackStateHoldsTheUserIdentityLock(t *testing.T) {
+	es := buildES(t)
+	t.Run("held by another run", func(t *testing.T) {
+		h := newPutBackStateHost(t, es)
+		fd, err := syscall.Open(h.path(dropProfileLock), syscall.O_RDWR|syscall.O_CREAT, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer syscall.Close(fd)
+		if err := syscall.Flock(fd, syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+			t.Fatal(err)
+		}
+		before := h.snapshot()
+		if _, stderr, code := h.run("put-back-state", "--from", h.copy, "--trust-floor", "12"); code != 1 || !strings.Contains(stderr, "holds /"+dropProfileLock+"; nothing was changed") {
+			t.Errorf("exit %d: %s", code, stderr)
+		}
+		assertRestored(t, before, h.snapshot())
+	})
+	t.Run("held from the first read to the exchange", func(t *testing.T) {
+		h := newPutBackStateHost(t, es)
+		out := filepath.Join(t.TempDir(), "span.json")
+		cmd := exec.Command("python3", "-I", "-c", lockSpanDriver, repoPath(upgradeESPython), h.path(dropProfileLock), out,
+			"--host-root", h.root, "put-back-state", "--from", h.copy, "--trust-floor", "12")
+		cmd.Dir, cmd.Env = h.state, h.environ()
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("the driver failed: %v\n%s", err, output)
+		}
+		const config, look = `["put-back-state's read of a config", "held"], `, `["put-back-state's look at es.service", "held"], `
+		want := `{"code": 0, "seen": [` + config + config + look + `["put-back-state's read of the floor", "held"], ` + look + `["the end of the run", "held"]]}`
+		if got := mustRead(t, out); got != want {
+			t.Fatalf("the driver saw\n%s\nwant\n%s", got, want)
+		}
+	})
+}
+
+// rollbackNotes are the rollback notes of the ES binary deployment, as its
+// source has them.
+func rollbackNotes(t *testing.T) []string {
+	t.Helper()
+	_, notes, found := strings.Cut(mustRead(t, "scripts/internal/remote_alpha_deploy_es_binaries.sh"), "\"rollback_notes\": [\n")
+	notes, _, ended := strings.Cut(notes, "\n        ],\n")
+	if !found || !ended {
+		t.Fatal("the ES binary deployment has no list of rollback notes")
+	}
+	return strings.Split(notes, "\n")
+}
+
+// The note on the database names this command, by the name and the options that
+// it has.
+func TestRemoteAlphaESBinaryDeploymentRollbackNotesNamePutBackState(t *testing.T) {
+	named := regexp.MustCompile(`sudo (scripts/remote_alpha_upgrade_es\.sh) (\S+) (--\S+) <the copy of the state\.dir folder [^>]*> (--\S+) <the highest publication\.update_revision [^>]*>`).
+		FindStringSubmatch(strings.Join(rollbackNotes(t), "\n"))
+	if named == nil {
+		t.Fatal("no rollback note names a command that puts a copy of the state.dir folder back")
+	}
+	h := newPutBackStateHost(t, buildES(t))
+	cmd := exec.Command("bash", repoPath(named[1]), "--host-root", h.root, named[2], named[3], h.copy, named[4], "12")
+	cmd.Dir, cmd.Env = h.state, h.environ()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if got := stateOf(t, h.path(putBackStateDir)); got != "epoch 2, floor 12" {
+		t.Fatalf("the database in place has %s", got)
+	}
+}
+
+// What the second note copies must still be what the newer ES ran with, so it
+// stands before every note that changes the host. A note that another change
+// adds to the list is held to this too.
+func TestRemoteAlphaESBinaryDeploymentRollbackNotesCopyBeforeTheyChange(t *testing.T) {
+	notes := rollbackNotes(t)
+	first := slices.IndexFunc(notes, func(note string) bool { return strings.Contains(note, `"First keep a copy of `) })
+	if first < 0 {
+		t.Fatal("no rollback note starts with what to copy first")
+	}
+	for _, note := range notes[:first] {
+		for _, step := range []string{"sudo ", "scripts/remote_alpha_", "Install ", "systemctl", "es.json back"} {
+			if strings.Contains(note, step) {
+				t.Errorf("before the note on what to copy first stands one that says %q: %s", step, note)
+			}
+		}
+	}
+}

@@ -62,6 +62,8 @@ func TestRemoteAlphaESBinaryDeploymentStopsWithoutTheInstallationDatabase(t *tes
 		// test's folder; empty when there is none and check-only passes.
 		want          string
 		esConfigCheck string
+		// inPlace: the payload's two binaries are installed already.
+		inPlace bool
 	}{
 		{name: "state.dir and its database", esConfigCheck: "pass"},
 		{name: "no state", state: func(esBinaryDeploymentFixture) any { return nil }, want: notSet, esConfigCheck: "pass"},
@@ -75,6 +77,9 @@ func TestRemoteAlphaESBinaryDeploymentStopsWithoutTheInstallationDatabase(t *tes
 		{name: "an empty folder", change: func(t *testing.T, f esBinaryDeploymentFixture) {
 			remove(t, filepath.Join(f.StateDir, database))
 		}, want: noDatabase("/es-state"), esConfigCheck: "pass"},
+		{name: "an empty folder, and nothing to install", change: func(t *testing.T, f esBinaryDeploymentFixture) {
+			remove(t, filepath.Join(f.StateDir, database))
+		}, want: noDatabase("/es-state"), esConfigCheck: "pass", inPlace: true},
 		{name: "a file in the folder's place", change: func(t *testing.T, f esBinaryDeploymentFixture) {
 			remove(t, f.StateDir)
 			if err := os.WriteFile(f.StateDir, nil, 0o600); err != nil {
@@ -137,6 +142,15 @@ func TestRemoteAlphaESBinaryDeploymentStopsWithoutTheInstallationDatabase(t *tes
 				if tc.change != nil {
 					tc.change(t, fixture)
 				}
+				live := map[string]string{}
+				for name, path := range map[string]string{"es": fixture.LiveESBinaryPath, "es-runtime-support": fixture.LiveRuntimePath} {
+					if tc.inPlace {
+						if err := os.WriteFile(path, []byte(mustReadBinary(t, filepath.Join(fixture.PayloadDir, name))), 0o755); err != nil {
+							t.Fatal(err)
+						}
+					}
+					live[path] = mustReadBinary(t, path)
+				}
 
 				summaryPath := filepath.Join(tmpDir, "summary.json")
 				args := fmt.Sprintf("--summary-path %q", summaryPath)
@@ -183,11 +197,13 @@ func TestRemoteAlphaESBinaryDeploymentStopsWithoutTheInstallationDatabase(t *tes
 				if state["classification"] != "blocker" || state["summary"] != blocker["summary"] {
 					t.Fatalf("%s: validation.state_database is %v", mode, state)
 				}
-				if live, _ := os.ReadFile(fixture.LiveESBinaryPath); string(live) != "old es live binary\n" {
-					t.Fatalf("%s installed the es binary: %q", mode, live)
+				if needed := nestedMap(t, payload, "plan")["deployment_needed"]; needed != !tc.inPlace {
+					t.Fatalf("%s: plan.deployment_needed is %v", mode, needed)
 				}
-				if live, _ := os.ReadFile(fixture.LiveRuntimePath); string(live) != "old runtime live binary\n" {
-					t.Fatalf("%s installed the runtime support binary: %q", mode, live)
+				for path, before := range live {
+					if got := readIfExists(path); got != before {
+						t.Fatalf("%s changed %s: %q", mode, path, got)
+					}
 				}
 				if _, err := os.Stat(fixture.MutationLogPath); !os.IsNotExist(err) {
 					t.Fatalf("%s restarted the service: %s", mode, readIfExists(fixture.MutationLogPath))
