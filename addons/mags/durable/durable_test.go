@@ -211,9 +211,9 @@ func TestOneHolderOfAFolder(t *testing.T) {
 	again.Close()
 }
 
+// Without t.Parallel: for a moment the process that becomes df holds every file
+// of this one, so also the lock of a test that runs beside it.
 func TestHasSpace(t *testing.T) {
-	t.Parallel()
-
 	folder := t.TempDir()
 	// What another program of the machine says is left, in blocks of 1 KiB.
 	output, err := exec.Command("df", "-Pk", folder).Output()
