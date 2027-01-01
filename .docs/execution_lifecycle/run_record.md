@@ -24,8 +24,11 @@ then:
 - ES takes one thing as proof that a run was never taken: that it did not try to
   send Nomad the job. When it tried and Nomad did not confirm the job, a refusal
   by Nomad included, the handoff stays not confirmed.
-- A handoff that is not confirmed when the submit ends, also because ES could not
-  store it, becomes confirmed only when the submitter asks about the run and
+- ES stores the handoff beside the answer to the submit, and the answer does not
+  wait for it. So once Nomad has confirmed the job, a disk that hangs keeps no
+  submitter from the run ID.
+- A handoff that is not confirmed once the submit is over, also because ES could
+  not store it, becomes confirmed only when the submitter asks about the run and
   Nomad shows its job.
 - No keyed submit is in use, so nothing on this page that speaks of one is.
 - No record is closed, trimmed or deleted. The database keeps one for each run.
@@ -246,8 +249,10 @@ after the handoff refuses nothing: ES logs it and tries again on its next pass.
   the answer for a run that does not exist, and ES comes to it by the same
   steps: when the request is for the result, it checks the folder of the kept
   results, and then it asks the runtime for the run. So the two answers are the
-  same also while the runtime does not answer. For that caller ES reads no
-  output and stops nothing.
+  same also while the runtime does not answer. ES takes these two steps with
+  a run ID that it draws for the request and that names no run, so nothing that
+  the runtime or a disk tells about the run can reach the answer. For that caller
+  ES reads no output and stops nothing.
 - A run without a record is one that an older ES submitted, one whose record the
   owner trimmed, or one whose record was lost with the database. ES then decides
   by the submitter in the runtime's own copy of the run and in the record of the
@@ -325,6 +330,9 @@ For Nomad this means:
 - The record is part of ES's installation database
   ([configuration](../system_overview/configuration.md), ES, "state"), not of a
   second one. It holds facts, and no output.
+- ES reads all records when it starts and keeps them in memory, so who may ask
+  about a run is known without waiting for a disk. The database stays what
+  counts: a change reaches the memory only once it is stored.
 - Kept output is in a store for content, today files under
   `execution.results_root_dir`, which only root and the user ES runs as can
   read. Each entry belongs to one run, so deleting the output of one run never

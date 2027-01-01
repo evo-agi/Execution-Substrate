@@ -162,6 +162,7 @@ func (r *submitRunRecords) Run(_ context.Context, runID string) (controlstate.Ru
 
 type runRecordFixture struct {
 	*decisionFixture
+	t           *testing.T
 	runs        *submitRunRecords
 	ctx         context.Context
 	jobRequests atomic.Int32
@@ -186,7 +187,7 @@ func newRunRecordFixtureOf(t *testing.T, withRunRecords bool) *runRecordFixture 
 	} else {
 		f.service.runs = nil
 	}
-	fixture := &runRecordFixture{decisionFixture: f, runs: runs, ctx: f.context()}
+	fixture := &runRecordFixture{decisionFixture: f, t: t, runs: runs, ctx: f.context()}
 	f.service.nomadClient.client.Transport = nomadJobRequestCounter{
 		next:  f.service.nomadClient.client.Transport,
 		count: &fixture.jobRequests,
@@ -196,6 +197,7 @@ func newRunRecordFixtureOf(t *testing.T, withRunRecords bool) *runRecordFixture 
 
 func (f *runRecordFixture) submit() (SubmitResult, *Error) {
 	result, refusal := f.service.Submit(f.ctx, f.request)
+	settleRunHandoffs(f.t, f.service)
 	return result, refusal
 }
 
@@ -992,7 +994,7 @@ func TestSubmitDoesNotStoreNeverTakenWhenAPanicEndsTheHandoff(t *testing.T) {
 func TestSetRunHandoffWithoutARunStoresNothing(t *testing.T) {
 	runs := &submitRunRecords{openings: map[string]controlstate.RunOpening{}, handoffs: map[string]controlstate.RunHandoff{}}
 	d := &decision{runs: runs}
-	d.setRunHandoff(context.Background(), controlstate.HandoffConfirmed)
+	d.setRunHandoff(controlstate.HandoffConfirmed)
 	if calls := runs.callsOf("SetHandoff"); len(calls) != 0 {
 		t.Fatalf("SetHandoff calls %+v, want none without a run", calls)
 	}
@@ -1080,78 +1082,91 @@ func TestSubmitStoresConfirmedHandoffWhenCallerLeavesAfterNomadAccepted(t *testi
 	})
 }
 
-func TestSubmitStoresConfirmedHandoffWhenCallerLeavesWhileStoring(t *testing.T) {
-	f := newRunRecordFixture(t)
-	callerCtx, cancel := context.WithCancel(f.context())
-	t.Cleanup(cancel)
-	f.ctx = callerCtx
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	letGo := func() {
-		releaseOnce.Do(func() {
-			close(release)
-		})
-	}
-	t.Cleanup(letGo)
-	var enteredOnce sync.Once
-	closeEntered := func() {
-		enteredOnce.Do(func() {
-			close(entered)
-		})
-	}
-	f.runs.setHandoff = func(ctx context.Context, _ string, _ controlstate.RunHandoff) error {
-		closeEntered()
-		<-release
-		if callerCtx.Err() == nil {
-			return errors.New("control: the caller had not left")
-		}
-		if ctx.Err() != nil {
-			return errors.New("the handoff context was canceled")
-		}
-		return nil
-	}
-	done := make(chan struct {
-		result  SubmitResult
+// A disk that hangs holds the write of a handoff for as long as it hangs. The
+// caller gets its answer all the same: the run ID once Nomad has the job, or the
+// refusal. The handoff is stored once the disk goes on, also when the caller has
+// left by then.
+func TestSubmitAnswersWhileTheHandoffWaitsForTheDisk(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		handoff controlstate.RunHandoff
+		setup   func(t *testing.T, f *runRecordFixture)
 		refusal *Error
-	}, 1)
-	go func() {
-		result, refusal := f.service.Submit(f.ctx, f.request)
-		done <- struct {
-			result  SubmitResult
-			refusal *Error
-		}{result: result, refusal: refusal}
-	}()
-	select {
-	case <-entered:
-	case outcome := <-done:
-		t.Fatalf("Submit answered result %+v, refusal %+v before SetHandoff blocked", outcome.result, outcome.refusal)
-	case <-time.After(60 * time.Second):
-		t.Fatal("SetHandoff was not called within 60 s")
-	}
-	cancel()
-	letGo()
-	select {
-	case outcome := <-done:
-		if outcome.refusal != nil {
-			t.Fatalf("submit: %+v", outcome.refusal)
-		}
-		if outcome.result.RunID == "" || !outcome.result.Submitted {
-			t.Fatalf("result %+v, want a submitted run", outcome.result)
-		}
-		if callerCtx.Err() == nil {
-			t.Fatal("control: the caller did not leave while the handoff was stored")
-		}
-		calls := f.runs.callsOf("SetHandoff")
-		if len(calls) != 1 || calls[0].handoff != controlstate.HandoffConfirmed {
-			t.Fatalf("SetHandoff calls %+v, want one confirmed", calls)
-		}
-		handoff, ok := f.runs.handoffOf(outcome.result.RunID)
-		if !ok || handoff != controlstate.HandoffConfirmed {
-			t.Fatalf("stored handoff %q (%t), want confirmed", handoff, ok)
-		}
-	case <-time.After(60 * time.Second):
-		t.Fatal("Submit did not answer within 60 s")
+	}{
+		{name: "Nomad took the job", handoff: controlstate.HandoffConfirmed},
+		{
+			name: "ES did not try to send the job", handoff: controlstate.HandoffNeverTaken,
+			setup: func(t *testing.T, f *runRecordFixture) {
+				f.runs.beforeAdmit = func(_ context.Context, _ controlstate.Decision, opening controlstate.RunOpening) {
+					if err := os.Mkdir(filepath.Join(f.stagingRoot, opening.RunID), 0o700); err != nil {
+						t.Errorf("create the run root: %v", err)
+					}
+				}
+			},
+			refusal: stagingClaimSubmissionError(nil),
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newRunRecordFixture(t)
+			if test.setup != nil {
+				test.setup(t, f)
+			}
+			callerCtx, leave := context.WithCancel(f.context())
+			defer leave()
+			entered := make(chan struct{})
+			goOn := make(chan struct{})
+			letGo := sync.OnceFunc(func() { close(goOn) })
+			t.Cleanup(letGo)
+			f.runs.setHandoff = func(ctx context.Context, _ string, _ controlstate.RunHandoff) error {
+				close(entered)
+				<-goOn
+				return ctx.Err()
+			}
+			type outcome struct {
+				result  SubmitResult
+				refusal *Error
+			}
+			done := make(chan outcome, 1)
+			go func() {
+				result, refusal := f.service.Submit(callerCtx, f.request)
+				done <- outcome{result, refusal}
+			}()
+			var got outcome
+			select {
+			case got = <-done:
+			case <-time.After(20 * time.Second):
+				t.Fatal("Submit did not answer within 20 s while the handoff waited")
+			}
+			select {
+			case <-entered:
+			case <-time.After(60 * time.Second):
+				t.Fatal("control: the handoff did not reach the disk within 60 s")
+			}
+			admits := f.runs.callsOf("AdmitRun")
+			if len(admits) != 1 {
+				t.Fatalf("AdmitRun calls %+v, want one", admits)
+			}
+			runID := admits[0].opening.RunID
+			if test.refusal == nil {
+				if got.refusal != nil || !got.result.Submitted || got.result.RunID != runID {
+					t.Fatalf("answer %+v, refusal %+v, want the run ID %s", got.result, got.refusal, runID)
+				}
+			} else if got.refusal == nil || *got.refusal != *test.refusal || got.result != (SubmitResult{}) {
+				t.Fatalf("answer %+v, refusal %+v, want %+v", got.result, got.refusal, test.refusal)
+			}
+			if handoff, ok := f.runs.handoffOf(runID); ok {
+				t.Fatalf("the handoff is stored as %q before the disk went on", handoff)
+			}
+			leave()
+			letGo()
+			settleRunHandoffs(t, f.service)
+			if handoff, ok := f.runs.handoffOf(runID); !ok || handoff != test.handoff {
+				t.Fatalf("stored handoff %q (%t), want %s", handoff, ok, test.handoff)
+			}
+			if calls := f.runs.callsOf("SetHandoff"); len(calls) != 1 {
+				t.Fatalf("SetHandoff calls %+v, want one", calls)
+			}
+		})
 	}
 }
 

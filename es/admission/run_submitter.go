@@ -46,10 +46,8 @@ func (s runSubmitter) digest() [sha256.Size]byte {
 
 // runSubmitterError returns nil when the caller in ctx submitted job, and
 // otherwise executionNotFoundError: a caller that is not a run's submitter
-// gets exactly the answer for a run that does not exist. A run record that
-// names the caller decides first, and a run record of another submitter or a
-// request without a caller is refused after the lookup; then this comparison
-// does not run.
+// gets exactly the answer for a run that does not exist. When the run record
+// named the caller, no route makes this comparison.
 func runSubmitterError(ctx context.Context, job nomadJobSummary) *Error {
 	if runSubmitterFrom(ctx).submitted(job) {
 		return nil

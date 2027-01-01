@@ -72,8 +72,12 @@ type RunRecords interface {
 	// SetHandoff stores how the handoff of a run went, HandoffConfirmed or
 	// HandoffNeverTaken. The first of the two that is stored stays: the same one
 	// again changes nothing and is no error, and the other one is refused with
-	// ErrHandoffKnown.
+	// ErrHandoffKnown. A handoff that the disk or the database did not store
+	// counts for CheckDecisionRecord and for the entries of the record of
+	// admission decisions like an entry that was not stored, and after
+	// ErrCommitUnknown none of them is stored until the database is opened again.
 	SetHandoff(ctx context.Context, runID string, handoff RunHandoff) error
-	// Run returns the record of a run, or ErrNoRunRecord.
+	// Run returns the record of a run as it was last stored, or ErrNoRunRecord.
+	// It waits for no disk and for no write, its own run's included.
 	Run(ctx context.Context, runID string) (RunRecord, error)
 }

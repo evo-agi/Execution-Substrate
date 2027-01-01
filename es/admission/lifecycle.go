@@ -154,6 +154,7 @@ func (s *Service) Status(ctx context.Context, runID string) (ExecutionStatusResu
 	if err != nil {
 		return ExecutionStatusResult{}, err
 	}
+	locator = access.run
 
 	job, jobErr := access.job, access.jobErr
 	if !access.fetched {
@@ -257,6 +258,7 @@ func (s *Service) logs(ctx context.Context, runID string, allowIncomplete bool) 
 	if err != nil {
 		return ExecutionLogsResult{}, err
 	}
+	locator = access.run
 
 	job, jobErr := access.job, access.jobErr
 	if !access.fetched {
@@ -340,6 +342,7 @@ func (s *Service) Cancel(ctx context.Context, runID string) (ExecutionCancelResu
 	if err != nil {
 		return ExecutionCancelResult{}, err
 	}
+	locator = access.run
 
 	job, jobErr := access.job, access.jobErr
 	if !access.fetched {

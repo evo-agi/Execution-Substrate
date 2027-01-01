@@ -1125,7 +1125,8 @@ installation is to join this database rather than a second store.
   5C). So look for the `503` and its line in the log too.
 - The run records are one row for each run that ES admitted, written with the
   entry of its admit. `es state decisions` does not print them, `es state
-  trim-decisions` leaves them, and no command trims them yet.
+  trim-decisions` leaves them, and no command trims them yet. ES reads them all
+  when it starts and keeps them in memory, about 350 bytes for each run.
 - The database has a format, 3 since it holds the run records. The first ES or
   `es state` command that reads the record and opens a database of format 1
   or 2 brings it to format 3, and keeps the installation, the floor and any

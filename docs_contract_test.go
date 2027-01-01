@@ -12868,8 +12868,8 @@ func TestPrivateReplayProgressSynchronizationInventoryDocsContract(t *testing.T)
 			}
 		}
 	}
-	if len(want) != 58 {
-		t.Fatalf("expected 58 exact structural fields, got %d", len(want))
+	if len(want) != 62 {
+		t.Fatalf("expected 62 exact structural fields, got %d", len(want))
 	}
 	admission := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
 	section := docSection(t, admission, "### 7.4 Exact synchronized mutable-state inventory", "### 7.5 Rejected A3 topology inventory")
@@ -12957,7 +12957,7 @@ func checkPrivateReplayProgressSynchronizationInventory(section string, want map
 			return fmt.Errorf("missing exact field %q", field)
 		}
 	}
-	if counts["Lock"] != 9 || counts["Atomic"] != 4 || counts["Reference"] != 45 {
+	if counts["Lock"] != 11 || counts["Atomic"] != 4 || counts["Reference"] != 47 {
 		return fmt.Errorf("synchronization category counts differ: %v", counts)
 	}
 	for field, roles := range permitRoles {
@@ -12968,7 +12968,7 @@ func checkPrivateReplayProgressSynchronizationInventory(section string, want map
 	text := compactText(section)
 	for _, rule := range []string{
 		"non-test production source under `./es/...` and `./cmd/es/...`",
-		"58 structurally synchronization-bearing fields: nine direct lock fields, four `atomic.Bool` fields, and 45 transitive reference, request or wrapper fields",
+		"62 structurally synchronization-bearing fields: eleven direct lock fields, four `atomic.Bool` fields, and 47 transitive reference, request or wrapper fields",
 		"private replay path remains runtime-unwired",
 		"SQLite owns committed claim, progress, key and grant/use state",
 		"no package-level synchronization authority",
@@ -13661,7 +13661,7 @@ func TestRunSubmitterDocsContract(t *testing.T) {
 		"Rolling ES back to a build from before this rule undoes it until ES is upgraded again: the older ES answers every run to every allowed caller, and it reads only `result.commit.v1` records, so a result retained under `result.commit.v2` answers `result_unavailable` on it. The older ES neither changes nor replaces a v2 record, so after the upgrade those results answer their submitters again. What the older ES did stays after the upgrade: the runs it submitted have no run submitter, and the results it retained have only a `result.commit.v1` record, so they answer as the bullet on a job without that meta says, to their submitter too.",
 		"Only ES's Nomad token, and the host's root-only Nomad management token, may write jobs in ES's Nomad namespace, so that value is ES's own record; the workload can read it, as it can the rest of its job meta (`NOMAD_META_` environment variables).",
 		"For that caller ES reads no allocation, logs or result bytes, retains nothing and sends no stop request.",
-		"For `result`, ES does open the run's retained folder and authenticate its record, when one exists, before that answer.",
+		"When such a run has no run record, ES looks up the run's own job, and for `result` opens the run's retained folder before and authenticates its record, when one exists.",
 	} {
 		if !strings.Contains(contract, required) {
 			t.Errorf("lifecycle contract missing run submitter rule %q", required)
@@ -13723,7 +13723,7 @@ func TestRunSubmitterDocsSentences(t *testing.T) {
 			"A retained-result record that is invalid, or a final with only a `result.commit.v1` record, therefore answers `result_unavailable` only while Nomad still holds the job and the caller is the run submitter, and `execution_not_found` once Nomad has removed it.",
 			"For such a pair ES asks Nomad only for the job: it reads no allocation and neither retains nor repairs the pair.",
 			"A results root that fails its checks before ES opens the run's own folder answers `result_unavailable`, alike for every caller and every `run_id`, so a topology failure never falls through to Nomad.",
-			"Two steps on the run record can come before (section 4): a run that ES never tried to send to Nomad answers its submitter `execution_not_found`, and ES asks Nomad for the job of a run whose handoff is not confirmed.",
+			"Two steps on the run record can come before (section 4): a run whose record says that it was never taken answers its submitter `execution_not_found`, and ES asks Nomad for the job of a run whose handoff is not confirmed.",
 			"The private record is `<results_root>/<run_id>/result.commit.v2`, mode `0600`, separate from `ownership-normalization.json`.",
 			"It is at most 1024 bytes (513 with the longest identifiers) and has exactly eleven LF-terminated ASCII lines, with no extra bytes:",
 			"```text es-retained-result-commit-v2 store_id=<identifier> key_id=<identifier> run_id=run-<16 lowercase hex digits> submitter_sha256=<64 lowercase hex digits> root=<16 lowercase hex device>:<16 lowercase hex inode>:d run_dir=<16 lowercase hex device>:<16 lowercase hex inode>:d final=<16 lowercase hex device>:<16 lowercase hex inode>:f length=<16 lowercase hex digits> sha256=<64 lowercase hex digits> mac=<64 lowercase hex digits> ```",
@@ -13733,7 +13733,7 @@ func TestRunSubmitterDocsSentences(t *testing.T) {
 			"ES confirms the job exists and that the caller submitted it, then issues a stop request to Nomad.",
 			"The run submitter check (section 4) reads ES's run record, and the job that this lookup names only for a run that has none.",
 			"It does not imply a run record exists behind every `run_id`: a run that an ES from before the run record submitted has none.",
-			"`execution_not_found` is a lifecycle observation absence on the current Nomad-backed lookup for the supplied `run_id`, or the same answer to a caller that is not the run's submitter (section 4, run submitter), or the answer for a run that Nomad no longer shows and that is not known to have ended (section 12), or for a run that ES never tried to send to Nomad (section 4).",
+			"`execution_not_found` is a lifecycle observation absence on the current Nomad-backed lookup for the supplied `run_id`, or the same answer to a caller that is not the run's submitter (section 4, run submitter), or the answer for a run that Nomad no longer shows and that is not known to have ended (section 12), or for a run whose run record says that it was never taken (section 4).",
 		},
 		".docs/execution_lifecycle/implementation.md": {
 			"| `es/admission/submit.go` | Post-freeze `Submit` orchestration, execution-locator creation, run projection, retained staging custody, typed Nomad job assembly (including the run submitter's job meta), one Nomad submission, and unchanged receipt construction | Pre-freeze source resolution, lifecycle projection after submission, a store of run states | This is where ES crosses from the frozen private plan into the current real execution handoff |",

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,6 +41,7 @@ type accessRunRecords struct {
 	records    map[string]controlstate.RunRecord
 	readErrors map[string]error
 	setErrors  map[string]error
+	beforeSet  func()
 	admitCalls int
 	runCalls   []string
 	runCtxErrs []error
@@ -84,6 +86,9 @@ func (r *accessRunRecords) AdmitRun(
 }
 
 func (r *accessRunRecords) SetHandoff(ctx context.Context, runID string, handoff controlstate.RunHandoff) error {
+	if r.beforeSet != nil {
+		r.beforeSet()
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.setCalls = append(r.setCalls, accessHandoffCall{runID: runID, handoff: handoff, contextErr: ctx.Err()})
@@ -134,6 +139,9 @@ type accessNomad struct {
 	jobMode      string
 	jobSubmitter string
 	presentRunID string
+	// jobBody writes what Nomad answers after the status 200 for the job of
+	// presentRunID, in the place of the job.
+	jobBody func(http.ResponseWriter, *http.Request)
 }
 
 func newAccessNomad() *accessNomad {
@@ -169,6 +177,7 @@ func (n *accessNomad) client(t *testing.T) *nomadClient {
 		mode := n.jobMode
 		submitter := n.jobSubmitter
 		presentRunID := n.presentRunID
+		jobBody := n.jobBody
 		n.mu.Unlock()
 		jobPathPrefix := "/v1/job/exec-"
 		jobIDPrefix := "/v1/job/"
@@ -199,6 +208,10 @@ func (n *accessNomad) client(t *testing.T) *nomadClient {
 				jobID := strings.TrimPrefix(r.URL.Path, jobIDPrefix)
 				if presentRunID != "" && jobID != "exec-"+presentRunID {
 					http.Error(w, "job not found", http.StatusNotFound)
+					return
+				}
+				if jobBody != nil {
+					jobBody(w, r)
 					return
 				}
 				meta := "{" + strconv.Quote(runSubmitterMetaKey) + ":" + strconv.Quote(submitter) + "}"
@@ -253,20 +266,56 @@ type accessRouteOutcome struct {
 	requests []string
 }
 
+// settleRunHandoffs waits until ES has tried to store every handoff that it
+// learned so far: no request waits for that.
+func settleRunHandoffs(t *testing.T, service *Service) {
+	t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		service.handoffs.mu.Lock()
+		waiting := len(service.handoffs.waiting)
+		service.handoffs.mu.Unlock()
+		if waiting == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d handoffs were not stored within 60 s", waiting)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// callSettled runs one lifecycle route and then waits for the handoff that it
+// may have learned.
+func callSettled(t *testing.T, route lifecycleRoute, service *Service, ctx context.Context, runID string) (any, *Error) {
+	t.Helper()
+	answer, err := route.call(service, ctx, runID)
+	settleRunHandoffs(t, service)
+	return answer, err
+}
+
+var anyRunID = regexp.MustCompile(`run-[0-9a-f]{16}`)
+
+// withoutRunIDs replaces every run ID in the requests, so that requests for
+// different runs can be compared.
+func withoutRunIDs(requests []string) []string {
+	var plain []string
+	for _, request := range requests {
+		plain = append(plain, anyRunID.ReplaceAllString(request, "<run>"))
+	}
+	return plain
+}
+
 // callAccessRoute runs one lifecycle route against service with runID and
-// returns its whole answer, error and Nomad requests, with runID replaced in
+// returns its whole answer, error and Nomad requests, without the run ID in
 // each request so outcomes for different run IDs can be compared.
 func callAccessRoute(t *testing.T, route lifecycleRoute, service *Service, nomad *accessNomad, ctx context.Context, runID string) accessRouteOutcome {
 	t.Helper()
 	nomad.resetRequests()
 	var answer any
 	var err *Error
-	answer, err = route.call(service, ctx, runID)
-	requests := nomad.snapshot()
-	for index, request := range requests {
-		requests[index] = strings.ReplaceAll(request, runID, "<run>")
-	}
-	return accessRouteOutcome{answer: answer, err: err, requests: requests}
+	answer, err = callSettled(t, route, service, ctx, runID)
+	return accessRouteOutcome{answer: answer, err: err, requests: withoutRunIDs(nomad.snapshot())}
 }
 
 func captureAccessLog(t *testing.T, call func()) string {
@@ -318,7 +367,7 @@ func accessBaselineAnswers(t *testing.T) map[string]any {
 	service.nomadClient = nomad.client(t)
 	answers := map[string]any{}
 	for _, route := range lifecycleRoutes {
-		answer, err := route.call(service, testCallerContext(), locator.RunID)
+		answer, err := callSettled(t, route, service, testCallerContext(), locator.RunID)
 		if err != nil {
 			t.Fatalf("baseline %s answered %+v", route.name, err)
 		}
@@ -520,7 +569,7 @@ func TestRunRecordAccessAcrossLifecycleRoutes(t *testing.T) {
 				var answer any
 				var err *Error
 				captured := captureAccessLog(t, func() {
-					answer, err = route.call(service, ctx, locator.RunID)
+					answer, err = callSettled(t, route, service, ctx, locator.RunID)
 				})
 				wantErr := row.wantErr[route.name]
 				if wantErr != nil {
@@ -539,14 +588,9 @@ func TestRunRecordAccessAcrossLifecycleRoutes(t *testing.T) {
 				requests := nomad.snapshot()
 				if row.compareUnknown {
 					nomad.resetRequests()
-					unknownAnswer, unknownErr := route.call(service, ctx, accessUnknownRunID)
-					unknownRequests := nomad.snapshot()
-					for index, request := range requests {
-						requests[index] = strings.ReplaceAll(request, locator.RunID, "<run>")
-					}
-					for index, request := range unknownRequests {
-						unknownRequests[index] = strings.ReplaceAll(request, accessUnknownRunID, "<run>")
-					}
+					unknownAnswer, unknownErr := callSettled(t, route, service, ctx, accessUnknownRunID)
+					unknownRequests := withoutRunIDs(nomad.snapshot())
+					requests = withoutRunIDs(requests)
 					if !reflect.DeepEqual(err, unknownErr) {
 						t.Fatalf("foreign run error = %+v, unknown run error = %+v", err, unknownErr)
 					}
@@ -638,7 +682,7 @@ func TestRunRecordAndNomadJobDisagreeAboutSubmitter(t *testing.T) {
 				nomad := newAccessNomad()
 				nomad.jobSubmitter = testOtherCaller
 				service, locator := newAccessRouteFixture(t, records, nomad)
-				answer, err := route.call(service, testCallerContext(), locator.RunID)
+				answer, err := callSettled(t, route, service, testCallerContext(), locator.RunID)
 				if err != nil {
 					t.Fatalf("record-allowed caller got %+v", err)
 				}
@@ -678,7 +722,7 @@ func TestRunRecordAndNomadJobDisagreeAboutSubmitter(t *testing.T) {
 	})
 }
 
-func TestRunRecordOfAnotherCallerOrWithoutCallerIsLeftToTheRoute(t *testing.T) {
+func TestAnotherCallersRequestGoesOnWithARunThatDoesNotExist(t *testing.T) {
 	callers := map[string]struct {
 		ctx       func() context.Context
 		submitter string
@@ -700,18 +744,31 @@ func TestRunRecordOfAnotherCallerOrWithoutCallerIsLeftToTheRoute(t *testing.T) {
 				service, locator := newAccessRouteFixture(t, records, nomad)
 				access, err := service.accessRunRecord(test.ctx(), locator)
 				if err != nil {
-					t.Fatalf("accessRunRecord = %+v, want a foreign access without an error", err)
+					t.Fatalf("accessRunRecord = %+v, want no error", err)
 				}
-				if access.recorded || !access.foreign || access.fetched || access.jobErr != nil ||
-					!reflect.DeepEqual(access.job, nomadJobSummary{}) {
-					t.Fatalf("accessRunRecord = %+v, want only foreign set", access)
+				drawn := access.run
+				access.run = executionLocator{}
+				if !reflect.DeepEqual(access, runRecordAccess{}) {
+					t.Fatalf("accessRunRecord = %+v, want only a run", access)
+				}
+				again, err := service.accessRunRecord(test.ctx(), locator)
+				if err != nil {
+					t.Fatalf("accessRunRecord = %+v, want no error", err)
+				}
+				for _, run := range []executionLocator{drawn, again.run} {
+					if !runIDPattern.MatchString(run.RunID) || run.JobID() != "exec-"+run.RunID || run == locator {
+						t.Fatalf("the route goes on with %+v, want a run ID that names no run", run)
+					}
+				}
+				if drawn == again.run {
+					t.Fatalf("two requests go on with the same run ID %s, want one drawn for each", drawn.RunID)
 				}
 				if requests := nomad.snapshot(); len(requests) != 0 {
 					t.Fatalf("Nomad requests = %v, want none", requests)
 				}
 				admitCalls, runCalls, runCtxErrs, setCalls := records.snapshot()
-				if admitCalls != 0 || !reflect.DeepEqual(runCalls, []string{locator.RunID}) || len(setCalls) != 0 {
-					t.Fatalf("port calls: AdmitRun=%d Run=%v SetHandoff=%+v, want one Run and no write", admitCalls, runCalls, setCalls)
+				if admitCalls != 0 || !reflect.DeepEqual(runCalls, []string{locator.RunID, locator.RunID}) || len(setCalls) != 0 {
+					t.Fatalf("port calls: AdmitRun=%d Run=%v SetHandoff=%+v, want one Run for each request and no write", admitCalls, runCalls, setCalls)
 				}
 				for _, ctxErr := range runCtxErrs {
 					if ctxErr != nil {
@@ -866,6 +923,116 @@ func TestRunRecordOfAnotherCallerMatchesUnknownRunInEveryRuntimeAndResultsState(
 	}
 }
 
+// Nomad's answer about a run can be empty, broken or cut short, or never end.
+// Nobody but the submitter learns from that whether the run exists: a run that
+// does not exist has no such answer.
+func TestAnotherCallersRunAnswersAsUnknownRunWhenNomadsAnswerBreaksOff(t *testing.T) {
+	sendHead := func(w http.ResponseWriter, body string) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(body))
+		w.(http.Flusher).Flush()
+	}
+	for name, jobBody := range map[string]func(http.ResponseWriter, *http.Request){
+		"no body":                 func(w http.ResponseWriter, _ *http.Request) { sendHead(w, "") },
+		"a body of another shape": func(w http.ResponseWriter, _ *http.Request) { sendHead(w, `["not a job"]`) },
+		"more after the body":     func(w http.ResponseWriter, _ *http.Request) { sendHead(w, `{"ID":"exec"} {"more":1}`) },
+		"a body that is cut": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "1000")
+			sendHead(w, `{"ID":"exec"`)
+			panic(http.ErrAbortHandler)
+		},
+		"a body that never ends": func(w http.ResponseWriter, r *http.Request) {
+			sendHead(w, `{"ID":"exec"`)
+			<-r.Context().Done()
+		},
+	} {
+		for _, route := range lifecycleRoutes {
+			t.Run(name+"/"+route.name, func(t *testing.T) {
+				records := newAccessRunRecords()
+				records.put(accessRecord(accessRunID, testOtherCaller, controlstate.HandoffConfirmed))
+				nomad := newAccessNomad()
+				nomad.jobBody = jobBody
+				service, locator := newAccessRouteFixtureWithoutKeptResult(t, records, nomad)
+				foreign := callAccessRoute(t, route, service, nomad, testCallerContext(), locator.RunID)
+				assertAccessError(t, foreign.err, executionNotFoundError())
+				unknown := callAccessRoute(t, route, service, nomad, testCallerContext(), accessUnknownRunID)
+				if !reflect.DeepEqual(foreign, unknown) {
+					t.Fatalf("another caller's run answered %+v, unknown run answered %+v", foreign, unknown)
+				}
+				submitterCtx, cancel := context.WithTimeout(callerContext(context.Background(), testOtherCaller), 500*time.Millisecond)
+				defer cancel()
+				if _, err := route.call(service, submitterCtx, locator.RunID); err == nil || err.Code != codeExecutionRuntimeUnavailable {
+					t.Fatalf("control: the submitter got %+v, want %s", err, codeExecutionRuntimeUnavailable)
+				}
+			})
+		}
+	}
+}
+
+// For another caller's run ES asks Nomad nothing about that run, whatever the
+// record says of its handoff.
+func TestAnotherCallersRequestNamesTheRunToNobody(t *testing.T) {
+	for _, handoff := range []controlstate.RunHandoff{
+		controlstate.HandoffNotConfirmed, controlstate.HandoffConfirmed, controlstate.HandoffNeverTaken,
+	} {
+		for _, route := range lifecycleRoutes {
+			t.Run(string(handoff)+"/"+route.name, func(t *testing.T) {
+				records := newAccessRunRecords()
+				records.put(accessRecord(accessRunID, testOtherCaller, handoff))
+				nomad := newAccessNomad()
+				service, locator := newAccessRouteFixture(t, records, nomad)
+				_, err := callSettled(t, route, service, testCallerContext(), locator.RunID)
+				assertAccessError(t, err, executionNotFoundError())
+				requests := nomad.snapshot()
+				if len(requests) != 1 || !strings.HasPrefix(requests[0], "GET /v1/job/exec-run-") || strings.Contains(requests[0], locator.RunID) {
+					t.Fatalf("Nomad requests = %v, want one lookup of a job that no run has", requests)
+				}
+			})
+		}
+	}
+}
+
+// A handoff that ES learns while it answers a lifecycle request can wait for a
+// disk that hangs. No answer waits with it, and asking again adds no second
+// write.
+func TestRunRecordRoutesAnswerWhileAHandoffWaitsForTheDisk(t *testing.T) {
+	records := newAccessRunRecords()
+	records.put(accessRecord(accessRunID, testGrantCaller, controlstate.HandoffNotConfirmed))
+	goOn := make(chan struct{})
+	letGo := sync.OnceFunc(func() { close(goOn) })
+	t.Cleanup(letGo)
+	records.beforeSet = func() { <-goOn }
+	service, locator := newAccessRouteFixture(t, records, newAccessNomad())
+	answered := make(chan struct{})
+	go func() {
+		defer close(answered)
+		for range 3 {
+			for _, route := range lifecycleRoutes {
+				if _, err := route.call(service, testCallerContext(), locator.RunID); err != nil {
+					t.Errorf("%s while the handoff waits: %+v", route.name, err)
+				}
+			}
+		}
+	}()
+	select {
+	case <-answered:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the routes did not answer within 20 s while a handoff waited")
+	}
+	if record, _ := records.stored(locator.RunID); record.Handoff != controlstate.HandoffNotConfirmed {
+		t.Fatalf("control: the handoff is stored as %s before the disk went on", record.Handoff)
+	}
+	letGo()
+	settleRunHandoffs(t, service)
+	if record, _ := records.stored(locator.RunID); record.Handoff != controlstate.HandoffConfirmed {
+		t.Fatalf("stored handoff %s, want confirmed once the disk goes on", record.Handoff)
+	}
+	if _, _, _, setCalls := records.snapshot(); len(setCalls) != 1 {
+		t.Fatalf("SetHandoff calls = %+v, want one", setCalls)
+	}
+}
+
 func TestRunRecordSubmitterComparisonIsByteForByte(t *testing.T) {
 	callers := map[string]string{
 		"last character differs":  testGrantCaller[:len(testGrantCaller)-1] + "m",
@@ -945,7 +1112,7 @@ func TestRunRecordAccessWithoutCaller(t *testing.T) {
 	}
 }
 
-func TestKeptResultWithAnotherCallersRecordIsNotRead(t *testing.T) {
+func TestABrokenResultsFolderAnswersAnotherCallerAsAnUnknownRun(t *testing.T) {
 	service, locator, _ := newResultTestService(t)
 	writeRetainedResultBundleBytes(t, service, locator, []byte("kept by the caller"))
 	resultsRoot := service.cfg.Execution.ResultsRootDir
@@ -995,7 +1162,7 @@ func TestRunRecordHandoffConfirmationFailureDoesNotChangeAnswer(t *testing.T) {
 			var answer any
 			var err *Error
 			captured := captureAccessLog(t, func() {
-				answer, err = route.call(service, testCallerContext(), locator.RunID)
+				answer, err = callSettled(t, route, service, testCallerContext(), locator.RunID)
 			})
 			if err != nil {
 				t.Fatalf("answer error = %+v, want baseline success", err)
@@ -1038,7 +1205,7 @@ func TestRunRecordHandoffConfirmationSurvivesCallerLeaving(t *testing.T) {
 			service, locator := newAccessRouteFixture(t, records, nomad)
 			ctx, cancel := context.WithCancel(testCallerContext())
 			cancel()
-			_, err := route.call(service, ctx, locator.RunID)
+			_, err := callSettled(t, route, service, ctx, locator.RunID)
 			if route.name == "result" {
 				if err != nil {
 					t.Fatalf("result with kept result got %+v", err)
@@ -1088,7 +1255,7 @@ func TestRunRecordUnreadableAnswerIsSameForEveryCallerAndRunID(t *testing.T) {
 							var answer any
 							var err *Error
 							captured := captureAccessLog(t, func() {
-								answer, err = route.call(service, ctx, runID)
+								answer, err = callSettled(t, route, service, ctx, runID)
 							})
 							if !reflect.DeepEqual(answer, zeroValueOf(answer)) {
 								t.Fatalf("refusal answer = %+v, want the zero value", answer)
@@ -1207,7 +1374,7 @@ func TestRunRecordAccessFollowsTheRuntimeCheckInEachRoute(t *testing.T) {
 			records := newAccessRunRecords()
 			records.put(accessRecord(accessRunID, testGrantCaller, controlstate.HandoffNeverTaken))
 			service := &Service{runs: records}
-			answer, err := route.call(service, testCallerContext(), accessRunID)
+			answer, err := callSettled(t, route, service, testCallerContext(), accessRunID)
 			if !reflect.DeepEqual(answer, zeroValueOf(answer)) {
 				t.Fatalf("refusal answer = %+v, want the zero value", answer)
 			}
@@ -1229,7 +1396,7 @@ func TestRunRecordAccessFollowsTheRuntimeCheckInEachRoute(t *testing.T) {
 			records := newAccessRunRecords()
 			records.failRead(accessRunID, controlstate.ErrCorrupt)
 			service := &Service{runs: records}
-			answer, err := route.call(service, testCallerContext(), accessRunID)
+			answer, err := callSettled(t, route, service, testCallerContext(), accessRunID)
 			if !reflect.DeepEqual(answer, zeroValueOf(answer)) {
 				t.Fatalf("refusal answer = %+v, want the zero value", answer)
 			}
@@ -1390,10 +1557,7 @@ func TestAnotherCallersRunAnswersAsUnknownRunOverHTTP(t *testing.T) {
 			if unknownStatus != http.StatusNotFound || string(unknownBody) != wantBody {
 				t.Fatalf("unknown run answered %d %q, want 404 %q", unknownStatus, unknownBody, wantBody)
 			}
-			unknownRequests := unknownNomad.snapshot()
-			for index, request := range unknownRequests {
-				unknownRequests[index] = strings.ReplaceAll(request, accessUnknownRunID, "<run>")
-			}
+			unknownRequests := withoutRunIDs(unknownNomad.snapshot())
 			records := newAccessRunRecords()
 			records.put(accessRecord(accessRunID, testGrantCaller, controlstate.HandoffConfirmed))
 			nomad := newAccessNomad()
@@ -1409,10 +1573,7 @@ func TestAnotherCallersRunAnswersAsUnknownRunOverHTTP(t *testing.T) {
 			if string(body) != wantBody {
 				t.Fatalf("answer body = %q, want raw %q", body, wantBody)
 			}
-			requests := nomad.snapshot()
-			for index, request := range requests {
-				requests[index] = strings.ReplaceAll(request, accessRunID, "<run>")
-			}
+			requests := withoutRunIDs(nomad.snapshot())
 			if !reflect.DeepEqual(requests, unknownRequests) {
 				t.Fatalf("another caller's run Nomad requests = %v, unknown run requests = %v", requests, unknownRequests)
 			}

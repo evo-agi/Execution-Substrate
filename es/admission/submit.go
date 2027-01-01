@@ -97,7 +97,7 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (_ SubmitResul
 				panic(recovered)
 			}
 			if !submitJobCalled {
-				decision.setRunHandoff(ctx, controlstate.HandoffNeverTaken)
+				decision.setRunHandoff(controlstate.HandoffNeverTaken)
 			}
 		}()
 	}
@@ -169,7 +169,7 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (_ SubmitResul
 			Message: "execution submission failed",
 		}
 	}
-	decision.setRunHandoff(ctx, controlstate.HandoffConfirmed)
+	decision.setRunHandoff(controlstate.HandoffConfirmed)
 	return SubmitResult{
 		Success:          true,
 		Submitted:        true,

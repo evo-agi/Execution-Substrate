@@ -253,9 +253,15 @@ These labels are intentionally different. A contract may be live today, relied o
   `503 execution_runtime_unavailable`, because ES takes the same steps for both:
   it reads the run record, for `result` it checks the results root, and it looks
   the job up. For that caller ES reads no allocation, logs or
-  result bytes, retains nothing and sends no stop request. For `result`, ES
-  does open the run's retained folder and authenticate its record, when one
-  exists, before that answer.
+  result bytes, retains nothing and sends no stop request.
+- When the run of another caller has a run record, ES takes the steps after
+  that one with a `run_id` that it draws for this request and that names no
+  run. So nothing that Nomad or a disk tells about the run can reach the
+  answer. When such a run has no run record, ES looks up the run's own job, and
+  for `result` opens the run's retained folder before and authenticates its
+  record, when one exists. An answer about that job that ES cannot read, as when
+  Nomad breaks it off, then gives `503 execution_runtime_unavailable`, which
+  shows that the run is there.
 - ES records the submitter in three places. The first decides: ES's own
   [run record](run_record.md), which ES stores for each run that it admits,
   before it creates anything for the run or sends Nomad the job. The submitter
@@ -263,12 +269,18 @@ These labels are intentionally different. A contract may be live today, relied o
   run that an ES from before the run record submitted has none, and neither has
   one whose record was lost with the installation database. For such a run the
   other two places decide.
-- A run that ES admitted and never tried to send to Nomad answers its submitter
+- A run whose run record says that it was never taken answers its submitter
   `404 execution_not_found` on these four routes too, and ES asks Nomad nothing
-  about it.
-- When ES cannot read the run record, `status`, `logs`, `result` and `cancel`
-  answer every caller `503 execution_runtime_unavailable`, and ES asks Nomad
-  nothing.
+  about it. The record says so once ES has stored that it did not try to send
+  the run to Nomad. Until then, and for good when ES could not store it or
+  stopped before it did, the handoff is not confirmed, and ES asks Nomad for the
+  run's job.
+- ES holds the run records in memory as its installation database has them. It
+  reads them when it starts, and does not start when it cannot. So these four
+  routes wait for no disk under `state.dir`, and for no other request that
+  stores something there, to learn what the run record says. Were ES ever unable
+  to read one, they would answer every caller `503
+  execution_runtime_unavailable`, and ES would ask Nomad nothing.
 - The other two places are the job and the retained result. The Nomad job ES
   registers carries the submitter's SPIFFE ID in its job meta under
   `execution_substrate.run_submitter`. Only ES's Nomad token, and the
@@ -1270,6 +1282,12 @@ one record can then have entries of more than one.
 - That holds for a refusal too, and not for the second entry of an admitted run:
   when ES cannot store that one, it only logs the failure, because the answer
   about the run says more.
+- How the handoff of a run went is stored in the same database, beside the
+  answer ([run record](run_record.md), section 5). When ES cannot store it, ES
+  logs that, and the answer about the run and the run stay as they are. In the
+  rules below, a handoff that ES could not store counts like an entry that it
+  could not store. A handoff takes no room in the record, and one that ES stores
+  ends nothing that an earlier failure began.
 - When the disk refuses to write an entry, as when it is full or a quota is used
   up, nothing was stored. ES answers as above, tries the disk again with the
   next request, and goes on without a restart once the disk takes entries again.
@@ -2566,9 +2584,9 @@ with a test that uses a result with such a setting.
   retains nor repairs the pair. A results root that fails its checks before
   ES opens the run's own folder answers `result_unavailable`, alike for every
   caller and every `run_id`, so a topology failure never falls through to Nomad.
-  Two steps on the run record can come before (section 4): a run that ES never
-  tried to send to Nomad answers its submitter `execution_not_found`, and ES
-  asks Nomad for the job of a run whose handoff is not confirmed.
+  Two steps on the run record can come before (section 4): a run whose record
+  says that it was never taken answers its submitter `execution_not_found`, and
+  ES asks Nomad for the job of a run whose handoff is not confirmed.
 - Retained result bundles are stored outside `execution.staging_root_dir` under `execution.results_root_dir`.
 - Retained bundles are keyed by `run_id`.
 - The only public retained-result lookup reference documented today is the `run_id` in `GET /v1/executions/{run_id}/result`.
@@ -2980,7 +2998,7 @@ Successful response is `200` JSON with these fields:
 | Nomad unavailable or malformed runtime response, or a run folder or end record (section 12) or a run record (section 4, run submitter) that ES cannot read | `status`, `logs`, `result` when it still needs terminal lookup, `cancel`, and submit runtime path | `503` | JSON | `execution_runtime_unavailable` or `submission_failed` depending on operation |
 | Workload failure reflected in status | `status` | `200` | JSON | failure is expressed in Nomad-derived fields, not a separate HTTP error |
 
-`execution_not_found` is a lifecycle observation absence on the current Nomad-backed lookup for the supplied `run_id`, or the same answer to a caller that is not the run's submitter (section 4, run submitter), or the answer for a run that Nomad no longer shows and that is not known to have ended (section 12), or for a run that ES never tried to send to Nomad (section 4). It is not a producer declaration incompatibility and not, by itself, a submit-readiness or substrate-health result.
+`execution_not_found` is a lifecycle observation absence on the current Nomad-backed lookup for the supplied `run_id`, or the same answer to a caller that is not the run's submitter (section 4, run submitter), or the answer for a run that Nomad no longer shows and that is not known to have ended (section 12), or for a run whose run record says that it was never taken (section 4). It is not a producer declaration incompatibility and not, by itself, a submit-readiness or substrate-health result.
 
 ## 14. Runtime identity and lifecycle edge
 

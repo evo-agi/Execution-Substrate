@@ -138,6 +138,13 @@ type sqliteStore struct {
 	// entriesOf says how many entries of the record each caller has. The table
 	// is what counts: Open reads it, and each stored entry and trim follows.
 	entriesOf map[string]int64
+	// runsMu guards runs. No call holds it while it waits for the disk, so Run
+	// answers while a write hangs. A call that holds both locks took mu first.
+	runsMu sync.RWMutex
+	// runs is each run record as the database has it, by run ID: Open reads
+	// them, and each stored opening and handoff follows. It is nil before that
+	// and after Close.
+	runs map[string]RunRecord
 	// maxDecisions, maxDecisionsPerCaller and now are MaxDecisions,
 	// MaxDecisionsPerCaller and the clock; tests set others.
 	maxDecisions          int64
@@ -522,6 +529,7 @@ func (s *sqliteStore) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.keepRuns(nil)
 	connErr := s.conn.Close()
 	dbErr := s.db.Close()
 	if connErr != nil {
@@ -781,6 +789,14 @@ func (s *sqliteStore) verifyLocked(ctx context.Context, format int64, objects []
 		return err
 	}
 	s.entriesOf = entriesOf
+	if format == 2 {
+		return nil
+	}
+	runs, err := loadRunRecords(ctx, s.conn)
+	if err != nil {
+		return err
+	}
+	s.keepRuns(runs)
 	return nil
 }
 
@@ -878,6 +894,10 @@ func uncancelable(ctx context.Context) (context.Context, error) {
 
 type queryer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+type rowsQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
 func loadInstallation(ctx context.Context, q queryer) (Installation, error) {

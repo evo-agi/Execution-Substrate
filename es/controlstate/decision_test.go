@@ -958,10 +958,10 @@ func TestAfterAnUnknownCommitTheRecordTakesNoEntryUntilReopened(t *testing.T) {
 	}
 	failing = false
 	for range 3 {
-		if _, _, err := store.AppendDecision(ctx, refused("later")); !errors.Is(err, ErrCommitUnknown) || err.Error() != "the outcome of the write is unknown: of an earlier entry, so the record takes no further one until it is opened again" {
+		if _, _, err := store.AppendDecision(ctx, refused("later")); !errors.Is(err, ErrCommitUnknown) || err.Error() != "the outcome of the write is unknown: of an earlier write, so the record takes no further entry until it is opened again" {
 			t.Fatalf("an append after an unknown commit: %v", err)
 		}
-		if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrCommitUnknown) || err.Error() != "the outcome of the write is unknown: of an earlier entry, so the record takes no further one until it is opened again" {
+		if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrCommitUnknown) || err.Error() != "the outcome of the write is unknown: of an earlier write, so the record takes no further entry until it is opened again" {
 			t.Fatalf("a check after an unknown commit: %v", err)
 		}
 	}
