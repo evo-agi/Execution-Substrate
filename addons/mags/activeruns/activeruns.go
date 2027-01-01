@@ -125,6 +125,14 @@ type entry struct {
 
 func (e *entry) known() bool { return e.run.Active }
 
+// wake makes watch look at the entry again.
+func (e *entry) wake() {
+	select {
+	case e.changed <- struct{}{}:
+	default: // it will look already
+	}
+}
+
 // asking reports whether a question about the identity is open or will be.
 func (e *entry) asking() bool { return e.watched || e.question != nil }
 
@@ -246,6 +254,7 @@ func (r *Runs) Begin(ctx context.Context, identity string, scope Scope, address 
 		e.watched = true
 		r.wait.Go(func() { r.watch(e, identity) })
 	}
+	e.wake() // it has to end this use in time too
 	return use, nil
 }
 
@@ -293,11 +302,7 @@ func (r *Runs) ask(e *entry, identity string, scope Scope, address netip.Addr, n
 		r.take(e, answer, err)
 		e.question = nil
 		close(question)
-		// It can be news for the requests in progress.
-		select {
-		case e.changed <- struct{}{}:
-		default:
-		}
+		e.wake() // it can be news for the requests in progress
 		r.mu.Unlock()
 		if !unknown {
 			return

@@ -623,6 +623,55 @@ func TestASlowAnswerCutsOffInTime(t *testing.T) {
 	})
 }
 
+// A request can begin while a question of an earlier one is still open, and
+// while nothing goes on for the run. It ends in time as well, whether that
+// question comes back or not.
+func TestALaterRequestEndsInTime(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		length, limit time.Duration // of the run, and what the owner allows without an answer
+		err           error         // instead of the last answer
+		want          error
+	}{
+		{"at the end of the run", 20 * time.Second, time.Hour, nil, ErrRefused},
+		{"at the end of the owner's time", time.Hour, 20 * time.Second, errAway, ErrNoAnswer},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T) {
+				p, runs := begin(t)
+				p.start(identity, "run-1", coding.Name, c.length)
+				scope := Scope{Name: coding.Name, MaxAnswerAge: c.limit}
+				first := serves(t, runs, scope)
+				p.slow(24 * time.Hour)
+				time.Sleep(2 * time.Second)
+				first.End()
+				if open := p.open(); open != 1 {
+					t.Fatalf("%d questions are open", open)
+				}
+
+				// The answer to this one comes when nothing goes on for the run.
+				time.Sleep(14 * time.Second)
+				p.set(func() { p.latency, p.err = 200*time.Millisecond, c.err })
+				gone, hangUp := context.WithTimeout(t.Context(), 100*time.Millisecond)
+				defer hangUp()
+				if _, err := runs.Begin(gone, identity, scope, address); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("a request that hangs up: %v", err)
+				}
+				time.Sleep(400 * time.Millisecond)
+				asked := p.questions()
+				use := serves(t, runs, scope)
+				if p.questions() != asked || p.open() != 1 {
+					t.Fatalf("%d questions, and %d are open", p.questions()-asked, p.open())
+				}
+				time.Sleep(3500*time.Millisecond - time.Nanosecond)
+				alive(t, use, "before "+c.name)
+				time.Sleep(time.Nanosecond)
+				cut(t, use, c.name, c.want)
+			})
+		})
+	}
+}
+
 // The question that is open when the owner's time ends need not come back.
 func TestTheOwnersTimeEndsWithoutAnotherAnswer(t *testing.T) {
 	inBubble(t, func(t *testing.T) {

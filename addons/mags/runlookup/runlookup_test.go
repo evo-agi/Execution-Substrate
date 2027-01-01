@@ -248,11 +248,13 @@ func TestTheTimeLimits(t *testing.T) {
 	if _, err := c.Ask(t.Context(), "held", time.Second); err != nil {
 		t.Errorf("an answer within the wait: %v", err)
 	}
-	start := time.Now()
-	if _, err := c.Ask(t.Context(), "never", 0); !errors.Is(err, context.DeadlineExceeded) {
+	// Long enough that a busy machine doesn't make it look like twice as long.
+	settings.Timeout = 2 * time.Second
+	patient, start := client(t, settings), time.Now()
+	if _, err := patient.Ask(t.Context(), "never", 0); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("no answer: %v", err)
 	}
-	if took := time.Since(start); took > 5*time.Second {
+	if took := time.Since(start); took < settings.Timeout || took >= 2*settings.Timeout {
 		t.Errorf("no answer after %v", took)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
