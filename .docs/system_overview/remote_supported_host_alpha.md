@@ -6052,7 +6052,8 @@ The active repo-derived EGS service inputs for that EGS step remain:
 - EGS-readable server cert `/etc/execution-substrate/egs-tls/egs-server-cert.pem`
 - EGS-readable server key `/etc/execution-substrate/egs-tls/egs-server-key.pem`
 - EGS-readable client CA / runtime root CA `/etc/execution-substrate/egs-tls/runtime-ca.pem`
-- signer material location `/etc/execution-substrate/egs.json`
+- signing key in the secret store, named by `signer.key_name` in `/etc/execution-substrate/egs.json`
+- files that EGS logs in to the secret store with: `vault-ca.pem`, `egs.pem` and `egs-key.pem` in `/etc/execution-substrate/secret-store`
 - runtime-trust policy location `/etc/execution-substrate/egs.json`
 - publication metadata location `/etc/execution-substrate/egs.json`
 - no EGS-local writable state paths
@@ -6064,10 +6065,10 @@ EGS reads the shared paths above only until the host is hardened:
 `scripts/remote_alpha_harden_egs_service.sh` reads them when a host's
 pre-hardening `egs.json` still names the shared TLS directory, copies them into
 `/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated
-paths. After that step, and on any later run, EGS reads only the dedicated
-paths under `/etc/execution-substrate/egs-tls`. AGS keeps reading
-`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't
-remove it.
+paths. After that step, and on any later run, EGS reads its server cert, its
+server key and its client CA only from `/etc/execution-substrate/egs-tls`. AGS
+keeps reading `/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA,
+so don't remove it.
 
 ## Remote ES Config/TLS Ownership Prep Slice
 
@@ -8869,12 +8870,19 @@ sudo scripts/vault_setup.sh configure --new-signing-key ags --new-signing-key eg
 A host set up before the secret store has its keys in `ags.json` and
 `egs.json` themselves (`signer.private_key_hex`). The rotation moves such a
 host to the store: it takes the keys that `configure` made there, and adds
-`secret_store` to both configs. AGS, EGS and ES that sign and verify this way
-refuse the old configs, and older ones refuse the new configs. So the new
+`secret_store` to both configs. AGS and EGS that sign this way refuse the old
+configs, and older ones refuse the new configs. ES takes the configs as
+before, but a new ES accepts nothing that AGS and EGS sign the old way
+(`.docs/system_overview/contracts.md`, section 3), and an older ES nothing
+that they sign the new way. So the new
 binaries of the three services have to be in place, without a restart, before
 `apply`, which restarts all of them. When that `apply` rolls back, it ends
 `rolled_back_unhealthy`, because the new binaries refuse the configs that it
-puts back: put the old binaries back and restart the services.
+puts back: put the old binaries back and restart the services. The same helps
+when one of the three was restarted on its new binary before `apply`: AGS and
+EGS do not start with the old configs, nor ES with a trust model signed the
+old way, and `check` refuses a host where one of them does not run. Then put
+the new binaries in place again, without a restart.
 
 After a lost or stolen unseal key, `scripts/vault_setup.sh init` makes a new
 store with new keys. AGS and EGS then name keys that it does not have. They
@@ -8973,6 +8981,16 @@ not do.
   `configure` writes the way to the store and the service's signing keys, is
   not such a file of root's that nobody else can write, or names a key that is
   not finished;
+- AGS or EGS would get a key that an earlier rotation replaced. The `es.json`
+  in the backup of each rotation shows it: it names the keys that AGS and EGS
+  had until then. That can be so after a way back to an earlier store, or with
+  an old copy of that service's file in
+  `/etc/execution-substrate/secret-store/`, and `check` names the command that
+  makes another key;
+- the `es.json` in a backup is missing, or is not the copy that the
+  `manifest.json` there describes, so that nobody can tell which keys that
+  rotation replaced;
+- the last record in a backup does not say how its rotation or rollback ended;
 - AGS or EGS signs with a key that is not in that file, and `--new-store` is
   not given;
 - AGS or EGS signs with a key that is in that file, and the file has another
@@ -9090,7 +9108,15 @@ back, a restarted unit sees another file or a config no longer holds its
 copy, or the index lacks records of the copy after the restarts; for the
 index the failure names the copy and the index it replaced, which is kept), with
 the failure and each step's outcome; `apply` exits 1 on any but
-the first. The report is printed before `summary.json` is written, so a
+the first. Neither `check` nor `apply` asks the store for a signature, so
+`ready` does not say that AGS and EGS can start with their new keys. While the
+store is sealed, an AGS that signs through it already is not ready, so without
+`--new-store` both refuse. On the move to the store and with `--new-store`
+neither notices a sealed store, nor does `apply` when the store is sealed
+between its look and the restarts. As long as it stays sealed, AGS and EGS then
+start with neither the new nor the old configs, and `apply` ends
+`rolled_back_unhealthy`. The report is printed before `summary.json` is
+written, so a
 summary that cannot be written is said on its own line without hiding the
 result; `check` then names that backup as unfinished until the printed
 report is saved there.
@@ -9153,7 +9179,8 @@ that a `SIGKILL` or a crash stops leaves the first without the second, and
 `check` and `apply` name it and the folder whose `rollback --backup-dir`
 finishes it. A rollback that ends `rollback_failed` is named the same way
 until a later rollback of that folder ends otherwise, or, once the host is
-settled by hand, the folder is moved out of the backup root. For a folder
+settled by hand, the folder is moved out of the backup root. From then on
+`check` can miss a key that its rotation replaced. For a folder
 whose rotation or rollback did not finish, and for one whose last rollback
 failed, `check` reads that folder's manifest and copies, and the configs, as
 a rollback first does: when a config now holds neither the config the
@@ -9193,11 +9220,13 @@ A backup of the rotation that moved the host to the store, and every older
 one, holds private keys: its `ags.json` and `egs.json` have them. Once the
 rotated host has run its smoke test, delete those two files, and treat any
 copy of `/etc/execution-substrate` from that time as secret. Once they are
-deleted, the folder can no longer be rolled back, and `check` and `apply` read
-only a finished rotation's records (`summary.json`, `rollback-started.json`,
-`rollback.json`), not its copies.
+deleted, the folder can no longer be rolled back. `check` and `apply` go on:
+of a finished rotation they need only the records (`summary.json`,
+`rollback-started.json`, `rollback.json`), and `es.json` with `manifest.json`,
+which hold no private key and show which keys the rotation replaced.
 
-Keep the rest of the folder, of every rotation: the Revoke runbook's step 7
+Keep the rest of the folder, of every rotation. Without it `check` can miss a
+key that the rotation replaced. And the Revoke runbook's step 7
 reads its `ars-index.json` and its
 `es.json`, which hold no private key, to carry over the revocations of the
 records this rotation retired. Without that `ars-index.json` and `es.json`,

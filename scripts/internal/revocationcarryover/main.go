@@ -122,6 +122,9 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
+// stopped is the last line after an error.
+const stopped = "revocationcarryover: this error stopped the check, so this run says nothing about the revocations"
+
 type digestList []string
 
 func (d *digestList) String() string { return strings.Join(*d, ",") }
@@ -148,13 +151,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if flags.NArg() != 0 {
-		fmt.Fprintf(stderr, "revocationcarryover: unexpected argument %q\n", flags.Arg(0))
+		printLine(stderr, "revocationcarryover: unexpected argument %q", flags.Arg(0))
 		return 2
 	}
 
 	report, err := carryOver(*egsPath, *arsPath, *esPath, *backupsDir, lapses, *rollback)
 	if err != nil {
-		fmt.Fprintf(stderr, "revocationcarryover: %v\n", err)
+		printLine(stderr, "revocationcarryover: %v", err)
+		// The error can quote a text long enough to fill the terminal, so the
+		// last word is the command's own.
+		printLine(stderr, stopped)
 		return 2
 	}
 	report.write(stdout)
@@ -211,49 +217,56 @@ func (r report) inEffect() bool {
 	return len(r.notServed) == 0 && len(r.notInEffect) == 0
 }
 
+// printLine writes one line. Parts of it can come from a server that ES would
+// not trust or from a record that nobody has checked, so all of it passes
+// through LogText: it stays one line and brings no terminal command with it.
+func printLine(w io.Writer, format string, values ...any) {
+	fmt.Fprintln(w, observability.LogText(fmt.Sprintf(format, values...)))
+}
+
 func (r report) write(w io.Writer) {
 	verb, carries, schema, lapse := "carried over", "carries over", "claims schema v2", "its revocation matches nothing after the upgrade"
 	if r.rollback {
 		verb, carries, schema, lapse = "carried back", "carries back", "claims schema v1", "if it is a claims schema v2 digest, its revocation matches nothing after the rollback"
 	}
 	for _, line := range r.registries {
-		fmt.Fprintln(w, line)
+		printLine(w, "%s", line)
 	}
 	for _, c := range r.carried {
-		fmt.Fprintf(w, "%s: %s -> %s (publisher %s, registry %s)\n", verb, c.from, c.to, c.publisher, c.registry)
+		printLine(w, "%s: %s -> %s (publisher %s, registry %s)", verb, c.from, c.to, c.publisher, c.registry)
 	}
 	for _, d := range r.already {
-		fmt.Fprintf(w, "already %s: %s\n", schema, d)
+		printLine(w, "already %s: %s", schema, d)
 	}
 	for _, c := range r.toAdd {
-		fmt.Fprintf(w, "to add: %s (%s %s, publisher %s, registry %s)\n", c.to, carries, c.from, c.publisher, c.registry)
+		printLine(w, "to add: %s (%s %s, publisher %s, registry %s)", c.to, carries, c.from, c.publisher, c.registry)
 	}
 	for _, d := range r.notFound {
-		fmt.Fprintf(w, "not found: %s is in no registry index read, so no %s digest can be derived for it\n", d, schema)
+		printLine(w, "not found: %s is in no registry index read, so no %s digest can be derived for it", d, schema)
 	}
 	for _, d := range r.lapsed {
-		fmt.Fprintf(w, "lapse allowed: %s is in no registry index read; %s\n", d, lapse)
+		printLine(w, "lapse allowed: %s is in no registry index read; %s", d, lapse)
 	}
 	for _, line := range r.refused {
-		fmt.Fprintf(w, "refused: %s\n", line)
+		printLine(w, "refused: %s", line)
 	}
 	for _, d := range r.notServed {
-		fmt.Fprintf(w, "not served: %s is in egs.json, but the list EGS serves does not hold it\n", d)
+		printLine(w, "not served: %s is in egs.json, but the list EGS serves does not hold it", d)
 	}
 	for _, line := range r.notInEffect {
-		fmt.Fprintf(w, "not in effect: %s\n", line)
+		printLine(w, "not in effect: %s", line)
 	}
-	fmt.Fprintf(w, "revoked artifact digests: %d; %s: %d; already %s: %d; to add: %d; not found: %d; lapse allowed: %d; refused: %d; not served: %d\n",
+	printLine(w, "revoked artifact digests: %d; %s: %d; already %s: %d; to add: %d; not found: %d; lapse allowed: %d; refused: %d; not served: %d",
 		r.revoked, verb, len(r.carried), schema, len(r.already), len(r.toAdd), len(r.notFound), len(r.lapsed), len(r.refused), len(r.notServed))
 	switch {
 	case r.complete() && r.inEffect():
-		fmt.Fprintf(w, "every revoked artifact digest is %s to %s and in effect\n", verb, schema)
+		printLine(w, "every revoked artifact digest is %s to %s and in effect", verb, schema)
 	case r.complete():
-		fmt.Fprintf(w, "%s, but not in effect: restart EGS and then ES (step 3 of the Revoke runbook), and run this again\n", verb)
+		printLine(w, "%s, but not in effect: restart EGS and then ES (step 3 of the Revoke runbook), and run this again", verb)
 	case len(r.toAdd) > 0 && len(r.notFound) == 0 && len(r.refused) == 0:
-		fmt.Fprintf(w, "not yet %s: add each \"to add\" digest with step 2 of the Revoke runbook, restart EGS and then ES, and run this again\n", verb)
+		printLine(w, "not yet %s: add each \"to add\" digest with step 2 of the Revoke runbook, restart EGS and then ES, and run this again", verb)
 	default:
-		fmt.Fprintf(w, "not %s: resolve each \"not found\" and \"refused\" line (see the Revoke runbook), add each \"to add\" digest, and run this again\n", verb)
+		printLine(w, "not %s: resolve each \"not found\" and \"refused\" line (see the Revoke runbook), add each \"to add\" digest, and run this again", verb)
 	}
 }
 
@@ -523,7 +536,9 @@ func loadHostESConfig(path string) (verifier, esconfig.DependencyConfig, error) 
 // sequence or lists are outside their rules. Unlike ES, it does not check
 // EGS's signature, for it reads no verification.trust_model: it relies on
 // EGS's TLS identity, as it did on the v1 route. An EGS that answers 404
-// predates the v2 route, and the command says to upgrade it.
+// predates the v2 route, and the command says to upgrade it. When it cannot
+// reach EGS, it names only the scheme and host of EGS's URL: the rest of the
+// URL can hold a secret.
 // TestReadsEGSsListExactlyWhenESDoes runs ES's own start beside it on the
 // same es.json, TestAppliesEveryEGSClientSettingOfES fails when ES's settings
 // gain a field, and TestBuildsItsEGSClientWithTheFieldsESSets fails when ES's
@@ -574,7 +589,7 @@ func servedRevocations(d esconfig.DependencyConfig) ([]string, error) {
 	query := url.Values{egscontract.NoncedTrustModelNonceParameter: {nonce}}
 	response, err := client.Get(base.ResolveReference(&url.URL{Path: egscontract.NoncedTrustModelPath, RawQuery: query.Encode()}).String())
 	if err != nil {
-		return nil, fmt.Errorf("ask EGS for its list: %v", err)
+		return nil, fmt.Errorf("ask EGS for its list: cannot reach EGS at %s://%s: %s", base.Scheme, base.Host, observability.ConnectionProblem(err, "EGS"))
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusNotFound {
