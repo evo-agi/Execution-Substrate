@@ -8844,9 +8844,11 @@ With that older ES every run on `static-script/default` has the shared identity
 again, whoever submits it. So whoever was let in since goes out of `es.json`
 first. The command refuses while `es.json` has an allowlist entry, a workload
 grant or an egress lane that the older file does not have exactly so, and names
-it. One that was only made narrower counts too. Take a user name out with the
-user identity helper's `revoke`, and the rest by hand. Where one of them has to
-stay, keep the current ES.
+it. One that was only made narrower counts too. The command sees only
+`es.json`. A caller that got its certificate since, under an entry that both
+files have, does not show there: take that entry out too. Take a user name out
+with the user identity helper's `revoke`, and the rest by hand. Where one of
+them has to stay, keep the current ES.
 
 An older ES refuses a setting that it does not know, and does not start. Do not
 take only that setting out of `es.json`: it can be a limit, and the older ES
