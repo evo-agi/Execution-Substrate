@@ -33,7 +33,12 @@ L = tool.Layout(**places)
 if sys.argv[3] != "render":
     sys.exit(tool.main(sys.argv[3:], L))
 try:
-    sys.stdout.write(tool.rules_text(L, tool.parse(sys.stdin.read())))
+    services = tool.parse(sys.stdin.read())
+    sys.stdout.write({
+        "rules.nft": lambda: tool.rules_text(L, services),
+        "execution-substrate-egress-lanes.service": lambda: tool.unit_text(L),
+        "execution-substrate-egress-lanes.conf": lambda: tool.dropin_text(L),
+    }[sys.argv[4]]())
 except tool.Failure as e:
     sys.exit(str(e))
 `
@@ -61,17 +66,21 @@ const egressLanesSettings = `{"schema": {"name": "execution-substrate.egress-lan
     {"address": "10.231.0.1", "port": 8080, "subnet": "10.231.0.0/24"},
     {"address": "10.231.1.1", "port": 8081, "subnet": "10.231.1.0/24"}]}]}`
 
-func TestEgressLanesRules(t *testing.T) {
+func TestEgressLanesFiles(t *testing.T) {
 	t.Parallel()
 	resolvers := filepath.Join(t.TempDir(), "resolv.conf")
 	writeFile(t, resolvers, []byte("# nameserver 192.0.2.9\nsearch example.com\nnameserver 127.0.0.53\nnameserver 2001:db8::53\n"), 0o600)
-	stdout, stderr, code := egressLanes(t, map[string]any{"resolvers": resolvers}, egressLanesSettings, "render")
-	want, err := os.ReadFile(filepath.Join(executionSubstrateRepoRoot, "testdata/egress_lanes/rules.nft"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if code != 0 || stdout != string(want) {
-		t.Errorf("exit %d, %s\n%s", code, stderr, stdout)
+	// The addition to nftables.service has to load the rules after each of its
+	// three ways to empty the tables of the host.
+	for _, name := range []string{"rules.nft", "execution-substrate-egress-lanes.service", "execution-substrate-egress-lanes.conf"} {
+		stdout, stderr, code := egressLanes(t, map[string]any{"resolvers": resolvers}, egressLanesSettings, "render", name)
+		want, err := os.ReadFile(filepath.Join(executionSubstrateRepoRoot, "testdata/egress_lanes", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code != 0 || stdout != string(want) {
+			t.Errorf("%s: exit %d, %s\n%s", name, code, stderr, stdout)
+		}
 	}
 }
 
@@ -99,7 +108,7 @@ func TestEgressLanesRefuseWrongSettings(t *testing.T) {
 		if strings.Count(egressLanesSettings, test.old) != 1 {
 			t.Fatalf("%s: the settings hold %q not once", test.name, test.old)
 		}
-		stdout, stderr, code := egressLanes(t, nil, strings.Replace(egressLanesSettings, test.old, test.new, 1), "render")
+		stdout, stderr, code := egressLanes(t, nil, strings.Replace(egressLanesSettings, test.old, test.new, 1), "render", "rules.nft")
 		if code != 1 || stdout != "" || !strings.Contains(stderr, test.want) || strings.Count(stderr, "\n") != 1 {
 			t.Errorf("%s: exit %d, %s%s; want %s", test.name, code, stdout, stderr, test.want)
 		}
@@ -481,6 +490,9 @@ func (l *egressLab) seesWhatIsWrong() {
 		{"another file of rules", func() { writeFile(t, l.rules, []byte("x"), 0o600) }, "problem: " + l.rules + " differs from the settings\n"},
 		{"no unit", func() { _ = os.Remove(unit) }, "problem: execution-substrate-egress-lanes.service is missing\n"},
 		{"another unit", func() { writeFile(t, unit, []byte("x"), 0o600) }, "problem: execution-substrate-egress-lanes.service differs from what this tool writes\n"},
+		{"nftables does not load the rules again", func() {
+			_ = os.Remove(filepath.Join(l.places["unit_dir"].(string), "nftables.service.d/execution-substrate-egress-lanes.conf"))
+		}, "problem: nftables.service.d/execution-substrate-egress-lanes.conf is missing\n"},
 		{"another resolver", func() {
 			writeFile(t, l.places["resolvers"].(string), []byte("nameserver 127.0.0.53\nnameserver "+egressInternet+"\n"), 0o600)
 		}, "problem: " + l.rules + " differs from the settings\n"},

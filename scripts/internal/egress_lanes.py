@@ -12,7 +12,8 @@ section 4. Two walls keep it on a host with Docker:
   the rules    One nftables table for all lanes, before the rules of everybody
                else. It lets a run reach only its exit, keeps every other
                program away from there, and limits what the service at the exit
-               can reach. A unit loads it before Docker and Nomad start.
+               can reach. A unit loads it before Docker and Nomad start, and
+               nftables.service loads it again whenever it empties all tables.
 
   apply   Bring the host to what the settings say. Safe to repeat. A network
           that a run still uses is not changed.
@@ -66,6 +67,7 @@ class Layout:
     settings: str = "/etc/execution-substrate/egress-lanes.json"
     rules: str = "/etc/execution-substrate/egress-lanes.nft"
     unit: str = "execution-substrate-egress-lanes.service"
+    dropin: str = "nftables.service.d/execution-substrate-egress-lanes.conf"
     unit_dir: str = "/etc/systemd/system"
     resolvers: str = "/etc/resolv.conf"
     table: str = "es_egress_lanes"
@@ -346,12 +348,8 @@ def unit_text(L: Layout) -> str:
 Description=Rules around the closed networks of agent runs
 DefaultDependencies=no
 Wants=network-pre.target
-Before=network-pre.target docker.service nomad.service shutdown.target
-# Whoever starts or reloads nftables.service empties every table. These come
-# back with it.
 After=nftables.service
-PartOf=nftables.service
-ReloadPropagatedFrom=nftables.service
+Before=network-pre.target docker.service nomad.service shutdown.target
 Conflicts=shutdown.target
 RequiresMountsFor={os.path.dirname(L.rules)}
 
@@ -359,20 +357,31 @@ RequiresMountsFor={os.path.dirname(L.rules)}
 Type=oneshot
 RemainAfterExit=yes
 ExecStart={L.nft} -f {L.rules}
-ExecReload={L.nft} -f {L.rules}
 
 [Install]
-WantedBy=sysinit.target nftables.service
+WantedBy=sysinit.target
+"""
+
+
+def dropin_text(L: Layout) -> str:
+    return f"""# Written by scripts/egress_lanes.sh.
+# nftables.service empties the tables of everybody when it starts, reloads or
+# stops. The rules of the lanes come back at once.
+[Service]
+ExecStartPost={L.nft} -f {L.rules}
+ExecReload={L.nft} -f {L.rules}
+ExecStopPost={L.nft} -f {L.rules}
 """
 
 
 def unit_problem(L: Layout) -> str:
-    try:
-        with open(f"{L.unit_dir}/{L.unit}", encoding="utf-8") as f:
-            if f.read() != unit_text(L):
-                return f"{L.unit} differs from what this tool writes"
-    except FileNotFoundError:
-        return f"{L.unit} is missing"
+    for name, text in ((L.unit, unit_text(L)), (L.dropin, dropin_text(L))):
+        try:
+            with open(f"{L.unit_dir}/{name}", encoding="utf-8") as f:
+                if f.read() != text:
+                    return f"{name} differs from what this tool writes"
+        except FileNotFoundError:
+            return f"{name} is missing"
     for word in ("is-enabled", "is-active"):
         if run([L.systemctl, word, "--quiet", L.unit], ok=(0, 1, 3, 4)).returncode:
             return f"{L.unit} is not {word[3:]}"
@@ -427,7 +436,9 @@ def apply(L: Layout) -> None:
         if found["Name"] not in exits or network_problem(L, exits[found["Name"]]):
             remove_network(L, found["Name"])
     write_file(L.rules, text, lambda path: run([L.nft, "-c", "-f", path]))
+    os.makedirs(os.path.dirname(f"{L.unit_dir}/{L.dropin}"), mode=0o755, exist_ok=True)
     write_file(f"{L.unit_dir}/{L.unit}", unit_text(L))
+    write_file(f"{L.unit_dir}/{L.dropin}", dropin_text(L))
     run([L.systemctl, "daemon-reload"])
     run([L.systemctl, "enable", "--quiet", L.unit])
     run([L.systemctl, "restart", L.unit])
@@ -442,9 +453,11 @@ def remove(L: Layout) -> None:
         remove_network(L, found["Name"])
     if os.path.exists(f"{L.unit_dir}/{L.unit}"):
         run([L.systemctl, "disable", "--now", "--quiet", L.unit])
-    for path in (f"{L.unit_dir}/{L.unit}", L.rules):
+    for path in (f"{L.unit_dir}/{L.dropin}", f"{L.unit_dir}/{L.unit}", L.rules):
         with contextlib.suppress(FileNotFoundError):
             os.unlink(path)
+    with contextlib.suppress(OSError):  # others may have settings there too
+        os.rmdir(os.path.dirname(f"{L.unit_dir}/{L.dropin}"))
     run([L.systemctl, "daemon-reload"])
     for family in ("inet", "bridge"):
         run([L.nft, f"table {family} {L.table}; delete table {family} {L.table}"])

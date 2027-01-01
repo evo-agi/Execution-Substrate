@@ -66,15 +66,15 @@ through, and may leave the decision to this table.
 
 - `apply` brings the host to the settings and can be repeated. It loads the
   rules first and makes the networks after them. It changes no network that a
-  run uses: it says so and stops, before it has changed anything else.
+  run uses: it says so and stops, and the old rules stay in force.
 - `check` changes nothing. It compares the rules in the kernel with what the
   kernel makes of the settings, and each network with its settings.
 - `remove` takes the networks, the rules and the unit away again.
 
 The unit `execution-substrate-egress-lanes.service` loads the rules when the
-host starts, before Docker and Nomad. Whoever starts, restarts or reloads
-`nftables.service` empties every table of the host. The unit then loads the
-rules again.
+host starts, before Docker and Nomad. `nftables.service` empties every table of
+the host when it starts, reloads or stops. So `apply` gives that unit an
+addition that loads the rules of the lanes again right after.
 
 ## 4. What it relies on
 
@@ -84,4 +84,6 @@ rules again.
 - The host's resolvers are those in `/etc/resolv.conf` at the time of `apply`.
   When they change, the service can look up no name until `apply` runs again,
   and `check` says that the rules differ.
-- Who is root on the host can take everything here away.
+- Who is root on the host can take everything here away, for example with
+  `nft flush ruleset`. `check` finds that. It is the check that the contract asks
+  for before each run (section 4, item 7).
