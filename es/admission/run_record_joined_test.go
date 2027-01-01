@@ -659,8 +659,27 @@ func TestRunRecordJoinedLostDatabaseUsesJobMetaAgain(t *testing.T) {
 	if got := standIn.metaSubmitter(runID); got != testGrantCaller {
 		t.Fatalf("job meta submitter = %q, want %q", got, testGrantCaller)
 	}
+	type routeAnswer struct {
+		answer any
+		err    *Error
+	}
+	submitterAsks := func(service *Service) map[string]routeAnswer {
+		answers := map[string]routeAnswer{}
+		for _, route := range lifecycleRoutes {
+			answer, err := callSettled(t, route, service, testCallerContext(), runID)
+			if reflect.DeepEqual(err, executionNotFoundError()) {
+				t.Fatalf("the submitter's %s: %+v, and Nomad has the job", route.name, err)
+			}
+			answers[route.name] = routeAnswer{answer, err}
+		}
+		return answers
+	}
+	before := submitterAsks(fixture.service)
 	fixture.stopDatabase(t)
 	restarted := newJoinedRunRecordFixtureAt(t, newTestStateDir(t), standIn)
+	if after := submitterAsks(restarted.service); !reflect.DeepEqual(after, before) {
+		t.Fatalf("the submitter's answers after database loss = %+v, want those before it %+v", after, before)
+	}
 	status, err := restarted.service.Status(testCallerContext(), runID)
 	settleRunHandoffs(t, restarted.service)
 	if err != nil {

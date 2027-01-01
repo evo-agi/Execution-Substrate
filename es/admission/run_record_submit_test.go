@@ -550,6 +550,18 @@ func TestSubmitStoresNeverTakenForEveryReturnBeforeRegister(t *testing.T) {
 			}
 		})
 	}
+
+	// A few of the returns can't be made to happen from outside: a root that
+	// changes, or that can't be closed, between two steps. All of them leave
+	// through one deferred call, which stores never_taken unless ES has called
+	// Nomad. So nothing else may say that it has.
+	source := mustReadAdmissionSource(t, "submit.go")
+	const register = "\t_, submitErr := s.nomadClient.submitJob(ctx, jobSpec)\n\tsubmitJobCalled = true\n"
+	const deferred = "\t\t\tif !submitJobCalled {\n\t\t\t\tdecision.setRunHandoff(controlstate.HandoffNeverTaken)\n\t\t\t}\n"
+	if strings.Count(source, register) != 1 || strings.Count(source, deferred) != 1 || strings.Count(source, "submitJobCalled") != 3 {
+		t.Fatalf("submit.go names submitJobCalled %d times, want its start at false, the deferred call and the line after the call of Nomad",
+			strings.Count(source, "submitJobCalled"))
+	}
 }
 
 func TestSubmitRecordsHandoffOnlyWhenNomadAcceptedTheJob(t *testing.T) {
@@ -1415,4 +1427,37 @@ func TestPrepareAndRefusalsNeverWriteRunRecords(t *testing.T) {
 			t.Fatalf("record calls %+v, want one refusal append", calls)
 		}
 	})
+	for _, jobMode := range []string{"", "absent"} {
+		for _, kept := range []bool{false, true} {
+			for _, route := range lifecycleRoutes {
+				name := route.name + " about a run without a record"
+				if jobMode == "absent" {
+					name += " or a job"
+				}
+				if kept {
+					name += ", result kept"
+				}
+				t.Run(name, func(t *testing.T) {
+					records, nomad := newAccessRunRecords(), newAccessNomad()
+					if jobMode != "" {
+						nomad.jobMode = jobMode
+					}
+					fixture := newAccessRouteFixtureWithoutKeptResult
+					if kept {
+						fixture = newAccessRouteFixture
+					}
+					service, locator := fixture(t, records, nomad)
+					_, err := callSettled(t, route, service, testCallerContext(), locator.RunID)
+					t.Logf("%s: %+v", name, err)
+					admitCalls, runCalls, _, setCalls := records.snapshot()
+					if admitCalls != 0 || len(setCalls) != 0 {
+						t.Fatalf("%d AdmitRun calls and the SetHandoff calls %+v, want none", admitCalls, setCalls)
+					}
+					if len(runCalls) != 1 {
+						t.Fatalf("control: %s read the run records %d times, want once", route.name, len(runCalls))
+					}
+				})
+			}
+		}
+	}
 }
