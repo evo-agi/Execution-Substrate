@@ -10,9 +10,12 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
+	"unicode"
 )
 
 const (
@@ -284,14 +287,15 @@ func TestRemoteAlphaUpgradeESPutBackStateRefusals(t *testing.T) {
 		}
 	}
 	// installES puts a program in ES's place that runs script, with the real
-	// ES as $real and the new database's folder as $new.
+	// ES as $real, the new database's folder as $new, and the two folders of
+	// the test, which the command doesn't tell it.
 	installES := func(script string) func(*testing.T, *putBackStateHost) []string {
 		return func(t *testing.T, h *putBackStateHost) []string {
 			real := filepath.Join(t.TempDir(), "es")
 			if err := os.WriteFile(real, es, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			h.write(putBackStateESBinary, fmt.Sprintf("#!/bin/sh\nset -e\nreal='%s'\nnew=\"$(dirname \"$4\")/state\"\n%s\n", real, script), 0o755)
+			h.write(putBackStateESBinary, fmt.Sprintf("#!/bin/sh\nset -e\nreal='%s' FAKE_STATE='%s' FAKE_HOST_ROOT='%s'\nnew=\"$(dirname \"$4\")/state\"\n%s\n", real, h.state, h.root, script), 0o755)
 			return nil
 		}
 	}
@@ -334,6 +338,10 @@ func TestRemoteAlphaUpgradeESPutBackStateRefusals(t *testing.T) {
 		{"egs.json has its revision under a key that Go takes too", setEGS(`{"publication": {"update_revision": 12, "Update_revision": 20}}`), "cannot read /etc/execution-substrate/egs.json (it has the key 'Update_revision'"},
 		{"egs.json's revision is true", setEGS(`{"publication": {"update_revision": true}}`), noRevision},
 		{"no es.json", func(t *testing.T, h *putBackStateHost) []string { remove(t, h.path(dropProfileESConfig)); return nil }, "cannot read /etc/execution-substrate/es.json ("},
+		{"es.json has state.dir under a key that Go takes too", func(t *testing.T, h *putBackStateHost) []string {
+			setState(map[string]any{"dir": "/" + putBackStateDir, "Dir": "/var/lib/other"})(t, h)
+			return nil
+		}, "cannot read /etc/execution-substrate/es.json (it has the key 'Dir'"},
 		{"es.json without state", setState(nil), noState},
 		{"es.json without state.dir", setState(map[string]any{}), noState},
 		{"a relative state.dir", setState(map[string]any{"dir": "var/lib/es-state"}), noState},
@@ -356,7 +364,7 @@ func TestRemoteAlphaUpgradeESPutBackStateRefusals(t *testing.T) {
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
     db.execute("CREATE TABLE es_floor (name, value)")
-    db.execute("INSERT INTO es_floor VALUES ('egs_trust_sequence', 'nine')")
+    db.execute("INSERT INTO es_floor VALUES ('egs_trust_sequence', ?)", ("nine\x1b[2J\n",))
 `, filepath.Join(h.path(putBackStateDir), database))
 			return nil
 		}, "cannot read the trust floor of the database in /var/lib/es-state (\"invalid literal"},
@@ -425,11 +433,19 @@ with sqlite3.connect(sys.argv[1]) as db:
 			}
 			return nil
 		}, "es state restore of the installed ES failed on a copy of "},
+		// What ES starts ends with it, or this run would wait for it.
+		{"a signal", installES(`kill -TERM "$PPID"; sleep 60 & wait`), "signal 15 ended the command"},
+		{"a terminal that hangs up", installES(`kill -HUP "$PPID"; sleep 60 & wait`), "signal 1 ended the command"},
+		{"Ctrl-C", installES(`kill -INT "$PPID"; sleep 60 & wait`), "signal 2 ended the command"},
 		{"ES stops after the restore", installES(`"$real" "$@"; exit 7`), "es state restore of the installed ES failed on a copy of "},
 		// At this moment the folder of state.dir is the one with the floor 9,
 		// and the copy is under no name that es.json knows.
 		{"ES looks around", installES(`[ "$1 $2 $3 $5 $6" = 'state restore -config -trust-floor 12' ]; test -s "$new/` + database + `"; ` +
-			`test -d "$FAKE_HOST_ROOT/` + putBackStateDir + `"; ls "$FAKE_HOST_ROOT/var/lib" >&2; exit 1`), "es-state\nes-state.putting-back-"},
+			`test -d "$FAKE_HOST_ROOT/` + putBackStateDir + `"; ls "$FAKE_HOST_ROOT/var/lib" >&2; exit 1`), `'es-state\nes-state.putting-back-`},
+		// ES's messages can hold names out of the database, which ES's user can
+		// write: here one that clears the screen and looks like a report.
+		{"ES's message has a text for the terminal", installES(`printf '\033[2J\n{"state_dir": "x"}\033[8m \377' >&2; exit 1`),
+			`: '\x1b[2J\n{"state_dir": "x"}\x1b[8m \\xff'; nothing was changed`},
 		{"no ES", func(t *testing.T, h *putBackStateHost) []string { remove(t, h.path(putBackStateESBinary)); return nil }, "No such file or directory"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -439,12 +455,27 @@ with sqlite3.connect(sys.argv[1]) as db:
 				args = []string{"--from", h.copy, "--trust-floor", "12"}
 			}
 			before := h.snapshot()
-			stdout, stderr, code := h.run(append([]string{"put-back-state"}, args...)...)
+			cmd := h.command(append([]string{"put-back-state"}, args...)...)
+			var out, errs strings.Builder
+			cmd.Stdout, cmd.Stderr = &out, &errs
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			late := time.AfterFunc(40*time.Second, func() {
+				t.Error("the command still runs after 40 seconds")
+				cmd.Process.Kill()
+			})
+			_ = cmd.Wait()
+			late.Stop()
+			stdout, stderr, code := out.String(), errs.String(), cmd.ProcessState.ExitCode()
 			if code != 1 || stdout != "" || !strings.HasPrefix(stderr, "remote alpha ES upgrade refused: ") || !strings.HasSuffix(stderr, "nothing was changed\n") {
 				t.Errorf("exit %d, stdout %q, stderr %q, want a refusal that changed nothing", code, stdout, stderr)
 			}
 			if !strings.Contains(strings.ReplaceAll(stderr, h.root, ""), c.want) {
 				t.Errorf("the refusal is %q, want %q in it", stderr, c.want)
+			}
+			if strings.ContainsFunc(strings.TrimSuffix(stderr, "\n"), unicode.IsControl) {
+				t.Errorf("the refusal tells the terminal what to do: %q", stderr)
 			}
 			after := h.snapshot()
 			for _, shared := range []string{"run", dropProfileLock} {
@@ -489,18 +520,72 @@ def watched(source, target):
 os.rename = watched
 if how in ("as root", "with an account for ES"):
     ids = os.getuid(), os.getgid()
-    es_ids = ids if how == "as root" else (65534, 65534)
+    es_ids = (65533 if how == "as root" else 65534, 65534)
     up.test_mode, up.root_ids, up.user_ids = (lambda: False), (lambda: ids), (lambda name: es_ids if name == "es" else None)
-    chown = os.chown
+if how == "as root":
+    # The steps that give a folder or a file to ES's user, and the exchange.
+    # No owner changes, so this runs as any user.
+    opened = {}
 
-    def told(path, uid, gid, **options):
-        with open(os.path.join(os.environ["FAKE_STATE"], "chown"), "a") as log:
-            print(os.path.basename(path), options, file=log)
-        chown(path, uid, gid, **options)
-    os.chown = told
+    def log(*words):
+        with open(os.path.join(os.environ["FAKE_STATE"], "steps"), "a") as steps:
+            print(*words, file=steps)
+
+    def chown(path, uid, gid, **options):
+        log("chown", os.path.basename(path), *({ids[0]: "root", 65533: "es"}.get(uid, uid), {ids[1]: "root", 65534: "es"}.get(gid, gid)), options)
+
+    def opening(path, *args, real=os.open, **options):
+        fd = real(path, *args, **options)
+        opened[fd] = os.path.basename(path)
+        return fd
+
+    def closing(fd, real=os.close):
+        opened.pop(fd, None)
+        real(fd)
+
+    def sync(fd, real=os.fsync):
+        if fd in opened:
+            log("fsync", opened[fd])
+        real(fd)
+
+    def chmod(path, mode, real=os.chmod):
+        log("chmod", os.path.basename(path), f"{mode:04o}")
+        real(path, mode)
+
+    def renaming(source, target, real=os.rename):
+        log("rename", os.path.basename(source), os.path.basename(target))
+        real(source, target)
+    os.chown, os.open, os.close, os.fsync, os.chmod, os.rename = chown, opening, closing, sync, chmod, renaming
 if how == "short time limits":
     run = up.run
-    up.run = lambda args, timeout=120: run(args, timeout=min(timeout, 1))
+    up.run = lambda args, timeout=120, **options: run(args, timeout=min(timeout, 1), **options)
+if how == "folders too deep for rmtree":
+    def give_up(path, ignore_errors=False):
+        raise RecursionError
+    up.shutil.rmtree = give_up
+if how == "a signal at the end":
+    def slow(path, real=up.shutil.rmtree, **options):
+        os.kill(os.getpid(), signal.SIGTERM)
+        real(path, **options)
+    up.shutil.rmtree = slow
+if how == "a signal while the floor is read":
+    up.READ_TRUST_FLOOR = f"""
+import os, signal, time
+with open({os.path.join(os.environ["FAKE_STATE"], "reader")!r}, "w") as out:
+    out.write(str(os.getpid()))
+os.kill(os.getppid(), signal.SIGTERM)
+time.sleep(60)
+"""
+if how == "the held folder":
+    source = sys.argv[sys.argv.index("--from") + 1]
+
+    def swapping(path, flags, *args, real=os.open, **options):
+        fd = real(path, flags, *args, **options)
+        if path == source and flags & os.O_DIRECTORY:
+            rename(source, source + ".real")
+            rename(source + ".other", source)
+        return fd
+    os.open = swapping
 if how == "another account's parents":
     up.root_ids = lambda: (os.getuid() + 1, os.getgid())
 if how == "a swap":
@@ -567,15 +652,67 @@ func TestRemoteAlphaUpgradeESPutBackStateExchange(t *testing.T) {
 		h := newPutBackStateHost(t, es)
 		h.write(putBackStateESBinary, "#!/bin/sh\nexec sleep 60\n", 0o755)
 		before := h.snapshot()
-		if out, code := drivePutBackState(t, h, "short time limits"); code != 1 || !strings.HasSuffix(out, "/es state restore did not finish within 1 s; nothing was changed\n") {
+		if out, code := drivePutBackState(t, h, "short time limits"); code != 1 || !strings.HasSuffix(out, "/es state restore did not finish within 1 s; nothing was changed\n") ||
+			!strings.Contains(out, "refused: es state restore: ") {
 			t.Errorf("exit %d: %s", code, out)
 		}
 		assertRestored(t, before, h.snapshot())
+	})
+	t.Run("a signal while the floor is read", func(t *testing.T) {
+		h := newPutBackStateHost(t, es)
+		before := h.snapshot()
+		if out, code := drivePutBackState(t, h, "a signal while the floor is read"); code != 1 || !strings.HasSuffix(out, "refused: signal 15 ended the command; nothing was changed\n") {
+			t.Errorf("exit %d: %s", code, out)
+		}
+		assertRestored(t, before, h.snapshot())
+		reader, err := strconv.Atoi(mustRead(t, filepath.Join(h.state, "reader")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Kill(reader, 0); err != syscall.ESRCH {
+			t.Errorf("the program that reads the floor still runs: %v", err)
+		}
+	})
+	t.Run("a signal while a refusal cleans up", func(t *testing.T) {
+		h := newPutBackStateHost(t, es)
+		h.write(putBackStateESBinary, "#!/bin/sh\nexit 1\n", 0o755)
+		before := h.snapshot()
+		if out, code := drivePutBackState(t, h, "a signal at the end"); code != 1 || !strings.Contains(out, "es state restore of the installed ES failed") || !strings.HasSuffix(out, "nothing was changed\n") {
+			t.Errorf("exit %d: %s", code, out)
+		}
+		assertRestored(t, before, h.snapshot())
+	})
+	// Its owner can put another folder in the copy's place once it is open.
+	t.Run("another folder in the copy's place", func(t *testing.T) {
+		h := newPutBackStateHost(t, es)
+		if err := os.CopyFS(h.copy+".other", os.DirFS(h.path(putBackStateDir))); err != nil {
+			t.Fatal(err)
+		}
+		if out, code := drivePutBackState(t, h, "the held folder"); code != 0 || !strings.Contains(out, "(restored 3, given 12)") {
+			t.Errorf("exit %d: %s, want the database of the folder that was opened, with the floor 3", code, out)
+		}
 	})
 	t.Run("signals between the renames", func(t *testing.T) {
 		h := newPutBackStateHost(t, es)
 		if out, code := drivePutBackState(t, h, "signals"); code != 0 {
 			t.Errorf("exit %d: %s", code, out)
+		}
+		if got := stateOf(t, h.path(putBackStateDir)); got != "epoch 2, floor 12" {
+			t.Errorf("the database in place has %s", got)
+		}
+	})
+	// ES's user owns two of the folders that the command removes at the end.
+	// Up to Python 3.12, rmtree gives up on about a thousand inside each other.
+	t.Run("folders that can't be removed", func(t *testing.T) {
+		h := newPutBackStateHost(t, es)
+		inUse := filesIn(t, h.path(putBackStateDir))
+		out, code := drivePutBackState(t, h, "folders too deep for rmtree")
+		var report putBackStateReport
+		if err := json.Unmarshal([]byte(out), &report); code != 0 || err != nil {
+			t.Fatalf("exit %d: %s", code, out)
+		}
+		if got := filesIn(t, report.Replaced); !reflect.DeepEqual(got, inUse) {
+			t.Error("the report names another folder than the one that was in use")
 		}
 		if got := stateOf(t, h.path(putBackStateDir)); got != "epoch 2, floor 12" {
 			t.Errorf("the database in place has %s", got)
@@ -618,24 +755,33 @@ func TestRemoteAlphaUpgradeESPutBackStateExchange(t *testing.T) {
 	// The fake setpriv stands in for the change of the account.
 	t.Run("as ES's user", func(t *testing.T) {
 		h := newPutBackStateHost(t, es)
-		fake := "#!/bin/sh\necho \"$*\" >> \"$FAKE_STATE/setpriv\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"
+		fake := "#!/bin/sh\ncd '" + h.state + "'\necho \"$*\" >> setpriv\n{ echo \"in $OLDPWD\"; env | grep -Ev '^(PWD|OLDPWD|SHLVL|_)=' | sort; } >> handed-over\n" +
+			"while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"
 		if err := os.WriteFile(filepath.Join(h.bin, "setpriv"), []byte(fake), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if out, code := drivePutBackState(t, h, "as root"); code != 0 {
 			t.Fatalf("exit %d: %s", code, out)
 		}
-		account := fmt.Sprintf("--reuid=%d --regid=%d --init-groups -- ", os.Getuid(), os.Getgid())
+		const account = "--reuid=65533 --regid=65534 --init-groups -- "
 		want := regexp.MustCompile(`(?s)^` + account + `\S*python\S* -I -c \nimport contextlib, sqlite3, sys\n.*/in-use/es-state\.sqlite3\n` +
 			account + regexp.QuoteMeta(h.path(putBackStateESBinary)) + ` state restore -config \S+ -trust-floor 12\n$`)
 		if got := mustRead(t, filepath.Join(h.state, "setpriv")); !want.MatchString(got) {
 			t.Errorf("setpriv got %q, want %q", got, want)
 		}
-		// Once ES's user has the folder, that user can put a link in it.
-		const database, asItIs = "es-state.sqlite3 {'follow_symlinks': False}\n", " {'follow_symlinks': False}\n"
-		order := regexp.MustCompile(`^es-state\.putting-back-\S+ \{\}\n` + regexp.QuoteMeta(database+"in-use"+asItIs+database+"state"+asItIs+"es.json {}\n") + `$`)
-		if got := mustRead(t, filepath.Join(h.state, "chown")); !order.MatchString(got) {
-			t.Errorf("the new folders got their owner in this order:\n%s\nwant %s", got, order)
+		// ES's user can look at both in its own programs.
+		const handed = "in /\nLC_ALL=C.UTF-8\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\n"
+		if got := mustRead(t, filepath.Join(h.state, "handed-over")); got != handed+handed {
+			t.Errorf("the two programs start with the folder and the environment\n%s\nwant twice\n%s", got, handed)
+		}
+		// Once ES's user has a folder, that user can put a link in it. What lies
+		// around its two folders stays root's, and ES's group can read it.
+		const in = "chown es-state.sqlite3 es es {'follow_symlinks': False}\nchown "
+		want = regexp.MustCompile(`^chown (es-state\.putting-back-\S+) root es \{\}\nchmod \S+ 0750\n` + regexp.QuoteMeta(
+			in+"in-use es es {'follow_symlinks': False}\n"+in+"state es es {'follow_symlinks': False}\n"+
+				"fsync es.json\nchown es.json root es {}\nchmod es.json 0640\n") + `rename es-state (es-state\.replaced-\S+)\nrename state es-state\nfsync lib\n$`)
+		if got := mustRead(t, filepath.Join(h.state, "steps")); !want.MatchString(got) {
+			t.Errorf("the steps were\n%s\nwant\n%s", got, want)
 		}
 	})
 }
@@ -663,7 +809,7 @@ with open(sys.argv[1], "xb") as out:
 `, path, named)
 	}
 	// Newer releases of SQLite leave alone what a journal like this names.
-	const done = `"es": "as 65534 65534"`
+	const done = `"es": "as 65534 65534 in / with LC_ALL PATH"`
 	for _, c := range []struct {
 		name  string
 		plant func(t *testing.T, beside, esJSON string)
@@ -704,7 +850,7 @@ try:
         db.execute("UPDATE es_floor SET value = ?", sys.argv[6:])
 except sqlite3.Error as exc:
     sys.exit(str(exc))
-print("as", os.getuid(), os.getgid())
+print("as", os.getuid(), os.getgid(), "in", os.getcwd(), "with", *sorted(os.environ))
 `, 0o755)
 				h.bin = t.TempDir()
 				if err := os.WriteFile(filepath.Join(h.bin, "systemctl"), []byte("#!/bin/sh\necho inactive\n"), 0o755); err != nil {

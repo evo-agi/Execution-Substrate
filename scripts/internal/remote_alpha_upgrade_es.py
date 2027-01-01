@@ -1095,19 +1095,20 @@ class Completed:
         self.args, self.returncode, self.stdout, self.stderr = args, returncode, stdout, stderr
 
 
-def run(args, env=None, timeout=120, check=False, cwd=None, umask=-1):
+def run(args, env=None, timeout=120, check=False, cwd=None, umask=-1, errors=None):
     """Run a command in a process group of its own. When it times out, or a
     signal arrives before or while it starts, interrupts the wait, or arrives
     while descendants left after a normal exit are ended, the whole group is
     ended and drained before the exception goes on, so no descendant keeps
-    changing the host during a rollback. umask: the child's, when not -1."""
+    changing the host during a rollback. umask: the child's, when not -1.
+    errors: what to do with output that is not UTF-8, as open() has it."""
     proc = None
     drained = False
     try:
         try:
             with hold_interrupts():
                 proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE, text=True, env=env, cwd=cwd,
+                                        stderr=subprocess.PIPE, text=True, errors=errors, env=env, cwd=cwd,
                                         start_new_session=True, umask=umask)
             stdout, stderr = proc.communicate(timeout=timeout)
             if group_alive(proc.pid):
@@ -2058,7 +2059,7 @@ def health_after_restore():
 
 
 class Interrupted(Exception):
-    """SIGTERM, SIGHUP or SIGINT arrived during apply."""
+    """SIGTERM, SIGHUP or SIGINT arrived during apply or put-back-state."""
 
 
 INTERRUPT_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
@@ -2470,19 +2471,27 @@ def copy_state_for_es(source, folder, uid, gid):
         os.chown(path, uid, gid, follow_symlinks=False)
 
 
-def run_as_es(uid, gid, args, timeout):
-    account = [] if test_mode() else ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--"]
+# ES's user can read the environment of its own programs, and enter the folder
+# that they stand in. So they get neither from root.
+ES_USER_ENVIRONMENT = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8"}
+
+
+def run_as_es(uid, gid, step, args, timeout):
+    """Run a program as ES's user. What it says can come out of a file that
+    this user wrote: show it with !r or as JSON. step names it in a refusal."""
+    account = [] if test_mode() else [shutil.which("setpriv") or "setpriv", f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--"]
     try:
-        return run([*account, *args], timeout=timeout)
+        return run([*account, *args], env=ES_USER_ENVIRONMENT, cwd="/", timeout=timeout, errors="backslashreplace")
     except Refusal as exc:
-        raise Refusal(f"{exc}; nothing was changed")
+        raise Refusal(f"{step}: {exc}; nothing was changed")
 
 
 def trust_floor_in(source, folder, uid, gid):
     """The trust floor that the installation database in source holds. SQLite
     may have to take an unfinished write back first, so it reads a copy."""
     copy_state_for_es(source, folder, uid, gid)
-    done = run_as_es(uid, gid, [sys.executable, "-I", "-c", READ_TRUST_FLOOR, os.path.join(folder, STATE_DATABASE)], 120)
+    done = run_as_es(uid, gid, "reading the trust floor",
+                     [sys.executable, "-I", "-c", READ_TRUST_FLOOR, os.path.join(folder, STATE_DATABASE)], 120)
     if done.returncode != 0:
         raise ValueError(repr(done.stderr.strip()[-400:]))
     return int(done.stdout)
@@ -2513,6 +2522,16 @@ def cmd_put_back_state(args):
     start on a database that was put back without it. The database that was in
     use stays beside it. This starts nothing."""
     take_user_identity_lock()
+    for signum in INTERRUPT_SIGNALS:
+        signal.signal(signum, raise_interrupted)
+    try:
+        put_back_state(args)
+    except Interrupted as exc:
+        # put_back_state ignores signals from the first rename on.
+        raise Refusal(f"{exc} ended the command; nothing was changed")
+
+
+def put_back_state(args):
     doc = json.loads(read_config(ES_CONFIG, host(ES_CONFIG))[0])
     state_dir = doc["state"].get("dir") if isinstance(doc.get("state"), dict) else None
     if not isinstance(state_dir, str) or not clean_absolute(state_dir):
@@ -2550,10 +2569,11 @@ def cmd_put_back_state(args):
         write_new_file(config, render_json(doc))
         os.chown(config, root_ids()[0], gid)
         os.chmod(config, ES_CONFIG_MODE)
-        done = run_as_es(uid, gid, [host(ES_BINARY), "state", "restore", "-config", config, "-trust-floor", str(args.trust_floor)], 600)
+        done = run_as_es(uid, gid, "es state restore",
+                         [host(ES_BINARY), "state", "restore", "-config", config, "-trust-floor", str(args.trust_floor)], 600)
         if done.returncode != 0:
             raise Refusal(f"es state restore of the installed ES failed on a copy of {args.source}: "
-                          f"{(done.stderr or done.stdout).strip()[:400]}; nothing was changed")
+                          f"{(done.stderr or done.stdout).strip()[:400]!r}; nothing was changed")
         kept = unused_name(f"{folder}.replaced-")
         refuse_running_es()
         # A signal between the two renames would leave no folder in place.
@@ -2570,8 +2590,12 @@ def cmd_put_back_state(args):
     except OSError as exc:
         raise Refusal(f"cannot put {args.source} in the place of {state_dir} ({exc}); nothing was changed")
     finally:
+        ignore_interrupts()
         if stage is not None:
-            shutil.rmtree(stage, ignore_errors=True)
+            # ES's user can put folders in there, more inside each other than
+            # rmtree can follow. They stay then.
+            with contextlib.suppress(RecursionError):
+                shutil.rmtree(stage, ignore_errors=True)
     dir_fd = os.open(os.path.dirname(folder), os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(dir_fd)

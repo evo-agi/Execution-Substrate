@@ -8929,8 +8929,8 @@ It refuses, and puts nothing in place:
 - when `es state restore` fails; the refusal gives ES's own words.
 
 It needs room beside `state.dir` for a copy of each of the two databases. A run
-that is cut off can leave a folder `<state.dir>.putting-back-<random>`, which
-nothing uses: remove it.
+that is cut off, or that can't remove everything at its end, can leave a folder
+`<state.dir>.putting-back-<random>`, which nothing uses: remove it.
 When the host stops between the two renames, `state.dir` is missing and ES does
 not start: give the kept folder its name again, and run the command again. It
 holds the user identity helper's lock as `narrow-config` does.

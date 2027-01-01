@@ -493,6 +493,13 @@ func TestRemoteAlphaUpgradeESNarrowConfigRefusals(t *testing.T) {
 		{"the copy has a key in another case", func(t *testing.T, _ *upgradeHost, _ string) string {
 			return narrowConfigCopy(t, strings.Replace(narrower(t), "\"runtime_profiles\": {\n", "\"runtime_profiles\": {\n      \"Agent\": {},\n", 1))
 		}, "(it has the key 'Agent'; only lower-case ASCII keys are read)"},
+		{"the copy has such a key behind others", func(t *testing.T, _ *upgradeHost, _ string) string {
+			return narrowConfigCopy(t, strings.Replace(narrower(t), "\"port\": 8445", "\"port\": 8445, \"Port\": 1, \"z\": 1", 1))
+		}, "(it has the key 'Port'; only lower-case ASCII keys are read)"},
+		{"es.json has such a key", func(t *testing.T, h *upgradeHost, source string) string {
+			h.write(dropProfileESConfig, strings.Replace(mustRead(t, h.path(dropProfileESConfig)), "\"port\": 8445", "\"port\": 8445, \"Port\": 1", 1), 0o640)
+			return source
+		}, installed + "it has the key 'Port'; only lower-case ASCII keys are read)"},
 		// ES refuses a grant or a lane that stands twice, and would not start.
 		{"a grant twice", func(t *testing.T, _ *upgradeHost, _ string) string {
 			doc := narrowESConfig(t)
