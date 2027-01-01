@@ -463,6 +463,12 @@ type Service struct {
 	// executable. NewService sets it once, at start-up. Empty means the build
 	// has no release, and its admission content has no digest.
 	operationalRelease string
+	// godebugSet says ES was started with a non-empty GODEBUG environment
+	// variable. NewService reads it once, at start-up. A set value keeps the
+	// build's admission content without a digest, as an empty
+	// operationalRelease does, so the keyed path stays closed; the release
+	// still names the build in the record of admission decisions.
+	godebugSet bool
 
 	// trustFloor is the port to the trust floor in the installation
 	// database (es/controlstate). NewService opens it and sets it once. A
@@ -679,6 +685,7 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		nomadClient:                nomadClient,
 		admissionPolicyEvaluator:   admissionPolicyEvaluatorFromConfig(cfg.AdmissionPolicy),
 		operationalRelease:         operationalReleaseOf(debug.ReadBuildInfo, runningExecutableSHA256),
+		godebugSet:                 os.Getenv("GODEBUG") != "",
 		trustFloor:                 trustFloor,
 		decisions:                  trustFloor,
 		decisionConfig:             decisionConfigOf(cfg),
@@ -687,6 +694,9 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		trustFloorUnconfirmed: true,
 	}
 	service.decisionRelease = decisionReleaseOf(service.operationalRelease)
+	if service.godebugSet {
+		log.Print(godebugSetLog)
+	}
 	service.setTrustFloor(floor)
 	service.confirmTrustFloor(context.Background())
 	service.operational = admissionstate.New(service)

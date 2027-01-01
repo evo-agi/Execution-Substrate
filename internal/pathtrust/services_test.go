@@ -286,6 +286,7 @@ func TestESTakesACAFileFromItsEnvironment(t *testing.T) {
 // read for themselves.
 var environmentReads = map[string]string{
 	`es/config: os.Getenv("SSL_CERT_FILE")`: "TrustedPaths holds the file",
+	`es/admission: os.Getenv("GODEBUG")`:    "no path: when it is set, the keyed submit stays off",
 
 	`ags/app: tls.Config without RootCAs`: "of a server: it trusts ClientCAs",
 	`ars/app: tls.Config without RootCAs`: "of a server: it trusts ClientCAs",

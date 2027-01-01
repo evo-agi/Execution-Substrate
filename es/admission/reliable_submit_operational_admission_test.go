@@ -14,6 +14,7 @@ import (
 	"go/types"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime/debug"
@@ -3894,6 +3895,191 @@ func TestOperationalAdmissionNewServiceReadsTheBuildRelease(t *testing.T) {
 	}
 }
 
+const operationalGODEBUGHelperEnv = "ES_OPERATIONAL_GODEBUG_CHILD"
+
+// checkOperationalGODEBUGLog checks the start-up line that ES writes when
+// GODEBUG is not empty, and checks that the value never appears in it.
+func checkOperationalGODEBUGLog(t *testing.T, logs string, startValue string, wantOpen bool) {
+	t.Helper()
+	const wantLine = "es admission: GODEBUG is set in ES's environment, so the keyed submit stays off because of it; " +
+		"remove GODEBUG from ES's environment and restart ES to turn it on"
+	if wantOpen {
+		for line := range strings.Lines(logs) {
+			if strings.Contains(line, "GODEBUG") || strings.Contains(line, "keyed submit") {
+				t.Fatalf("a process started without GODEBUG logged %q", line)
+			}
+		}
+		return
+	}
+	requireLogLine(t, logs, wantLine)
+	for line := range strings.Lines(logs) {
+		if (strings.Contains(line, "GODEBUG") || strings.Contains(line, "keyed submit")) && line != wantLine+"\n" {
+			t.Fatalf("a process started with GODEBUG logged an extra line %q", line)
+		}
+	}
+	if len(startValue) > 1 && strings.Contains(logs, startValue) {
+		t.Fatalf("the log printed the GODEBUG value %q", startValue)
+	}
+}
+
+// TestOperationalAdmissionGODEBUGHelper runs in a child process of
+// TestOperationalAdmissionGODEBUGFromProcessStart. The parent starts it with
+// the GODEBUG value in its environment, so Go reads it at process start as it
+// does for ES. In any other run it does nothing.
+func TestOperationalAdmissionGODEBUGHelper(t *testing.T) {
+	if os.Getenv(operationalGODEBUGHelperEnv) != "1" {
+		return
+	}
+	startValue := os.Getenv("GODEBUG")
+	wantOpen := startValue == ""
+	logs := captureLog(t)
+	workspace := physicalTestTempDir(t)
+	cfg := newExecutionRootStartupTestConfig(t, filepath.Join(workspace, "stage"), filepath.Join(workspace, "results"))
+	cfg.Nomad = esconfig.NomadConfig{}
+	cfg.Execution = esconfig.ExecutionConfig{}
+	service, err := NewService(cfg)
+	if err != nil || service == nil {
+		t.Fatalf("control: NewService with GODEBUG=%q did not start: service=%t err=%v", startValue, service != nil, err)
+	}
+	t.Cleanup(func() {
+		if err := service.Close(); err != nil {
+			t.Errorf("close the Service: %v", err)
+		}
+	})
+	checkOperationalGODEBUGLog(t, logs.String(), startValue, wantOpen)
+	if got, want := service.operationalRelease, operationalReleaseOf(debug.ReadBuildInfo, runningExecutableSHA256); got != want {
+		t.Fatalf("NewService with GODEBUG=%q holds the release %q, want %q", startValue, got, want)
+	}
+	if got, want := service.decisionRelease, decisionReleaseOf(service.operationalRelease); !reflect.DeepEqual(got, want) {
+		t.Fatalf("NewService with GODEBUG=%q holds decision release %+v, want %+v", startValue, got, want)
+	}
+	if got, want := service.godebugSet, startValue != ""; got != want {
+		t.Fatalf("NewService with GODEBUG=%q holds godebugSet=%t, want %t", startValue, got, want)
+	}
+	// Make the Service otherwise able to hold admission content: a default test
+	// binary has no release, and macOS has no /proc/self/exe.
+	release := testOperationalRelease()
+	service.operationalRelease = release
+	if got := decisionReleaseOf(release); got == nil {
+		t.Fatal("a process started with GODEBUG set lost the build in the record of admission decisions")
+	}
+	trust := egscontract.RuntimeTrustPolicy{
+		SignerPolicy: egscontract.SignerPolicy{AllowedSigners: []string{"signer"}},
+	}
+	service.trustModel = &trust
+	service.trustModelVerified = true
+	service.trustModelOwner = service
+	service.provenanceVerifier = &ed25519Verifier{
+		algorithm: "ed25519",
+		keyID:     "test-key",
+		publicKey: make(ed25519.PublicKey, ed25519.PublicKeySize),
+	}
+	service.admissionPolicyEvaluator = admissionPolicyEvaluatorFromConfig(service.cfg.AdmissionPolicy)
+	digest := func() ([32]byte, bool) {
+		content, ok := service.operationalAdmissionContent()
+		if !ok {
+			return [32]byte{}, false
+		}
+		_, digest, _, ok := sequencedOperationalAdmission(content, content.Trust, 1)
+		return digest, ok
+	}
+	beforeDigest, beforeOpen := digest()
+	if beforeOpen != wantOpen {
+		t.Fatalf("GODEBUG=%q: admission content open=%t, want %t", startValue, beforeOpen, wantOpen)
+	}
+	if wantOpen && beforeDigest == [32]byte{} {
+		t.Fatal("control: open admission content has no digest")
+	}
+	if !wantOpen {
+		t.Logf("admission content refused: no digest with GODEBUG set")
+	}
+	if wantOpen {
+		if err := os.Setenv("GODEBUG", "x=1"); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if err := os.Unsetenv("GODEBUG"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	afterDigest, afterOpen := digest()
+	if afterOpen != beforeOpen || afterDigest != beforeDigest {
+		t.Fatalf("changing GODEBUG after NewService changed admission content: open %t->%t digest %x->%x",
+			beforeOpen, afterOpen, beforeDigest, afterDigest)
+	}
+	if wantOpen {
+		service.godebugSet = true
+		if _, open := service.operationalAdmissionContent(); open {
+			t.Fatal("setting godebugSet on the Service left its admission content open")
+		}
+		service.godebugSet = false
+	} else {
+		service.godebugSet = false
+		controlDigest, controlOpen := digest()
+		if !controlOpen || controlDigest == [32]byte{} {
+			t.Fatal("control: the same Service without godebugSet has no admission content")
+		}
+		service.godebugSet = true
+	}
+	checkOperationalGODEBUGLog(t, logs.String(), startValue, wantOpen)
+}
+
+// Every GODEBUG value was read at the start of a process, as Go reads it for
+// ES. Not set and empty keep the admission digest; x=1, a single space and a
+// value Go does not know close the keyed path without printing the value.
+func TestOperationalAdmissionGODEBUGFromProcessStart(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const unknownValue = "gotypesalias=canary-godebug-value"
+	var empty, xEqualsOne, space, unknown = "", "x=1", " ", unknownValue
+	rows := []struct {
+		name  string
+		value *string
+	}{
+		{"not set", nil},
+		{"empty", &empty},
+		{"x=1", &xEqualsOne},
+		{"single space", &space},
+		{"unknown value", &unknown},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			command := exec.CommandContext(ctx, self, "-test.run=^TestOperationalAdmissionGODEBUGHelper$", "-test.v", "-test.count=1")
+			command.Env = operationalGODEBUGChildEnv(row.value)
+			output, err := command.CombinedOutput()
+			if err != nil {
+				t.Fatalf("child with GODEBUG %s: %v\n%s", row.name, err, output)
+			}
+			if !strings.Contains(string(output), "--- PASS: TestOperationalAdmissionGODEBUGHelper") {
+				t.Fatalf("child with GODEBUG %s did not run the helper:\n%s", row.name, output)
+			}
+			if row.value != nil && len(*row.value) > 1 && strings.Contains(string(output), *row.value) {
+				t.Fatalf("child output printed the GODEBUG value %q:\n%s", *row.value, output)
+			}
+		})
+	}
+}
+
+func operationalGODEBUGChildEnv(value *string) []string {
+	env := make([]string, 0, len(os.Environ())+2)
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if key == "GODEBUG" || key == operationalGODEBUGHelperEnv {
+			continue
+		}
+		env = append(env, entry)
+	}
+	env = append(env, operationalGODEBUGHelperEnv+"=1")
+	if value != nil {
+		env = append(env, "GODEBUG="+*value)
+	}
+	return env
+}
+
 // The release NewService holds is the release of the binary's own build
 // information and its own executable, unchanged: the literal in NewService
 // passes runtime/debug.ReadBuildInfo and runningExecutableSHA256 straight to
@@ -4088,6 +4274,42 @@ func TestOperationalAdmissionBuildWithoutReleaseCannotCommissionOrAdvance(t *tes
 	unreleased.operationalRelease = f.service.operationalRelease
 	if err := unreleased.commissionOperationalAdmission(ctx, f.domain); err != nil {
 		t.Fatalf("control: the same Service with a release did not join: %v", err)
+	}
+}
+
+// A process started with a non-empty GODEBUG has no admission content: like a
+// build without a release, it neither commissions nor advances, the row is
+// unchanged, and the release still names the build in the admission record.
+func TestOperationalAdmissionGODEBUGSetCannotCommissionOrAdvance(t *testing.T) {
+	ctx := context.Background()
+	f := makeOperationalFixture(t, "")
+	before := operationalAdmissionRowAt(t, f)
+	closed, _ := operationalUncommissionedService(t, f, func(s *Service) { s.godebugSet = true })
+	if got := closed.operationalRelease; got == "" {
+		t.Fatal("control: the fixture Service has no release")
+	}
+	if got := decisionReleaseOf(closed.operationalRelease); got == nil {
+		t.Fatal("a process started with GODEBUG set has no build in the record of admission decisions")
+	}
+	if _, ok := closed.operationalAdmissionContent(); ok {
+		t.Fatal("a process started with GODEBUG set has admission content")
+	}
+	err := closed.commissionOperationalAdmission(ctx, f.domain)
+	if err != errOperationalAdmissionCommission {
+		t.Fatalf("commission with GODEBUG set: err=%v, want %v", err, errOperationalAdmissionCommission)
+	}
+	t.Logf("commission refused: %v", err)
+	err = closed.advanceOperationalAdmission(ctx, f.domain, before.Generation)
+	if err != errOperationalAdmissionCommission {
+		t.Fatalf("advance with GODEBUG set: err=%v, want %v", err, errOperationalAdmissionCommission)
+	}
+	t.Logf("advance refused: %v", err)
+	if row := operationalAdmissionRowAt(t, f); row != before || operationalInstalledView(closed).Installed() {
+		t.Fatalf("a process started with GODEBUG set changed the row or holds a view: %+v -> %+v", before, row)
+	}
+	closed.godebugSet = false
+	if err := closed.commissionOperationalAdmission(ctx, f.domain); err != nil {
+		t.Fatalf("control: the same Service without GODEBUG set did not commission: %v", err)
 	}
 }
 

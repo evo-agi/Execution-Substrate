@@ -149,6 +149,119 @@ var beforeStagingHandoffValidationForTest func(*stagingCustody)
 // recorded in the expected tree.
 var beforeStagingChildRegistrationStatForTest func(relativePath string, fd int, directory bool)
 
+// stagingStatForTest is nil in production. A test uses it to change what one
+// staging object reports, standing in for root, who alone can give an object
+// to another user.
+var stagingStatForTest func(folder string, name string, stat *unix.Stat_t)
+
+func applyStagingStatForTest(folder string, name string, stat *unix.Stat_t) {
+	if stagingStatForTest != nil {
+		stagingStatForTest(folder, name, stat)
+	}
+}
+
+const maximumStageLogNameBytes = 255
+
+// logStageRefusal writes one line for a refused staging try. folder is the
+// directory below the staging root, name is the entry in it and problem says
+// what is wrong with it. The name can have been written by another process, so
+// it is quoted and bounded. The line carries no key, request or caller.
+func logStageRefusal(folder string, name string, problem string) {
+	if len(name) > maximumStageLogNameBytes {
+		name = name[:maximumStageLogNameBytes]
+	}
+	log.Printf("es submit refused: staging folder %q has object %q: %s", folder, name, problem)
+}
+
+func stageObjectTypeName(mode uint32) string {
+	switch mode & unix.S_IFMT {
+	case unix.S_IFLNK:
+		return "a link"
+	case unix.S_IFIFO:
+		return "a pipe"
+	case unix.S_IFSOCK:
+		return "a socket"
+	case unix.S_IFCHR, unix.S_IFBLK:
+		return "a device"
+	case unix.S_IFDIR:
+		return "a folder"
+	case unix.S_IFREG:
+		return "a file"
+	default:
+		return "another kind of object"
+	}
+}
+
+func describeStageObject(observed custodyIdentity, wantType uint32, owner executionPlatformStateOwner,
+	device uint64, checkGID bool, checkMode bool, modeBits uint32) string {
+	if observed.Mode&unix.S_IFMT != wantType {
+		return stageObjectTypeName(observed.Mode) + " where " + stageObjectTypeName(wantType) + " belongs"
+	}
+	if wantType == unix.S_IFREG && observed.Links != 1 {
+		return "more than one name"
+	}
+	if observed.UID != owner.UID {
+		return "another owner"
+	}
+	if checkGID && observed.GID != owner.GID {
+		return "another group"
+	}
+	if observed.Device != device {
+		return "another device"
+	}
+	if checkMode && observed.Mode&0o7777 != modeBits&0o7777 {
+		return "another mode"
+	}
+	return "another object in its place"
+}
+
+func stageFolderBelowRoot(runID string, relativeDir string) string {
+	if relativeDir == "" {
+		return runID
+	}
+	return runID + "/" + relativeDir
+}
+
+func stageParentFolder(folder string) string {
+	parent := pathDir(folder)
+	if parent == "" {
+		return "."
+	}
+	return parent
+}
+
+func stageObjectAt(parentFD int, name string) (custodyIdentity, bool) {
+	var stat unix.Stat_t
+	if err := unix.Fstatat(parentFD, name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return custodyIdentity{}, false
+	}
+	return custodyIdentityFromStat(stat), true
+}
+
+func stageLookupProblem(err error) string {
+	if errors.Is(err, unix.ENOENT) {
+		return "missing"
+	}
+	return "it could not be looked at: " + err.Error()
+}
+
+func stageOpenProblem(parentFD int, name string, err error, wantType uint32,
+	owner executionPlatformStateOwner, device uint64) string {
+	if observed, ok := stageObjectAt(parentFD, name); ok {
+		return describeStageObject(observed, wantType, owner, device, true, false, 0)
+	}
+	if errors.Is(err, unix.ENOENT) {
+		return "missing"
+	}
+	return "it could not be opened: " + err.Error()
+}
+
+func logStageMismatch(folder string, name string, expected custodyIdentity,
+	observed custodyIdentity, owner executionPlatformStateOwner) {
+	problem := describeStageObject(observed, expected.Mode&unix.S_IFMT, owner, expected.Device, true, true, expected.Mode&0o7777)
+	logStageRefusal(folder, name, problem)
+}
+
 // stagedFileModes and stagedDirectoryModes return every mode staging gives
 // the entries it creates in a claimed run staging root. The configured-Submit
 // startup probe stages one entry of each (probeStagedEntries in
@@ -191,10 +304,15 @@ func stagedModeProbedAtStartup(modes []os.FileMode, mode os.FileMode) bool {
 // requires it, and retained result directories, which ES never gives an owner,
 // need it anyway. So ES refuses before any owner or mode change, and never
 // gives somebody else's directory to the roots' owner.
-func requireOpenedDirectoryOwnedByRootsUser(fd int, owner executionPlatformStateOwner, label string) error {
+// When where names a folder and an object, the refusal log names the owner
+// that the test seam reported for that object.
+func requireOpenedDirectoryOwnedByRootsUser(fd int, owner executionPlatformStateOwner, label string, where ...string) error {
 	var stat unix.Stat_t
 	if err := unix.Fstat(fd, &stat); err != nil {
 		return err
+	}
+	if len(where) == 2 {
+		applyStagingStatForTest(where[0], where[1], &stat)
 	}
 	if custodyIdentityFromStat(stat).UID != owner.UID {
 		return fmt.Errorf("%s does not belong to the execution roots' owning user", label)
@@ -575,12 +693,15 @@ func claimRunRoot(parent *qualifiedDirectory, runID string, owner executionPlatf
 	if err := unix.Fstatat(custody.parentFD, runID, &claimedStat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return failAfterCreation(fmt.Errorf("verify exclusive run staging claim: %w", err))
 	}
+	applyStagingStatForTest(".", runID, &claimedStat)
 	custody.rootIdentity = custodyIdentityFromStat(claimedStat)
 	if !custodyIdentityIsDirectory(custody.rootIdentity) || custody.rootIdentity.Device != custody.parentIdentity.Device {
+		logStageRefusal(".", runID, describeStageObject(custody.rootIdentity, unix.S_IFDIR, owner, custody.parentIdentity.Device, true, false, 0))
 		return failAfterCreation(fmt.Errorf("exclusive run staging claim has an invalid identity"))
 	}
 	rootFD, err := platformOpenAtNoFollow(custody.parentFD, runID, unix.O_RDONLY|unix.O_DIRECTORY, 0, true)
 	if err != nil {
+		logStageRefusal(".", runID, stageOpenProblem(custody.parentFD, runID, err, unix.S_IFDIR, owner, custody.parentIdentity.Device))
 		return failAfterCreation(err)
 	}
 	custody.rootFD = rootFD
@@ -589,6 +710,7 @@ func claimRunRoot(parent *qualifiedDirectory, runID string, owner executionPlatf
 		return failAfterCreation(err)
 	}
 	if !sameCustodyObject(custody.rootIdentity, custodyIdentityFromStat(openedStat)) {
+		logStageMismatch(".", runID, custody.rootIdentity, custodyIdentityFromStat(openedStat), owner)
 		return failAfterCreation(fmt.Errorf("exclusive run staging claim identity changed"))
 	}
 	if claim != newRunRoot {
@@ -599,7 +721,12 @@ func claimRunRoot(parent *qualifiedDirectory, runID string, owner executionPlatf
 			return failAfterCreation(fmt.Errorf("lock run staging root: %w", err))
 		}
 	}
-	if err := requireOpenedDirectoryOwnedByRootsUser(rootFD, owner, "claimed staging root"); err != nil {
+	if err := requireOpenedDirectoryOwnedByRootsUser(rootFD, owner, "claimed staging root", ".", runID); err != nil {
+		problem := describeStageObject(custody.rootIdentity, unix.S_IFDIR, owner, custody.parentIdentity.Device, true, false, 0)
+		if problem == "another object in its place" {
+			problem = "it could not be looked at: " + err.Error()
+		}
+		logStageRefusal(".", runID, problem)
 		return failAfterCreation(err)
 	}
 	if err := unix.Fchown(rootFD, owner.UID, owner.GID); err != nil {
@@ -612,6 +739,7 @@ func claimRunRoot(parent *qualifiedDirectory, runID string, owner executionPlatf
 	if err := unix.Fstat(rootFD, &rootStat); err != nil {
 		return failAfterCreation(err)
 	}
+	applyStagingStatForTest(".", runID, &rootStat)
 	custody.rootIdentity = custodyIdentityFromStat(rootStat)
 	if !custodyIdentityIsDirectory(custody.rootIdentity) ||
 		custody.rootIdentity.Links < 1 ||
@@ -619,6 +747,8 @@ func claimRunRoot(parent *qualifiedDirectory, runID string, owner executionPlatf
 		custody.rootIdentity.UID != owner.UID ||
 		custody.rootIdentity.GID != owner.GID ||
 		!sameCustodyRecordedMode(custody.rootIdentity.Mode, unix.S_IFDIR|uint32(stableStageDirMode)) {
+		logStageRefusal(".", runID, describeStageObject(custody.rootIdentity, unix.S_IFDIR, owner,
+			custody.parentIdentity.Device, true, true, uint32(stableStageDirMode)))
 		return failAfterCreation(fmt.Errorf("claimed staging root has an invalid identity"))
 	}
 	custody.expectedRoot = newCustodyExpectedDirectory(custody.rootIdentity)
@@ -668,6 +798,7 @@ func (custody *stagingCustody) ensureDirectory(relativePath string, mode os.File
 // claim has none of that name. relativePath is its path below the run root.
 // The caller closes the returned descriptor.
 func (custody *stagingCustody) ensureChildDirectory(parentFD int, parent *custodyExpectedNode, name string, relativePath string, mode os.FileMode) (int, *custodyExpectedNode, error) {
+	folder := stageFolderBelowRoot(custody.runID, pathDir(relativePath))
 	expected, known := parent.children[name]
 	if known && (!expected.isDirectory() || os.FileMode(expected.identity.Mode).Perm() != mode.Perm()) {
 		return -1, nil, fmt.Errorf("staging directory registration conflicts with an owned child")
@@ -675,11 +806,15 @@ func (custody *stagingCustody) ensureChildDirectory(parentFD int, parent *custod
 	if !known {
 		err := unix.Mkdirat(parentFD, name, uint32(mode.Perm()))
 		if err != nil && !(custody.takenOver && errors.Is(err, unix.EEXIST)) {
+			if observed, ok := stageObjectAt(parentFD, name); ok {
+				logStageRefusal(folder, name, describeStageObject(observed, unix.S_IFDIR, custody.owner, custody.rootIdentity.Device, true, false, 0))
+			}
 			return -1, nil, fmt.Errorf("exclusively create staging directory: %w", err)
 		}
 	}
 	directoryFD, err := platformOpenAtNoFollow(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY, 0, true)
 	if err != nil {
+		logStageRefusal(folder, name, stageOpenProblem(parentFD, name, err, unix.S_IFDIR, custody.owner, custody.rootIdentity.Device))
 		return -1, nil, err
 	}
 	keepOpen := false
@@ -692,14 +827,22 @@ func (custody *stagingCustody) ensureChildDirectory(parentFD int, parent *custod
 	if err := unix.Fstat(directoryFD, &stat); err != nil {
 		return -1, nil, err
 	}
+	applyStagingStatForTest(folder, name, &stat)
 	identity := custodyIdentityFromStat(stat)
 	if !custodyIdentityIsDirectory(identity) || identity.Device != custody.rootIdentity.Device {
+		logStageRefusal(folder, name, describeStageObject(identity, unix.S_IFDIR, custody.owner, custody.rootIdentity.Device, true, false, 0))
 		return -1, nil, fmt.Errorf("staging directory has an invalid identity")
 	}
 	if known && !sameCustodyObject(expected.identity, identity) {
+		logStageMismatch(folder, name, expected.identity, identity, custody.owner)
 		return -1, nil, fmt.Errorf("staging directory was replaced")
 	}
-	if err := requireOpenedDirectoryOwnedByRootsUser(directoryFD, custody.owner, "staging directory"); err != nil {
+	if err := requireOpenedDirectoryOwnedByRootsUser(directoryFD, custody.owner, "staging directory", folder, name); err != nil {
+		problem := describeStageObject(identity, unix.S_IFDIR, custody.owner, custody.rootIdentity.Device, true, false, 0)
+		if problem == "another object in its place" {
+			problem = "it could not be looked at: " + err.Error()
+		}
+		logStageRefusal(folder, name, problem)
 		return -1, nil, err
 	}
 	if err := unix.Fchown(directoryFD, custody.owner.UID, custody.owner.GID); err != nil {
@@ -714,18 +857,23 @@ func (custody *stagingCustody) ensureChildDirectory(parentFD int, parent *custod
 	if err := unix.Fstat(directoryFD, &stat); err != nil {
 		return -1, nil, err
 	}
+	applyStagingStatForTest(folder, name, &stat)
 	identity = custodyIdentityFromStat(stat)
+	modeBits := uint32(mode.Perm())
 	if !custodyIdentityIsDirectory(identity) ||
 		identity.Device != custody.rootIdentity.Device ||
 		identity.UID != custody.owner.UID ||
 		identity.GID != custody.owner.GID ||
-		!sameCustodyRecordedMode(identity.Mode, unix.S_IFDIR|uint32(mode.Perm())) {
+		!sameCustodyRecordedMode(identity.Mode, unix.S_IFDIR|modeBits) {
+		logStageRefusal(folder, name, describeStageObject(identity, unix.S_IFDIR, custody.owner,
+			custody.rootIdentity.Device, true, true, modeBits))
 		return -1, nil, fmt.Errorf("staging directory has an invalid identity")
 	}
 	if !known {
 		expected = newCustodyExpectedDirectory(identity)
 		parent.children[strings.Clone(name)] = expected
 	} else if !custody.validExpectedIdentity(expected.identity, identity) {
+		logStageMismatch(folder, name, expected.identity, identity, custody.owner)
 		return -1, nil, fmt.Errorf("staging directory registration changed")
 	}
 	keepOpen = true
@@ -760,12 +908,15 @@ func (custody *stagingCustody) writeFileWithHook(relativePath string, content []
 // directory of the claim that is open as parentFD. relativePath is its path
 // below the run root.
 func (custody *stagingCustody) createFile(parentFD int, parent *custodyExpectedNode, name string, relativePath string, content []byte, mode os.FileMode, afterCreate func(parentFD int, name string) error) error {
+	folder := stageFolderBelowRoot(custody.runID, pathDir(relativePath))
 	if _, exists := parent.children[name]; exists {
 		return fmt.Errorf("staging file is already owned")
 	}
 	fileFD, err := platformOpenAtNoFollow(parentFD, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, uint32(mode.Perm()), true)
 	if custody.takenOver && errors.Is(err, unix.EEXIST) {
-		fileFD, err = custody.reopenStagedFile(parentFD, name)
+		fileFD, err = custody.reopenStagedFile(parentFD, name, relativePath)
+	} else if err != nil {
+		logStageRefusal(folder, name, stageOpenProblem(parentFD, name, err, unix.S_IFREG, custody.owner, custody.rootIdentity.Device))
 	}
 	if err != nil {
 		return fmt.Errorf("exclusively create staging file: %w", err)
@@ -797,13 +948,17 @@ func (custody *stagingCustody) createFile(parentFD int, parent *custodyExpectedN
 	if err := unix.Fstat(fileFD, &stat); err != nil {
 		return err
 	}
+	applyStagingStatForTest(folder, name, &stat)
 	identity := custodyIdentityFromStat(stat)
+	modeBits := uint32(mode.Perm())
 	if !custodyIdentityIsRegular(identity) ||
 		identity.Links != 1 ||
 		identity.Device != custody.rootIdentity.Device ||
 		identity.UID != custody.owner.UID ||
 		identity.GID != custody.owner.GID ||
-		!sameCustodyRecordedMode(identity.Mode, unix.S_IFREG|uint32(mode.Perm())) {
+		!sameCustodyRecordedMode(identity.Mode, unix.S_IFREG|modeBits) {
+		logStageRefusal(folder, name, describeStageObject(identity, unix.S_IFREG, custody.owner,
+			custody.rootIdentity.Device, true, true, modeBits))
 		return fmt.Errorf("staging file has an invalid identity")
 	}
 	parent.children[strings.Clone(name)] = newCustodyExpectedFile(identity)
@@ -815,10 +970,13 @@ func (custody *stagingCustody) createFile(parentFD int, parent *custodyExpectedN
 // holds the right bytes is emptied too: they can be in memory only. When a sync
 // fails, Linux reports it once and keeps the bytes, so a later sync says
 // nothing about them, and ext4 can lose them even when they are written over.
-func (custody *stagingCustody) reopenStagedFile(parentFD int, name string) (int, error) {
+// relativePath is its path below the run root, for the refusal log.
+func (custody *stagingCustody) reopenStagedFile(parentFD int, name string, relativePath string) (int, error) {
+	folder := stageFolderBelowRoot(custody.runID, pathDir(relativePath))
 	// Opened for reading too, a pipe does not wait for a reader.
 	fd, err := platformOpenAtNoFollow(parentFD, name, unix.O_RDWR, 0, true)
 	if err != nil {
+		logStageRefusal(folder, name, stageOpenProblem(parentFD, name, err, unix.S_IFREG, custody.owner, custody.rootIdentity.Device))
 		return -1, err
 	}
 	fail := func(cause error) (int, error) {
@@ -829,9 +987,12 @@ func (custody *stagingCustody) reopenStagedFile(parentFD int, name string) (int,
 	if err := unix.Fstat(fd, &stat); err != nil {
 		return fail(err)
 	}
+	applyStagingStatForTest(folder, name, &stat)
 	identity := custodyIdentityFromStat(stat)
 	if !custodyIdentityIsRegular(identity) || identity.Links != 1 ||
 		identity.Device != custody.rootIdentity.Device || identity.UID != custody.owner.UID {
+		logStageRefusal(folder, name, describeStageObject(identity, unix.S_IFREG, custody.owner,
+			custody.rootIdentity.Device, false, false, 0))
 		return fail(fmt.Errorf("existing staging file has an invalid identity"))
 	}
 	if err := unix.Ftruncate(fd, 0); err != nil {
@@ -969,6 +1130,7 @@ func (custody *stagingCustody) openRegisteredDirectoryNode(relativePath string) 
 		return -1, nil, err
 	}
 	if !sameCustodyObject(custody.expectedRoot.identity, custodyIdentityFromStat(rootStat)) {
+		logStageMismatch(".", custody.rootName, custody.expectedRoot.identity, custodyIdentityFromStat(rootStat), custody.owner)
 		_ = unix.Close(currentFD)
 		return -1, nil, fmt.Errorf("staging root expected identity changed")
 	}
@@ -976,6 +1138,7 @@ func (custody *stagingCustody) openRegisteredDirectoryNode(relativePath string) 
 		return currentFD, custody.expectedRoot, nil
 	}
 	currentNode := custody.expectedRoot
+	folder := custody.rootName
 	for _, component := range strings.Split(relativePath, "/") {
 		expected, known := currentNode.children[component]
 		if !known || !expected.isDirectory() {
@@ -984,6 +1147,7 @@ func (custody *stagingCustody) openRegisteredDirectoryNode(relativePath string) 
 		}
 		nextFD, err := platformOpenAtNoFollow(currentFD, component, unix.O_RDONLY|unix.O_DIRECTORY, 0, true)
 		if err != nil {
+			logStageRefusal(folder, component, stageOpenProblem(currentFD, component, err, unix.S_IFDIR, custody.owner, custody.rootIdentity.Device))
 			_ = unix.Close(currentFD)
 			return -1, nil, err
 		}
@@ -993,7 +1157,9 @@ func (custody *stagingCustody) openRegisteredDirectoryNode(relativePath string) 
 			_ = unix.Close(currentFD)
 			return -1, nil, err
 		}
+		applyStagingStatForTest(folder, component, &stat)
 		if !sameCustodyObject(expected.identity, custodyIdentityFromStat(stat)) {
+			logStageMismatch(folder, component, expected.identity, custodyIdentityFromStat(stat), custody.owner)
 			_ = unix.Close(nextFD)
 			_ = unix.Close(currentFD)
 			return -1, nil, fmt.Errorf("staging directory was replaced")
@@ -1001,6 +1167,7 @@ func (custody *stagingCustody) openRegisteredDirectoryNode(relativePath string) 
 		_ = unix.Close(currentFD)
 		currentFD = nextFD
 		currentNode = expected
+		folder = folder + "/" + component
 	}
 	return currentFD, currentNode, nil
 }
@@ -1011,14 +1178,16 @@ type custodyExpectedChild struct {
 }
 
 // custodyHeldDirectory is one directory on the path from the claimed run root
-// down to where the handoff validation is: its name in its parent, its open
-// descriptor, its state when the validation entered it, and the directories
-// in it that the validation has not entered yet.
+// down to where the handoff validation is: its name in its parent, its path
+// below the staging root, its open descriptor, its state when the validation
+// entered it, and the directories in it that the validation has not entered
+// yet.
 type custodyHeldDirectory struct {
 	custodyExpectedChild
 	fd        int
 	entered   unix.Stat_t
 	remaining []custodyExpectedChild
+	folder    string
 }
 
 // revalidateBeforeHandoff compares the whole staged tree with what this claim
@@ -1042,7 +1211,7 @@ func (custody *stagingCustody) revalidateBeforeHandoff(ctx context.Context) erro
 		return err
 	}
 	root := custodyExpectedChild{name: custody.rootName, node: rootNode}
-	path := []custodyHeldDirectory{{custodyExpectedChild: root, fd: rootFD}}
+	path := []custodyHeldDirectory{{custodyExpectedChild: root, fd: rootFD, folder: custody.rootName}}
 	defer func() {
 		for _, directory := range path {
 			_ = unix.Close(directory.fd)
@@ -1060,11 +1229,11 @@ func (custody *stagingCustody) revalidateBeforeHandoff(ctx context.Context) erro
 		if count := len(current.remaining); count != 0 {
 			child := current.remaining[count-1]
 			current.remaining = current.remaining[:count-1]
-			childFD, err := custody.revalidateExpectedChildAt(current.fd, child.name, child.node)
+			childFD, err := custody.revalidateExpectedChildAt(current.fd, current.folder, child.name, child.node)
 			if err != nil {
 				return err
 			}
-			path = append(path, custodyHeldDirectory{custodyExpectedChild: child, fd: childFD})
+			path = append(path, custodyHeldDirectory{custodyExpectedChild: child, fd: childFD, folder: current.folder + "/" + child.name})
 			if err := custody.revalidateDirectoryChildren(&path[last+1]); err != nil {
 				return err
 			}
@@ -1099,10 +1268,13 @@ func (custody *stagingCustody) revalidateDirectoryChildren(directory *custodyHel
 	if !directory.node.isDirectory() {
 		return fmt.Errorf("staging expected tree contains a non-directory traversal node")
 	}
+	objectFolder := stageParentFolder(directory.folder)
 	if err := unix.Fstat(directory.fd, &directory.entered); err != nil {
 		return err
 	}
+	applyStagingStatForTest(objectFolder, directory.name, &directory.entered)
 	if !custody.validExpectedIdentity(directory.node.identity, custodyIdentityFromStat(directory.entered)) {
+		logStageMismatch(objectFolder, directory.name, directory.node.identity, custodyIdentityFromStat(directory.entered), custody.owner)
 		return fmt.Errorf("staging directory changed before handoff validation")
 	}
 
@@ -1115,8 +1287,14 @@ func (custody *stagingCustody) revalidateDirectoryChildren(directory *custodyHel
 		_ = unix.Close(enumerationFD)
 		return err
 	}
+	applyStagingStatForTest(objectFolder, directory.name, &enumerationStat)
 	if !platformStatSnapshotStable(directory.entered, enumerationStat) ||
 		!custody.validExpectedIdentity(directory.node.identity, custodyIdentityFromStat(enumerationStat)) {
+		if !custody.validExpectedIdentity(directory.node.identity, custodyIdentityFromStat(enumerationStat)) {
+			logStageMismatch(objectFolder, directory.name, directory.node.identity, custodyIdentityFromStat(enumerationStat), custody.owner)
+		} else {
+			logStageRefusal(objectFolder, directory.name, "the folder changed during the check")
+		}
 		_ = unix.Close(enumerationFD)
 		return fmt.Errorf("staging directory changed before handoff validation")
 	}
@@ -1125,12 +1303,12 @@ func (custody *stagingCustody) revalidateDirectoryChildren(directory *custodyHel
 		_ = unix.Close(enumerationFD)
 		return fmt.Errorf("open custody directory stream")
 	}
-	validationErr := validateExpectedDirectoryEntries(stream, directory.node.children, func(name string, expected *custodyExpectedNode) error {
+	validationErr := validateExpectedDirectoryEntries(directory.folder, stream, directory.node.children, func(name string, expected *custodyExpectedNode) error {
 		if expected.isDirectory() {
 			directory.remaining = append(directory.remaining, custodyExpectedChild{name: name, node: expected})
 			return nil
 		}
-		_, err := custody.revalidateExpectedChildAt(directory.fd, name, expected)
+		_, err := custody.revalidateExpectedChildAt(directory.fd, directory.folder, name, expected)
 		return err
 	})
 	closeStreamErr := stream.Close()
@@ -1144,19 +1322,29 @@ func (custody *stagingCustody) revalidateDirectoryChildren(directory *custodyHel
 // it was checked: it has not changed since the validation entered it, and its
 // name in the parent still leads to it.
 func (custody *stagingCustody) revalidateFinishedDirectory(parentFD int, directory *custodyHeldDirectory) error {
+	objectFolder := stageParentFolder(directory.folder)
 	var finished unix.Stat_t
 	if err := unix.Fstat(directory.fd, &finished); err != nil {
 		return err
 	}
+	applyStagingStatForTest(objectFolder, directory.name, &finished)
 	if !platformStatSnapshotStable(directory.entered, finished) ||
 		!custody.validExpectedIdentity(directory.node.identity, custodyIdentityFromStat(finished)) {
+		if !custody.validExpectedIdentity(directory.node.identity, custodyIdentityFromStat(finished)) {
+			logStageMismatch(objectFolder, directory.name, directory.node.identity, custodyIdentityFromStat(finished), custody.owner)
+		} else {
+			logStageRefusal(objectFolder, directory.name, "the folder changed during the check")
+		}
 		return fmt.Errorf("staging directory changed during handoff validation")
 	}
 	var visible unix.Stat_t
 	if err := unix.Fstatat(parentFD, directory.name, &visible, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		logStageRefusal(objectFolder, directory.name, stageLookupProblem(err))
 		return err
 	}
+	applyStagingStatForTest(objectFolder, directory.name, &visible)
 	if !sameCustodyObject(directory.node.identity, custodyIdentityFromStat(visible)) {
+		logStageMismatch(objectFolder, directory.name, directory.node.identity, custodyIdentityFromStat(visible), custody.owner)
 		return fmt.Errorf("staging directory was replaced during handoff validation")
 	}
 	return nil
@@ -1166,7 +1354,9 @@ type directoryEntryReader interface {
 	ReadDir(int) ([]os.DirEntry, error)
 }
 
-func validateExpectedDirectoryEntries(reader directoryEntryReader, expectedChildren map[string]*custodyExpectedNode, validateExpected func(name string, expected *custodyExpectedNode) error) error {
+func validateExpectedDirectoryEntries(folder string, reader directoryEntryReader,
+	expectedChildren map[string]*custodyExpectedNode,
+	validateExpected func(name string, expected *custodyExpectedNode) error) error {
 	remaining := make(map[string]*custodyExpectedNode, len(expectedChildren))
 	for name, expected := range expectedChildren {
 		remaining[name] = expected
@@ -1190,17 +1380,21 @@ func validateExpectedDirectoryEntries(reader directoryEntryReader, expectedChild
 
 		observed++
 		if observed > maximumObserved {
+			logStageRefusal(folder, entries[0].Name(), "a name too many")
 			return fmt.Errorf("staging directory contains an unexpected child")
 		}
 		name := entries[0].Name()
 		if name == "." || name == ".." || !validCustodyComponent(name) {
+			logStageRefusal(folder, name, "a malformed name")
 			return fmt.Errorf("staging directory contains a malformed child name")
 		}
 		expected, known := expectedChildren[name]
 		if !known {
+			logStageRefusal(folder, name, "a name too many")
 			return fmt.Errorf("staging directory contains an unexpected child")
 		}
 		if _, pending := remaining[name]; !pending {
+			logStageRefusal(folder, name, "the same name twice")
 			return fmt.Errorf("staging directory contains a duplicate child name")
 		}
 		delete(remaining, name)
@@ -1212,21 +1406,31 @@ func validateExpectedDirectoryEntries(reader directoryEntryReader, expectedChild
 		}
 	}
 	if len(remaining) != 0 {
+		missing := ""
+		for name := range remaining {
+			if missing == "" || name < missing {
+				missing = name
+			}
+		}
+		logStageRefusal(folder, missing, "missing")
 		return fmt.Errorf("staging directory is missing an expected child")
 	}
 	return nil
 }
 
-func (custody *stagingCustody) revalidateExpectedChildAt(parentFD int, name string, expected *custodyExpectedNode) (int, error) {
+func (custody *stagingCustody) revalidateExpectedChildAt(parentFD int, folder string, name string, expected *custodyExpectedNode) (int, error) {
 	if expected == nil || (!custodyIdentityIsRegular(expected.identity) && !expected.isDirectory()) {
 		return -1, fmt.Errorf("staging custody expected tree is incomplete")
 	}
 	var visibleBefore unix.Stat_t
 	if err := unix.Fstatat(parentFD, name, &visibleBefore, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		logStageRefusal(folder, name, stageLookupProblem(err))
 		return -1, err
 	}
+	applyStagingStatForTest(folder, name, &visibleBefore)
 	beforeIdentity := custodyIdentityFromStat(visibleBefore)
 	if !custody.validExpectedIdentity(expected.identity, beforeIdentity) {
+		logStageMismatch(folder, name, expected.identity, beforeIdentity, custody.owner)
 		return -1, fmt.Errorf("staging object changed before handoff")
 	}
 	flags := unix.O_RDONLY
@@ -1235,6 +1439,7 @@ func (custody *stagingCustody) revalidateExpectedChildAt(parentFD int, name stri
 	}
 	objectFD, err := platformOpenAtNoFollow(parentFD, name, flags, 0, true)
 	if err != nil {
+		logStageRefusal(folder, name, stageOpenProblem(parentFD, name, err, expected.identity.Mode&unix.S_IFMT, custody.owner, custody.rootIdentity.Device))
 		return -1, err
 	}
 	keepOpen := false
@@ -1245,18 +1450,24 @@ func (custody *stagingCustody) revalidateExpectedChildAt(parentFD int, name stri
 	}()
 	var opened unix.Stat_t
 	if err := unix.Fstat(objectFD, &opened); err != nil {
+		logStageRefusal(folder, name, stageLookupProblem(err))
 		return -1, err
 	}
+	applyStagingStatForTest(folder, name, &opened)
 	openedIdentity := custodyIdentityFromStat(opened)
 	if !custody.validExpectedIdentity(expected.identity, openedIdentity) || !sameCustodyObject(beforeIdentity, openedIdentity) {
+		logStageMismatch(folder, name, expected.identity, openedIdentity, custody.owner)
 		return -1, fmt.Errorf("staging object changed before handoff")
 	}
 	var visibleAfter unix.Stat_t
 	if err := unix.Fstatat(parentFD, name, &visibleAfter, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		logStageRefusal(folder, name, stageLookupProblem(err))
 		return -1, err
 	}
+	applyStagingStatForTest(folder, name, &visibleAfter)
 	afterIdentity := custodyIdentityFromStat(visibleAfter)
 	if !custody.validExpectedIdentity(expected.identity, afterIdentity) || !sameCustodyObject(openedIdentity, afterIdentity) {
+		logStageMismatch(folder, name, expected.identity, afterIdentity, custody.owner)
 		return -1, fmt.Errorf("staging object changed before handoff")
 	}
 	if expected.isDirectory() {
@@ -1291,6 +1502,7 @@ func (custody *stagingCustody) verifyRootIdentity() error {
 	if err := unix.Fstat(custody.rootFD, &stat); err != nil {
 		return err
 	}
+	applyStagingStatForTest(".", custody.rootName, &stat)
 	identity := custodyIdentityFromStat(stat)
 	if !sameCustodyObject(custody.rootIdentity, identity) ||
 		identity.Links < 1 ||
@@ -1298,6 +1510,8 @@ func (custody *stagingCustody) verifyRootIdentity() error {
 		identity.UID != custody.owner.UID ||
 		identity.GID != custody.owner.GID ||
 		!sameCustodyRecordedMode(custody.rootIdentity.Mode, identity.Mode) {
+		logStageRefusal(".", custody.rootName, describeStageObject(identity, unix.S_IFDIR, custody.owner,
+			custody.parentIdentity.Device, true, true, custody.rootIdentity.Mode&0o7777))
 		return fmt.Errorf("held staging root identity changed")
 	}
 	return nil
@@ -1322,9 +1536,12 @@ func (custody *stagingCustody) verifyVisibleRootIdentity() error {
 	}
 	var visibleStat unix.Stat_t
 	if err := unix.Fstatat(custody.parentFD, custody.rootName, &visibleStat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		logStageRefusal(".", custody.rootName, stageLookupProblem(err))
 		return err
 	}
+	applyStagingStatForTest(".", custody.rootName, &visibleStat)
 	if !sameCustodyObject(custody.rootIdentity, custodyIdentityFromStat(visibleStat)) {
+		logStageMismatch(".", custody.rootName, custody.rootIdentity, custodyIdentityFromStat(visibleStat), custody.owner)
 		return fmt.Errorf("visible staging root no longer names the held root")
 	}
 	return nil
@@ -1676,8 +1893,15 @@ func measureOperationalStage(c *stagingCustody, material resolvedExecutionMateri
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].path < entries[j].path })
 	var root unix.Stat_t
-	if qualifyOperationalStageParent(c.stagingRoot, c.parentIdentity, c.owner) != nil || unix.Fstat(c.rootFD, &root) != nil || uint32(root.Mode)&0o7777 != 0o750 ||
-		sync && (unix.Fsync(c.rootFD) != nil || unix.Fsync(c.parentFD) != nil) {
+	if qualifyOperationalStageParent(c.stagingRoot, c.parentIdentity, c.owner) != nil || unix.Fstat(c.rootFD, &root) != nil {
+		return nil, errPrivateReplayUnavailable
+	}
+	if uint32(root.Mode)&0o7777 != 0o750 {
+		logStageRefusal(".", c.runID, describeStageObject(custodyIdentityFromStat(root), unix.S_IFDIR, c.owner,
+			c.parentIdentity.Device, true, true, uint32(stableStageDirMode)))
+		return nil, errPrivateReplayUnavailable
+	}
+	if sync && (unix.Fsync(c.rootFD) != nil || unix.Fsync(c.parentFD) != nil) {
 		return nil, errPrivateReplayUnavailable
 	}
 	out := append([]byte("ESOHSTG2"), original[:]...)
@@ -1699,8 +1923,22 @@ func measureOperationalStage(c *stagingCustody, material resolvedExecutionMateri
 		out = append(out, digest[:]...)
 	}
 	var finalRoot unix.Stat_t
-	if c.revalidateBeforeHandoff(context.Background()) != nil || qualifyOperationalStageParent(c.stagingRoot, c.parentIdentity, c.owner) != nil ||
-		unix.Fstat(c.rootFD, &finalRoot) != nil || !platformStatSnapshotStable(root, finalRoot) {
+	if c.revalidateBeforeHandoff(context.Background()) != nil {
+		return nil, errPrivateReplayUnavailable
+	}
+	if qualifyOperationalStageParent(c.stagingRoot, c.parentIdentity, c.owner) != nil || unix.Fstat(c.rootFD, &finalRoot) != nil {
+		return nil, errPrivateReplayUnavailable
+	}
+	if !platformStatSnapshotStable(root, finalRoot) {
+		observed := custodyIdentityFromStat(finalRoot)
+		if !custodyIdentityIsDirectory(observed) || observed.Device != c.rootIdentity.Device ||
+			observed.UID != c.owner.UID || observed.GID != c.owner.GID ||
+			observed.Mode&0o7777 != uint32(stableStageDirMode) {
+			logStageRefusal(".", c.runID, describeStageObject(observed, unix.S_IFDIR, c.owner,
+				c.parentIdentity.Device, true, true, uint32(stableStageDirMode)))
+		} else {
+			logStageRefusal(".", c.runID, "the folder changed during the check")
+		}
 		return nil, errPrivateReplayUnavailable
 	}
 	return out, nil
@@ -1710,6 +1948,8 @@ func (c *stagingCustody) operationalStageEntry(entry operationalStageEntry, sync
 	fail := func() (custodyIdentity, [32]byte, error) {
 		return custodyIdentity{}, [32]byte{}, errPrivateReplayUnavailable
 	}
+	folder := stageFolderBelowRoot(c.runID, pathDir(entry.path))
+	name := pathBase(entry.path)
 	var digest [32]byte
 	var identity custodyIdentity
 	if entry.directory {
@@ -1719,6 +1959,9 @@ func (c *stagingCustody) operationalStageEntry(entry operationalStageEntry, sync
 		}
 		var info unix.Stat_t
 		statErr := unix.Fstat(fd, &info)
+		if statErr == nil {
+			applyStagingStatForTest(folder, name, &info)
+		}
 		var syncErr error
 		if sync {
 			syncErr = unix.Fsync(fd)
@@ -1728,6 +1971,7 @@ func (c *stagingCustody) operationalStageEntry(entry operationalStageEntry, sync
 		}
 		identity = custodyIdentityFromStat(info)
 		if !custodyIdentityIsDirectory(identity) {
+			logStageRefusal(folder, name, describeStageObject(identity, unix.S_IFDIR, c.owner, c.rootIdentity.Device, true, true, entry.mode))
 			return fail()
 		}
 	} else {
@@ -1739,13 +1983,35 @@ func (c *stagingCustody) operationalStageEntry(entry operationalStageEntry, sync
 			return fail()
 		}
 		actual, current, err := readStableRegularFileAt(fd, pathBase(entry.path), 262144, c.rootIdentity.Device)
-		if unix.Close(fd) != nil || err != nil || !bytes.Equal(actual, entry.bytes) {
+		var problem string
+		if err != nil || !bytes.Equal(actual, entry.bytes) {
+			if err == nil {
+				problem = "its content changed"
+			} else if observed, ok := stageObjectAt(fd, pathBase(entry.path)); ok {
+				problem = describeStageObject(observed, unix.S_IFREG, c.owner, c.rootIdentity.Device, true, true, entry.mode)
+				if problem == "another object in its place" {
+					problem = "it changed during the check"
+				}
+			} else {
+				problem = stageLookupProblem(err)
+			}
+		}
+		closeErr := unix.Close(fd)
+		if err != nil || closeErr != nil || !bytes.Equal(actual, entry.bytes) {
+			if err != nil || !bytes.Equal(actual, entry.bytes) {
+				logStageRefusal(folder, name, problem)
+			}
 			return fail()
 		}
 		identity = current
 		digest = sha256.Sum256(actual)
 	}
 	if identity.Mode&0o7777 != entry.mode || identity.Device != c.rootIdentity.Device || identity.UID != c.owner.UID || identity.GID != c.owner.GID {
+		wantType := uint32(unix.S_IFREG)
+		if entry.directory {
+			wantType = unix.S_IFDIR
+		}
+		logStageRefusal(folder, name, describeStageObject(identity, wantType, c.owner, c.rootIdentity.Device, true, true, entry.mode))
 		return fail()
 	}
 	return identity, digest, nil
