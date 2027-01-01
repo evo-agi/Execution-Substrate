@@ -274,6 +274,7 @@ type rotationHost struct {
 	state  string
 	helper string
 	env    []string
+	pid    int // of the rotation that runPausedAt started last
 }
 
 var rotationConfigPaths = map[string]string{
@@ -356,7 +357,9 @@ func newRotationHost(t *testing.T) *rotationHost {
 		if err := os.WriteFile(filepath.Join(h.state, "port-"+unit), []byte(strconv.Itoa(port)), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		start := exec.Command(filepath.Join(h.bin, "systemctl"), "restart", unit)
+		// Through bash: Linux refuses to start a file that another test's new
+		// process still has open for writing.
+		start := exec.Command("bash", filepath.Join(h.bin, "systemctl"), "restart", unit)
 		start.Dir = h.state
 		if out, err := start.CombinedOutput(); err != nil {
 			t.Fatalf("start the %s stand-in: %v %s", unit, err, out)
@@ -512,19 +515,24 @@ func (h *rotationHost) doc(name string) map[string]any {
 func (h *rotationHost) makeNextKeys() {
 	h.t.Helper()
 	for role := range rotationStorePaths {
-		h.editStore(role, func(d map[string]any) {
-			keys := d["signing_keys"].([]any)
-			if keys[len(keys)-1].(map[string]any)["name"] != h.doc(role)["signer"].(map[string]any)["key_name"] {
-				return
-			}
-			public, _, err := ed25519.GenerateKey(rand.Reader)
-			if err != nil {
-				h.t.Fatal(err)
-			}
-			d["signing_keys"] = append(keys, map[string]any{"name": fmt.Sprintf("%s-signing-%d", role, len(keys)+1),
-				"public_key_hex": hex.EncodeToString(public)})
-		})
+		keys := h.storeKeys(role)
+		if keys[len(keys)-1].(map[string]any)["name"] == h.doc(role)["signer"].(map[string]any)["key_name"] {
+			h.makeNextKey(role)
+		}
 	}
+}
+
+func (h *rotationHost) makeNextKey(role string) {
+	h.t.Helper()
+	public, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.editStore(role, func(d map[string]any) {
+		keys := d["signing_keys"].([]any)
+		d["signing_keys"] = append(keys, map[string]any{"name": fmt.Sprintf("%s-signing-%d", role, len(keys)+1),
+			"public_key_hex": hex.EncodeToString(public)})
+	})
 }
 
 // storeDoc is what vault_setup.sh wrote for role.
@@ -1933,6 +1941,9 @@ func TestSigningKeyRotationRefuses(t *testing.T) {
 			h.waitAccepting("egs", false)
 		}, "must all run", false, false},
 		{"ES does not answer", func(t *testing.T, h *rotationHost) { h.mark("unhealthy") }, "must all run", false, false},
+		{"AGS cannot sign, because the store is sealed", func(t *testing.T, h *rotationHost) {
+			h.markWith("health-body-8444", `{"status":"unhealthy","ready":false}`)
+		}, "must all run", false, false},
 		{"AGS uses the newest key", func(t *testing.T, h *rotationHost) {
 			h.editStore("ags", func(d map[string]any) { d["signing_keys"] = d["signing_keys"].([]any)[:1] })
 		}, "ags.json signs with ags-signing-1, the newest key in /etc/execution-substrate/secret-store/ags.json: make the next one with `scripts/vault_setup.sh configure --new-signing-key ags`", false, false},
