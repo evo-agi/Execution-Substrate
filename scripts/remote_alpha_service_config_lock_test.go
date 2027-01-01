@@ -252,7 +252,7 @@ var serviceConfigReaders = map[string]string{
 	"scripts/70_linux_setup.sh":                                        "names es.json in its closing advice",
 	"scripts/72_supported_local_setup.sh":                              "writes the configs of the supported-local environment, which no Remote Alpha tool changes",
 	"scripts/internal/control_plane.sh":                                "reads the supported-local proof's own es.json",
-	"scripts/internal/egress_lanes.py":                                 "reads the folder's egress-lanes.json and writes only its egress-lanes.nft",
+	"scripts/internal/egress_lanes.py":                                 "reads the folder's egress-lanes.json and writes only its egress-lanes.nft and egress-lanes-with-host.nft",
 	"scripts/internal/remote_alpha_deploy_es_binaries.sh":              "reads the configs",
 	"scripts/internal/remote_alpha_es_service_tls_renew.sh":            "reads the configs; renews certificate files",
 	"scripts/internal/remote_alpha_es_tls_status.py":                   "reads the configs",

@@ -345,9 +345,10 @@ def twice(hook: str, rules: list[str]) -> list[str]:
 
     While the kernel loads the rules, the old chains and the new ones stand side
     by side, the new ones in front, and all at once the new rules count in place
-    of the old ones. A packet can pass the new chain before that moment and the
-    old one after it, and then neither drops it. The second new chain is behind
-    both, so its rules count by then."""
+    of the old ones. A packet can pass the new chain before that moment and come
+    to the place of the old one after the kernel has taken that out, and then
+    neither drops it. The second new chain is behind both, so its rules count by
+    then."""
     lines = []
     for name, priority in ((hook, 20), (f"{hook}_again", 19)):
         lines += [f"\tchain {name} {{", f"\t\ttype filter hook {hook} priority filter - {priority}; policy accept;"]
@@ -363,11 +364,11 @@ def rules_text(L: Layout, services: tuple[Service, ...]) -> str:
     # The answer with which the service opens a connection to its endpoint gives
     # the connection a mark, the number of the service's account. Without it, only
     # the first packet of a run comes in, and a refusal goes out, which holds no
-    # data. So nobody else gets or sends anything there: no other program that
-    # listens, and none that got a connection while these rules were away. The
-    # mark decides, and not the account again, because the kernel names none for
-    # what is left to send after the service closed its end. But it opens nothing:
-    # an older connection with the same ports can have left it.
+    # data. So nobody else who listens there gets or sends anything. The mark
+    # decides, and not the account again, because the kernel names none for what
+    # is left to send after the service closed its end. But it opens nothing: an
+    # older connection with the same ports can have left it. With such ports, a
+    # connection that somebody else got while these rules were away goes on.
     incoming, outgoing = [], []
     for s in services:
         for e in s.endpoints:
@@ -508,6 +509,11 @@ include "{L.rules}"
 """
 
 
+def lanes_commands(L: Layout) -> dict[str, list[str]]:
+    """What the unit of the lanes does."""
+    return {"ExecStart": [L.nft, "-f", L.rules]}
+
+
 def host_commands(L: Layout) -> dict[str, list[str]]:
     """What nftables.service does on a host with lanes, in place of its own commands."""
     return {
@@ -522,7 +528,7 @@ def dropin_text(L: Layout) -> str:
     lines = [
         "# Written by scripts/egress_lanes.sh.",
         "# nftables.service empties the tables of everybody when it starts, reloads or",
-        "# stops. With these commands the rules of the lanes are never away.",
+        "# stops. These commands bring the rules of the lanes back in the same step.",
         "[Service]",
     ]
     for name, argv in host_commands(L).items():
@@ -581,13 +587,20 @@ def unit_problem(L: Layout) -> str:
             return f"{L.tool} is another version of this tool"
     except Failure as e:
         return str(e)
-    if not host_unit(L):
-        return ""
-    # Another addition to the unit can change the commands again.
-    shown = run([L.systemctl, "show", "--property=ExecStart,ExecReload,ExecStop", "nftables.service"]).stdout
-    found = re.findall(r"^(\w+)=\{ path=\S+ ; argv\[\]=(.*) ; ignore_errors=", shown, re.M)
-    if sorted(found) != sorted((name, " ".join(argv)) for name, argv in host_commands(L).items()):
-        return f"nftables.service does not run the commands of {L.dropin}; take away what else changes them"
+    return commands_problem(L, L.unit, lanes_commands(L)) or host_unit(L) and commands_problem(L, "nftables.service", host_commands(L))
+
+
+def commands_problem(L: Layout, unit: str, wanted: dict[str, list[str]]) -> str:
+    """Says what somebody else's addition to a unit changes in the commands that it runs."""
+    # Without the names of the commands, because then systemd shows every kind
+    # that it knows. It shows each command twice, the second time as Exec...Ex.
+    shown = run([L.systemctl, "show", unit]).stdout
+    if "NeedDaemonReload=yes" in shown.splitlines():
+        return f"{unit} has changed since systemd read it; run systemctl daemon-reload"
+    found = [command for command in re.findall(r"^(Exec\w+)=\{ path=(.*)", shown, re.M) if not command[0].endswith("Ex")]
+    known = [(kind, f"{argv[0]} ; argv[]={' '.join(argv)}") for kind, argv in wanted.items()]
+    if sorted((kind, words.partition(" ; ignore_errors=")[0]) for kind, words in found) != sorted(known):
+        return f"{unit} runs other commands than this tool gives it; take away what changes them (systemctl cat {unit})"
     return ""
 
 

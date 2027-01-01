@@ -496,7 +496,7 @@ func TestStopsWhenTheSecondReadOfAUnitFails(t *testing.T) {
 			if code != 2 || out != "" {
 				t.Fatalf("second read of %s failed: exit %d, stdout %q, want 2 and nothing:\n%s", unit, code, out, errOut)
 			}
-			if want := "revocationcarryover: systemctl show " + unit + ": exit status 1: Failed to connect to bus: No such file or directory\n"; errOut != want {
+			if want := "revocationcarryover: systemctl show " + unit + ": exit status 1: Failed to connect to bus: No such file or directory\n" + stopped + "\n"; errOut != want {
 				t.Fatalf("stderr %q, want %q", errOut, want)
 			}
 		})
