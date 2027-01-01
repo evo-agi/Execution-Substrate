@@ -83,14 +83,6 @@ func resolveAgentRuntimeProfile(cfg esconfig.ExecutionConfig, req PrepareRequest
 	if artifact.manifest.ArtifactType != "static-script" {
 		return executionRuntimeProfile{}, unsupportedRuntimeProfileError("runtime profile agent/v1 requires static-script artifacts")
 	}
-	// Until WI-4 there is no network an agent run may have: every lane is
-	// realized as the bridge network, which reaches the workload-zone Vault.
-	// ES startup refuses a grant of one (es/config,
-	// validateRuntimeProfileMayUseLane). This check does not rely on it: it
-	// refuses the run whatever the grants say.
-	if artifact.networkAccess {
-		return executionRuntimeProfile{}, networkAccessNotGrantedError()
-	}
 	limits, limitErr := resolveAgentRunLimits(profileCfg, req)
 	if limitErr != nil {
 		return executionRuntimeProfile{}, limitErr

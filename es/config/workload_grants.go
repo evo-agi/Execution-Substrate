@@ -21,6 +21,8 @@ import (
 // network.
 
 const (
+	workloadGrantsField = "admission_policy.workload_grants"
+
 	// maxWorkloadGrantRules is the most grant rules a configuration may hold.
 	maxWorkloadGrantRules = 32
 	// maxWorkloadGrantRuleIDBytes is the longest rule ID.
@@ -31,13 +33,6 @@ const (
 	// maxWorkloadGrantNameBytes is the longest egress lane name.
 	maxWorkloadGrantNameBytes = 63
 
-	// WorkloadEgressLaneUnrestricted is the only egress lane until egress
-	// lanes land: the run keeps today's network, with no egress filter of
-	// its own. It is a temporary compatibility edge that readiness reports as
-	// workload_egress_unrestricted=true. Runtime realization alone maps it to
-	// job values.
-	WorkloadEgressLaneUnrestricted = "unrestricted"
-
 	// WorkloadGrantRuntimeProfileDefault and WorkloadGrantRuntimeProfileAgent
 	// are the runtime profile names ES admits, the values a rule's
 	// runtime_profile may take.
@@ -47,15 +42,8 @@ const (
 
 // WorkloadGrantsConfig is admission_policy.workload_grants.
 type WorkloadGrantsConfig struct {
-	EgressLanes []WorkloadEgressLaneConfig `json:"egress_lanes"`
-	Rules       []WorkloadGrantRuleConfig  `json:"rules"`
-}
-
-// WorkloadEgressLaneConfig names one egress lane. ReachesWorkloadVault is a
-// pointer so that leaving it out is refused rather than read as false.
-type WorkloadEgressLaneConfig struct {
-	Name                 string `json:"name"`
-	ReachesWorkloadVault *bool  `json:"reaches_workload_vault"`
+	EgressLanes []EgressLaneConfig        `json:"egress_lanes"`
+	Rules       []WorkloadGrantRuleConfig `json:"rules"`
 }
 
 // WorkloadGrantRuleConfig is one grant rule: five match fields, all
@@ -86,25 +74,11 @@ func (r WorkloadGrantRuleConfig) MatchKey() [5]string {
 // every rule's signer key is the key ES verifies artifact evidence with and
 // that every rule's caller is one ES's caller allowlist admits, because a
 // rule naming another key or another caller could never match.
-func (c WorkloadGrantsConfig) Validate(field string) error {
-	lanes := map[string]bool{}
-	for i, lane := range c.EgressLanes {
-		laneField := fmt.Sprintf("%s.egress_lanes[%d]", field, i)
-		if err := validateWorkloadGrantName(laneField+".name", lane.Name); err != nil {
-			return err
-		}
-		if _, ok := lanes[lane.Name]; ok {
-			return fmt.Errorf("%s.name must be unique", laneField)
-		}
-		if lane.ReachesWorkloadVault == nil {
-			return fmt.Errorf("%s.reaches_workload_vault is required", laneField)
-		}
-		if lane.Name != WorkloadEgressLaneUnrestricted || !*lane.ReachesWorkloadVault {
-			return fmt.Errorf("%s must be the lane %q with reaches_workload_vault true: it is the only egress lane until egress lanes land", laneField, WorkloadEgressLaneUnrestricted)
-		}
-		lanes[lane.Name] = *lane.ReachesWorkloadVault
+func (c WorkloadGrantsConfig) Validate(field string, addons []AddonConfig) error {
+	lanes, err := ReadEgressLanes(field+".egress_lanes", c.EgressLanes, addons)
+	if err != nil {
+		return err
 	}
-
 	if len(c.Rules) > maxWorkloadGrantRules {
 		return fmt.Errorf("%s.rules must not contain more than %d rules", field, maxWorkloadGrantRules)
 	}
@@ -125,11 +99,14 @@ func (c WorkloadGrantsConfig) Validate(field string) error {
 		}
 		matches[key] = rule.ID
 		if rule.EgressLane != "" {
-			reachesWorkloadVault, ok := lanes[rule.EgressLane]
+			lane, ok := lanes[rule.EgressLane]
 			if !ok {
 				return fmt.Errorf("%s.egress_lane must name a lane listed in %s.egress_lanes", ruleField, field)
 			}
-			if err := validateRuntimeProfileMayUseLane(ruleField, rule.RuntimeProfile, reachesWorkloadVault); err != nil {
+			if rule.RuntimeProfile != WorkloadGrantRuntimeProfileAgent {
+				return fmt.Errorf("%s must not give runtime_profile %q an egress_lane, because only runs on %q may have one: remove its egress_lane", ruleField, rule.RuntimeProfile, WorkloadGrantRuntimeProfileAgent)
+			}
+			if err := CheckLaneForProfile(ruleField, rule.RuntimeProfile, lane); err != nil {
 				return err
 			}
 		}
@@ -137,17 +114,13 @@ func (c WorkloadGrantsConfig) Validate(field string) error {
 	return nil
 }
 
-// validateRuntimeProfileMayUseLane refuses to give the agent runtime profile
-// an egress lane that reaches the workload-zone Vault. An agent run may go
-// before named workload identities (WI-3) only because it is cut off from
-// that Vault: it has no identity, no Vault settings, no SPIRE socket and no
-// route there. ES keeps the first three itself, and this refusal keeps the
-// last, so it holds whether or not the profile is enabled. WI-3 replaces it.
-func validateRuntimeProfileMayUseLane(ruleField string, runtimeProfile string, reachesWorkloadVault bool) error {
-	if runtimeProfile == WorkloadGrantRuntimeProfileAgent && reachesWorkloadVault {
-		return fmt.Errorf("%s must not give runtime_profile %q an egress_lane with reaches_workload_vault true: remove its egress_lane", ruleField, WorkloadGrantRuntimeProfileAgent)
+// EgressLanes returns the owner's lanes by name, read from a configuration that
+// Validate accepts.
+func (c Config) EgressLanes() (map[string]EgressLane, error) {
+	if c.AdmissionPolicy == nil || c.AdmissionPolicy.WorkloadGrants == nil {
+		return nil, nil
 	}
-	return nil
+	return ReadEgressLanes(workloadGrantsField+".egress_lanes", c.AdmissionPolicy.WorkloadGrants.EgressLanes, c.Addons)
 }
 
 // validateAgainstConfig refuses a rule that could never match under the

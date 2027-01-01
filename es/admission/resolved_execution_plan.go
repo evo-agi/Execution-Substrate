@@ -149,6 +149,7 @@ type resolvedPlanFacts struct {
 	semanticEnvironment      map[string]string
 	mounts                   []resolvedMountPlan
 	networkAccess            bool
+	lane                     resolvedLane
 	authority                resolvedAuthorityPlan
 	runtimeSupportDigest     string
 	runtimeIdentityTmpfsSize int64
@@ -171,6 +172,7 @@ type resolvedExecutionPlan struct {
 	semanticEnvironment      map[string]string
 	mounts                   []resolvedMountPlan
 	networkAccess            bool
+	lane                     resolvedLane
 	authority                resolvedAuthorityPlan
 	runtimeSupportDigest     string
 	runtimeIdentityTmpfsSize int64
@@ -246,13 +248,16 @@ type resolvedRunProjection struct {
 	// submitter is the run's submitter: the caller of the Submit, or the
 	// bound caller of a private delivery (contracts section 4, run
 	// submitter).
-	submitter          grantcaller.Caller
-	layout             executionPackageLayout
-	runtimeCommand     resolvedRuntimeCommand
-	runtimeImage       string
-	environment        map[string]string
-	mounts             []resolvedMountPlan
+	submitter      grantcaller.Caller
+	layout         executionPackageLayout
+	runtimeCommand resolvedRuntimeCommand
+	runtimeImage   string
+	environment    map[string]string
+	mounts         []resolvedMountPlan
+	// networkMode is networkModeNone until attachTo names the network of the
+	// run's lane.
 	networkMode        string
+	lane               resolvedLane
 	resources          resolvedTaskResources
 	runtimeMountInputs resolvedRuntimeMountInputs
 	jobEnvelope        resolvedJobEnvelope
@@ -274,6 +279,7 @@ type resolvedNomadJobProjection struct {
 	environment        map[string]string
 	stagedMounts       []stagedRuntimeMount
 	networkMode        string
+	lane               resolvedLane
 	resources          resolvedTaskResources
 	runtimeMountInputs resolvedRuntimeMountInputs
 	jobEnvelope        resolvedJobEnvelope
@@ -377,6 +383,7 @@ func newResolvedExecutionPlan(facts resolvedPlanFacts) resolvedExecutionPlan {
 		semanticEnvironment:      copyStringMap(facts.semanticEnvironment),
 		mounts:                   copyResolvedMountPlans(facts.mounts),
 		networkAccess:            facts.networkAccess,
+		lane:                     copyResolvedLane(facts.lane),
 		authority:                copyResolvedAuthorityPlan(facts.authority),
 		runtimeSupportDigest:     facts.runtimeSupportDigest,
 		runtimeIdentityTmpfsSize: facts.runtimeIdentityTmpfsSize,
@@ -496,6 +503,12 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 	runtimeProfile, profileErr := resolveExecutionRuntimeProfile(config.executionConfig(), prepared.admittedRequest, prepared.artifact)
 	if profileErr != nil {
 		return resolvedExecution{}, profileErr
+	}
+	// A run asks for the network and has a lane, or neither. And only a run on
+	// the agent profile may have one. The grants say so already (es/config);
+	// this check does not rely on them.
+	if prepared.artifact.networkAccess != prepared.lane.selected() || (prepared.lane.selected() && runtimeProfile.agent == nil) {
+		return resolvedExecution{}, networkAccessNotGrantedError()
 	}
 	placement, placementErr := normalizeSubmitPlacementFacts(config)
 	if placementErr != nil {
@@ -624,6 +637,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 		semanticEnvironment:      semanticEnvironment,
 		mounts:                   mountPlans,
 		networkAccess:            prepared.artifact.networkAccess,
+		lane:                     prepared.lane,
 		authority:                authority,
 		runtimeSupportDigest:     runtimeSupportDigest,
 		runtimeIdentityTmpfsSize: runtimeIdentityTmpfsSize,
@@ -825,19 +839,13 @@ func newResolvedRunProjection(plan resolvedExecutionPlan, host hostMaterializati
 	environment[platformStateOwnerSchemaEnvKey] = platformStateOwnerSchema
 	environment["EXEC_RUN_ID"] = locator.RunID
 	mountInputs := resolvedRuntimeMountInputs{}
-	networkMode := "none"
 	if plan.authority.withoutIdentity {
-		// No endpoint, no identity workspace and no SPIRE folder. And no
-		// network: until WI-4 the only one there is reaches the workload-zone
-		// Vault, so whatever the plan says, this run stays off it.
+		// No endpoint, no identity workspace and no SPIRE folder.
 		layout.runtimeIdentity = runtimeIdentityHandoff{}
 	} else {
 		environment[layout.runtimeIdentity.endpointEnvKey] = layout.runtimeIdentity.endpointURI
 		mountInputs.identityTmpfsSize = plan.runtimeIdentityTmpfsSize
 		mountInputs.spireSourceDir = host.spireSourceDir
-		if plan.networkAccess {
-			networkMode = "bridge"
-		}
 	}
 	authority := newExecutionAuthorityHandoffProjectionFromResolvedPlan(plan.authority, layout.runtimeIdentity)
 	return resolvedRunProjection{
@@ -849,7 +857,8 @@ func newResolvedRunProjection(plan resolvedExecutionPlan, host hostMaterializati
 		runtimeImage:       plan.runtimeProfile.image,
 		environment:        environment,
 		mounts:             copyResolvedMountPlans(plan.mounts),
-		networkMode:        networkMode,
+		networkMode:        networkModeNone,
+		lane:               copyResolvedLane(plan.lane),
 		resources:          plan.resources,
 		runtimeMountInputs: mountInputs,
 		jobEnvelope:        copyResolvedJobEnvelope(plan.jobEnvelope),
@@ -858,6 +867,17 @@ func newResolvedRunProjection(plan resolvedExecutionPlan, host hostMaterializati
 		derivationDigest:   plan.derivationSpecDigest,
 		outputID:           plan.outputID,
 		authorityHandoff:   authority,
+	}
+}
+
+// networkModeNone gives a run no network at all.
+const networkModeNone = "none"
+
+// attachTo puts a run that has a lane on network, the lane's own. A run without
+// a lane keeps no network, whatever network says.
+func (run *resolvedRunProjection) attachTo(network string) {
+	if run.lane.selected() && network != "" {
+		run.networkMode = network
 	}
 }
 
@@ -872,6 +892,7 @@ func (run resolvedRunProjection) nomadJobProjection(stagedMounts []stagedRuntime
 		environment:          copyStringMap(run.environment),
 		stagedMounts:         copyStagedRuntimeMounts(stagedMounts),
 		networkMode:          run.networkMode,
+		lane:                 copyResolvedLane(run.lane),
 		resources:            run.resources,
 		runtimeMountInputs:   run.runtimeMountInputs,
 		jobEnvelope:          copyResolvedJobEnvelope(run.jobEnvelope),

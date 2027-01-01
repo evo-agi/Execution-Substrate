@@ -36,6 +36,7 @@ import (
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
 	"execution-substrate/es/internal/addon"
+	"execution-substrate/es/internal/lanestate"
 	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/observability"
@@ -455,6 +456,10 @@ type Service struct {
 	arsClient                  *dependencyClient
 	egsClient                  *dependencyClient
 	addonClients               map[string]*addon.Client
+	// egressLanes are the owner's lanes by name, and laneState asks the host
+	// whether one is in place.
+	egressLanes map[string]esconfig.EgressLane
+	laneState   laneState
 
 	trustModelVerifier       *ed25519Verifier
 	provenanceVerifier       *ed25519Verifier
@@ -586,6 +591,7 @@ type preparedAdmission struct {
 	admittedRequest             PrepareRequest
 	result                      PrepareResult
 	artifact                    preparedArtifact
+	lane                        resolvedLane
 	workloadVaultPlan           esconfig.ResolvedWorkloadVaultAuthPlan
 	workloadZoneVaultConfigRef  runtimeconfig.WorkloadZoneVaultConfigRef
 	trustModel                  egscontract.RuntimeTrustPolicy
@@ -611,6 +617,10 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 			return nil, fmt.Errorf("build add-on client %q: %w", addonSettings.Name, err)
 		}
 		addonClients[addonSettings.Name] = client
+	}
+	egressLanes, err := cfg.EgressLanes()
+	if err != nil {
+		return nil, err
 	}
 
 	workloadZoneVaultConfigRef := cfg.RuntimeConfig.WorkloadZoneVaultConfigRef.Normalized()
@@ -696,6 +706,8 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		arsClient:                  arsClient,
 		egsClient:                  egsClient,
 		addonClients:               addonClients,
+		egressLanes:                egressLanes,
+		laneState:                  lanestate.New(),
 		trustModelVerifier:         trustModelVerifier,
 		provenanceVerifier:         provenanceVerifier,
 		nomadClient:                nomadClient,
@@ -1051,12 +1063,14 @@ func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, inte
 		}
 	}
 
-	// Until named identities land, nothing acts on the decision itself: the
-	// only egress lane is realized as the network mode the signed
-	// network_access already selects.
 	decision.at(stageNetworkGrant)
-	if _, grantErr := s.decideWorkloadGrants(ctx, req, artifact); grantErr != nil {
+	granted, grantErr := s.decideWorkloadGrants(ctx, req, artifact)
+	if grantErr != nil {
 		return preparedAdmission{}, grantErr
+	}
+	lane, laneErr := s.resolveLane(granted.egressLane, req.Invocation.Env)
+	if laneErr != nil {
+		return preparedAdmission{}, laneErr
 	}
 
 	decision.at(stageContentPolicy)
@@ -1071,6 +1085,7 @@ func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, inte
 			Success: true,
 		},
 		artifact:                    artifact,
+		lane:                        lane,
 		workloadVaultPlan:           plan,
 		workloadZoneVaultConfigRef:  workloadVaultRef,
 		trustModel:                  trustModel,

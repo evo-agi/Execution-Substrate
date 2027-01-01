@@ -372,7 +372,7 @@ func (c Config) Validate() error {
 		return err
 	}
 	if c.AdmissionPolicy != nil {
-		if err := c.AdmissionPolicy.Validate(); err != nil {
+		if err := c.AdmissionPolicy.Validate(c.Addons); err != nil {
 			return err
 		}
 	}
@@ -393,7 +393,7 @@ func (c Config) Validate() error {
 		return err
 	}
 	if c.AdmissionPolicy != nil && c.AdmissionPolicy.WorkloadGrants != nil {
-		if err := c.AdmissionPolicy.WorkloadGrants.validateAgainstConfig("admission_policy.workload_grants", c.Verification.Provenance.KeyID, c.Authorization.AllowedSPIFFEPathPrefixes); err != nil {
+		if err := c.AdmissionPolicy.WorkloadGrants.validateAgainstConfig(workloadGrantsField, c.Verification.Provenance.KeyID, c.Authorization.AllowedSPIFFEPathPrefixes); err != nil {
 			return err
 		}
 	}
@@ -589,14 +589,14 @@ func (c DependencyConfig) validateTimeoutLimit(field string) error {
 	return timeoutlimit.Check(field+".timeout_seconds", c.TimeoutSeconds)
 }
 
-func (c AdmissionPolicyConfig) Validate() error {
+func (c AdmissionPolicyConfig) Validate(addons []AddonConfig) error {
 	if c.ConfiguredStaticScriptLiteralDeny != nil {
 		if err := c.ConfiguredStaticScriptLiteralDeny.Validate("admission_policy.configured_static_script_literal_deny"); err != nil {
 			return err
 		}
 	}
 	if c.WorkloadGrants != nil {
-		if err := c.WorkloadGrants.Validate("admission_policy.workload_grants"); err != nil {
+		if err := c.WorkloadGrants.Validate(workloadGrantsField, addons); err != nil {
 			return err
 		}
 	}

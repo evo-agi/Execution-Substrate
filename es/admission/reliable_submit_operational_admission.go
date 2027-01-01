@@ -262,7 +262,7 @@ func (s *Service) operationalAdmissionContent() (admissionstate.Content, bool) {
 		len(configured.publicKey) != ed25519.PublicKeySize {
 		return admissionstate.Content{}, false
 	}
-	if cfg := s.cfg.AdmissionPolicy; cfg != nil && cfg.Validate() != nil {
+	if cfg := s.cfg.AdmissionPolicy; cfg != nil && cfg.Validate(s.cfg.Addons) != nil {
 		return admissionstate.Content{}, false
 	}
 	expected, typeOK := admissionPolicyEvaluatorFromConfig(s.cfg.AdmissionPolicy).(admissionPolicySet)
