@@ -68,7 +68,9 @@ through, and may leave the decision to this table.
   rules first and makes the networks after them. It changes no network that a
   run uses: it says so and stops, and the old rules stay in force.
 - `check` changes nothing. It compares the rules in the kernel with what the
-  kernel makes of the settings, and each network with its settings.
+  kernel makes of the settings, and each network with its settings. More than
+  one can run at the same time. While one runs, `apply` and `remove` stop
+  before they change anything.
 - `remove` takes the networks, the rules and the unit away again.
 
 The unit `execution-substrate-egress-lanes.service` loads the rules when the

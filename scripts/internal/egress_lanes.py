@@ -473,7 +473,8 @@ def main(argv: list[str], L: Layout = Layout()) -> int:
         return 1
     try:
         folder = os.open(os.path.dirname(L.settings), os.O_RDONLY | os.O_DIRECTORY)
-        fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Two runs can be checked at the same time, but nothing may change then.
+        fcntl.flock(folder, (fcntl.LOCK_SH if command is check else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         command(L)
     except BlockingIOError:
         print("egress_lanes: another run of this tool is not done; wait for it", file=sys.stderr)

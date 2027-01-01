@@ -3,6 +3,7 @@ package scripts_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -33,8 +34,11 @@ L = tool.Layout(**places)
 if sys.argv[3] != "render":
     sys.exit(tool.main(sys.argv[3:], L))
 try:
+    if sys.argv[4] == "trusted":
+        sys.exit(print(tool.read_trusted(L, sys.argv[5])))
     services = tool.parse(sys.stdin.read())
     sys.stdout.write({
+        "network": lambda: tool.network_problem(L, services[0].exits[0]),
         "rules.nft": lambda: tool.rules_text(L, services),
         "execution-substrate-egress-lanes.service": lambda: tool.unit_text(L),
         "execution-substrate-egress-lanes.conf": lambda: tool.dropin_text(L),
@@ -61,15 +65,17 @@ func egressLanes(t *testing.T, places map[string]any, stdin string, arguments ..
 	return out.String(), errs.String(), command.ProcessState.ExitCode()
 }
 
-const egressLanesSettings = `{"schema": {"name": "execution-substrate.egress-lanes", "version": "v1"}, "services": [
-  {"account": "daemon", "local_ports": [8445, 8200], "exits": [
+const egressLanesExits = `[
     {"address": "10.231.0.1", "port": 8080, "subnet": "10.231.0.0/24"},
-    {"address": "10.231.1.1", "port": 8081, "subnet": "10.231.1.0/24"}]}]}`
+    {"address": "10.231.1.1", "port": 8081, "subnet": "10.231.1.0/24"}]`
+
+const egressLanesSettings = `{"schema": {"name": "execution-substrate.egress-lanes", "version": "v1"}, "services": [
+  {"account": "daemon", "local_ports": [8445, 8200], "exits": ` + egressLanesExits + `}]}`
 
 func TestEgressLanesFiles(t *testing.T) {
 	t.Parallel()
 	resolvers := filepath.Join(t.TempDir(), "resolv.conf")
-	writeFile(t, resolvers, []byte("# nameserver 192.0.2.9\nsearch example.com\nnameserver 127.0.0.53\nnameserver 2001:db8::53\n"), 0o600)
+	writeFile(t, resolvers, []byte("# nameserver 192.0.2.9\nsearch example.com\nnameserver\nnameserver 127.0.0.53\nnameserver 2001:db8::53\n"), 0o600)
 	// The addition to nftables.service has to load the rules after each of its
 	// three ways to empty the tables of the host.
 	for _, name := range []string{"rules.nft", "execution-substrate-egress-lanes.service", "execution-substrate-egress-lanes.conf"} {
@@ -105,6 +111,10 @@ func TestEgressLanesRefuseWrongSettings(t *testing.T) {
 		{"an address of another network", `"10.231.1.1"`, `"10.231.2.1"`, "services[0].exits[1].address must be an address of a host in 10.231.1.0/24"},
 		{"the address of the network", `"10.231.1.1"`, `"10.231.1.0"`, "must be an address of a host"},
 		{"two services of one account", `"10.231.1.0/24"}]}`, `"10.231.1.0/24"}]}, {"account": "daemon", "local_ports": [], "exits": [{"address": "10.231.2.1", "port": 8080, "subnet": "10.231.2.0/24"}]}`, "two services have the same account"},
+		{"no service", egressLanesSettings[strings.Index(egressLanesSettings, "[") : len(egressLanesSettings)-1], `[]`, "services must name at least one service"},
+		{"services that are no list", egressLanesSettings[strings.Index(egressLanesSettings, "[") : len(egressLanesSettings)-1], `{"account": "daemon"}`, "services must name at least one service"},
+		{"no exit", egressLanesExits, `[]`, "services[0].exits must name at least one exit"},
+		{"exits that are no list", egressLanesExits, `{"address": "10.231.0.1"}`, "services[0].exits must name at least one exit"},
 		{"networks that overlap", `"10.231.1.0/24"`, `"10.231.0.0/16"`, "overlaps another one"},
 	} {
 		if strings.Count(egressLanesSettings, test.old) != 1 {
@@ -113,6 +123,128 @@ func TestEgressLanesRefuseWrongSettings(t *testing.T) {
 		stdout, stderr, code := egressLanes(t, nil, strings.Replace(egressLanesSettings, test.old, test.new, 1), "render", "rules.nft")
 		if code != 1 || stdout != "" || !strings.Contains(stderr, test.want) || strings.Count(stderr, "\n") != 1 {
 			t.Errorf("%s: exit %d, %s%s; want %s", test.name, code, stdout, stderr, test.want)
+		}
+	}
+}
+
+// Each of these is a part of the wall, so a network that differs in only one of
+// them is not in place.
+func TestEgressLanesKnowTheirNetwork(t *testing.T) {
+	t.Parallel()
+	const name, right = "egress-lane-10.231.0.1", `[{"Driver": "bridge", "Internal": true, "EnableIPv6": false,
+		"Options": {"com.docker.network.bridge.enable_icc": "false", "com.docker.network.bridge.name": "esl0ae70001"},
+		"Labels": {"execution-substrate.egress-lanes": "egress-lane-"}, "IPAM": {"Config": [{"Subnet": "10.231.0.0/24", "Gateway": "10.231.0.1"}]}}]`
+	const differs = "the network " + name + " differs from the settings"
+	for _, test := range []struct{ name, old, new, want string }{
+		{"as it should be, before Docker makes its bridge", "", "", "the bridge of the network " + name + " is missing; restart Docker"},
+		{"none", right, "[]", "the network " + name + " is missing"},
+		{"another driver", `"Driver": "bridge"`, `"Driver": "macvlan"`, differs},
+		{"a way out", `"Internal": true`, `"Internal": false`, differs},
+		{"IPv6", `"EnableIPv6": false`, `"EnableIPv6": true`, differs},
+		{"runs reach each other", `enable_icc": "false"`, `enable_icc": "true"`, differs},
+		{"another bridge", `esl0ae70001`, `esl0ae70002`, differs},
+		{"one option more", `"Options": {`, `"Options": {"com.docker.network.bridge.enable_ip_masquerade": "true", `, differs},
+		{"of another tool", `"egress-lane-"}`, `"other"}`, differs},
+		{"another range", `10.231.0.0/24`, `10.231.0.0/25`, differs},
+		{"the host at another address", `"Gateway": "10.231.0.1"`, `"Gateway": "10.231.0.2"`, differs},
+		{"one range more", `"Config": [`, `"Config": [{"Subnet": "10.231.9.0/24", "Gateway": "10.231.9.1"}, `, differs},
+	} {
+		answer := strings.Replace(right, test.old, test.new, 1)
+		docker := filepath.Join(t.TempDir(), "docker")
+		writeFile(t, docker, []byte("#!/bin/sh\n[ \"$*\" = 'network inspect "+name+"' ] && exec /bin/cat \"$0.json\"\n"), 0o700)
+		writeFile(t, docker+".json", []byte(answer), 0o600)
+		stdout, stderr, code := egressLanes(t, map[string]any{"docker": docker}, egressLanesSettings, "render", "network")
+		if code != 0 || stdout != test.want || answer == right && test.old != "" {
+			t.Errorf("%s: exit %d, %q, %s; want %q", test.name, code, stdout, stderr, test.want)
+		}
+	}
+}
+
+// Root runs what the settings say, so nobody else may have a hand in them.
+func TestEgressLanesTrustOnlyTheirOwnersFiles(t *testing.T) {
+	t.Parallel()
+	place, err := filepath.EvalSymlinks(t.TempDir()) // on macOS, /var is a link
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder := filepath.Join(place, "etc")
+	settings := filepath.Join(folder, "settings.json")
+	rights := func(path string, mode os.FileMode) func() {
+		return func() {
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	link := func(path string) func() {
+		return func() {
+			if err := errors.Join(os.Rename(path, path+".real"), os.Symlink(path+".real", path)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	refuses := func(path string) string {
+		return path + " must belong to root, be no link, and be writable by nobody else\n"
+	}
+	for _, test := range []struct {
+		name   string
+		change func()
+		uid    int
+		want   string // the refusal, or nothing
+	}{
+		{"as it should be", func() {}, os.Getuid(), ""},
+		{"its group writes it", rights(settings, 0o660), os.Getuid(), refuses(settings)},
+		{"everybody writes it", rights(settings, 0o602), os.Getuid(), refuses(settings)},
+		{"a link", link(settings), os.Getuid(), refuses(settings)},
+		{"everybody puts files there", rights(folder, 0o703), os.Getuid(), refuses(folder)},
+		{"everybody puts files there and takes only their own away", rights(folder, 0o703|os.ModeSticky), os.Getuid(), ""},
+		{"a folder that is a link", link(folder), os.Getuid(), refuses(folder)},
+		{"none", func() { _ = os.Remove(settings) }, os.Getuid(), settings + " does not exist\n"},
+		{"of another user", func() {}, os.Getuid() + 1, refuses(settings)},
+	} {
+		if test.uid != os.Getuid() && os.Getuid() == 0 {
+			continue // root's files are good for everybody
+		}
+		if err := errors.Join(os.RemoveAll(folder), os.RemoveAll(folder+".real"), os.Mkdir(folder, 0o700)); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, settings, []byte("the settings"), 0o600)
+		test.change()
+		stdout, stderr, code := egressLanes(t, map[string]any{"uid": test.uid}, "", "render", "trusted", settings)
+		if test.want == "" && (code != 0 || stdout != "the settings\n") || test.want != "" && (code != 1 || stdout != "" || stderr != test.want) {
+			t.Errorf("%s: exit %d, %q, %q; want %q", test.name, code, stdout, stderr, test.want)
+		}
+	}
+}
+
+// ES checks a lane before each run, and two runs can start at the same moment.
+func TestEgressLanesAreCheckedAtOnceAndChangedAlone(t *testing.T) {
+	t.Parallel()
+	folder := t.TempDir()
+	// Nothing here is a place or a program of the host.
+	places := map[string]any{"uid": os.Getuid(), "settings": filepath.Join(folder, "none.json"), "rules": filepath.Join(folder, "rules.nft"), "unit_dir": folder,
+		"nft": "/bin/false", "docker": "/bin/false", "systemctl": "/bin/false"}
+	const busy = "egress_lanes: another run of this tool is not done; wait for it\n"
+	for _, test := range []struct {
+		command string
+		held    int
+		busy    bool
+	}{
+		{"check", syscall.LOCK_SH, false}, {"apply", syscall.LOCK_SH, true}, {"remove", syscall.LOCK_SH, true}, {"check", syscall.LOCK_EX, true},
+	} {
+		held, err := os.Open(folder)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Flock(int(held.Fd()), test.held); err != nil {
+			t.Fatal(err)
+		}
+		_, stderr, code := egressLanes(t, places, "", test.command)
+		if code != 1 || (stderr == busy) != test.busy {
+			t.Errorf("%s while another one holds the lock %d: exit %d, %s", test.command, test.held, code, stderr)
+		}
+		if err := held.Close(); err != nil {
+			t.Fatal(err)
 		}
 	}
 }
@@ -256,7 +388,8 @@ func newEgressLab(t *testing.T) *egressLab {
 	// The tests of a package share one host, and systemd may not run on it.
 	// All that the tool needs from it is that the unit loads the rules.
 	systemctl := filepath.Join(folder, "systemctl")
-	writeFile(t, systemctl, []byte("#!/bin/sh\n[ \"$1\" != restart ] || exec /usr/sbin/nft -f '"+l.rules+"'\n"), 0o700)
+	// It says no once to a question for which there is a file.
+	writeFile(t, systemctl, []byte("#!/bin/sh\nif [ -e \"$0.$1\" ]; then rm \"$0.$1\"; exit 3; fi\n[ \"$1\" != restart ] || exec /usr/sbin/nft -f '"+l.rules+"'\n"), 0o700)
 	resolvers := filepath.Join(folder, "resolv.conf")
 	writeFile(t, resolvers, []byte("nameserver "+egressInternet+"\n"), 0o600)
 	settings := filepath.Join(folder, "settings.json")
@@ -514,6 +647,8 @@ func (l *egressLab) seesWhatIsWrong() {
 		{"another file of rules", func() { writeFile(t, l.rules, []byte("x"), 0o600) }, "problem: " + l.rules + " differs from the settings\n"},
 		{"no unit", func() { _ = os.Remove(unit) }, "problem: execution-substrate-egress-lanes.service is missing\n"},
 		{"another unit", func() { writeFile(t, unit, []byte("x"), 0o600) }, "problem: execution-substrate-egress-lanes.service differs from what this tool writes\n"},
+		{"the unit is off at the next start", func() { writeFile(t, l.places["systemctl"].(string)+".is-enabled", nil, 0o600) }, "problem: execution-substrate-egress-lanes.service is not enabled\n"},
+		{"the unit has not run", func() { writeFile(t, l.places["systemctl"].(string)+".is-active", nil, 0o600) }, "problem: execution-substrate-egress-lanes.service is not active\n"},
 		{"nftables does not load the rules again", func() {
 			_ = os.Remove(filepath.Join(l.places["unit_dir"].(string), "nftables.service.d/execution-substrate-egress-lanes.conf"))
 		}, "problem: nftables.service.d/execution-substrate-egress-lanes.conf is missing\n"},
