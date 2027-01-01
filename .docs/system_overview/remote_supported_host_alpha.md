@@ -8250,9 +8250,9 @@ and limits who reaches the box. It closes INF-01, INF-13 and INF-23 of the
 workload identities, network grants and egress lanes of Workstream F slice
 F1 (`.docs/system_overview/runtime_identity_handoff.md`, section 11) land.
 F1 keeps its container rules as a second wall under the egress lanes: WI-4
-gives lane networks and the service at a lane's exit, such as MAGS, matching
-rules, so a mistake in a lane or in that service still cannot reach the home
-LAN.
+gives lane networks and the service at a lane's endpoint, such as MAGS,
+matching rules, so a mistake in a lane or in that service still cannot reach the
+home LAN.
 
 Scripts:
 

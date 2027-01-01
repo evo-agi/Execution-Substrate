@@ -31,8 +31,8 @@ lists what is still open.
 - **Egress lane**: a named answer to the question "what can this run reach
   over the network?". The owner lists lanes in ES configuration, and a grant
   rule gives a run at most one.
-- **Exit**: the one address and port that a lane lets a run reach. A service
-  that the owner runs listens there.
+- **Endpoint**: the one address and port that a lane lets a run reach. A
+  service that the owner runs listens there.
 - **Runtime**: whatever starts and stops a run for ES on a host.
 - **Add-on**: an optional service that ES checks before a run and that may ask
   ES about a run (`.docs/system_overview/addons.md`).
@@ -43,13 +43,13 @@ lists what is still open.
 ## 3. What a lane lets a run reach
 
 - A run without a lane has no network.
-- A run on a lane reaches the lane's exit and nothing else: no other address
-  on the internet or the local network, no service of the host, no other run,
-  by name or by address, over any protocol.
-- A lane without an exit is refused at startup, because a run that should reach
-  nothing gets no lane.
+- A run on a lane reaches the lane's endpoint and nothing else: no other
+  address on the internet or the local network, no service of the host, no other
+  run, by name or by address, over any protocol.
+- A lane without an endpoint is refused at startup, because a run that should
+  reach nothing gets no lane.
 - Inside a lane, looking up a name outside it fails, because a lookup can
-  carry data out. The run gets the address of its exit as a setting.
+  carry data out. The run gets the address of its endpoint as a setting.
 - No lane reaches everything. The lane `unrestricted` ends when runs move to
   these lanes.
 - ES needs no add-on. While one is down or not installed, ES starts and admits
@@ -60,12 +60,12 @@ lists what is still open.
 A runtime may put a run on a lane only when all of the following hold on that
 host. Each has a test that tries to break it from inside a run.
 
-1. **Only the exit.** Every other connection fails. The test tries at least a
-   public address, a public name, each address of the host on every port where
-   the host serves something, the workload-zone Vault included, other ports at
-   the exit's own address, the local network, the metadata address that cloud
-   hosts offer, an exit that is not its own, IPv6, and a protocol other than
-   TCP.
+1. **Only the endpoint.** Every other connection fails. The test tries at
+   least a public address, a public name, each address of the host on every port
+   where the host serves something, the workload-zone Vault included, other
+   ports at the endpoint's own address, the local network, the metadata
+   address that cloud hosts offer, an endpoint of another lane, IPv6, and a
+   protocol other than TCP.
 2. **No change from inside.** Nothing a run does, as any user it can become,
    changes what it can reach. The test tries item 1 again with sockets bound
    to the lane's interface and, as a user that may, with added addresses and
@@ -78,18 +78,18 @@ host. Each has a test that tries to break it from inside a run.
 4. **From the first instruction to the last.** The lane is in force before the
    run's first process starts and until its last one has ended. When part of
    the lane fails, the run reaches less, never more.
-5. **Only its lanes reach an exit.** Nobody can connect to an exit but the runs
-   on the lanes that name it: no other run, and no other program of the host.
-   So the service there knows from the address where a connection came in what
-   the owner allows it, without trusting anything the run sends. The test also
-   tries it from outside every lane, as a program of the host.
+5. **Only its lanes reach an endpoint.** Nobody can connect to an endpoint
+   but the runs on the lanes that name it: no other run, and no other program of
+   the host. So the service there knows from the address where a connection came
+   in what the owner allows it, without trusting anything the run sends. The
+   test also tries it from outside every lane, as a program of the host.
 6. **A second wall.** Rules on the host, separate from the code of the service
-   at the exit and from the lane itself, let a lane reach only its exit. They
-   also let that service reach only what it needs. For MAGS that is public
-   addresses on port 443, the name resolver it uses, the one port of ES where
-   it asks about a run, and the one port of its secret store. They come before
-   every rule of the host that lets something else through, and are in force
-   before the first run after a restart of the host.
+   at the endpoint and from the lane itself, let a lane reach only its
+   endpoint. They also let that service reach only what it needs. For MAGS
+   that is public addresses on port 443, the name resolver it uses, the one port
+   of ES where it asks about a run, and the one port of its secret store. They
+   come before every rule of the host that lets something else through, and are
+   in force before the first run after a restart of the host.
 7. **Proof before use.** ES can check that the lane is in place as configured,
    and checks it before each run that uses it.
 
@@ -100,14 +100,14 @@ setting that skips a check.
 
 ## 5. What the owner configures
 
-A lane in `admission_policy.workload_grants.egress_lanes` gains its exit and the
-variables that its runs get:
+A lane in `admission_policy.workload_grants.egress_lanes` gains its
+endpoint and the variables that its runs get:
 
 ```json
 {
   "name": "claude-coding",
   "reaches_workload_vault": false,
-  "exits": [
+  "endpoints": [
     {"type": "addon", "address": "10.0.0.1:8080", "name": "mags", "scope": "anthropic-coding"}
   ],
   "env": [
@@ -117,8 +117,8 @@ variables that its runs get:
 }
 ```
 
-- `exits` is required and has exactly one entry. It is a list because more than
-  one is a change that may come (section 7).
+- `endpoints` is required and has exactly one entry. It is a list because
+  more than one is a change that may come (section 7).
 - Each entry has an `address` and a `type`. The `address` is one private IPv4
   address and one port. ES refuses a public address, a loopback address and a
   name. The `type` says what listens there and which other fields the entry has.
@@ -136,7 +136,7 @@ variables that its runs get:
   gets. With `reference` it names what ES puts in when a run starts. One such
   name exists: `run_identity`, the identity of that run. ES does not know what
   a variable means. It does not compare a static value with the `address` of
-  the exit: when they differ, the run cannot connect.
+  the endpoint: when they differ, the run cannot connect.
 - The grant rule does not change: it names a lane, and admission still decides
   in names only.
 - ES holds no list of model APIs, models or prices, and has no setting for
@@ -144,20 +144,21 @@ variables that its runs get:
 
 ES startup refuses:
 
-- a lane with no entry in `exits`, or with more than one;
-- an exit whose `type` is neither `addon` nor `service`, and one that lacks a
-  field of its type or has a field of another;
-- an exit that names an add-on that `addons` does not list;
+- a lane with no entry in `endpoints`, or with more than one;
+- an endpoint whose `type` is neither `addon` nor `service`, and one that
+  lacks a field of its type or has a field of another;
+- an endpoint that names an add-on that `addons` does not list;
 - a variable that is listed twice, that ES or the runtime sets itself, or whose
   name is not a portable one;
 - a variable without one of these three fields, or with a `type` that is
   neither `static` nor `reference`;
 - a static value with `${` in it, because the runtime would put something else
   there;
-- a `reference` to anything but `run_identity`, and one on a lane whose exit is
-  not an `addon`, because nobody could then ask what the identity is;
-- `reaches_workload_vault=true`. No exit to the workload-zone Vault exists yet,
-  so a run on one of these lanes gets no workload identity.
+- a `reference` to anything but `run_identity`, and one on a lane whose
+  endpoint is not an `addon`, because nobody could then ask what the identity
+  is;
+- `reaches_workload_vault=true`. The workload-zone Vault cannot be an endpoint
+  yet, so a run on one of these lanes gets no workload identity.
 
 A run whose request sets a variable of its lane itself is refused with
 `400 invalid_request`. The owner's list may hold variables that a caller may
@@ -180,29 +181,30 @@ that does not keep both of these:
   the run.
 - Every process in the run can use the run identity. What the add-on allows the
   run, not secrecy inside the run, limits what the identity can do.
-- The connection from the run to the exit is plain HTTP and stays on one host.
+- The connection from the run to the endpoint is plain HTTP and stays on one
+  host.
   A runtime in which it would cross a network must encrypt it, which is a
   change to this contract.
 
-## 7. When a run needs another way out
+## 7. When a run needs to reach something else
 
-A run that needs a destination outside the host, other than a model API, is a
-change to this contract, with its own design and red-team. Two events bring the
-question of a general filtering proxy at an exit back to the owner:
+A run that needs something outside the host, other than a model API, is a change
+to this contract, with its own design and red-team. Two events bring the
+question of a general filtering proxy at an endpoint back to the owner:
 
-- a run needs a destination other than a model API;
+- a run needs something outside the host other than a model API;
 - the red-team of MAGS asks for one.
 
-More than one exit for a lane is such a change too, because the lookup answers
-one add-on for each run.
+A lane with more than one endpoint is such a change too, because the lookup
+answers one add-on for each run.
 
-So is an exit to the workload-zone Vault. Until it exists, no run on these
+So is the workload-zone Vault as an endpoint. Until it is one, no run on these
 lanes gets a workload identity, and no runtime profile that needs a credential
 can run on them.
 
 ## 8. What a lane does not stop
 
-- Data can leave through an open exit. A run can write anything it can read
+- Data can leave through the endpoint. A run can write anything it can read
   into a request to the service there.
 - A runtime may answer the names of the runs on a lane. A run can then learn
   which other runs share its lane, but still cannot connect to them.
@@ -213,7 +215,7 @@ can run on them.
 These are settled by the change that needs them:
 
 - whether the runs of a lane share it or each get a copy (section 4, item 3),
-  and how two lanes with the same exit are set up;
+  and how two lanes with the same endpoint are set up;
 - how the add-on and the scope of a run get into the decision record, which has
   the lane already (`.docs/execution_lifecycle/contracts.md`, section 5C), and
   how all three get into the run record, beside the run's submitter;
