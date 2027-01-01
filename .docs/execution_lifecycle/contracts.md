@@ -2875,6 +2875,10 @@ runtime. This section says what the lookup is with Nomad.
   because nothing says when it ends.
 - After a cancel that Nomad accepted, ES answers every waiting question about
   the run at once, without waiting for Nomad to report it.
+- All waiting questions share one list that Nomad gives of everything that
+  runs in ES's namespace. ES reads at most 4 MiB of it, which is room for
+  thousands of runs. With a longer list no question can wait, and the answer is
+  `503`.
 - The lookup needs only the `read-job` that ES's Nomad token has.
 
 **What this contract does not imply**

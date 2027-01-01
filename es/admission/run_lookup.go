@@ -1,6 +1,7 @@
 package admission
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,6 +34,10 @@ const (
 	// lookupWatchWait is how long Nomad holds back the answer to the watch
 	// when nothing changes. Nomad adds up to a sixteenth of it.
 	lookupWatchWait = 30 * time.Second
+	// maxRunningAllocationsBytes is how much ES reads of the list of everything
+	// that runs. Nomad 2.1.1 writes less than 1 KiB for each run into it, so
+	// this is room for thousands, and the add-ons can wait for 256 each.
+	maxRunningAllocationsBytes int64 = 4 << 20
 )
 
 // RunLookup is the answer to an add-on's question about a run. The other fields
@@ -217,18 +222,20 @@ func (a lookedUpAllocation) runs() bool {
 }
 
 // runningAllocations is runs as a filter that Nomad applies, so that its answer
-// does not grow with the runs that have ended.
-const runningAllocations = `DesiredStatus == "run" and (ClientStatus == "pending" or ClientStatus == "running")`
+// does not grow with the runs that have ended, and need not hold what has
+// happened to each task, which is most of a record.
+const runningAllocations = `DesiredStatus == "run" and (ClientStatus == "pending" or ClientStatus == "running") and ("` +
+	nomadTaskName + `" not in TaskStates or TaskStates.` + nomadTaskName + `.State != "dead")`
 
 func (c *nomadClient) fetchLookedUpJob(ctx context.Context, jobID string) (job lookedUpJob, found bool, _ *Error) {
 	response, err := c.get(ctx, "/v1/job/"+jobID, nil)
-	_, found, answerErr := readLookupAnswer(response, err, &job)
+	_, found, answerErr := readLookupAnswer(response, err, maxDependencyJSONResponseBytes, &job)
 	return job, found, answerErr
 }
 
 func (c *nomadClient) fetchLookedUpAllocations(ctx context.Context, jobID string) (allocations []lookedUpAllocation, _ *Error) {
 	response, err := c.get(ctx, "/v1/job/"+jobID+"/allocations", nil)
-	_, _, answerErr := readLookupAnswer(response, err, &allocations)
+	_, _, answerErr := readLookupAnswer(response, err, maxDependencyJSONResponseBytes, &allocations)
 	return allocations, answerErr
 }
 
@@ -236,22 +243,22 @@ func (c *nomadClient) fetchLookedUpAllocations(ctx context.Context, jobID string
 // newer than after or nothing has changed for a while. After zero it asks for
 // the present state.
 func (c *nomadClient) fetchRunningAllocations(ctx context.Context, after uint64) (runwatch.Running, error) {
-	query := url.Values{"filter": {runningAllocations}}
+	query := url.Values{"filter": {runningAllocations}, "task_states": {"false"}}
 	if after > 0 {
 		query.Set("index", strconv.FormatUint(after, 10))
 		query.Set("wait", lookupWatchWait.String())
 	}
-	var allocations []lookedUpAllocation
+	var allocations []struct {
+		ID string `json:"ID"`
+	}
 	response, err := c.get(ctx, "/v1/allocations", query)
-	index, found, answerErr := readLookupAnswer(response, err, &allocations)
+	index, found, answerErr := readLookupAnswer(response, err, maxRunningAllocationsBytes, &allocations)
 	if answerErr != nil || !found || index == 0 {
 		return runwatch.Running{}, errors.New("execution runtime does not say which runs go on")
 	}
 	running := runwatch.Running{Index: index, Allocations: map[string]struct{}{}}
 	for _, allocation := range allocations {
-		if allocation.runs() {
-			running.Allocations[allocation.ID] = struct{}{}
-		}
+		running.Allocations[allocation.ID] = struct{}{}
 	}
 	return running, nil
 }
@@ -261,16 +268,16 @@ func (c *nomadClient) fetchRunningAllocations(ctx context.Context, after uint64)
 func (c *nomadClient) fetchRunIdentityKeys(ctx context.Context) ([]byte, error) {
 	var document json.RawMessage
 	response, err := c.get(ctx, "/.well-known/jwks.json", nil)
-	if _, found, answerErr := readLookupAnswer(response, err, &document); answerErr != nil || !found {
+	if _, found, answerErr := readLookupAnswer(response, err, maxDependencyJSONResponseBytes, &document); answerErr != nil || !found {
 		return nil, errors.New("execution runtime does not give its keys")
 	}
 	return document, nil
 }
 
-// readLookupAnswer reads Nomad's answer into target. index is the state of Nomad
-// in which it was so, zero when Nomad does not say. found is false when Nomad
-// has nothing of the kind.
-func readLookupAnswer(response *http.Response, err error, target any) (index uint64, found bool, _ *Error) {
+// readLookupAnswer reads Nomad's answer, of at most limit bytes, into target.
+// index is the state of Nomad in which it was so, zero when Nomad does not say.
+// found is false when Nomad has nothing of the kind.
+func readLookupAnswer(response *http.Response, err error, limit int64, target any) (index uint64, found bool, _ *Error) {
 	if err != nil {
 		return 0, false, nomadUnavailableError("execution runtime is unavailable")
 	}
@@ -282,7 +289,8 @@ func readLookupAnswer(response *http.Response, err error, target any) (index uin
 	default:
 		return 0, false, nomadUnavailableError(fmt.Sprintf("execution runtime returned status %d", response.StatusCode))
 	}
-	if err := decodeBoundedCompatibleJSONDocumentResponse(response, target); err != nil {
+	document, err := readBoundedResponseBody(response, limit)
+	if err != nil || decodeCompatibleJSONDocument(bytes.NewReader(document), target) != nil {
 		return 0, false, nomadUnavailableError("execution runtime returned an invalid answer about a run")
 	}
 	index, _ = strconv.ParseUint(response.Header.Get("X-Nomad-Index"), 10, 64)

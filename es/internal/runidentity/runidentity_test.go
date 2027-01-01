@@ -1,6 +1,7 @@
 package runidentity
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -180,6 +181,42 @@ func TestTheIdentityOfARunIsReadAndEveryOtherValueIsRefused(t *testing.T) {
 		if _, err := readerOf(keys).Read(t.Context(), value); err != ErrInvalid {
 			t.Errorf("a key of 2047 bits: %v, want ErrInvalid", err)
 		}
+	}
+}
+
+// An add-on counts its questions by the text of an identity.
+func TestAnIdentityHasOneSpelling(t *testing.T) {
+	const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	keys := keySet(t, publicKey("nomad", jose.RS256, &nomadKey.PublicKey))
+	spellings := [3]int{}
+	// The number of bits to spare depends on the length of a part.
+	for length := range 3 {
+		good := sign(t, jose.RS256, nomadKey, "nomad", nomadClaims(map[string]any{"extra_claims": strings.Repeat("a", length)}))
+		reader := readerOf(keys)
+		if _, err := reader.Read(t.Context(), good); err != nil {
+			t.Fatal(err)
+		}
+		for at := range 3 {
+			parts := strings.Split(good, ".")
+			part := parts[at]
+			others := []string{part + "\n", part[:4] + "\r\n" + part[4:]}
+			for _, letter := range letters {
+				other := part[:len(part)-1] + string(letter)
+				if other != part && bytes.Equal(must(base64.RawURLEncoding.DecodeString(other)), must(base64.RawURLEncoding.DecodeString(part))) {
+					others = append(others, other)
+					spellings[at]++
+				}
+			}
+			for _, other := range others {
+				parts[at] = other
+				if identity, err := reader.Read(t.Context(), strings.Join(parts, ".")); err != ErrInvalid || identity != (Identity{}) {
+					t.Errorf("part %d ends with %q: %+v, %v; want ErrInvalid", at, other[len(other)-4:], identity, err)
+				}
+			}
+		}
+	}
+	if spellings[1] == 0 || spellings[2] == 0 {
+		t.Errorf("other last characters tried: %v, want some for the claims and for the signature", spellings)
 	}
 }
 

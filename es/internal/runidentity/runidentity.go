@@ -8,10 +8,12 @@ package runidentity
 import (
 	"context"
 	"crypto/rsa"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,7 +37,9 @@ const (
 
 // algorithms are the signature algorithms that ES accepts, each with the check of
 // a public key for it. No other place names one: a new algorithm is one more
-// entry, and an old one is taken out the same way.
+// entry, and an old one is taken out the same way. An identity has one spelling
+// (spelledOnce). With ECDSA anybody can turn a good signature into a second one,
+// so an entry for it also needs a rule which of the two counts.
 func algorithms() map[jose.SignatureAlgorithm]func(key any) bool {
 	return map[jose.SignatureAlgorithm]func(key any) bool{
 		// Nomad 2.1.1 signs with it. It falls back to Ed25519 only for a key
@@ -99,7 +103,7 @@ func (r *Reader) Read(ctx context.Context, value string) (Identity, error) {
 		return Identity{}, ErrInvalid
 	}
 	token, err := jwt.ParseSigned(value, slices.Collect(maps.Keys(r.algorithms)))
-	if err != nil {
+	if err != nil || !spelledOnce(value) {
 		return Identity{}, ErrInvalid
 	}
 	r.mu.Lock()
@@ -122,6 +126,20 @@ func (r *Reader) Read(ctx context.Context, value string) (Identity, error) {
 		err = ErrInvalid
 	}
 	return identity, err
+}
+
+// spelledOnce reports whether value is spelled as its signer spells it. Base64
+// has several texts for the same bytes, because the last character of a text
+// can have bits to spare and Go passes over line ends. Without this, a run could
+// have hundreds of identities and have an add-on ask about each.
+func spelledOnce(value string) bool {
+	for part := range strings.SplitSeq(value, ".") {
+		bytes, err := base64.RawURLEncoding.DecodeString(part)
+		if err != nil || base64.RawURLEncoding.EncodeToString(bytes) != part {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *Reader) verify(known keys, token *jwt.JSONWebToken) (Identity, error) {

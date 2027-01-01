@@ -28,6 +28,7 @@ import (
 const (
 	lookupRunID      = "run-0123456789abcdef"
 	lookupAllocation = "7a1f3c52-6d0e-4b8a-9c57-2e1d0f4b6a93"
+	otherLookupRuns  = "run-ffffffff" // with what the IDs of the others begin
 )
 
 var lookupKey = sync.OnceValue(func() *rsa.PrivateKey {
@@ -46,6 +47,9 @@ type lookupNomad struct {
 	changed    chan struct{}
 	job        map[string]any
 	allocation map[string]any
+	// others is how many runs there are beside it, which all go on
+	// (otherLookupRun).
+	others int
 	// fail holds the status that a path answers with instead, and hang the
 	// paths that do not answer.
 	fail map[string]int
@@ -141,26 +145,56 @@ func (n *lookupNomad) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("X-Nomad-Index", strconv.FormatUint(n.index, 10))
 	var answer any
+	job, allocation := n.job, n.allocation
+	if runID, _, _ := strings.Cut(strings.TrimPrefix(path, "/v1/job/exec-"), "/"); strings.HasPrefix(runID, otherLookupRuns) {
+		path = strings.Replace(path, runID, lookupRunID, 1)
+		job, allocation = maps.Clone(n.job), maps.Clone(n.allocation)
+		job["Meta"] = map[string]string{"run_id": runID, "execution_substrate.addon": "mags", "execution_substrate.addon_scope": "anthropic-coding"}
+		allocation["ID"], allocation["ClientStatus"] = "allocation-of-"+runID, "running"
+	}
 	switch path {
 	case "/.well-known/jwks.json":
 		answer = map[string]any{"keys": []any{jose.JSONWebKey{KeyID: "nomad", Algorithm: "RS256", Use: "sig", Key: &lookupKey().PublicKey}}}
 	case "/v1/job/exec-" + lookupRunID:
-		if answer = n.job; r.Method == http.MethodDelete {
+		if answer = job; r.Method == http.MethodDelete {
 			answer = map[string]any{"EvalID": "stop"}
 		}
 	case "/v1/job/exec-" + lookupRunID + "/allocations":
-		answer = []any{map[string]any{"ID": "another", "DesiredStatus": "stop", "ClientStatus": "complete"}, n.allocation}
+		answer = []any{map[string]any{"ID": "another", "DesiredStatus": "stop", "ClientStatus": "complete"}, allocation}
 	case "/v1/allocations":
+		// Nomad applies the filter to its own record, and leaves the states of
+		// the tasks out of the answer.
+		if query.Get("filter") != `DesiredStatus == "run" and (ClientStatus == "pending" or ClientStatus == "running") and ("task" not in TaskStates or TaskStates.task.State != "dead")` || query.Get("task_states") != "false" {
+			http.Error(w, "stand-in: "+r.URL.RawQuery, http.StatusBadRequest)
+			return
+		}
 		listed := []any{}
-		if n.allocation["DesiredStatus"] == "run" && (n.allocation["ClientStatus"] == "pending" || n.allocation["ClientStatus"] == "running") {
-			listed = append(listed, n.allocation)
+		states, _ := n.allocation["TaskStates"].(map[string]any)
+		task, _ := states["task"].(map[string]any)
+		if n.allocation["DesiredStatus"] == "run" && (n.allocation["ClientStatus"] == "pending" || n.allocation["ClientStatus"] == "running") && task["State"] != "dead" {
+			listed = append(listed, map[string]any{"ID": lookupAllocation})
+		}
+		for i := range n.others {
+			_, allocation := otherLookupRun(i)
+			listed = append(listed, map[string]any{"ID": allocation, "the rest of the record": strings.Repeat("x", 900)})
 		}
 		answer = listed
 	default:
 		http.Error(w, "stand-in: "+path, http.StatusNotFound)
 		return
 	}
-	_ = json.NewEncoder(w).Encode(answer)
+	// ES stops reading an answer that is too long, and must not hold up the
+	// stand-in with that.
+	document, _ := json.Marshal(answer)
+	n.mu.Unlock()
+	_, _ = w.Write(document)
+	n.mu.Lock()
+}
+
+// otherLookupRun names the run with this number beside the one of every test.
+func otherLookupRun(number int) (runID, allocationID string) {
+	runID = fmt.Sprintf("%s%08x", otherLookupRuns, number)
+	return runID, "allocation-of-" + runID
 }
 
 // lookupService returns a Service whose Nomad is n, reached with ES's own TLS
@@ -373,6 +407,7 @@ func TestAHeldAnswerComesAsSoonAsTheRunMayNotGoOn(t *testing.T) {
 		{name: "Nomad no longer lets ES ask", happens: func(n *lookupNomad, _ *Service) {
 			n.set(func() { n.fail["/v1/allocations"] = http.StatusForbidden })
 		}, code: codeExecutionRuntimeUnavailable},
+		{name: "more runs than ES reads", happens: func(n *lookupNomad, _ *Service) { n.set(func() { n.others = 5000 }) }, code: codeExecutionRuntimeUnavailable},
 		{name: "ES is about to stop", happens: func(_ *lookupNomad, s *Service) { s.StopRunLookups() }, code: codeExecutionRuntimeUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -555,11 +590,63 @@ func TestManyQuestionsAreOneQuestionToNomadOnFewConnections(t *testing.T) {
 			}
 			watched := slices.IndexFunc(nomad.queries, func(q string) bool { return strings.HasPrefix(q, "/v1/allocations?") && strings.Contains(q, "index=") })
 			sent, _ := url.ParseQuery(strings.TrimPrefix(nomad.queries[watched], "/v1/allocations?"))
-			want := url.Values{"namespace": {nomadSubmitNamespace}, "filter": {runningAllocations}, "index": {"40"}, "wait": {"30s"}}
+			want := url.Values{"namespace": {nomadSubmitNamespace}, "filter": {runningAllocations}, "task_states": {"false"}, "index": {"40"}, "wait": {"30s"}}
 			if fmt.Sprint(sent) != fmt.Sprint(want) {
 				t.Errorf("the watch asks with %v, want %v", sent, want)
 			}
 		})
+	}
+}
+
+// An add-on can wait for 256 runs at the same time. Beside them others run that
+// it does not ask about, and Nomad lists them all in one answer.
+func TestAnAddonWaitsFor256RunsAtTheSameTime(t *testing.T) {
+	t.Parallel()
+	const waiting, wait = 256, 8 * time.Second
+	nomad := newLookupNomad()
+	nomad.others = 1000
+	service := lookupService(t, nomad, 5)
+	began := time.Now()
+	answers := []<-chan heldAnswer{hold(t.Context(), service, lookupIdentity(t, nil), wait)}
+	for i := range waiting - 1 {
+		runID, allocation := otherLookupRun(i)
+		answers = append(answers, hold(t.Context(), service, lookupIdentity(t, map[string]any{"nomad_job_id": "exec-" + runID, "nomad_allocation_id": allocation}), wait))
+	}
+	for read := 0; read < waiting; time.Sleep(50 * time.Millisecond) {
+		read = 0
+		nomad.mu.Lock()
+		for path := range nomad.asked {
+			if strings.HasPrefix(path, "/v1/job/") && strings.HasSuffix(path, "/allocations") {
+				read++
+			}
+		}
+		nomad.mu.Unlock()
+		if time.Since(began) > wait/2 {
+			t.Fatalf("only %d of %d runs were looked up", read, waiting)
+		}
+	}
+	waitForTheWatch(t, nomad)
+	time.Sleep(200 * time.Millisecond)
+	for i, answer := range answers {
+		if len(answer) > 0 {
+			got := <-answer
+			t.Fatalf("question %d does not wait: %+v, %v", i, got.run, got.err)
+		}
+	}
+	ended := time.Now()
+	nomad.set(func() { nomad.allocation["ClientStatus"] = "complete" })
+	if got := within(t, "the run that has ended", answers[0], 5*time.Second); got.err != nil || got.run.Active {
+		t.Errorf("%+v, %v", got.run, got.err)
+	}
+	t.Logf("answered %v after the end of the run, and the list had %d runs", time.Since(ended).Round(time.Millisecond), nomad.others)
+	for i, answer := range answers[1:] {
+		runID, _ := otherLookupRun(i)
+		if got := within(t, runID, answer, 2*wait); got.err != nil || !got.run.Active || got.run.RunID != runID {
+			t.Fatalf("%s goes on, but: %+v, %v", runID, got.run, got.err)
+		}
+	}
+	if took := time.Since(began); took < wait {
+		t.Errorf("the answers were held back for %v, want %v", took, wait)
 	}
 }
 

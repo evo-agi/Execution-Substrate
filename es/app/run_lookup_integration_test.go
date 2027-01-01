@@ -270,7 +270,9 @@ func TestAnAddonLearnsFromRealNomadWhetherARunMayGoOn(t *testing.T) {
 			"a job that is no run of ES":       otherJob.identity,
 			"a run whose lane names another":   otherAddon.identity,
 			"the claims of another run":        parts[0] + "." + strings.Split(otherAddon.identity, ".")[1] + "." + parts[2],
-			"text":                             "made-up",
+			// The last character of Nomad's signature has four bits to spare.
+			"another spelling of the run's identity": run.identity[:len(run.identity)-1] + string(run.identity[len(run.identity)-1]+1),
+			"text":                                   "made-up",
 		} {
 			if got := es.ask(es.client, identity, "15"); got.text != lookupTestInactive || got.after > 5*time.Second {
 				t.Errorf("%s: %s after %v, want %s at once", name, got.text, got.after, lookupTestInactive)
