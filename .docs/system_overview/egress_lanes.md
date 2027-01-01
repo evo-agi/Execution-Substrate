@@ -198,6 +198,7 @@ These are settled by the change that needs them:
 
 - whether the runs of a lane share it or each get a copy (section 4, item 3),
   and how two lanes with the same exit are set up;
-- how the lane, the add-on and the scope of a run get into the run record and
-  the decision record, beside the run's submitter;
+- how the add-on and the scope of a run get into the decision record, which has
+  the lane already (`.docs/execution_lifecycle/contracts.md`, section 5C), and
+  how all three get into the run record, beside the run's submitter;
 - how a run on a lane is delivered by a reliable submit.
