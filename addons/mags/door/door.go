@@ -179,6 +179,8 @@ func (d *Door) refusedRun(err error) *refusal {
 		no = refuse(http.StatusServiceUnavailable, runLookupUnavailable, "MAGS cannot find out now whether this run may go on; try again later")
 	case errors.Is(err, activeruns.ErrTooManyQuestions):
 		no = refuse(http.StatusTooManyRequests, tooManyRequests, "MAGS is already finding out about too many runs; try again in a second")
+	case errors.Is(err, activeruns.ErrTooManyIdentities):
+		no = refuse(http.StatusTooManyRequests, tooManyRequests, "this run uses too many run identities at the same time; use one of them")
 	case errors.Is(err, spend.ErrOtherAddress):
 		no = refuse(http.StatusForbidden, runIdentityRefused, "the run of this identity is known at another address; use the identity only in its own run, or start a new run")
 	default:

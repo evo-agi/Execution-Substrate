@@ -658,6 +658,45 @@ func TestTooManyQuestions(t *testing.T) {
 	}
 }
 
+func TestTooManyIdentitiesOfOneRun(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, func(f *fixture) {
+		for i := range 2 {
+			f.platform.runs[fmt.Sprintf("identity.%d", i)] = f.platform.runs[f.identity]
+		}
+	})
+	arrived, end := make(chan struct{}), make(chan struct{})
+	f.answerWith(func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		<-end
+		streams(startEvent+deltaEvent+stopEvent)(w, r)
+	})
+	answers := make(chan int, 2)
+	for i := range 2 {
+		r := f.request(strings.NewReader(smallBody))
+		r.Header.Set("X-Api-Key", fmt.Sprintf("identity.%d", i))
+		go func() {
+			status, _, _, _ := f.do(r)
+			answers <- status
+		}()
+		<-arrived
+	}
+	time.Sleep(time.Second) // the limit of questions about unknown identities
+	if status, _, body, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 429 || !strings.Contains(body, tooManyRequests+": this run uses too many run identities at the same time; use one of them") {
+		t.Errorf("a third identity: %d %s, %v", status, body, err)
+	}
+	if got := f.door.RefusedRunIdentities(); got != 1 {
+		t.Errorf("%d refused identities", got)
+	}
+	close(end)
+	for range 2 {
+		if status := <-answers; status != 200 {
+			t.Errorf("a request in progress: %d", status)
+		}
+	}
+}
+
 // A run has one budget, however many identities it shows.
 func TestTwoIdentitiesOfOneRunShareItsBudget(t *testing.T) {
 	t.Parallel()
