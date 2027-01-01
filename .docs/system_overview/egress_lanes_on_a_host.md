@@ -90,7 +90,8 @@ through, and may leave the decision to these tables.
   one can run at the same time. While one runs, `apply` and `remove` stop
   before they change anything. Only root can open the lock for that,
   `/run/execution-substrate-egress-lanes.lock`.
-- `remove` takes the networks, the rules and the unit away again.
+- `check --json` says the same in the form of section 4.
+- `remove` takes the networks, the rules and the units away again.
 
 The unit `execution-substrate-egress-lanes.service` loads the rules when the
 host starts, before Docker and Nomad.
@@ -109,7 +110,41 @@ while these commands run, and none gets through.
   `/etc/nftables.conf` alone, so that the host is not without them. Then the
   rules of the lanes are missing until `apply` has run, and `check` says so.
 
-## 4. What it relies on
+## 4. How ES asks
+
+ES has to know before each run whether its lane is in place (`egress_lanes.md`,
+section 4, item 7). Only root can compare the rules, and ES may run as another
+account. So `apply` sets up the socket
+`/run/execution-substrate-egress-lanes.sock`. Besides root, only the account of
+`es.service` can open it. For each connection systemd starts a
+`check --json` of its own as root, which reads nothing from the connection,
+writes one JSON object and ends:
+
+```json
+{
+  "schema": {"name": "execution-substrate.egress-lanes-state", "version": "v1"},
+  "endpoints": [
+    {"address": "10.231.0.1:8080", "network": "egress-lane-10.231.0.1", "ready": true, "problem": ""}
+  ],
+  "problem": ""
+}
+```
+
+- `endpoints` has each endpoint of the settings. `network` is the Docker network
+  of its lanes, so nobody else has to know how the tool names one.
+- `ready` is `true` only when the rules, the units and that network are in place.
+  Otherwise `problem` says in one line what is wrong. A fault of one network
+  leaves the other endpoints ready. Every other fault leaves none ready.
+- When there is nothing to compare, `endpoints` is empty and the outer `problem`
+  says why: the settings cannot be read, or `apply` or `remove` is at work.
+- No answer, another form of answer, and an endpoint that is not in it all mean
+  that the lane is not in place.
+
+The program behind the socket is a copy of the tool that belongs to root,
+`/usr/local/libexec/execution-substrate/egress_lanes.py`. `apply` writes it, and
+`check` says when it differs from the tool that runs.
+
+## 5. What it relies on
 
 - A run has neither `NET_ADMIN` nor `NET_RAW`. ES gives neither to any run. With
   `NET_ADMIN` a run could take the address of another run on its network. What

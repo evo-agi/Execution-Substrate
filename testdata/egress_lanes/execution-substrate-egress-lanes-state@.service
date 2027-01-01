@@ -1,0 +1,12 @@
+# Written by scripts/egress_lanes.sh.
+[Unit]
+Description=Says whether the closed networks of agent runs are in place
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/execution-substrate/egress_lanes.py check --json
+SuccessExitStatus=1
+StandardInput=null
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=60

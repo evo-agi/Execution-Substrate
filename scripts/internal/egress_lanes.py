@@ -1,7 +1,7 @@
 #!/usr/bin/env -S python3 -I
 """Make and check the closed networks that runs on an egress lane use.
 
-usage: egress_lanes.py apply|check|remove
+usage: egress_lanes.py apply | check [--json] | remove
 
 What a lane has to guarantee is said in .docs/system_overview/egress_lanes.md,
 section 4. Two walls keep it on a host with Docker:
@@ -18,8 +18,10 @@ section 4. Two walls keep it on a host with Docker:
 
   apply   Bring the host to what the settings say. Safe to repeat. A network
           that a run still uses is not changed.
-  check   Say whether everything is in place. Changes nothing.
-  remove  Take the networks, the rules and the unit away. The settings stay.
+  check   Say whether everything is in place. Changes nothing. With --json it
+          says so in the form that ES reads, for each endpoint. ES asks over a
+          socket, and systemd starts this command for each question.
+  remove  Take the networks, the rules and the units away. The settings stay.
 
 The settings are in /etc/execution-substrate/egress-lanes.json:
 
@@ -52,6 +54,7 @@ import subprocess
 import sys
 
 SCHEMA = {"name": "execution-substrate.egress-lanes", "version": "v1"}
+STATE_SCHEMA = {"name": "execution-substrate.egress-lanes-state", "version": "v1"}
 LABEL = "execution-substrate.egress-lanes"
 # Where a service at an endpoint must not go: every address that is not public.
 NOT_PUBLIC_V4 = (
@@ -73,6 +76,12 @@ class Layout:
     with_host: str = "/etc/execution-substrate/egress-lanes-with-host.nft"
     host_rules: str = "/etc/nftables.conf"
     unit: str = "execution-substrate-egress-lanes.service"
+    # ES asks at the socket, and systemd starts the other unit for each question.
+    ask_unit: str = "execution-substrate-egress-lanes-state.socket"
+    answer_unit: str = "execution-substrate-egress-lanes-state@.service"
+    socket: str = "/run/execution-substrate-egress-lanes.sock"
+    tool: str = "/usr/local/libexec/execution-substrate/egress_lanes.py"
+    es_unit: str = "es.service"
     dropin: str = "nftables.service.d/execution-substrate-egress-lanes.conf"
     unit_dir: str = "/etc/systemd/system"
     resolvers: str = "/etc/resolv.conf"
@@ -437,6 +446,45 @@ WantedBy=sysinit.target
 """
 
 
+def es_account(L: Layout) -> str:
+    """Who may ask. A unit without an account, and one that is not there, mean root."""
+    return run([L.systemctl, "show", "--property=User", L.es_unit]).stdout.strip().removeprefix("User=") or "root"
+
+
+def ask_text(L: Layout) -> str:
+    return f"""# Written by scripts/egress_lanes.sh.
+[Unit]
+Description=Where ES asks whether the closed networks of agent runs are in place
+
+[Socket]
+ListenStream={L.socket}
+SocketUser={es_account(L)}
+SocketMode=0600
+Accept=yes
+# Many questions in a short time must not end the socket for good.
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=sockets.target
+"""
+
+
+def answer_text(L: Layout) -> str:
+    return f"""# Written by scripts/egress_lanes.sh.
+[Unit]
+Description=Says whether the closed networks of agent runs are in place
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/python3 -I -B {L.tool} check --json
+SuccessExitStatus=1
+StandardInput=null
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=60
+"""
+
+
 def with_host_text(L: Layout) -> str:
     # Without the empty line, a file that ends in the middle of a line breaks the next.
     return f"""# Written by scripts/egress_lanes.sh. The kernel takes both files or neither.
@@ -493,17 +541,32 @@ def together_problem(L: Layout, path: str) -> str:
     return f"the rules in {L.host_rules} and those of the lanes do not load together; repair the file that nft names ({reason})"
 
 
+def unit_files(L: Layout) -> dict[str, str]:
+    return {L.unit: unit_text(L), L.ask_unit: ask_text(L), L.answer_unit: answer_text(L), L.dropin: dropin_text(L)}
+
+
+def own_text() -> str:
+    with open(__file__, encoding="utf-8") as f:
+        return f.read()
+
+
 def unit_problem(L: Layout) -> str:
-    for name, text in ((L.unit, unit_text(L)), (L.dropin, dropin_text(L))):
+    for name, text in unit_files(L).items():
         try:
             with open(f"{L.unit_dir}/{name}", encoding="utf-8") as f:
                 if f.read() != text:
                     return f"{name} differs from what this tool writes"
         except FileNotFoundError:
             return f"{name} is missing"
-    for word in ("is-enabled", "is-active"):
-        if run([L.systemctl, word, "--quiet", L.unit], ok=(0, 1, 3, 4)).returncode:
-            return f"{L.unit} is not {word[3:]}"
+    for unit in (L.unit, L.ask_unit):
+        for word in ("is-enabled", "is-active"):
+            if run([L.systemctl, word, "--quiet", unit], ok=(0, 1, 3, 4)).returncode:
+                return f"{unit} is not {word[3:]}"
+    try:
+        if read_trusted(L, L.tool) != own_text():
+            return f"{L.tool} is another version of this tool"
+    except Failure as e:
+        return str(e)
     if not host_unit(L):
         return ""
     # Another addition to the unit can change the commands again.
@@ -532,20 +595,20 @@ def write_file(path: str, text: str, accept=lambda path: None) -> None:
 # --- the commands ---
 
 
-def problems(L: Layout, services: tuple[Service, ...]) -> list[str]:
-    endpoints = [e for s in services for e in s.endpoints]
+def shared_problems(L: Layout, services: tuple[Service, ...]) -> list[str]:
+    """What is wrong for every lane."""
     found = [
         docker_problem(L), kernel_problem(L), host_problem(L), unit_problem(L),
-        rules_problem(L, rules_text(L, services)) or together_problem(L, L.with_host), *(network_problem(L, e) for e in endpoints),
+        rules_problem(L, rules_text(L, services)) or together_problem(L, L.with_host),
     ]
-    names = {network_name(L, e) for e in endpoints}
+    names = {network_name(L, e) for s in services for e in s.endpoints}
     found += [f"the network {n['Name']} is not in the settings" for n in networks(L) if n["Name"] not in names]
     return [problem for problem in found if problem]
 
 
 def check(L: Layout) -> None:
     services = parse(L, read_trusted(L, L.settings))
-    found = problems(L, services)
+    found = shared_problems(L, services) + [problem for s in services for e in s.endpoints if (problem := network_problem(L, e))]
     for problem in found:
         print(f"problem: {problem}")
     if found:
@@ -553,6 +616,22 @@ def check(L: Layout) -> None:
     for s in services:
         for e in s.endpoints:
             print(f"ready: {e.address}:{e.port} on {network_name(L, e)} for {s.account}")
+
+
+def say_json(endpoints: list[dict], problem: str = "") -> None:
+    print(json.dumps({"schema": STATE_SCHEMA, "endpoints": endpoints, "problem": problem}))
+
+
+def check_json(L: Layout) -> bool:
+    """Returns whether a lane is not in place."""
+    services = parse(L, read_trusted(L, L.settings))
+    shared = "; ".join(shared_problems(L, services))
+    endpoints = []
+    for e in (e for s in services for e in s.endpoints):
+        problem = shared or network_problem(L, e)
+        endpoints.append({"address": f"{e.address}:{e.port}", "network": network_name(L, e), "ready": not problem, "problem": problem})
+    say_json(endpoints)
+    return not all(e["ready"] for e in endpoints)
 
 
 def apply(L: Layout) -> None:
@@ -570,12 +649,14 @@ def apply(L: Layout) -> None:
     write_file(L.with_host, with_host_text(L))
     if problem := together_problem(L, L.with_host):
         raise Failure(problem)
-    os.makedirs(os.path.dirname(f"{L.unit_dir}/{L.dropin}"), mode=0o755, exist_ok=True)
-    write_file(f"{L.unit_dir}/{L.unit}", unit_text(L))
-    write_file(f"{L.unit_dir}/{L.dropin}", dropin_text(L))
+    for path in (L.tool, f"{L.unit_dir}/{L.dropin}"):
+        os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+    write_file(L.tool, own_text())
+    for name, content in unit_files(L).items():
+        write_file(f"{L.unit_dir}/{name}", content)
     run([L.systemctl, "daemon-reload"])
-    run([L.systemctl, "enable", "--quiet", L.unit])
-    run([L.systemctl, "restart", L.unit])
+    run([L.systemctl, "enable", "--quiet", L.unit, L.ask_unit])
+    run([L.systemctl, "restart", L.unit, L.ask_unit])
     for name, endpoint in endpoints.items():
         if not networks(L, name):
             make_network(L, endpoint)
@@ -585,10 +666,11 @@ def apply(L: Layout) -> None:
 def remove(L: Layout) -> None:
     for found in networks(L):
         remove_network(L, found["Name"])
-    if os.path.exists(f"{L.unit_dir}/{L.unit}"):
-        run([L.systemctl, "disable", "--now", "--quiet", L.unit])
+    for unit in (L.ask_unit, L.unit):
+        if os.path.exists(f"{L.unit_dir}/{unit}"):
+            run([L.systemctl, "disable", "--now", "--quiet", unit])
     # The files of the rules go last: until then nftables.service needs them.
-    for path in (f"{L.unit_dir}/{L.dropin}", f"{L.unit_dir}/{L.unit}"):
+    for path in (*(f"{L.unit_dir}/{name}" for name in (L.dropin, L.unit, L.ask_unit, L.answer_unit)), L.tool):
         with contextlib.suppress(FileNotFoundError):
             os.unlink(path)
     with contextlib.suppress(OSError):  # others may have settings there too
@@ -599,7 +681,7 @@ def remove(L: Layout) -> None:
             os.unlink(path)
     for family in ("inet", "bridge"):
         run([L.nft, f"table {family} {L.table}; delete table {family} {L.table}"])
-    print("removed: the networks, the rules and the unit")
+    print("removed: the networks, the rules and the units")
 
 
 def lock(L: Layout, how: int) -> None:
@@ -617,18 +699,23 @@ def lock(L: Layout, how: int) -> None:
 def main(argv: list[str], L: Layout = Layout()) -> int:
     parser = argparse.ArgumentParser(prog="egress_lanes.sh", description="The closed networks of agent runs.")
     parser.add_argument("command", choices=("apply", "check", "remove"))
-    command = {"apply": apply, "check": check, "remove": remove}[parser.parse_args(argv).command]
+    parser.add_argument("--json", action="store_true", help="with check: say it in the form that ES reads")
+    args = parser.parse_args(argv)
+    if args.json and args.command != "check":
+        parser.error("--json goes only with check")
+    command = {"apply": apply, "check": check_json if args.json else check, "remove": remove}[args.command]
     if os.geteuid() != L.uid:
         print("egress_lanes: run it with sudo", file=sys.stderr)
         return 1
     try:
         # Two runs can be checked at the same time, but nothing may change then.
-        lock(L, fcntl.LOCK_SH if command is check else fcntl.LOCK_EX)
-        command(L)
+        lock(L, fcntl.LOCK_SH if args.command == "check" else fcntl.LOCK_EX)
+        return int(bool(command(L)))
     except (Failure, OSError, subprocess.TimeoutExpired) as e:
+        if args.json:
+            say_json([], str(e))
         print(f"egress_lanes: {e}", file=sys.stderr)
         return 1
-    return 0
 
 
 if __name__ == "__main__":
