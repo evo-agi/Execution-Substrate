@@ -3,6 +3,7 @@ package vendorclient_test
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"io/fs"
@@ -216,6 +217,7 @@ func TestNoErrorQuotesTheVendor(t *testing.T) {
 		{"a part of the headers", "HTTP/1.1 200 OK\r\nA: " + key, short},
 		{"a part of the body", "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + key, short},
 		{"nothing for a long time", "wait", late},
+		{"a reset", "reset", "connection reset by peer"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -227,8 +229,16 @@ func TestNoErrorQuotesTheVendor(t *testing.T) {
 					return
 				}
 				defer connection.Close()
-				if test.sends == "wait" {
+				switch test.sends {
+				case "wait":
 					_, _ = connection.Read(make([]byte, 1)) // until the client hangs up
+					return
+				case "reset":
+					// Closed below TLS, which would say goodbye first.
+					below := connection.(*tls.Conn).NetConn().(*net.TCPConn)
+					if err := errors.Join(below.SetLinger(0), below.Close()); err != nil {
+						t.Error(err)
+					}
 					return
 				}
 				_, _ = io.WriteString(connection, test.sends)
@@ -242,7 +252,8 @@ func TestNoErrorQuotesTheVendor(t *testing.T) {
 				_, err = io.ReadAll(answer.Body)
 				answer.Body.Close()
 			}
-			if err == nil || err.Error() != test.want || notSent(err) {
+			// The system says itself what happened to a connection.
+			if err == nil || !strings.HasSuffix(err.Error(), test.want) || test.sends != "reset" && err.Error() != test.want || notSent(err) {
 				t.Errorf("%v, want %s", err, test.want)
 			}
 		})
