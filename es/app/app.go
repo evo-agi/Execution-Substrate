@@ -67,6 +67,9 @@ func New(cfg config.Config) (*App, error) {
 		WriteTimeout: cfg.WriteTimeout(),
 		ErrorLog:     observability.NewServerErrorLog("es-http: "),
 	}
+	// Shutdown waits for every answer that is under way, and some are held
+	// back for seconds.
+	app.httpServer.RegisterOnShutdown(service.StopRunLookups)
 
 	return app, nil
 }

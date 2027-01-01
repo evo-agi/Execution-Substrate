@@ -130,6 +130,10 @@ func (t *loggingRoundTripper) Unwrap() http.RoundTripper {
 	return t.baseRoundTripper
 }
 
+// Unwrap returns the server's own response writer, so that a handler can change
+// the time limits of its connection (http.ResponseController).
+func (w *statusCapturingResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *statusCapturingResponseWriter) WriteHeader(statusCode int) {
 	isInformational := statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols
 	if !w.wroteHeader && !isInformational {

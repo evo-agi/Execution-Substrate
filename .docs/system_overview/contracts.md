@@ -898,6 +898,7 @@ Implementation details and current slice constraints must not be promoted into s
 - `GET /v1/executions/{run_id}/logs`
 - `GET /v1/executions/{run_id}/result`
 - `POST /v1/executions/{run_id}:cancel`
+- `POST /v1/executions:lookup`, for add-ons only (`.docs/system_overview/addons.md`)
 
 ### Current integration-facing note
 
@@ -1013,6 +1014,7 @@ Current successful response shapes:
   `A-Z`, `a-z`, `0-9`, `.`, `-`, and `_`. A single-segment prefix such as
   `service` or `operator` is invalid, and so is a workload prefix such as
   `workload/codex-agent`.
+- `POST /v1/executions:lookup` takes no caller of that allowlist. Only an add-on may use it, and an add-on may use no other route that checks its caller (`.docs/system_overview/addons.md`, section 6).
 - `GET /v1/executions:contract` uses that same caller authorization and returns only non-secret, non-run-specific producer compatibility metadata.
 - The default example configs keep that ES caller allowlist operator-only:
   - `spiffe://execution.internal/operator/local`

@@ -327,10 +327,12 @@ var f1PartMarkers = map[string][]string{
 		"anthropic-messages",
 		"max_run_spend_usd",
 	},
-	"lanes and add-ons in ES (WI-4d)": {
-		"/v1/executions:lookup",
+	"add-on settings and health question (WI-4d)": {
 		"health_url",
 		"addon_unavailable",
+	},
+	"lanes in ES (WI-4d)": {
+		`"run_identity"`,
 	},
 }
 
@@ -376,11 +378,15 @@ var f1StatusSentences = []struct {
 	{".docs/system_overview/remote_supported_host_alpha.md", "It lands with WI-3, with a box run and scripted rollback.",
 		[]string{"identity grants (WI-3)"}},
 	{egressLanesDoc, "Nothing on this page is implemented.",
-		[]string{"lanes and add-ons in ES (WI-4d)"}},
-	{addonsDoc, "ES has none of it yet: no list of add-ons, no question before a run, no run identity and no lookup.",
-		[]string{"lanes and add-ons in ES (WI-4d)"}},
-	{modelAccessGovernanceDoc, "No run reaches it yet: ES gives no run a lane or an identity to show, and does not answer when MAGS asks about one.",
-		[]string{"lanes and add-ons in ES (WI-4d)"}},
+		[]string{"lanes in ES (WI-4d)"}},
+	{addonsDoc, "The settings of section 3 and the health question of section 4 are not yet implemented, so ES knows no add-on and refuses every caller of that route.",
+		[]string{"add-on settings and health question (WI-4d)"}},
+	{addonsDoc, "No lane can name an add-on yet, so no run has a run identity.",
+		[]string{"lanes in ES (WI-4d)"}},
+	{modelAccessGovernanceDoc, "No run reaches it yet: ES gives no run a lane or an identity to show.",
+		[]string{"lanes in ES (WI-4d)"}},
+	{modelAccessGovernanceDoc, "ES has no setting yet that names MAGS as an add-on, so it refuses the questions of MAGS.",
+		[]string{"add-on settings and health question (WI-4d)"}},
 	{namedWorkloadIdentitiesDoc, "Nothing on this page is implemented.",
 		[]string{"identity grants (WI-3)"}},
 	{standingWorkstreamsPath, "Until the others land, ES refuses a configuration that names an identity.",

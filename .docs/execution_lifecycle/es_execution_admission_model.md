@@ -525,6 +525,7 @@ evidence.
 | `GET /v1/executions/{run_id}/logs` | `bounded slice rule` | Current projected-allocation stdout retrieval surface through ES. | Not streaming, pagination, stderr aggregation, multi-allocation merge, or log authority beyond the served bytes. |
 | `GET /v1/executions/{run_id}/result` | `temporary compatibility edge` | Current retained-result retrieval route for ES-owned opaque bundles keyed by public `run_id`. | Not a logs wrapper, checkpoint API, finalization record, semantic result interpretation surface, artifact-serving authority, or CP materialization authority. |
 | `POST /v1/executions/{run_id}:cancel` | `bounded slice rule` | Bounded Nomad stop-request receipt through ES. | Not cancel-completion truth, purge authority, or a broad orchestration/cancellation state model. |
+| `POST /v1/executions:lookup` | `bounded slice rule` | Tells an add-on whether a run may still use it (`.docs/system_overview/addons.md`, section 6). It answers for that add-on's own runs only. | Not a run's status, a token issuer, a store of the state of runs, or a decision about what an add-on allows. |
 
 ### 4B. Admission, handoff, and projection ownership surfaces
 
@@ -1008,7 +1009,7 @@ whole run-root reclamation, adoption, or alternate claim path is selected.
 ### 7.4 Exact synchronized mutable-state inventory
 
 The non-test production source under `./es/...` and `./cmd/es/...` contains
-58 structurally synchronization-bearing fields: nine direct lock fields,
+60 structurally synchronization-bearing fields: eleven direct lock fields,
 four `atomic.Bool` fields, and 45 transitive reference, request or wrapper
 fields. The private fixture code is included in this source inventory. The
 private replay path remains runtime-unwired.
@@ -1024,6 +1025,8 @@ protects proof configuration.
 | Lock | `es/admission/internal/admissionstate:state.mu:sync.RWMutex` | The one-shot operational view of one Service, its monotonic withdrawal and supersession latches, and the last confirmation time | `State.Install`, `State.Withdraw`, `State.Confirm` | `State.Commissioned`, `State.Installable`, `State.Confirmable`, `State.Current`, `State.Inspect` | Admission service instance |
 | Lock | `es/app:App.mu:sync.RWMutex` | `started bool`, `listener net.Listener` | `App.Start` writes both. `App.Shutdown` writes `started`. | `App.Started` reads `started`. `App.Addr` reads `listener`. | App instance |
 | Lock | `es/runtimehelper:helperServer.mu:sync.RWMutex` | `token cachedToken` | `helperServer.fetchAndStoreToken` | `helperServer.currentToken` | Runtime-helper process |
+| Lock | `es/internal/runidentity:Reader.mu:sync.Mutex` | `newest keys`: Nomad's public keys as it last gave them, and when | `Reader.Read` | `Reader.Read`, which takes them as its own copy and checks with that outside the lock | ES process. Keys that are too old are asked for again |
+| Lock | `es/internal/runwatch:Watch.mu:sync.Mutex` | `waiting map[*waiter]struct{}`, who waits for the end of a run; `stop`, which ends the one question to Nomad under way; `newest Running`, what runs by Nomad's last answer; `closed bool` | `Watch.Wait`, `Watch.Ended`, `Watch.Close`, `Watch.watch` | The same methods | ES process. Nothing but `closed` is left when nobody waits |
 | Lock | `es/admission/internal/reliablesubmit:privateSealPermit.mu:sync.Mutex` | One permit's `used bool` burn latch | `privateSealPermit.consume`, `privateSealPermit.burn` | `privateSealPermit.consume`, `privateSealPermit.matchesAllocation` | One reservation and publication attempt |
 | Lock | `es/admission/internal/reliablesubmit:PrivateReplayProgressCustody.mu:sync.RWMutex` | Scope-2 custody handle, its closed state and coordination with issuer qualification | `OpenPrivateReplayProgressCustody` initializes before publication. `PrivateReplayProgressCustody.Close` clears custody under the write lock. | The read-locked lookup, freeze, reserve, publish, establish, original load, confirmation, progress read and mutation paths qualify through `PrivateReplayProgressCustody.qualified` before using the handle. | One issuing custody handle |
 | Lock | `es/admission/internal/reliablesubmit:OperationalCustody.mu:sync.RWMutex` | Open custody and held original borrows | `OperationalCustody.Close` | `OperationalCustody.WithOperationalOriginal`, `OperationalCustody.EstablishOperational`, `OperationalCustody.ExpireOperational`, `OperationalCustody.operationalAdmissionWrite`, `OperationalCustody.ConfigureOperationalCommitFaultForProof`, `OperationalCustody.ConfigureOperationalPrestageProofForProof`, `OperationalCustody.ConfigureOperationalReleaseProofForProof` | One issuing custody handle. `WithOperationalOriginal`, `EstablishOperational`, `ExpireOperational` and `operationalAdmissionWrite` (commission, advance and withdrawal) hold it in read mode; `Close` and the three proof configuration methods hold it in write mode. The lock is not reentrant, so neither `operationalAdmissionWrite` nor `ExpireOperational` may be reached from a callback of a borrow on the same handle. The proof methods configure only nil-default, instance-scoped proof within the test lifetime |
@@ -1103,7 +1106,11 @@ finds one map, `sqliteStore.entriesOf`: how many entries each caller has in the
 record of admission decisions. The stored record is what counts: `sqliteStore.verify`
 counts it anew each time the database is opened, and ES holds the database's
 lock while it is open. The map says only whether the record has room for one
-more entry of a caller, and is no claim, lease or run state. SQLite owns committed claim, progress, key and grant/use state.
+more entry of a caller, and is no claim, lease or run state. The lookup of a
+run has four more: `Reader.algorithms`, which is static, `Reader.newest`,
+`Watch.newest` and `Watch.waiting`. They hold what Nomad answered last and who
+waits for its next answer, and no admission reads them.
+SQLite owns committed claim, progress, key and grant/use state.
 The private primitives protect handle and invocation lifetimes and one-use
 consumption. Reference carriers convey those same protections without
 independent authority. These fields confer no durable run truth, process-global
@@ -1154,7 +1161,8 @@ Production source inventories therefore reject every `unix.Flock` but the one
 reviewed call in `claimRunRoot`, which locks a single keyed run root for one
 attempt and couples no roots, any unreviewed
 package-level mutable map or synchronization object, any map beside a
-synchronization field except `sqliteStore.entriesOf` (§7.4), and the exact
+synchronization field except `sqliteStore.entriesOf` and the four of the lookup
+of a run (§7.4), and the exact
 normalized token set
 `.execution-substrate-namespace-lease-v1`, `namespacelease`,
 `namespaceregistry`, `stagingregistry`, `resultsregistry`,

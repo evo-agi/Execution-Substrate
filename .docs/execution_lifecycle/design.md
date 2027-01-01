@@ -137,6 +137,7 @@ These labels are intentionally separate. A rule can be real today, bounded in sc
 - `GET /v1/executions/{run_id}/logs`
 - `GET /v1/executions/{run_id}/result`
 - `POST /v1/executions/{run_id}:cancel`
+- `POST /v1/executions:lookup`, for add-ons only
 
 Current slice summary:
 

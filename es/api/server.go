@@ -48,6 +48,10 @@ type Server struct {
 	isStarted           func() bool
 	// health is what GET /health finds out about what an admission needs.
 	health *sharedcheck.Check[admission.HealthSnapshot]
+	// lookups answers the questions of addons, which are kept by their SPIFFE
+	// IDs (WithAddons).
+	lookups runLookupService
+	addons  map[string]addonCaller
 }
 
 // NewServer returns the server. namespaceIssuers are the caller namespace
@@ -81,6 +85,8 @@ func (s *Server) Handler() http.Handler {
 	// 		 first Nomad/Docker slice. It is intentionally async-only and returns a
 	// 		 bounded submission receipt, not a durable execution lifecycle API.
 	mux.HandleFunc("POST /v1/executions:submit", s.handleSubmit)
+
+	mux.HandleFunc("POST /v1/executions:lookup", s.handleRunLookup)
 
 	mux.HandleFunc("GET /v1/executions/", s.handleLifecycleGet)
 	mux.HandleFunc("POST /v1/executions/", s.handleLifecyclePost)
@@ -390,13 +396,15 @@ func (s *Server) authorizeExecutionCaller(w http.ResponseWriter, r *http.Request
 // authorizedExecutionCaller authenticates the caller from the TLS connection
 // the request arrived on, which ES's server accepts through
 // callerauth.NewListener and hands callerauth through its ConnContext hook
-// (es/app), and checks it against the allowlist.
+// (es/app), and checks it against the allowlist. An add-on faces runs, so it is
+// refused even when the allowlist admits it.
 func (s *Server) authorizedExecutionCaller(w http.ResponseWriter, r *http.Request) (callerauth.ConnectionCaller, bool) {
 	caller, ok := s.callers.AuthenticateConnection(w, r)
 	if !ok {
 		return callerauth.ConnectionCaller{}, false
 	}
-	if !callerallowlist.MatchesAny(caller.ID(), s.allowedPathPrefixes) {
+	_, isAddon := s.addons[caller.ID().String()]
+	if isAddon || !callerallowlist.MatchesAny(caller.ID(), s.allowedPathPrefixes) {
 		httpx.WriteText(w, http.StatusForbidden, "Caller not authorized for this operation")
 		return callerauth.ConnectionCaller{}, false
 	}

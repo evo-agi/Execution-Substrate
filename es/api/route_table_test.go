@@ -23,6 +23,7 @@ func TestESRoutesAnswerOnlyTheirDocumentedMethodsAndPaths(t *testing.T) {
 		{"GET /v1/executions:contract", "", http.MethodPost, "/v1/executions:contract", ""},
 		{"POST /v1/executions:prepare", "{}", http.MethodGet, "/v1/executions:prepare", ""},
 		{"POST /v1/executions:submit", "{}", http.MethodGet, "/v1/executions:submit", ""},
+		{"POST /v1/executions:lookup", "", http.MethodGet, "/v1/executions:lookup", ""},
 		{"GET /v1/executions/", "", http.MethodPost, "/v1/executions/run-1/status", "/v1/executions/run-1/extra/status"},
 		{"POST /v1/executions/", "", http.MethodGet, "/v1/executions/run-1:cancel", "/v1/executions/run-1/extra:cancel"},
 	}

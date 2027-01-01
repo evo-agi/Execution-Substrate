@@ -2529,6 +2529,8 @@ func TestExecutionSubstrateProductionHasNoA3LeaseRegistryOrPoisonDesign(t *testi
 		"execution-substrate/es/admission:liveSender.self:*admission.liveSender",
 		"execution-substrate/es/app:App.mu:sync.RWMutex",
 		"execution-substrate/es/controlstate:sqliteStore.mu:sync.Mutex",
+		"execution-substrate/es/internal/runidentity:Reader.mu:sync.Mutex",
+		"execution-substrate/es/internal/runwatch:Watch.mu:sync.Mutex",
 		"execution-substrate/es/runtimehelper:helperServer.mu:sync.RWMutex",
 	}
 	packageStateSet := make(map[string]bool)
@@ -2602,16 +2604,22 @@ func TestExecutionSubstrateProductionHasNoA3LeaseRegistryOrPoisonDesign(t *testi
 	if !reflect.DeepEqual(synchronizationFields, wantSynchronizationFields) {
 		t.Fatalf("production synchronization-field inventory changed: got %v want %v", synchronizationFields, wantSynchronizationFields)
 	}
-	wantHeldStageReferences := []string{
+	wantMapsBesideSynchronization := []string{
 		"execution-substrate/es/admission:handoffOwner.stage:*admission.stagingCustody",
 		"execution-substrate/es/admission:liveSender.owner:*admission.handoffOwner",
 		"execution-substrate/es/admission:liveSender.self:*admission.liveSender",
+		// How many entries each caller has in the record of admission decisions,
+		// counted from the record each time it is opened. It is no lease, registry
+		// or run state (.docs/execution_lifecycle/es_execution_admission_model.md,
+		// section 7.4).
+		"execution-substrate/es/controlstate:sqliteStore.entriesOf:map[string]int64",
+		// The lookup of a run keeps what Nomad answered last and knows who
+		// waits for its next answer. No admission reads it.
+		"execution-substrate/es/internal/runidentity:Reader.algorithms:map[jose.SignatureAlgorithm]func(key any) bool",
+		"execution-substrate/es/internal/runidentity:Reader.newest:runidentity.keys",
+		"execution-substrate/es/internal/runwatch:Watch.newest:runwatch.Running",
+		"execution-substrate/es/internal/runwatch:Watch.waiting:map[*runwatch.waiter]struct{}",
 	}
-	// How many entries each caller has in the record of admission decisions,
-	// counted from the record each time it is opened. It is no lease, registry
-	// or run state (.docs/execution_lifecycle/es_execution_admission_model.md,
-	// section 7.4).
-	wantMapsBesideSynchronization := append(wantHeldStageReferences, "execution-substrate/es/controlstate:sqliteStore.entriesOf:map[string]int64")
 	if !reflect.DeepEqual(mapsBesideSynchronization, wantMapsBesideSynchronization) {
 		t.Fatalf("structural map references beside synchronization changed: got %v want %v", mapsBesideSynchronization, wantMapsBesideSynchronization)
 	}

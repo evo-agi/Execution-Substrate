@@ -665,6 +665,28 @@ func TestOutboundWithoutTraceContextStartsNewTraceAndRequestID(t *testing.T) {
 	}
 }
 
+// A handler sets the time limits of its own connection, also behind the wrapper.
+func TestWrapHandlerLetsAHandlerSetTheTimeLimitsOfItsConnection(t *testing.T) {
+	server := httptest.NewUnstartedServer(WrapHandler("svc", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil {
+			t.Errorf("SetWriteDeadline: %v", err)
+		}
+		time.Sleep(200 * time.Millisecond)
+		w.WriteHeader(http.StatusNoContent)
+	})))
+	server.Config.WriteTimeout = 100 * time.Millisecond
+	server.Start()
+	defer server.Close()
+	response, err := server.Client().Get(server.URL)
+	if err != nil {
+		t.Fatalf("the answer was cut off: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusNoContent {
+		t.Errorf("status %d, want 204", response.StatusCode)
+	}
+}
+
 func TestWrapRoundTripperUsesGivenTransportAndDefaultsToDefaultTransport(t *testing.T) {
 	base := &staticRoundTripper{}
 	wrapper := WrapRoundTripper("svc", "dep", false, base)
