@@ -47,8 +47,9 @@ func replaceSignalWorkload(t *testing.T, signal func(syscall.Signal) error) {
 // endOfAnEndedWorkload asks waitForWorkloadEnd often, because a select picks any
 // of several ready cases. The workload has ended with exit code 7, and before
 // adds what else the supervisor can learn at that moment. It returns how often
-// the supervisor killed what is left of the workload.
-func endOfAnEndedWorkload(t *testing.T, askForToken func() error, before func(helper chan error, signal chan os.Signal, timeout chan time.Time), check func(end ownershipnorm.WorkloadEnd, stopped bool, outcome error) error) (kills int) {
+// the supervisor killed what is left of the workload, and the shortest time it
+// took to answer.
+func endOfAnEndedWorkload(t *testing.T, askForToken func() error, before func(helper chan error, signal chan os.Signal, timeout chan time.Time), check func(end ownershipnorm.WorkloadEnd, stopped bool, outcome error) error) (kills int, quickest time.Duration) {
 	t.Helper()
 	var killed atomic.Int64
 	replaceSignalWorkload(t, func(sig syscall.Signal) error {
@@ -60,6 +61,7 @@ func endOfAnEndedWorkload(t *testing.T, askForToken func() error, before func(he
 	ended := exec.Command("/bin/sh", "-c", "exit 7")
 	workloadErr := ended.Run()
 	failures := make(chan error, 100)
+	took := make(chan time.Duration, cap(failures))
 	var asked sync.WaitGroup
 	for range cap(failures) {
 		asked.Add(1)
@@ -68,8 +70,11 @@ func endOfAnEndedWorkload(t *testing.T, askForToken func() error, before func(he
 			workload := make(chan error, 1)
 			helper, signal, timeout := make(chan error, 1), make(chan os.Signal, 1), make(chan time.Time, 1)
 			workload <- workloadErr
+			from := time.Now()
 			before(helper, signal, timeout)
-			if err := check(waitForWorkloadEnd(supervisorConfig{}, ended.Process, workload, askForToken, helper, signal, timeout)); err != nil {
+			end, stopped, outcome := waitForWorkloadEnd(supervisorConfig{}, ended.Process, workload, askForToken, helper, signal, timeout)
+			took <- time.Since(from)
+			if err := check(end, stopped, outcome); err != nil {
 				failures <- err
 			}
 		}()
@@ -79,7 +84,11 @@ func endOfAnEndedWorkload(t *testing.T, askForToken func() error, before func(he
 	for err := range failures {
 		t.Fatal(err)
 	}
-	return int(killed.Load())
+	quickest = <-took
+	for range cap(took) - 1 {
+		quickest = min(quickest, <-took)
+	}
+	return int(killed.Load()), quickest
 }
 
 // The supervisor can learn at the same moment that the workload has ended and
@@ -158,7 +167,7 @@ func TestAWorkloadThatEndsWhenTheRunIsToldToStopIsStopped(t *testing.T) {
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			kills := endOfAnEndedWorkload(t, test.askForToken, test.before, func(end ownershipnorm.WorkloadEnd, stopped bool, outcome error) error {
+			kills, quickest := endOfAnEndedWorkload(t, test.askForToken, test.before, func(end ownershipnorm.WorkloadEnd, stopped bool, outcome error) error {
 				var exit *exitError
 				if end != ownershipnorm.WorkloadStopped || !stopped || !errors.As(outcome, &exit) || exit.code != 143 {
 					return fmt.Errorf("the workload's end is %q with outcome %v, stopped %t, want stopped with exit code 143", end, outcome, stopped)
@@ -168,12 +177,18 @@ func TestAWorkloadThatEndsWhenTheRunIsToldToStopIsStopped(t *testing.T) {
 			if kills > 0 {
 				t.Fatalf("what is left of the workload was killed %d times before it was asked to finish", kills)
 			}
+			// A busy machine delays some of the answers. What delays every one
+			// costs each stopped run that time.
+			if quickest > 2*time.Second {
+				t.Fatalf("the supervisor took %s or more to act on the stop", quickest)
+			}
 		})
 	}
 }
 
-// A token can take longer to come than the run has time. A stop ends that wait.
-// What is left of the workload has been killed before the supervisor asks.
+// The question for a token can last seconds, which a run that is told to stop
+// does not have. A stop at any time of the question ends it. What is left of the
+// workload has been killed before the supervisor asks.
 func TestAStopEndsTheWaitForAToken(t *testing.T) {
 	kills, killsBefore := 0, 0
 	replaceSignalWorkload(t, func(sig syscall.Signal) error {
@@ -190,10 +205,11 @@ func TestAStopEndsTheWaitForAToken(t *testing.T) {
 	var answered atomic.Bool
 	askForToken := func() error {
 		killsBefore = kills
+		time.Sleep(2 * stopNoticeTime)
 		stop <- syscall.SIGTERM
 		select {
 		case <-over:
-		case <-time.After(10 * time.Second):
+		case <-time.After(4 * time.Second):
 			answered.Store(true)
 		}
 		return errors.New("no token")

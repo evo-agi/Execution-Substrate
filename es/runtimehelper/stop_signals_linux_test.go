@@ -249,6 +249,50 @@ func TestTheSupervisorWaitsForTheSignalsThatTheKernelHolds(t *testing.T) {
 	}
 }
 
+// No wait of a fixed length is right: a short one misses a stop, and a long one
+// costs every run that time.
+func TestTheSupervisorWaitsForASignalAsLongAsItHasTo(t *testing.T) {
+	for name, held := range map[string]struct{ process, thread string }{
+		"no thread has taken it":    {fmt.Sprintf("ShdPnd:\t%x\n", 1<<(syscall.SIGTERM-1)), "SigPnd:\t0\n"},
+		"a thread's handler has it": {"ShdPnd:\t0\n", fmt.Sprintf("SigPnd:\t%x\n", 1<<(syscall.SIGURG-1))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, setPending := kernelStatus(t)
+			// waitAfter has the signal held for some time and returns how long the
+			// wait goes on after it was taken.
+			waitAfter := func(heldFor time.Duration) time.Duration {
+				setPending(held.process, held.thread)
+				over := make(chan error, 1)
+				go func() { over <- waitForSignalsUnderWay() }()
+				select {
+				case err := <-over:
+					t.Fatalf("the wait ended before the signal was taken, within %s: %v", heldFor, err)
+				case <-time.After(heldFor):
+				}
+				taken := time.Now()
+				setPending("ShdPnd:\t0\n", "SigPnd:\t0\n")
+				select {
+				case err := <-over:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("the supervisor still waits after the signal was taken")
+				}
+				return time.Since(taken)
+			}
+			waitAfter(2 * time.Second)
+			quickest := time.Hour
+			for range 3 {
+				quickest = min(quickest, waitAfter(50*time.Millisecond))
+			}
+			if quickest > time.Second {
+				t.Errorf("the wait went on for %s or more after the signal was taken", quickest)
+			}
+		})
+	}
+}
+
 // A signal that came before the call counts. Without the wait most of them are
 // not in the channel yet.
 func TestAStopBeforeTheCallCounts(t *testing.T) {
@@ -267,27 +311,34 @@ func TestAStopBeforeTheCallCounts(t *testing.T) {
 }
 
 // What a workload leaves behind can use up the CPU time that a thread needs to
-// take a stop signal. Here the thread takes it a moment after these processes are
-// killed, so a look for the signal without a wait comes too early.
+// take a stop signal. Here the thread takes it some time after these processes
+// are killed. A look that does not wait for the signal comes too early, or waits
+// longer than it has to.
 func TestTheSupervisorKillsWhatIsLeftBeforeItLooksForAStop(t *testing.T) {
 	ended := exec.Command("/bin/sh", "-c", "exit 0")
 	if err := ended.Run(); err != nil {
 		t.Fatal(err)
 	}
-	for _, killFails := range []error{nil, errors.New("not killed")} {
+	quickest := time.Hour
+	for _, round := range []struct {
+		held      time.Duration
+		killFails error
+	}{{2 * time.Second, nil}, {50 * time.Millisecond, nil}, {50 * time.Millisecond, errors.New("not killed")}} {
 		_, setPending := kernelStatus(t)
 		setPending(fmt.Sprintf("ShdPnd:\t%x\n", 1<<(syscall.SIGTERM-1)), "SigPnd:\t0\n")
 		stop := make(chan os.Signal, 1)
 		var taken sync.WaitGroup
+		var takenAt time.Time
 		replaceSignalWorkload(t, func(sig syscall.Signal) error {
 			if sig == syscall.SIGKILL {
 				taken.Go(func() {
-					time.Sleep(50 * time.Millisecond)
+					time.Sleep(round.held)
+					takenAt = time.Now()
 					stop <- syscall.SIGTERM
 					setPending("ShdPnd:\t0\n", "SigPnd:\t0\n")
 				})
 			}
-			return killFails
+			return round.killFails
 		})
 		workload := make(chan error, 1)
 		workload <- nil
@@ -309,7 +360,15 @@ func TestTheSupervisorKillsWhatIsLeftBeforeItLooksForAStop(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("the supervisor waits for a stop signal that no thread can take")
 		}
+		over := time.Now()
 		taken.Wait()
+		// A wait of a fixed length can end soon after a signal that was held long.
+		if round.held < time.Second {
+			quickest = min(quickest, over.Sub(takenAt))
+		}
+	}
+	if quickest > time.Second {
+		t.Errorf("the supervisor took %s or more to see a stop signal that a thread had taken", quickest)
 	}
 }
 

@@ -362,7 +362,7 @@ while [ -e "/proc/$first" ]; do :; done
 sleep 0.05
 kill -TERM "$supervisor"`)
 			},
-			exitCode: 143, end: "stopped", asked: true, atMost: 10 * time.Second})
+			exitCode: 143, end: "stopped", asked: true, atMost: 4 * time.Second})
 	}
 	for round := range 4 {
 		tests = append(tests, runEnd{name: "every process told to stop at once " + strconv.Itoa(round), mode: "polite", options: []string{"--time-to-finish-seconds", "20"},
@@ -498,8 +498,9 @@ kill -TERM "$supervisor"`)
 					"chown", "-R", strconv.Itoa(os.Geteuid())+":"+strconv.Itoa(os.Getegid()), "/folder").Run()
 			})
 
-			docker(t, "start", container)
+			// The run's time starts before this command returns.
 			from := time.Now()
+			docker(t, "start", container)
 			if test.act != nil {
 				actAfter := test.actAfter
 				if actAfter == "" {
