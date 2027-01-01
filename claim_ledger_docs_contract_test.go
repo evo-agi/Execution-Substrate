@@ -14,7 +14,7 @@ import (
 var claimLedgerClaims = map[string]string{
 	"A1": "say with qualifier", "A2": "can say now", "A3": "unproven", "A4": "unproven", "A6": "can say now",
 	"B1": "show, then say", "B2": "can say now", "B3": "show, then say", "B4": "show, then say", "B5": "show, then say",
-	"B6": "say with qualifier", "B8": "show, then say", "B9": "show, then say", "B10": "say with qualifier", "B11": "can say now",
+	"B6": "say with qualifier", "B8": "show, then say", "B9": "show, then say", "B10": "say with qualifier", "B11": "can say now", "B12": "say with qualifier",
 	"C1": "can say now", "C2": "can say now", "C3": "can say now", "C4": "can say now", "C6": "can say now",
 	"C7": "can say now", "C11": "say with qualifier",
 	"D1": "later", "D3": "later", "D4": "must not say", "D6": "can say now",
@@ -34,7 +34,6 @@ var claimLedgerGaps = map[string]string{
 	"G-08": `"Guaranteed stop"`,
 	"G-11": "Any statement about the buyer, the market or how common the problem is",
 	"G-12": "Showing or sharing an IM support bundle",
-	"G-13": `"Keeps a record of every decision"`,
 	"G-14": `"Limits where a workload can connect"`,
 	"G-15": `"Each workload has its own identity and secrets"`,
 	"G-16": `"Limits what an agent spends"`,

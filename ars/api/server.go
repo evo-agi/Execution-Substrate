@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"os"
 	"strconv"
@@ -21,17 +22,26 @@ import (
 )
 
 const (
-	serviceName         = "artifact-registry"
-	writerSPIFFEPath    = "service/artifact-governance"
-	registerPath        = "/v1/artifacts:register"
-	blobPathPrefix      = "/v1/blobs/"
-	artifactPathPrefix  = "/v1/artifacts/"
-	blobOperationRead   = "read"
-	blobOperationExists = "exists"
-	blobOperationUpload = "upload"
+	serviceName        = "artifact-registry"
+	writerSPIFFEPath   = "service/artifact-governance"
+	registerPath       = "/v1/artifacts:register"
+	blobPathPrefix     = "/v1/blobs/"
+	artifactPathPrefix = "/v1/artifacts/"
 )
 
-type blobStoreFailureEvent struct {
+// The events of the failure line (logFailure), and the operations it names.
+const (
+	blobStoreFailure     = "blob_store_failure"
+	artifactIndexFailure = "artifact_index_failure"
+	requestBodyFailure   = "request_body_failure"
+
+	operationRead     = "read"
+	operationExists   = "exists"
+	operationUpload   = "upload"
+	operationRegister = "register"
+)
+
+type failureEvent struct {
 	Event     string `json:"event"`
 	Service   string `json:"service"`
 	Operation string `json:"operation"`
@@ -249,8 +259,7 @@ func (s *Server) handleBlobExists(w http.ResponseWriter, rawDigest string) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		logBlobStoreFailure(blobOperationExists, digest, err)
-		w.WriteHeader(http.StatusInternalServerError)
+		w.WriteHeader(logFailure(blobStoreFailure, operationExists, digest, err))
 		return
 	}
 
@@ -267,6 +276,14 @@ func (s *Server) handleBlobUpload(w http.ResponseWriter, r *http.Request, rawDig
 		})
 		return
 	}
+	// ARS reads no body for a path that names no digest.
+	if err := store.ValidateDigest(digest); err != nil {
+		writeJSON(w, http.StatusBadRequest, contract.BlobErrorResponse{
+			Error:  "invalid digest",
+			Digest: digest,
+		})
+		return
+	}
 
 	data, err := httpx.ReadBody(w, r, contract.MaxBlobBytes)
 	if err != nil {
@@ -277,7 +294,8 @@ func (s *Server) handleBlobUpload(w http.ResponseWriter, r *http.Request, rawDig
 			})
 			return
 		}
-		writeJSON(w, http.StatusInternalServerError, contract.BlobErrorResponse{
+		status := logFailure(requestBodyFailure, operationUpload, digest, bodyReadError(err))
+		writeJSON(w, status, contract.BlobErrorResponse{
 			Error:  "internal server error",
 			Digest: digest,
 		})
@@ -300,14 +318,12 @@ func (s *Server) handleBlobUpload(w http.ResponseWriter, r *http.Request, rawDig
 				Digest: mismatch.Digest,
 			})
 		case errors.As(err, &corrupt):
-			logBlobStoreFailure(blobOperationUpload, digest, err)
-			writeJSON(w, http.StatusInternalServerError, contract.BlobErrorResponse{
+			writeJSON(w, logFailure(blobStoreFailure, operationUpload, digest, err), contract.BlobErrorResponse{
 				Error:  "stored blob digest mismatch",
 				Digest: corrupt.Digest,
 			})
 		default:
-			logBlobStoreFailure(blobOperationUpload, digest, err)
-			writeJSON(w, http.StatusInternalServerError, contract.BlobErrorResponse{
+			writeJSON(w, logFailure(blobStoreFailure, operationUpload, digest, err), contract.BlobErrorResponse{
 				Error:  "internal server error",
 				Digest: digest,
 			})
@@ -541,7 +557,8 @@ func (s *Server) handleArtifactRegister(w http.ResponseWriter, r *http.Request) 
 				ArtifactDigest: conflict.ArtifactDigest,
 			})
 		default:
-			writeJSON(w, http.StatusInternalServerError, contract.ArtifactErrorResponse{
+			status := logFailure(artifactIndexFailure, operationRegister, entry.ArtifactDigest, err)
+			writeJSON(w, status, contract.ArtifactErrorResponse{
 				Error:          "internal server error",
 				ArtifactDigest: entry.ArtifactDigest,
 			})
@@ -576,38 +593,48 @@ func (s *Server) writeBlobReadError(w http.ResponseWriter, digest string, err er
 			Digest: digest,
 		})
 	case errors.As(err, &corrupt):
-		logBlobStoreFailure(blobOperationRead, digest, err)
-		writeJSON(w, http.StatusInternalServerError, contract.BlobErrorResponse{
+		writeJSON(w, logFailure(blobStoreFailure, operationRead, digest, err), contract.BlobErrorResponse{
 			Error:  "stored blob digest mismatch",
 			Digest: corrupt.Digest,
 		})
 	default:
-		logBlobStoreFailure(blobOperationRead, digest, err)
-		writeJSON(w, http.StatusInternalServerError, contract.BlobErrorResponse{
+		writeJSON(w, logFailure(blobStoreFailure, operationRead, digest, err), contract.BlobErrorResponse{
 			Error:  "internal server error",
 			Digest: digest,
 		})
 	}
 }
 
-// logBlobStoreFailure writes one JSON line for a blob request that ARS
-// answers 500 because its blob store failed. The line names the operation,
-// the requested digest and the store's error, and carries no blob bytes or
-// request headers.
-func logBlobStoreFailure(operation string, digest string, err error) {
-	event := blobStoreFailureEvent{
-		Event:     "blob_store_failure",
+// logFailure writes the failure line: one JSON line that says why ARS cannot
+// do what a request asks. It returns the status of the answer to such a
+// request, 500. No other code of this package names that status, so no
+// request ends with it without its line. The line carries the operation, the
+// digest it was about and the error, no blob bytes, and nothing from the
+// request's headers or trailers. Its callers have checked that digest is one;
+// LogText keeps the line whole whatever a text holds
+// (.docs/system_overview/observability.md, section 3).
+func logFailure(event string, operation string, digest string, err error) int {
+	// A struct of strings always encodes.
+	line, _ := json.Marshal(failureEvent{
+		Event:     event,
 		Service:   serviceName,
 		Operation: operation,
-		Digest:    digest,
-		Error:     err.Error(),
-	}
-	line, marshalErr := json.Marshal(event)
-	if marshalErr != nil {
-		log.Printf("ARS blob store failure: operation=%q digest=%q error=%q", operation, digest, err.Error())
-		return
-	}
+		Digest:    observability.LogText(digest),
+		Error:     observability.LogText(err.Error()),
+	})
 	log.Print(string(line))
+	return http.StatusInternalServerError
+}
+
+// bodyReadError is the error that the failure line carries for a request body
+// that ARS could not read: err, except that net/http's error for a malformed
+// trailer after a chunked body quotes the trailer.
+func bodyReadError(err error) error {
+	var malformed textproto.ProtocolError
+	if errors.As(err, &malformed) {
+		return errors.New("the request's trailer is malformed")
+	}
+	return err
 }
 
 func (s *Server) requireAuthorizedCaller(w http.ResponseWriter, r *http.Request) bool {
@@ -699,6 +726,9 @@ func (s *Server) loadDiscoveryForRegistration(discoveryDigest string) (contract.
 	if !ok {
 		return contract.ArtifactDiscovery{}, nil, response, remapArtifactRegistrationStatus(response, status), false
 	}
+	if response, ok := refusePaddedDigests(discovery.Artifact, discovery.Evidence.Digest, discovery.Payload.Digest); !ok {
+		return contract.ArtifactDiscovery{}, nil, response, http.StatusBadRequest, false
+	}
 
 	referencedDigests := []struct {
 		digest     string
@@ -711,7 +741,7 @@ func (s *Server) loadDiscoveryForRegistration(discoveryDigest string) (contract.
 		if strings.TrimSpace(referenced.digest) == "" {
 			continue
 		}
-		if _, response, status, ok := s.readArtifactBlob(discovery.Artifact.ArtifactDigest, referenced.digest, referenced.expectJSON); !ok {
+		if _, response, status, ok := s.readArtifactBlob(discovery.Artifact.ArtifactDigest, referenced.digest, referenced.expectJSON, false); !ok {
 			return contract.ArtifactDiscovery{}, nil, response, remapArtifactRegistrationStatus(response, status), false
 		}
 	}
@@ -724,6 +754,9 @@ func (s *Server) loadDescriptorForRegistration(descriptorDigest string) (contrac
 	if !ok {
 		return contract.ArtifactDescriptor{}, nil, response, remapArtifactRegistrationStatus(response, status), false
 	}
+	if response, ok := refusePaddedDigests(descriptor.Artifact, descriptor.Package.Evidence.Digest, descriptor.Package.Payload.Digest); !ok {
+		return contract.ArtifactDescriptor{}, nil, response, http.StatusBadRequest, false
+	}
 
 	referencedDigests := []struct {
 		digest     string
@@ -733,6 +766,18 @@ func (s *Server) loadDescriptorForRegistration(descriptorDigest string) (contrac
 		{digest: descriptor.Package.Payload.Digest, expectJSON: false},
 	}
 	for _, support := range descriptor.Package.Supporting {
+		// A read trims the name, so ARS would read a blob named "manifest "
+		// as the manifest without having asked for JSON here.
+		if support.Name != strings.TrimSpace(support.Name) {
+			return contract.ArtifactDescriptor{}, nil, contract.ArtifactErrorResponse{
+				Error:          "invalid registration request",
+				ArtifactDigest: descriptor.Artifact.ArtifactDigest,
+				Digest:         descriptorDigest,
+			}, http.StatusBadRequest, false
+		}
+		if response, ok := refusePaddedDigests(descriptor.Artifact, support.Digest); !ok {
+			return contract.ArtifactDescriptor{}, nil, response, http.StatusBadRequest, false
+		}
 		referencedDigests = append(referencedDigests, struct {
 			digest     string
 			expectJSON bool
@@ -746,7 +791,7 @@ func (s *Server) loadDescriptorForRegistration(descriptorDigest string) (contrac
 		if strings.TrimSpace(referenced.digest) == "" {
 			continue
 		}
-		data, response, status, ok := s.readArtifactBlob(descriptor.Artifact.ArtifactDigest, referenced.digest, referenced.expectJSON)
+		data, response, status, ok := s.readArtifactBlob(descriptor.Artifact.ArtifactDigest, referenced.digest, referenced.expectJSON, false)
 		if !ok {
 			return contract.ArtifactDescriptor{}, nil, response, remapArtifactRegistrationStatus(response, status), false
 		}
@@ -766,9 +811,32 @@ func (s *Server) loadDescriptorForRegistration(descriptorDigest string) (contrac
 	return descriptor, descriptorBytes, contract.ArtifactErrorResponse{}, 0, true
 }
 
+// refusePaddedDigests refuses a registration whose record writes one of its
+// digests with white space around it. The checks that a registration shares
+// with the reads trim a digest first, but the index and the blob store do not,
+// and would refuse it as if they had failed.
+func refusePaddedDigests(artifact contract.ArtifactIdentity, blobs ...string) (contract.ArtifactErrorResponse, bool) {
+	if err := store.ValidateDigest(artifact.ArtifactDigest); err != nil {
+		return contract.ArtifactErrorResponse{
+			Error:          "invalid artifact digest",
+			ArtifactDigest: artifact.ArtifactDigest,
+		}, false
+	}
+	for _, digest := range append([]string{artifact.IntentDigest}, blobs...) {
+		if err := store.ValidateDigest(digest); err != nil {
+			return contract.ArtifactErrorResponse{
+				Error:          "invalid referenced digest",
+				ArtifactDigest: artifact.ArtifactDigest,
+				Digest:         digest,
+			}, false
+		}
+	}
+	return contract.ArtifactErrorResponse{}, true
+}
+
 func remapArtifactRegistrationStatus(response contract.ArtifactErrorResponse, status int) int {
 	switch response.Error {
-	case "referenced blob not found", "stored blob digest mismatch", "referenced blob is not valid JSON":
+	case "referenced blob not found", "stored blob digest mismatch":
 		return http.StatusConflict
 	default:
 		return status
@@ -789,11 +857,8 @@ func (s *Server) loadArtifactDiscovery(artifactDigest string, discoveryDigest st
 
 	var discovery contract.ArtifactDiscovery
 	if err := json.Unmarshal(data, &discovery); err != nil {
-		return contract.ArtifactDiscovery{}, "", nil, contract.ArtifactErrorResponse{
-			Error:          "referenced blob is not valid JSON",
-			ArtifactDigest: artifactDigest,
-			Digest:         discoveryDigest,
-		}, http.StatusInternalServerError, false
+		response, status := notJSON(artifactDigest, discoveryDigest, artifactDigest != "", err)
+		return contract.ArtifactDiscovery{}, "", nil, response, status, false
 	}
 	if response, status, ok := validateArtifactDiscovery(discoveryDigest, artifactDigest, discovery); !ok {
 		return contract.ArtifactDiscovery{}, "", nil, response, status, false
@@ -815,11 +880,8 @@ func (s *Server) loadArtifactDescriptor(artifactDigest string, descriptorDigest 
 
 	var descriptor contract.ArtifactDescriptor
 	if err := json.Unmarshal(data, &descriptor); err != nil {
-		return contract.ArtifactDescriptor{}, "", nil, contract.ArtifactErrorResponse{
-			Error:          "referenced blob is not valid JSON",
-			ArtifactDigest: artifactDigest,
-			Digest:         descriptorDigest,
-		}, http.StatusInternalServerError, false
+		response, status := notJSON(artifactDigest, descriptorDigest, artifactDigest != "", err)
+		return contract.ArtifactDescriptor{}, "", nil, response, status, false
 	}
 	if response, status, ok := validateArtifactDescriptor(descriptorDigest, artifactDigest, descriptor); !ok {
 		return contract.ArtifactDescriptor{}, "", nil, response, status, false
@@ -1040,11 +1102,16 @@ func descriptorSupportingDigest(descriptor contract.ArtifactDescriptor, name str
 	return "", false
 }
 
+// readArtifactJSONBlob reads a blob that must be JSON. artifactDigest names
+// the registered artifact that is read, and is empty in a registration, which
+// does not know its artifact yet.
 func (s *Server) readArtifactJSONBlob(artifactDigest string, digest string) ([]byte, contract.ArtifactErrorResponse, int, bool) {
-	return s.readArtifactBlob(artifactDigest, digest, true)
+	return s.readArtifactBlob(artifactDigest, digest, true, artifactDigest != "")
 }
 
-func (s *Server) readArtifactBlob(artifactDigest string, digest string, expectJSON bool) ([]byte, contract.ArtifactErrorResponse, int, bool) {
+// readArtifactBlob reads a blob of an artifact, which is registered or about
+// to be.
+func (s *Server) readArtifactBlob(artifactDigest string, digest string, expectJSON bool, registered bool) ([]byte, contract.ArtifactErrorResponse, int, bool) {
 	data, err := s.blobStore.Read(digest)
 	if err != nil {
 		var corrupt store.BlobCorruptError
@@ -1060,21 +1127,34 @@ func (s *Server) readArtifactBlob(artifactDigest string, digest string, expectJS
 				Error:          "stored blob digest mismatch",
 				ArtifactDigest: artifactDigest,
 				Digest:         corrupt.Digest,
-			}, http.StatusInternalServerError, false
+			}, logFailure(blobStoreFailure, operationRead, digest, err), false
 		default:
 			return nil, contract.ArtifactErrorResponse{
 				Error:          "internal server error",
 				ArtifactDigest: artifactDigest,
 				Digest:         digest,
-			}, http.StatusInternalServerError, false
+			}, logFailure(blobStoreFailure, operationRead, digest, err), false
 		}
 	}
 	if expectJSON && !json.Valid(data) {
-		return nil, contract.ArtifactErrorResponse{
-			Error:          "referenced blob is not valid JSON",
-			ArtifactDigest: artifactDigest,
-			Digest:         digest,
-		}, http.StatusInternalServerError, false
+		response, status := notJSON(artifactDigest, digest, registered, errors.New("the blob is not valid JSON"))
+		return nil, response, status, false
 	}
 	return data, contract.ArtifactErrorResponse{}, 0, true
+}
+
+// notJSON is the answer for a blob of an artifact that is not the JSON it has
+// to be, for the given reason. In a registration that is a conflict with what
+// its caller uploaded. ARS registers no artifact with such a blob, so when
+// the artifact is registered, ARS's index is wrong.
+func notJSON(artifactDigest string, digest string, registered bool, reason error) (contract.ArtifactErrorResponse, int) {
+	status := http.StatusConflict
+	if registered {
+		status = logFailure(artifactIndexFailure, operationRead, digest, reason)
+	}
+	return contract.ArtifactErrorResponse{
+		Error:          "referenced blob is not valid JSON",
+		ArtifactDigest: artifactDigest,
+		Digest:         digest,
+	}, status
 }

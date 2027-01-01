@@ -31,8 +31,9 @@ Always say with it:
 - ES decides what may start. It does not make an admitted workload safe.
 - The owner does not approve each package yet
   ([gap G-18](claim-ledger.md#6-gaps)).
-- ES keeps no record of its own admission decisions yet
-  ([gap G-13](claim-ledger.md#6-gaps)).
+- ES keeps a record of what it admits and refuses, for the owner of the machine
+  only. The record is not signed and is no proof to anyone else
+  ([claim B12](claim-ledger.md#3-claims)).
 
 ## 3. First buyer hypothesis
 
@@ -60,7 +61,7 @@ own settings or instructions, and not by the owner of the machine it runs on.
 | A package turns out to be bad after it was approved. | Reverting the change, rotating keys. | The old package can often still be started. | Refuses a revoked package or signer from the next request on. | Stop a run that has already started. Its submitter cancels it, or the operator stops its Nomad job. |
 | A task needs a credential. | A secret store, access logs. | The tool that starts the task often holds the secret too. | Gives a run no secret, and no identity to fetch one with. So a run holds none that came from ES. | Help a task that needs a credential. An identity for each named workload, to fetch its own secrets with, is designed and not built ([gap G-15](claim-ledger.md#6-gaps)). |
 | A task reaches the network when it should not. | Firewalls, proxies. | Access is often given to the machine, not to the task. | Starts a run without a network unless the package asks for one and the owner's grant names both its publisher and its caller. | Limit which destinations a granted run can reach ([gap G-14](claim-ledger.md#6-gaps)). |
-| Someone must explain later what ran. | Pull requests, pipeline logs, tickets. | These show the change, and not always what then ran on the machine. | Reports status, logs and a retained result to the caller that submitted the run. | Keep a lasting record of each decision ([gap G-13](claim-ledger.md#6-gaps)), or certify anything for an audit. |
+| Someone must explain later what ran. | Pull requests, pipeline logs, tickets. | These show the change, and not always what then ran on the machine. | Reports status, logs and a retained result to the caller that submitted the run. Keeps a record of what it admits and refuses, which only the owner of the machine can read. | Sign that record or make it proof for anyone else ([claim B12](claim-ledger.md#3-claims)), or certify anything for an audit. |
 
 ## 5. What ES promises each reader
 

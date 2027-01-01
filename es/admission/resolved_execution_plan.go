@@ -404,6 +404,8 @@ func newHostMaterializationContext(stagingRootDir string, _ string, owner execut
 }
 
 func (s *Service) resolveExecutionForSubmit(ctx context.Context, request PrepareRequest) (resolvedExecution, *Error) {
+	decision := decisionFrom(ctx)
+	decision.at(stageRuntime)
 	if s.nomadClient == nil || !s.cfg.SubmitConfigured() {
 		return resolvedExecution{}, &Error{
 			Status:  http.StatusServiceUnavailable,
@@ -418,6 +420,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 	}
 	config := newSubmitConfigSnapshot(s.cfg)
 
+	decision.at(stageExecution)
 	if prepared.artifact.manifest.ArtifactType != "static-script" {
 		return resolvedExecution{}, &Error{
 			Status:  http.StatusBadRequest,
@@ -451,14 +454,10 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 			Message: "derive execution host context failed",
 		}
 	}
-	resources := resolvedTaskResources{}
-	resources.cpu, resources.memoryMB = resolveTaskResources(prepared.admittedRequest.Resources)
-	timeoutSeconds := prepared.admittedRequest.TimeoutSeconds
+	limits := runtimeProfile.limits(prepared.admittedRequest)
+	resources, timeoutSeconds := resolvedTaskResources{cpu: limits.cpu, memoryMB: limits.memoryMB}, limits.timeoutSeconds
 	var agentOptions []string
 	if runtimeProfile.agent != nil {
-		// The run gets the owner's limits.
-		resources.cpu, resources.memoryMB = runtimeProfile.agent.cpu, runtimeProfile.agent.memoryMB
-		timeoutSeconds = runtimeProfile.agent.timeoutSeconds
 		agentOptions = agentSupervisorOptions()
 	}
 
@@ -481,6 +480,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 		}
 	}
 
+	decision.at(stageMounts)
 	mountPlans, mountMaterial, mountSubjects, mountErr := s.resolveRuntimeMounts(ctx, prepared.trustModel, prepared.admittedRequest.Invocation.Mounts)
 	if mountErr != nil {
 		return resolvedExecution{}, mountErr
@@ -493,6 +493,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 		}
 	}
 
+	decision.at(stageExecution)
 	owner, ownerErr := resolveExecutionPlatformStateOwnerModel(placement.stagingRootDir, placement.resultsRootDir, nil)
 	if ownerErr != nil {
 		return resolvedExecution{}, &Error{
