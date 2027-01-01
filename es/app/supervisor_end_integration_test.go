@@ -68,6 +68,14 @@ skips-without-identity)
   until /execution/run/platform/run-end-program ask-for-token; do sleep 0.2; done
   exit 0
   ;;
+busy)
+  # Its programs do not end on SIGTERM. Once somebody opens the pipe, they use up
+  # the CPU time of the run.
+  for name in $(seq 140); do sh -c 'trap "" TERM; read -r nothing < left-behind; while :; do :; done' & done
+  trap 'exit 0' TERM
+  : > "$result/ready"
+  wait_forever
+  ;;
 stubborn)
   trap 'echo asked > "$result/asked"' TERM
   : > "$result/ready"
@@ -231,6 +239,9 @@ func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 		// ever comes there. The supervisor waits 2 seconds for one after it was
 		// told to stop, and 5 otherwise.
 		noLogCopy bool
+		// cpus limits the CPU time of the run, which then can have more
+		// processes than the others.
+		cpus string
 		// archiveNeverComes gives the run a pipe that nothing writes to, so the
 		// supervisor never gets past unpacking it.
 		archiveNeverComes bool
@@ -346,6 +357,16 @@ kill -TERM "$supervisor"`)
 			act:      func(t *testing.T, container string) { docker(t, "exec", container, "sh", "-c", "kill -TERM -1") },
 			exitCode: 143, end: "stopped", asked: true, atMost: 10 * time.Second})
 	}
+	// The workload's first process ends at once, and its other programs leave the
+	// supervisor little CPU time to see its own signal.
+	for round := range 8 {
+		tests = append(tests, runEnd{name: "every process told to stop at once, the run has no CPU time left " + strconv.Itoa(round), mode: "busy", cpus: "0.2",
+			options: []string{"--time-to-finish-seconds", "1"},
+			act: func(t *testing.T, container string) {
+				docker(t, "exec", container, "sh", "-c", ": > /execution/run/work/left-behind; sleep 0.5; kill -TERM -1")
+			},
+			exitCode: 143, end: "stopped", atMost: 2 * time.Minute})
+	}
 	// The thread that signals the workload has the workload's rights for a
 	// moment. With the workload's real user ID too, most such runs would never
 	// end.
@@ -410,6 +431,9 @@ kill -TERM "$supervisor"`)
 			}
 			for _, capability := range []string{"chown", "dac_override", "fowner", "kill", "setgid", "setpcap", "setuid"} {
 				arguments = append(arguments, "--cap-add", capability)
+			}
+			if test.cpus != "" {
+				arguments = append(arguments, "--cpus", test.cpus, "--cpu-shares", "2", "--pids-limit", "200")
 			}
 			if test.stopSignal != "" {
 				arguments = append(arguments, "--stop-signal", test.stopSignal)

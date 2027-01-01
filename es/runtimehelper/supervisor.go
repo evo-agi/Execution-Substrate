@@ -53,6 +53,7 @@ const (
 	workloadGoneTimeout        = 5 * time.Second
 	workloadGonePollInterval   = 10 * time.Millisecond
 	workloadFinishPollInterval = 100 * time.Millisecond
+	signalPollInterval         = time.Millisecond
 	// supervisorProcs and reservedThreads are for reserveThreads. The
 	// supervisor does one thing at a time. Beside it, it waits for two
 	// processes, a signal and a timer, and passes on what the run prints.
@@ -219,17 +220,22 @@ func unlessToldToStop(signalCh <-chan os.Signal, step func() error) error {
 	}
 }
 
-// toldToStopWithin says whether a stop signal is there or comes within wait.
-// Whoever stops a whole host signals the supervisor and the workload at once,
-// and the supervisor can learn of the workload's end first. That workload has
-// not finished its work, so its end is not one by itself.
+// toldToStopWithin says whether the supervisor was told to stop before the call
+// or is within wait. Whoever stops a whole host signals the supervisor and the
+// workload at once, and the supervisor can learn of the workload's end first.
+// That workload has not finished its work, so its end is not one by itself.
 func toldToStopWithin(signalCh <-chan os.Signal, wait time.Duration) bool {
 	select {
 	case <-signalCh:
 		return true
 	case <-time.After(wait):
 	}
-	// Both can be ready when the supervisor got no CPU time for a while.
+	// A supervisor that got little CPU time can have a stop signal that is not in
+	// signalCh yet.
+	if err := waitForSignalsUnderWay(); err != nil {
+		fmt.Fprintf(os.Stderr, "count the run as told to stop, because that cannot be ruled out: %v\n", err)
+		return true
+	}
 	select {
 	case <-signalCh:
 		return true

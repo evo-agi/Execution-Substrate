@@ -27,11 +27,11 @@ const signalSenderUID = 65534
 // processFolder is where the kernel lists the processes.
 var processFolder = "/proc"
 
-// signalWorkloadProcesses sends sig to every process of the workload user, and
-// to no other. One thread takes the workload's effective user ID for a single
-// kill(-1), so the kernel picks the processes in one step and none can escape
-// by forking. That needs no new process, which a container at its process
-// limit could not start. No process to signal is not an error.
+// signalWorkloadProcesses sends sig to every process of the workload user. One
+// thread takes the workload's effective user ID for a single kill(-1), so the
+// kernel picks the processes in one step and none can escape by forking. That
+// needs no new process, which a container at its process limit could not start.
+// No process to signal is not an error.
 func signalWorkloadProcesses(sig syscall.Signal) error {
 	result := make(chan error, 1)
 	go func() {
