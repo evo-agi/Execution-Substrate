@@ -2540,7 +2540,7 @@ print(json.dumps(m.second_unit_problem(m.Layout(), types.SimpleNamespace(binary=
 			requireSecondVault(t, probe, "/usr/bin/vault", units{"default.target": {"Wants": "a.service"}, "a.service": {how: "second.service"}, "second.service": {"ExecStart": vault}}, secondVaultRefusal("second.service"))
 		})
 	}
-	for _, command := range []string{"ExecCondition", "ExecStartPre", "ExecStartPost", "ExecReload", "ExecStopPre", "ExecStop", "ExecStopPost"} {
+	for _, command := range []string{"ExecCondition", "ExecStartPre", "ExecStartPost", "ExecReload", "ExecReloadPost", "ExecStopPre", "ExecStop", "ExecStopPost"} {
 		t.Run("as its "+command, func(t *testing.T) {
 			requireSecondVault(t, probe, "/usr/bin/vault", units{"default.target": {"Wants": "second.service"}, "second.service": {command: vault, "ExecStart": systemctlExecStart("/bin/true")}}, secondVaultRefusal("second.service"))
 		})

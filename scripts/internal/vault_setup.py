@@ -984,7 +984,7 @@ def second_unit_problem(L: Layout, unit: Unit) -> str:
     for name in names:
         answers = []
         for form, settings in ((["--value"], ["Requires", "Requisite", "Wants", "BindsTo", "Upholds", "Triggers", "OnSuccess", "OnFailure"]),
-                               ([], ["WorkingDirectory", "ExecCondition", "ExecStartPre", "ExecStart", "ExecStartPost", "ExecReload", "ExecStopPre", "ExecStop", "ExecStopPost"])):
+                               ([], ["WorkingDirectory", "ExecCondition", "ExecStartPre", "ExecStart", "ExecStartPost", "ExecReload", "ExecReloadPost", "ExecStopPre", "ExecStop", "ExecStopPost"])):
             shown = run([L.systemctl, "show", *(word for setting in settings for word in ("-p", setting)), *form, "--", name], check=False)
             if shown.returncode:
                 return f"cannot ask systemd about {shlex.quote(name)}"
