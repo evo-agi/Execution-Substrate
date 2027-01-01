@@ -128,8 +128,11 @@ func TestHowLongAnIdentityOutlivesItsRun(t *testing.T) {
 		}
 		return time.Duration(n) * time.Second
 	}
-	answered := seconds(rows[0], "for up to ", " seconds, and for the time that two answers of ES take")
+	answered := seconds(rows[0], "for up to ", " seconds and twice the longest time that an answer of ES takes")
 	shortest := seconds(rows[1], "allows less than ", " seconds and the time that the add-on waits for an answer")
+	if !strings.Contains(rows[1], "Its age counts from when it came ") {
+		t.Error("the page no longer says from when the age of an answer counts")
+	}
 	if !strings.Contains(page, "It never works past the `expires_at` of the first run.") {
 		t.Error("the page no longer says that nothing goes on past expires_at")
 	}
@@ -147,8 +150,9 @@ func TestHowLongAnIdentityOutlivesItsRun(t *testing.T) {
 		for _, allowed := range []time.Duration{0, 20 * time.Second, 5 * time.Minute} {
 			for _, takes := range []time.Duration{0, time.Second, limit - time.Second} {
 				try("each answer takes "+takes.String(), afterTheEnd{takes: takes, allowed: allowed}, answered+2*takes)
+				// ES looked at the run before its last answer was on the way.
+				try("no answer, and the last one takes "+takes.String(), afterTheEnd{takes: takes, silent: true, allowed: allowed}, takes+max(allowed, shortest+limit))
 			}
-			try("no answer", afterTheEnd{silent: true, allowed: allowed}, max(allowed, shortest+limit))
 		}
 		try("no answer, and expires_at comes first", afterTheEnd{silent: true, allowed: 5 * time.Minute, expires: 3*limit + 25*time.Second}, 0)
 	}

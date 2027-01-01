@@ -199,7 +199,7 @@ var addonsText = []string{
 	"- Every process of a run can use its identity, and a run can give it away: in a request to the endpoint, in its output, or in any other way that data leaves a run. The rules of section 7 limit what it is worth then, not the leak. The tables below say what is left.",
 	"- An add-on that is taken over can use the identities of the runs that call it, while they last. It can ask about them, and nothing else, at ES.",
 	"### A run identity that was given away",
-	"The first run is the one that the identity names. The other run got the identity from it. It can use it only from a lane whose endpoint serves the scope of the first run (section 7, rule 1, and `.docs/system_overview/egress_lanes.md`, section 4, item 5).",
+	"The first run is the one that the identity names. It has ended here as soon as it is not active any more (section 6). The other run got the identity from it. It can use it only from a lane whose endpoint serves the scope of the first run (section 7, rule 1, and `.docs/system_overview/egress_lanes.md`, section 4, item 5).",
 	"| The first run | Is the other run served? | Does it show? |",
 	"| --- | --- | --- |",
 	"| has used the add-on | No, at no other address | Yes: the add-on refuses the other run and says why |",
@@ -208,8 +208,8 @@ var addonsText = []string{
 	"| never uses it | Yes, as in the line above | It can stay unseen: nobody is refused. The add-on's record has the other run's address, but ES keeps no record of the address that a run had |",
 	"| After the first run has ended | The identity still works |",
 	"| --- | --- |",
-	"| while ES answers | for up to 15 seconds, and for the time that two answers of ES take: the last that called the run active, and the first that does not (section 7, rules 2 and 3) |",
-	"| while ES gives no answer | until the last answer is as old as the owner allows. When the owner allows less than 30 seconds and the time that the add-on waits for an answer, it can be that long (section 7, rules 2, 3 and 5) |",
+	"| while ES answers | for up to 15 seconds and twice the longest time that an answer of ES takes (section 7, rules 2 and 3) |",
+	"| while ES gives no answer | until the last answer is as old as the owner allows or, when the owner allows less than 30 seconds and the time that the add-on waits for an answer, as old as that. Its age counts from when it came (section 7, rules 2, 3 and 5) |",
 	"It never works past the `expires_at` of the first run. What the other run uses counts toward the limits that the add-on has for the first run. Its own limits stay beside them.",
 }
 

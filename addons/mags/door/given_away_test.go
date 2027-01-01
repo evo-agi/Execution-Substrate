@@ -67,8 +67,17 @@ func TestARunIdentityThatWasGivenAway(t *testing.T) {
 			if strings.HasPrefix(cells[1], "Yes") != served {
 				t.Errorf("the other run is served: %v; the page says %q", served, cells[1])
 			}
-			if strings.Contains(cells[2], "refuses the first run") != refused[first] || strings.Contains(cells[2], "refuses the other run") != refused[other] {
-				t.Errorf("refused %v; the page says %q", refused, cells[2])
+			shows := "It can stay unseen: nobody is refused"
+			switch {
+			case refused[first] && refused[other]:
+				t.Errorf("both runs are refused; the page says %q", cells[2])
+			case refused[first]:
+				shows = "Once it calls: the add-on refuses the first run and says why"
+			case refused[other]:
+				shows = "Yes: the add-on refuses the other run and says why"
+			}
+			if says, _, _ := strings.Cut(cells[2], ". "); says != shows {
+				t.Errorf("refused %v, so the page has to say %q; it says %q", refused, shows, says)
 			}
 			ledger, err := os.ReadFile(f.ledgerPath())
 			if err != nil {
