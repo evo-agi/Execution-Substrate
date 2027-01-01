@@ -29,6 +29,8 @@ others say. It keeps these, also without Docker's own walls:
 - An answer from an exit goes out only when it comes from the account of its
   service. So no other program can wait there in its place, for example while
   the service is down, and collect what the runs send.
+  The service has to open that address itself, as its account. A socket that
+  root opened for it, such as one of a systemd socket unit, answers nobody.
 - The account of the service opens connections only to the host's name
   resolvers, to port 443 of public addresses, and to the ports at `127.0.0.1`
   that its settings name.
