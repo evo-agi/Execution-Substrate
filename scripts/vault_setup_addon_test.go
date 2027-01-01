@@ -438,10 +438,24 @@ func TestVaultSetupReplacesASecretForGood(t *testing.T) {
 	root.call(t, http.MethodPost, "secrets/config", settings)
 
 	// The add-on has its answer wrapped: Vault keeps a copy of the value under
-	// a token of its own.
-	wrapped, err := h.login(t, "mags").wrap(t.Context(), "secrets/data/mags/agent-runs")
-	if err != nil {
-		t.Fatal(err)
+	// a token of its own, which opens it once.
+	wrapped := func() func() string {
+		t.Helper()
+		token, err := h.login(t, "mags").wrap(t.Context(), "secrets/data/mags/agent-runs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return func() string {
+			t.Helper()
+			vault := h.client(t)
+			vault.token = token
+			_, answer := vault.request(t, http.MethodPost, "sys/wrapping/unwrap", nil)
+			return fmt.Sprint(answer)
+		}
+	}
+	before, after := wrapped(), wrapped()
+	if answer := before(); !strings.Contains(answer, "LEAKED") {
+		t.Fatalf("a wrapped copy does not hold the value: %s", answer)
 	}
 	// Somebody had Vault write everything into its log as it is.
 	root.call(t, http.MethodDelete, "sys/audit/stdout", nil)
@@ -452,8 +466,8 @@ func TestVaultSetupReplacesASecretForGood(t *testing.T) {
 		t.Errorf("the output:\n%s", run.output)
 	}
 	gone("after put-secret")
-	if status, answer := h.client(t).request(t, http.MethodPost, "sys/wrapping/unwrap", map[string]any{"token": wrapped}); status == http.StatusOK {
-		t.Errorf("the wrapped copy of the value from before is still there: %v", answer["data"])
+	if answer := after(); !strings.Contains(answer, "wrapping token is not valid or does not exist") {
+		t.Errorf("the wrapped copy of the value from before is still there: %s", answer)
 	}
 	if strings.Contains(string(h.read(t, "systemd/journal")), "REPLACED") {
 		t.Error("the journal holds the new secret")

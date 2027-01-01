@@ -74,7 +74,8 @@ type vaultSetupRun struct {
 	output, terminal string
 }
 
-var vaultInitAnswers = [][2]string{{"to go on: ", "new vault\n"}, {"when it is saved. ", "\n"}, {"paste it here (not shown): ", "$KEY\n"}}
+// A space that is copied along does no harm.
+var vaultInitAnswers = [][2]string{{"to go on: ", "new vault \n"}, {"when it is saved. ", "\n"}, {"paste it here (not shown): ", "$KEY \n"}}
 
 // needsLinuxHost skips the test where the stand-in for systemctl cannot see
 // processes. The tool is only for the Linux hosts that run the services.
@@ -859,7 +860,7 @@ func TestVaultSetupFromEmpty(t *testing.T) {
 			t.Errorf("sign while Vault is sealed: %v", err)
 		}
 		wrong := base64.StdEncoding.EncodeToString(make([]byte, 32))
-		run := h.run(t, "unseal", [2]string{"paste): ", "not a key\n"}, [2]string{"paste): ", wrong + "\n"}, [2]string{"paste): ", h.key + "\n"})
+		run := h.run(t, "unseal", [2]string{"paste): ", "not a key\n"}, [2]string{"paste): ", wrong + "\n"}, [2]string{"paste): ", " " + h.key + " \n"})
 		run.requireOpen(t)
 		if !strings.Contains(run.output, "Vault does not accept this unseal key\n") || !strings.Contains(run.terminal, "does not look like an unseal key") {
 			t.Errorf("nothing was said about the wrong keys:\n%s\n%s", run.output, run.terminal)
