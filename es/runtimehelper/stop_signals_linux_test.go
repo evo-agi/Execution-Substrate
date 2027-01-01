@@ -246,33 +246,29 @@ func TestAStopThatAHandlerTookCounts(t *testing.T) {
 
 const askForAStopEnvKey = "ES_TEST_ASK_FOR_A_STOP"
 
-// TestAskForAStop is the program that TestAStopThatAThreadHoldsCounts starts.
-func TestAskForAStop(t *testing.T) {
-	if os.Getenv(askForAStopEnvKey) == "" {
-		t.Skip("another test starts this one as a program")
-	}
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, stopSignals...)
-	reserveThreads()
-	fmt.Println("ready")
-	if _, err := io.ReadFull(os.Stdin, make([]byte, 1)); err != nil {
-		t.Fatal(err)
-	}
-	fmt.Println("told to stop:", toldToStopWithin(stop, 0))
-	select {}
-}
-
 // A thread can take a stop signal from the kernel and then get no CPU time
 // before its handler runs. The kernel holds the signal no more then, and the
 // Go runtime does not know it yet. This test holds a thread there, as a debugger
 // does. The supervisor must not say in that time that there was no stop.
 func TestAStopThatAThreadHoldsCounts(t *testing.T) {
+	if os.Getenv(askForAStopEnvKey) != "" {
+		stop := make(chan os.Signal, 1)
+		signal.Notify(stop, stopSignals...)
+		reserveThreads()
+		fmt.Println("ready")
+		if _, err := io.ReadFull(os.Stdin, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Println("told to stop:", toldToStopWithin(stop, 0))
+		select {}
+	}
+
 	// All requests to a traced thread have to come from one thread.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	// The kernel prefers the first thread of a program for a signal.
 	for _, firstThread := range []bool{true, false} {
-		program := exec.Command(os.Args[0], "-test.run=^TestAskForAStop$")
+		program := exec.Command(os.Args[0], "-test.run=^TestAStopThatAThreadHoldsCounts$")
 		program.Env = append(os.Environ(), askForAStopEnvKey+"=1")
 		program.Stderr = os.Stderr
 		ask, err := program.StdinPipe()
