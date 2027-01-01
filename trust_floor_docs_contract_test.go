@@ -117,3 +117,20 @@ func TestDurableTrustFloorIsDocumented(t *testing.T) {
 		"or it says other lists under a sequence ES already used",
 		"Step 2 also raises `publication.update_revision` by one: a running ES refuses a changed list")
 }
+
+// The ES binary deployment looks for the installation database before it
+// installs an ES that does not start without it
+// (scripts/remote_alpha_deploy_es_binaries_state_database_test.go), and the
+// page says how far it looks and what the operator does first.
+func TestDeploymentLooksForTheInstallationDatabaseIsDocumented(t *testing.T) {
+	assertContainsAll(t, "deployment of the ES binaries", compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")),
+		"so a config that the ES, AGS or EGS of the payload's tree does not load, such as one still on the repository's published signing keys (`.docs/system_overview/contracts.md`, section 3B), is the blocker `es_config_check`, `ags_config_check` or `egs_config_check`, and apply then installs nothing and restarts nothing.",
+		"`esconfigcheck` accepts an `es.json` without `state.dir`, and does not look for the installation database, but ES does not start when either is missing. "+
+			"So check-only and apply also look for the file `es-state.sqlite3` in the folder that `state.dir` names. "+
+			"When `state.dir` is not set, or no regular file is there, that is the blocker `state_database`, and apply installs nothing and restarts nothing. "+
+			"They look no further: whether ES can use the database (its owner and modes, the folders above it, the file system, its format and content) only ES says, when it starts. "+
+			"So make the database before apply, as the user ES runs as, with `es state init` (`.docs/system_overview/configuration.md`, ES, \"state\"). "+
+			"When the ES on the host is too old to have that command, use the `es` of the payload's tree. "+
+			"An ES that old also refuses an `es.json` with `state`: copy the old `es.json` first, which going back to the old binaries needs, add `state` right before apply, and do not restart the old ES in between. "+
+			"That first time there is no database to copy before apply.")
+}

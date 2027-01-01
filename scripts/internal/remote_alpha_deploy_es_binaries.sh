@@ -387,6 +387,9 @@ CONFIG_CHECKS = (
     ("ags", "agsconfigcheck", os.path.join(os.path.dirname(CONFIG_PATH), "ags.json")),
     ("egs", "egsconfigcheck", os.path.join(os.path.dirname(CONFIG_PATH), "egs.json")),
 )
+# The file of ES's installation database in state.dir
+# (es/controlstate/controlstate.go, FileName).
+STATE_DATABASE_NAME = "es-state.sqlite3"
 
 
 def utc_now():
@@ -653,6 +656,53 @@ def load_runtime_config():
     return make_status("pass", "ES config contains the runtime probe endpoints for this slice", path=CONFIG_PATH, runtime=runtime)
 
 
+def state_database_status():
+    """Whether es.json sets state.dir and the installation database is there.
+    ES does not start when either is missing, and esconfigcheck reports
+    neither: config.Load accepts an es.json without state.dir, and does not
+    look for the database. This looks only for the file. Whether ES can use
+    it (owner, modes, the folders above, file system, format, content) only
+    ES says, when it starts."""
+    fields = {"config_path": CONFIG_PATH, "path": ""}
+    guide = '(.docs/system_overview/configuration.md, ES, "state")'
+    try:
+        config = json.loads(pathlib.Path(CONFIG_PATH).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        # load_runtime_config reports this one.
+        return make_status("not_observed", "ES config could not be read, so its state.dir was not looked at", **fields)
+    state = config.get("state") if isinstance(config, dict) else None
+    state_dir = state.get("dir") if isinstance(state, dict) else None
+    if not isinstance(state_dir, str) or not state_dir:
+        return make_status(
+            "blocker",
+            f"{CONFIG_PATH} does not set state.dir, without which the new es does not start, so nothing is installed: "
+            f"set it and run `es state init` once {guide}",
+            **fields,
+        )
+    fields["path"] = os.path.join(state_dir, STATE_DATABASE_NAME)
+    try:
+        info = os.lstat(fields["path"])
+    except (FileNotFoundError, NotADirectoryError):
+        return make_status(
+            "blocker",
+            f"state.dir {state_dir} has no installation database, without which the new es does not start, so nothing is installed: "
+            f"on a new host run `es state init` once; after a loss follow the restore rule {guide}",
+            **fields,
+        )
+    except (OSError, ValueError) as exc:
+        return make_status(
+            "blocker", f"could not look for the installation database in state.dir {state_dir}, so nothing is installed: {exc}", **fields
+        )
+    if not statmod.S_ISREG(info.st_mode):
+        return make_status(
+            "blocker",
+            f"the installation database {fields['path']} is not a regular file, without which the new es does not start, so nothing is installed: "
+            f"put the database file itself there {guide}",
+            **fields,
+        )
+    return make_status("pass", "the installation database is there; only ES says whether it can use it, when it starts", **fields)
+
+
 def curl_command(env_values, *options):
     """curl with the operator's certificate, for one of ES's own URLs: -q
     first, so root's ~/.curlrc is not read; no proxy; HTTPS only; at most
@@ -839,6 +889,7 @@ def compute_check_summary():
     config_check_status = run_config_checks(payload)
     service_status = parse_systemctl_show()
     runtime_config_status = load_runtime_config()
+    state_status = state_database_status()
     health_env_status = load_healthcheck_env()
     binary_status = file_payload_status(BINARY_PATH, "0755")
     runtime_status = file_payload_status(RUNTIME_SUPPORT_PATH, "0755")
@@ -865,6 +916,7 @@ def compute_check_summary():
     for scope, status in [
         ("service_posture", service_status),
         ("runtime_config", runtime_config_status),
+        ("state_database", state_status),
         ("healthcheck_env", health_env_status),
         ("live_es_binary", binary_status),
         ("live_runtime_support_binary", runtime_status),
@@ -942,6 +994,7 @@ def compute_check_summary():
         "validation": {
             "es_service_posture": service_status,
             "runtime_config": runtime_config_status,
+            "state_database": state_status,
             "healthcheck_env": health_env_status,
             "config_checks": config_check_status,
         },

@@ -7,9 +7,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/testutil"
 )
 
 type esBinaryDeploymentFixture struct {
@@ -29,6 +32,9 @@ type esBinaryDeploymentFixture struct {
 	// ConfigCheckLog holds one line per run of a payload config check:
 	// its name and the config it judged.
 	ConfigCheckLog string
+	// StateDir is es.json's state.dir. It holds a stand-in for the
+	// installation database, which the deployment only looks for.
+	StateDir string
 }
 
 // esBinaryDeploymentConfigChecks are the payload's config checks and the
@@ -90,6 +96,17 @@ remote_alpha_deploy_es_binaries_expected_healthcheck_env_path=%q
 remote_alpha_deploy_es_binaries_expected_service_unit_path=%q
 remote_alpha_deploy_es_binaries_proc_root=%q
 `, f.RepoRoot, f.LiveESBinaryPath, f.LiveRuntimePath, f.ConfigPath, f.HealthEnvPath, f.ServiceUnitPath, f.ProcRoot)
+}
+
+// esStateDatabaseName is the file name of ES's installation database in
+// state.dir, as ES's own source gives it: the deployment names it again.
+func esStateDatabaseName(t *testing.T) string {
+	t.Helper()
+	match := regexp.MustCompile(`(?m)^const FileName = "([^"/]+)"$`).FindStringSubmatch(testutil.Read(t, "es/controlstate/controlstate.go"))
+	if match == nil {
+		t.Fatal("es/controlstate/controlstate.go has no line const FileName = \"...\"")
+	}
+	return match[1]
 }
 
 func setupESBinaryDeploymentFixture(t *testing.T, tmpDir string) esBinaryDeploymentFixture {
@@ -166,11 +183,19 @@ echo "%s config accepted"
 		t.Fatalf("write live runtime support: %v", err)
 	}
 
+	stateDir := filepath.Join(tmpDir, "es-state")
+	if err := os.Mkdir(stateDir, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", stateDir, err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, esStateDatabaseName(t)), nil, 0o600); err != nil {
+		t.Fatalf("write the installation database: %v", err)
+	}
 	configPayload := map[string]any{
 		"http": map[string]any{
 			"bind_address": "127.0.0.1",
 			"port":         8445,
 		},
+		"state": map[string]any{"dir": stateDir},
 	}
 	configBytes, err := json.MarshalIndent(configPayload, "", "  ")
 	if err != nil {
@@ -199,6 +224,7 @@ echo "%s config accepted"
 		ProcRoot:         procRoot,
 		ProcExePath:      procExePath,
 		ConfigCheckLog:   configCheckLog,
+		StateDir:         stateDir,
 	}
 }
 

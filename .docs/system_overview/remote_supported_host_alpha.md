@@ -6684,8 +6684,8 @@ The required operator flow for this binary-deployment surface is:
    `/etc/execution-substrate/es.json`, `ags.json` and `egs.json` first. Each
    is a thin wrapper around its service's own `config.Load`
    (`scripts/internal/esconfigcheck`, `agsconfigcheck`, `egsconfigcheck`),
-   so a config that the ES, AGS or EGS of the payload's tree would refuse at
-   startup, such as one still on the repository's published signing keys
+   so a config that the ES, AGS or EGS of the payload's tree does not load,
+   such as one still on the repository's published signing keys
    (`.docs/system_overview/contracts.md`, section 3B), is the blocker
    `es_config_check`, `ags_config_check` or `egs_config_check`, and apply
    then installs nothing and restarts nothing. On the box this puts the
@@ -6698,9 +6698,24 @@ The required operator flow for this binary-deployment surface is:
    entry would keep serving it, the new ES would refuse that trust model and
    not start, and nothing would put the old ES back.
    `scripts/remote_alpha_deploy_es_binaries_revoked_digest_test.go` runs the
-   deployment with the real `egsconfigcheck` to hold this. The checks are
-   worth something only if `es.service` starts that binary with that
-   `es.json`, so `es_service_posture` is a blocker unless the unit has
+   deployment with the real `egsconfigcheck` to hold this.
+   `esconfigcheck` accepts an `es.json` without `state.dir`, and does not look
+   for the installation database, but ES does not start when either is
+   missing. So check-only and apply also look for the file
+   `es-state.sqlite3` in the folder that `state.dir` names. When `state.dir`
+   is not set, or no regular file is there, that is the blocker
+   `state_database`, and apply installs nothing and restarts nothing. They
+   look no further: whether ES can use the database (its owner and modes, the
+   folders above it, the file system, its format and content) only ES says,
+   when it starts. So make the database before apply, as the user ES runs as,
+   with `es state init` (`.docs/system_overview/configuration.md`, ES,
+   "state"). When the ES on the host is too old to have that command, use the
+   `es` of the payload's tree. An ES that old also refuses an `es.json` with
+   `state`: copy the old `es.json` first, which going back to the old binaries
+   needs, add `state` right before apply, and do not restart the old ES in
+   between. That first time there is no database to copy before apply.
+   The checks are worth something only if `es.service` starts that binary with
+   that `es.json`, so `es_service_posture` is a blocker unless the unit has
    exactly one `ExecStart`, whose program (systemd's `path=` in
    `systemctl show`, what it runs) is the pinned binary and whose
    arguments are that binary and `-config` (or `--config`, or either with
