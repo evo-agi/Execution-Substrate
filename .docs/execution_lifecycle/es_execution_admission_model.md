@@ -1161,7 +1161,8 @@ Production source inventories therefore reject every `unix.Flock` but the one
 reviewed call in `claimRunRoot`, which locks a single keyed run root for one
 attempt and couples no roots, any unreviewed
 package-level mutable map or synchronization object, any map beside a
-synchronization field except `sqliteStore.entriesOf` (§7.4), and the exact
+synchronization field except `sqliteStore.entriesOf` and the four of the lookup
+of a run (§7.4), and the exact
 normalized token set
 `.execution-substrate-namespace-lease-v1`, `namespacelease`,
 `namespaceregistry`, `stagingregistry`, `resultsregistry`,

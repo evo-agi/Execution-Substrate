@@ -284,7 +284,9 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 		"It also finds one map, `sqliteStore.entriesOf`: how many entries each caller has in the record of admission decisions. "+
 			"The stored record is what counts: `sqliteStore.verify` counts it anew each time the database is opened, and ES holds the database's lock while it is open. "+
 			"The map says only whether the record has room for one more entry of a caller, and is no claim, lease or run state.",
-		"any map beside a synchronization field except `sqliteStore.entriesOf` (§7.4),",
+		"The lookup of a run has four more: `Reader.algorithms`, which is static, `Reader.newest`, `Watch.newest` and `Watch.waiting`. "+
+			"They hold what Nomad answered last and who waits for its next answer, and no admission reads them.",
+		"any map beside a synchronization field except `sqliteStore.entriesOf` and the four of the lookup of a run (§7.4),",
 	)
 	assertContainsAll(t, "reliable submit commissioning gate", compactText(mustRead(t, ".docs/execution_lifecycle/reliable_submit_operational_handoff.md")),
 		"| `CP-DECISION-RECORD` | Every delivery that ES admits or refuses on this path has an entry in the record of ES's admission decisions (`.docs/execution_lifecycle/contracts.md`, section 5C), the admit before the provider can send the job, and ES admits nothing that it cannot record. "+
