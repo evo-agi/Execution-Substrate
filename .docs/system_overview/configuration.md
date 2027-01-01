@@ -1248,8 +1248,8 @@ A run may write a ledger of up to 40 MiB, so MAGS counts that much for each run
 whose `expires_at` has not passed. It counts the real size for each other run.
 It begins no new ledger, and refuses that run with `spend_record_unavailable`,
 when the total would pass `state.max_bytes` or the disk has no room for 40 MiB
-more. While one more would not fit, MAGS says that it is not ready. For example,
-4 GiB is room for about 100 runs at the same time.
+and two files more. While one more would not fit, MAGS says that it is not
+ready. For example, 4 GiB is room for about 100 runs at the same time.
 
 - MAGS deletes no ledger. Remove the file `<state.dir>/<run ID>.jsonl` only after
   the `expires_at` in its first line. Without it, the run can get its cap once

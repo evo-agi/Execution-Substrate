@@ -92,7 +92,7 @@ type Store struct {
 	now      func() time.Time
 	lock     *os.File
 	sync     func(*os.File) error // puts a ledger on disk
-	hasSpace func(folder string, bytes int64) (bool, error)
+	hasSpace func(folder string, bytes int64, files uint64) (bool, error)
 
 	mu   sync.Mutex
 	runs map[string]*run // the runs that have made a request
@@ -213,6 +213,7 @@ func (s *Store) beginLedger(of Run) error {
 // the owner's limit or on the disk.
 func (s *Store) checkRoom() error {
 	const oneMore = MaxLedgerBytes + blockBytes
+	const filesOfIt = 2 // run.read writes the new ledger again, beside itself
 	used, err := s.usedBytes()
 	if err != nil {
 		return err
@@ -220,7 +221,7 @@ func (s *Store) checkRoom() error {
 	if used+oneMore > s.maxBytes {
 		return errFull
 	}
-	fits, err := s.hasSpace(s.folder, oneMore)
+	fits, err := s.hasSpace(s.folder, oneMore, filesOfIt)
 	if err != nil {
 		return err
 	}

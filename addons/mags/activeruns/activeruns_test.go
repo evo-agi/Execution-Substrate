@@ -21,9 +21,10 @@ import (
 const identity = "signed.identity.of-the-tests"
 
 var (
-	coding  = Scope{Name: "coding", MaxAnswerAge: 5 * time.Minute}
-	other   = Scope{Name: "research", MaxAnswerAge: 5 * time.Minute}
-	address = netip.MustParseAddr("172.31.1.2")
+	coding    = Scope{Name: "coding", MaxAnswerAge: 5 * time.Minute}
+	other     = Scope{Name: "research", MaxAnswerAge: 5 * time.Minute}
+	address   = netip.MustParseAddr("172.31.1.2")
+	elsewhere = netip.MustParseAddr("172.31.9.9")
 
 	errAway = errors.New("nobody answers")
 )
@@ -801,6 +802,73 @@ func TestARunHasQuestionsAboutTwoIdentitiesAtATime(t *testing.T) {
 		if refused != 1 {
 			t.Errorf("%d of three identities refused, want 1", refused)
 		}
+	})
+}
+
+// Somebody who has other identities of a run shows them from another address,
+// without a pause, while the platform takes its time. The run does not notice.
+func TestWhatIsShownElsewhereKeepsNoRunOut(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
+		p, runs := begin(t)
+		p.slow(4900 * time.Millisecond)
+		stop, done := context.WithCancel(t.Context())
+		var others sync.WaitGroup
+		defer others.Wait()
+		defer done()
+		for _, identity := range []string{"second", "third"} {
+			p.start(identity, "run-1", coding.Name, time.Hour)
+			others.Go(func() {
+				for stop.Err() == nil {
+					if use, err := runs.Begin(stop, identity, coding, elsewhere); err == nil {
+						use.End()
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+			})
+		}
+		for range 120 {
+			serves(t, runs, coding).End()
+			time.Sleep(5 * time.Second)
+		}
+	})
+}
+
+// Each address has two places for the identities of a run.
+func TestTwoIdentitiesOfARunForEachAddress(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
+		p, runs := begin(t)
+		for _, identity := range []string{"second", "third", "fourth", "fifth"} {
+			p.start(identity, "run-1", coding.Name, time.Hour)
+		}
+		from := func(at netip.Addr, identity string, want error) *Use {
+			t.Helper()
+			use, err := runs.Begin(t.Context(), identity, coding, at)
+			if err != want {
+				t.Fatalf("%s from %s: %v, want %v", identity, at, err, want)
+			}
+			time.Sleep(pause + time.Millisecond)
+			return use
+		}
+		from(elsewhere, "second", nil)
+		from(elsewhere, "third", nil)
+		from(elsewhere, "fourth", ErrTooManyIdentities)
+		first := from(address, identity, nil)
+		shared := from(address, "second", nil)
+		// Also one that is in use elsewhere needs a place here.
+		from(address, "third", ErrTooManyIdentities)
+		from(elsewhere, identity, ErrTooManyIdentities)
+
+		// The last use from here keeps its place until the question ends that
+		// was sent for it. The use elsewhere does not keep it any longer.
+		time.Sleep(runlookup.MaxWait)
+		shared.End()
+		from(address, "fourth", ErrTooManyIdentities)
+		time.Sleep(runlookup.MaxWait)
+		from(address, "fourth", nil)
+		first.End()
+		from(address, "fifth", ErrTooManyIdentities)
+		time.Sleep(runlookup.MaxWait)
+		from(address, "fifth", nil)
 	})
 }
 

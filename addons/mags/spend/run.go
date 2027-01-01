@@ -46,13 +46,8 @@ func (r *run) closeLedger() {
 // it writes the ends that are not there yet. So nothing is decided on without
 // them, however long the disk has failed.
 func (r *run) load() error {
-	if r.damage != nil {
-		return r.damage
-	}
-	if r.ledger == nil {
-		if err := r.read(); err != nil {
-			return err
-		}
+	if err := r.open(); err != nil {
+		return err
 	}
 	for ; len(r.ends) > 0; r.ends = r.ends[1:] {
 		// A write that failed can still have put the whole line there.
@@ -79,6 +74,18 @@ func (r *run) settle() bool {
 		r.ends = nil
 	}
 	return len(r.ends) == 0
+}
+
+// open reads the ledger unless it is open. It writes no end.
+func (r *run) open() error {
+	switch {
+	case r.damage != nil:
+		return r.damage
+	case r.ledger == nil:
+		return r.read()
+	default:
+		return nil
+	}
 }
 
 // read opens the ledger and adds it up. It puts the lines that count into a
@@ -177,8 +184,9 @@ func (r *run) begin(from netip.Addr, most money.Amount) (*Request, error) {
 	// Whose request it is comes before every count. Otherwise another run that
 	// has the identity of this one could use up its requests. This one would
 	// then hear that its budget has ended, and no log would name the addresses.
+	// It also comes before the ends of an earlier MAGS, which are the run's own.
 	if r.account == nil {
-		if err := r.load(); err != nil {
+		if err := r.open(); err != nil {
 			return nil, r.failed(err)
 		}
 	}
