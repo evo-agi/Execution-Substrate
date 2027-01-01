@@ -35,7 +35,7 @@ var magsConfigurationText = []string{
 	"- the secret store, with every vendor key that a scope names (below)",
 	"- the vendor's API on port 443, and a name resolver that finds it. MAGS trusts the certificate authorities of its operating system for the vendor, so its host or image must have them. It ignores `SSL_CERT_FILE`, `SSL_CERT_DIR` and proxy variables",
 	"### Minimal valid configuration",
-	"- `state.dir` is an absolute path to a folder of the user that runs MAGS. Make it once, before the first start, with mode `0700`. MAGS never makes it: a folder that is gone would look like runs that have spent nothing",
+	"- `state.dir` is an absolute path to a folder of the user that runs MAGS. Make it once, before the first start, with mode `0700`. MAGS never makes it: a folder that is gone would look like runs that have spent nothing. So would an empty one: when `state.dir` lies on a volume of its own, start MAGS only after that volume is mounted",
 	"- `http.port` and the `port` of each scope are at least 1. MAGS picks no free port by itself",
 	"- No account but root and the one that runs MAGS may be able to replace the config file, a file that `tls`, `run_lookup` or `secret_store` names, or `state.dir`, by its own mode or that of a folder above it (\"Paths a service trusts\"). MAGS checks this when it starts",
 	"- Only one MAGS may use a `state.dir`. A second one does not start",
@@ -48,7 +48,7 @@ var magsConfigurationText = []string{
 	"### How much `state.max_bytes` must allow",
 	"A run may write a ledger of up to 40 MiB, so MAGS counts that much for each run whose `expires_at` has not passed. It counts the real size for each other run. It begins no new ledger, and refuses that run with `spend_record_unavailable`, when the total would pass `state.max_bytes` or the disk has no room for 40 MiB more. While one more would not fit, MAGS says that it is not ready. For example, 4 GiB is room for about 100 runs at the same time.",
 	"- MAGS deletes no ledger. Remove the file `<state.dir>/<run ID>.jsonl` only after the `expires_at` in its first line. Without it, the run can get its cap once more after a restart of MAGS.",
-	"- After a restart or a failed write MAGS writes a run's ledger anew before it goes on, so for a moment that ledger is there twice. Leave that room on the disk.",
+	"- After a restart or a failed write MAGS writes a run's ledger anew before it goes on, so for a moment that ledger is there twice. Leave that room on the disk. A crash in that moment leaves the second one behind, as `<run ID>.jsonl.new`, until the run calls again. If it is still there when you remove the ledger, remove it too.",
 }
 
 var magsBoundaryText = []string{
@@ -98,7 +98,7 @@ func TestTheSectionsAboutMAGSAreDocumented(t *testing.T) {
 		"| `internal/exactkeys` | Cross-cutting check of JSON config files for ES and MAGS: refuses a key repeated in one object and a key that differs from its field in letter case only | Support layer only; which files a service holds to it stays service-local |",
 	)
 	assertContainsAll(t, "README MAGS", compactText(mustRead(t, "README.md")),
-		"MAGS, an optional add-on, does too, but for the address where runs call it.",
+		"MAGS, an optional add-on, does too, but for the address where runs call it and for the vendor, to which it shows no certificate.",
 		"Optional add-ons live in `addons/`. ES and every run that does not use an add-on work without it, and no other code in this repository may need it.",
 		"| MAGS (Model Access Governance Service) | The way from a run to a model API, for runs such as coding agents. Holds the vendor keys, lets a run use only the models that the owner listed, and stops it at its spending cap. No run uses it yet: ES gives no run a way to it. |",
 		"- `addons/` for optional add-ons, one folder each: `addons/mags/`",

@@ -10,7 +10,8 @@ import (
 
 // ReplaceFile puts content at path in one step: a crash leaves the old file
 // or the new one, never a part of one. Only the account of this process can
-// read the file. It returns after both the file and its name are on disk.
+// read the file. It returns after both the file and its name are on disk. A try
+// that fails leaves no second file behind.
 func ReplaceFile(path string, content []byte) error {
 	next := path + ".new"
 	// A crash can leave one behind. One that stays makes the next step fail.
@@ -20,10 +21,14 @@ func ReplaceFile(path string, content []byte) error {
 		return err
 	}
 	_, err = file.Write(content)
-	if err := errors.Join(err, syncFile(file), file.Close()); err != nil {
-		return err
+	err = errors.Join(err, syncFile(file), file.Close())
+	if err == nil {
+		err = os.Rename(next, path)
 	}
-	if err := os.Rename(next, path); err != nil {
+	if err != nil {
+		// On a full disk, what this try wrote would take the last room from
+		// all other files.
+		_ = os.Remove(next)
 		return err
 	}
 	return syncFolder(filepath.Dir(path))

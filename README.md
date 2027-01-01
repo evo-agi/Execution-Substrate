@@ -67,9 +67,9 @@ itself. [Components](#components) below says what each part does.
 
 Each of the four services in this repository (ARS, AGS, EGS and ES)
 requires mutual TLS on every connection. MAGS, an optional add-on, does too,
-but for the address where runs call it. Routes that check who is calling read
-a SPIFFE ID from the caller's certificate, and each service allows only the
-identities named for it.
+but for the address where runs call it and for the vendor, to which it shows no
+certificate. Routes that check who is calling read a SPIFFE ID from the
+caller's certificate, and each service allows only the identities named for it.
 
 ## Current status
 

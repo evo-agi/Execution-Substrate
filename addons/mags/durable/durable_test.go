@@ -132,6 +132,7 @@ func TestReplaceFileIsOnDiskWhenItReturns(t *testing.T) {
 	if err := ReplaceFile(path, []byte("lost")); !errors.Is(err, errDisk) || content(path) != "new" {
 		t.Errorf("a file that does not reach the disk: %v, and the file holds %q", err, content(path))
 	}
+	nothingIsLeft(t, path)
 	onSync(t, func(name string) error {
 		if name == folder {
 			return errDisk
@@ -168,6 +169,16 @@ func TestReplaceFileOnAFullDisk(t *testing.T) {
 	if got, err := os.ReadFile(path); err != nil || string(got) != "old" {
 		t.Errorf("the file holds %q, %v", got, err)
 	}
+	nothingIsLeft(t, path)
+}
+
+// nothingIsLeft fails the test when a try that failed left its file behind. On
+// a full disk that file would take the last room from all others.
+func nothingIsLeft(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path + ".new"); !os.IsNotExist(err) {
+		t.Errorf("the temporary file is still there: %v", err)
+	}
 }
 
 func TestReplaceFileNeedsAFileThere(t *testing.T) {
@@ -180,6 +191,7 @@ func TestReplaceFileNeedsAFileThere(t *testing.T) {
 	if err := ReplaceFile(path, []byte("content")); err == nil {
 		t.Error("a file replaced a folder")
 	}
+	nothingIsLeft(t, path)
 }
 
 func TestOneHolderOfAFolder(t *testing.T) {
