@@ -8,8 +8,10 @@ delete table bridge es_egress_lanes
 table inet es_egress_lanes {
 	chain input {
 		type filter hook input priority filter - 20; policy accept;
-		iifname "esl0ae70001" ip saddr 10.231.0.0/24 ip daddr 10.231.0.1 tcp dport 8080 accept
-		iifname "esl0ae70101" ip saddr 10.231.1.0/24 ip daddr 10.231.1.1 tcp dport 8081 accept
+		iifname "esl0ae70001" ip saddr 10.231.0.0/24 ip daddr 10.231.0.1 tcp dport 8080 tcp flags & (fin | syn | rst | ack) == syn accept
+		iifname "esl0ae70001" ip saddr 10.231.0.0/24 ip daddr 10.231.0.1 tcp dport 8080 ct mark 1 accept
+		iifname "esl0ae70101" ip saddr 10.231.1.0/24 ip daddr 10.231.1.1 tcp dport 8081 tcp flags & (fin | syn | rst | ack) == syn accept
+		iifname "esl0ae70101" ip saddr 10.231.1.0/24 ip daddr 10.231.1.1 tcp dport 8081 ct mark 1 accept
 		iifname { "esl0ae70001", "esl0ae70101" } drop
 		ip daddr . tcp dport { 10.231.0.1 . 8080, 10.231.1.1 . 8081 } drop
 	}
@@ -20,12 +22,14 @@ table inet es_egress_lanes {
 	}
 	chain output {
 		type filter hook output priority filter - 20; policy accept;
-		ip saddr 10.231.0.1 tcp sport 8080 meta skuid 1 goto service_1
-		ip saddr 10.231.0.1 tcp sport 8080 tcp flags syn drop
-		ip saddr 10.231.0.1 tcp sport 8080 meta skuid != 1 drop
-		ip saddr 10.231.1.1 tcp sport 8081 meta skuid 1 goto service_1
-		ip saddr 10.231.1.1 tcp sport 8081 tcp flags syn drop
-		ip saddr 10.231.1.1 tcp sport 8081 meta skuid != 1 drop
+		ip saddr 10.231.0.1 tcp sport 8080 tcp flags & (syn | ack) == (syn | ack) meta skuid 1 ct mark set 1 accept
+		ip saddr 10.231.0.1 tcp sport 8080 tcp flags rst accept
+		ip saddr 10.231.0.1 tcp sport 8080 tcp flags & syn == 0 ct mark 1 accept
+		ip saddr 10.231.0.1 tcp sport 8080 drop
+		ip saddr 10.231.1.1 tcp sport 8081 tcp flags & (syn | ack) == (syn | ack) meta skuid 1 ct mark set 1 accept
+		ip saddr 10.231.1.1 tcp sport 8081 tcp flags rst accept
+		ip saddr 10.231.1.1 tcp sport 8081 tcp flags & syn == 0 ct mark 1 accept
+		ip saddr 10.231.1.1 tcp sport 8081 drop
 		meta skuid 1 goto service_1
 	}
 	chain service_1 {

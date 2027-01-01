@@ -73,6 +73,7 @@ class Layout:
     unit_dir: str = "/etc/systemd/system"
     resolvers: str = "/etc/resolv.conf"
     subuid: str = "/etc/subuid"
+    kernel: str = "/proc/sys/net"
     lock: str = "/run/execution-substrate-egress-lanes.lock"
     table: str = "es_egress_lanes"
     # A bridge is this and the address of its endpoint in hexadecimal. The kernel
@@ -83,6 +84,7 @@ class Layout:
     docker: str = "/usr/bin/docker"
     systemctl: str = "/usr/bin/systemctl"
     unshare: str = "/usr/bin/unshare"
+    ip: str = "/usr/sbin/ip"
     # The user that runs the tool and owns what it writes.
     uid: int = 0
 
@@ -147,6 +149,17 @@ def read_endpoint(where: str, value: object) -> Endpoint:
     return found
 
 
+def user_numbers(L: Layout) -> list[tuple[str, range]]:
+    """Who can take which further user numbers."""
+    with contextlib.suppress(FileNotFoundError), open(L.subuid, encoding="utf-8") as f:
+        try:
+            lines = [line.strip().split(":") for line in f if line.strip()]
+            return [(name, range(int(first), int(first) + int(count))) for name, first, count in lines]
+        except ValueError:
+            raise Failure(f"{L.subuid} has a line that is not name:number:count; repair it") from None
+    return []
+
+
 def parse(L: Layout, text: str) -> tuple[Service, ...]:
     try:
         schema, listed = fields("the settings", json.loads(text), "schema", "services")
@@ -156,9 +169,7 @@ def parse(L: Layout, text: str) -> tuple[Service, ...]:
         raise Failure(f"schema must be {json.dumps(SCHEMA)}")
     if not isinstance(listed, list) or not listed:
         raise Failure("services must name at least one service")
-    others = set()
-    with contextlib.suppress(FileNotFoundError), open(L.subuid, encoding="utf-8") as f:
-        others = {line.split(":")[0] for line in f}
+    others = user_numbers(L)
     services = []
     for i, value in enumerate(listed):
         where = f"services[{i}]"
@@ -169,8 +180,11 @@ def parse(L: Layout, text: str) -> tuple[Service, ...]:
             raise Failure(f"{where}.account: there is no account {account!r}; create it first") from None
         if uid == 0:
             raise Failure(f"{where}.account must not be root, which no rule can hold")
-        if {account, str(uid)} & others:
-            raise Failure(f"{where}.account can take other user numbers, which no rule holds; take its line out of {L.subuid}")
+        for name, numbers in others:
+            if name in (account, str(uid)):
+                raise Failure(f"{where}.account can take other user numbers, which no rule holds; take its line out of {L.subuid}")
+            if uid in numbers:
+                raise Failure(f"{where}.account has the number {uid}, which {name} can take by its line in {L.subuid}; give the service another account")
         if not isinstance(endpoints, list) or not endpoints:
             raise Failure(f"{where}.endpoints must name at least one endpoint")
         services.append(Service(
@@ -244,6 +258,24 @@ def docker_problem(L: Layout) -> str:
     return f"Docker {version} can look up a name outside a closed network; install version 26 or newer"
 
 
+def kernel_problem(L: Layout) -> str:
+    """Finds what the kernel would do with a connection before a rule sees it."""
+    def value(name: str) -> str:
+        with contextlib.suppress(FileNotFoundError), open(f"{L.kernel}/{name}", encoding="utf-8") as f:
+            return f.read().strip()
+        return "0"
+
+    if int(value("ipv4/tcp_fastopen")) & 2:
+        return "a server can get data before its answer opens the connection; set net.ipv4.tcp_fastopen to 1"
+    # The other side of a connection can name further addresses, and the kernel
+    # connects there by itself. Such a connection belongs to no account.
+    if value("mptcp/enabled") != "0" and (
+        value("mptcp/pm_type") != "0" or "add_addr_accepted 0" not in run([L.ip, "mptcp", "limits", "show"]).stdout
+    ):
+        return "the host connects to addresses that the other side of an MPTCP connection names; set net.mptcp.enabled to 0"
+    return ""
+
+
 def network_problem(L: Layout, endpoint: Endpoint) -> str:
     name = network_name(L, endpoint)
     found = networks(L, name)
@@ -292,6 +324,26 @@ def rules_text(L: Layout, services: tuple[Service, ...]) -> str:
     endpoints = [e for s in services for e in s.endpoints]
     bridges = "{ " + ", ".join(sorted(f'"{bridge_name(L, e)}"' for e in endpoints)) + " }"
     all_endpoints = "{ " + ", ".join(sorted(f"{e.address} . {e.port}" for e in endpoints)) + " }"
+    # The answer with which the service opens a connection to its endpoint gives
+    # the connection a mark, the number of the service's account. Without it, only
+    # the first packet of a run comes in, and a refusal goes out, which holds no
+    # data. So nobody else gets or sends anything there: no other program that
+    # listens, and none that got a connection while these rules were away. The
+    # mark decides, and not the account again, because the kernel names none for
+    # what is left to send after the service closed its end. But it opens nothing:
+    # an older connection with the same ports can have left it.
+    incoming, outgoing = [], []
+    for s in services:
+        for e in s.endpoints:
+            to = f'iifname "{bridge_name(L, e)}" ip saddr {e.subnet} ip daddr {e.address} tcp dport {e.port}'
+            incoming += [f"{to} tcp flags & (fin | syn | rst | ack) == syn accept", f"{to} ct mark {s.uid} accept"]
+            of = f"ip saddr {e.address} tcp sport {e.port}"
+            outgoing += [
+                f"{of} tcp flags & (syn | ack) == (syn | ack) meta skuid {s.uid} ct mark set {s.uid} accept",
+                f"{of} tcp flags rst accept",
+                f"{of} tcp flags & syn == 0 ct mark {s.uid} accept",
+                f"{of} drop",
+            ]
     lines = [
         "# Written by scripts/egress_lanes.sh from its settings. Change those, then run it again.",
         "# What a lane guarantees: .docs/system_overview/egress_lanes.md, section 4.",
@@ -300,7 +352,7 @@ def rules_text(L: Layout, services: tuple[Service, ...]) -> str:
         "", f"table inet {L.table} {{",
         "\tchain input {",
         "\t\ttype filter hook input priority filter - 20; policy accept;",
-        *(f'\t\tiifname "{bridge_name(L, e)}" ip saddr {e.subnet} ip daddr {e.address} tcp dport {e.port} accept' for e in endpoints),
+        *(f"\t\t{rule}" for rule in incoming),
         f"\t\tiifname {bridges} drop",
         # Also from the host itself, whose programs are no runs.
         f"\t\tip daddr . tcp dport {all_endpoints} drop",
@@ -312,15 +364,7 @@ def rules_text(L: Layout, services: tuple[Service, ...]) -> str:
         "\t}",
         "\tchain output {",
         "\t\ttype filter hook output priority filter - 20; policy accept;",
-        # No other program can take the place of the service and get what a run
-        # sends. The kernel names no account for some packets, and "!=" lets those
-        # through: an answer that opens a connection while the queue of the
-        # listener is full, and what is left to send after the program closed its
-        # end. The first must not leave. The service needs the second.
-        # The last rule cuts a connection to another program that opened while
-        # these rules were away.
-        *(f"\t\tip saddr {e.address} tcp sport {e.port} {rest}" for s in services for e in s.endpoints for rest in (
-            f"meta skuid {s.uid} goto service_{s.uid}", "tcp flags syn drop", f"meta skuid != {s.uid} drop")),
+        *(f"\t\t{rule}" for rule in outgoing),
         *(f"\t\tmeta skuid {s.uid} goto service_{s.uid}" for s in services),
         "\t}",
     ]
@@ -433,7 +477,7 @@ def write_file(path: str, text: str, accept=lambda path: None) -> None:
 
 def problems(L: Layout, services: tuple[Service, ...]) -> list[str]:
     endpoints = [e for s in services for e in s.endpoints]
-    found = [docker_problem(L), unit_problem(L), rules_problem(L, rules_text(L, services)), *(network_problem(L, e) for e in endpoints)]
+    found = [docker_problem(L), kernel_problem(L), unit_problem(L), rules_problem(L, rules_text(L, services)), *(network_problem(L, e) for e in endpoints)]
     names = {network_name(L, e) for e in endpoints}
     found += [f"the network {n['Name']} is not in the settings" for n in networks(L) if n["Name"] not in names]
     return [problem for problem in found if problem]
@@ -455,7 +499,7 @@ def apply(L: Layout) -> None:
     services = parse(L, read_trusted(L, L.settings))
     endpoints = {network_name(L, e): e for s in services for e in s.endpoints}
     text = rules_text(L, services)
-    if problem := docker_problem(L):
+    if problem := docker_problem(L) or kernel_problem(L):
         raise Failure(problem)
     # The rules come first, and the new ones cover the networks to come. A
     # network that goes loses its runs before it loses its rules.
