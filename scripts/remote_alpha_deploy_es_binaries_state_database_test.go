@@ -35,15 +35,16 @@ func TestRemoteAlphaESBinaryDeploymentStopsWithoutTheInstallationDatabase(t *tes
 	testutil.WithFreshSigningKeys(t, example)
 	database := esStateDatabaseName(t)
 
-	const guide = `(.docs/system_overview/configuration.md, ES, "state")`
+	const state = `(.docs/system_overview/configuration.md, ES, "state")`
+	const order = `in the order that the page gives (.docs/system_overview/remote_supported_host_alpha.md, "Remote ES Binary Deployment Surface", step 3)`
 	const notSet = "/config/es.json does not set state.dir, without which the new es does not start, so nothing is installed: " +
-		"set it and run `es state init` once " + guide
+		"make the installation database, then set it, " + order
 	noDatabase := func(dir string) string {
 		return "state.dir " + dir + " has no installation database, without which the new es does not start, so nothing is installed: " +
-			"on a new host run `es state init` once; after a loss follow the restore rule " + guide
+			"after a loss follow the restore rule " + state + "; otherwise put the old es.json back and make it " + order
 	}
 	notRegular := "the installation database /es-state/" + database + " is not a regular file, without which the new es does not start, " +
-		"so nothing is installed: put the database file itself there " + guide
+		"so nothing is installed: put the database file itself there " + state
 	remove := func(t *testing.T, path string) {
 		t.Helper()
 		if err := os.RemoveAll(path); err != nil {
@@ -203,6 +204,10 @@ func TestRemoteAlphaESBinaryDeploymentDoesNotJudgeTheStateDirOfAConfigItCannotRe
 	for name, change := range map[string]func(f esBinaryDeploymentFixture) error{
 		"missing":   func(f esBinaryDeploymentFixture) error { return os.Remove(f.ConfigPath) },
 		"malformed": func(f esBinaryDeploymentFixture) error { return os.WriteFile(f.ConfigPath, []byte("{"), 0o644) },
+		// Python's json gives up on this one with an error of its own kind.
+		"nested too deeply": func(f esBinaryDeploymentFixture) error {
+			return os.WriteFile(f.ConfigPath, []byte(`{"state": `+strings.Repeat("[", 100_000)), 0o644)
+		},
 	} {
 		name, change := name, change
 		t.Run(name, func(t *testing.T) {

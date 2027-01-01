@@ -128,9 +128,15 @@ func TestDeploymentLooksForTheInstallationDatabaseIsDocumented(t *testing.T) {
 		"`esconfigcheck` accepts an `es.json` without `state.dir`, and does not look for the installation database, but ES does not start when either is missing. "+
 			"So check-only and apply also look for the file `es-state.sqlite3` in the folder that `state.dir` names. "+
 			"When `state.dir` is not set, or no regular file is there, that is the blocker `state_database`, and apply installs nothing and restarts nothing. "+
-			"They look no further: whether ES can use the database (its owner and modes, the folders above it, the file system, its format and content) only ES says, when it starts. "+
-			"So make the database before apply, as the user ES runs as, with `es state init` (`.docs/system_overview/configuration.md`, ES, \"state\"). "+
-			"When the ES on the host is too old to have that command, use the `es` of the payload's tree. "+
-			"An ES that old also refuses an `es.json` with `state`: copy the old `es.json` first, which going back to the old binaries needs, add `state` right before apply, and do not restart the old ES in between. "+
-			"That first time there is no database to copy before apply.")
+			"They look no further, as root and outside the unit. Whether the new ES starts only ES says. "+
+			"It also needs a database that it can use (its owner and modes, the folders above it, the file system, its format and content), an `es.service` whose own mounts and sandbox settings let ES see and write the folder, and EGS's trust above the database's floor.",
+		"Where the ES on the host has no such database yet, go by the order below instead.",
+		"An ES from before the installation database has none, and refuses an `es.json` with `state`. The new ES needs both. Make them in this order, in which the old ES can start again until step 4: "+
+			"1. Copy `es.json`, and keep the copy. Going back to the old binaries needs it. "+
+			"2. Make a second copy with the same owner and mode, and change it into the `es.json` that the new ES needs, with `state`. "+
+			"Make the database with it, as the user ES runs as, with the `es` of the payload's tree: `es state init -config <second copy> -trust-floor <n>`. "+
+			"What `<n>` is, and what the folder must be, says `.docs/system_overview/configuration.md`, ES, \"state\". "+
+			"3. Set EGS's `publication.update_revision` above `<n>` and restart EGS. Where `es.service` has `Requires=` on EGS, systemd restarts the old ES with it, so `es.json` must still be the old one here. "+
+			"4. Put the second copy in the place of `es.json`, and run check-only and apply right after that. The old ES runs on, but does not start again. If it stops before apply, put the first copy back, start it, and do this step again. "+
+			"This first time, leave out the copy of the folder described above: stopping the old ES for it after step 4 would keep it down. Going back does not need that copy, because the old ES never used the database.")
 }

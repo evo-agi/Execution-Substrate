@@ -660,15 +660,14 @@ def state_database_status():
     """Whether es.json sets state.dir and the installation database is there.
     ES does not start when either is missing, and esconfigcheck reports
     neither: config.Load accepts an es.json without state.dir, and does not
-    look for the database. This looks only for the file. Whether ES can use
-    it (owner, modes, the folders above, file system, format, content) only
-    ES says, when it starts."""
+    look for the database. This looks only for the file, as root and outside
+    the unit. Whether ES can use it only ES says, when it starts."""
     fields = {"config_path": CONFIG_PATH, "path": ""}
-    guide = '(.docs/system_overview/configuration.md, ES, "state")'
+    guide = '(.docs/system_overview/remote_supported_host_alpha.md, "Remote ES Binary Deployment Surface", step 3)'
     try:
         config = json.loads(pathlib.Path(CONFIG_PATH).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        # load_runtime_config reports this one.
+    except Exception:  # noqa: BLE001
+        # load_runtime_config reports it, whatever it is.
         return make_status("not_observed", "ES config could not be read, so its state.dir was not looked at", **fields)
     state = config.get("state")
     state_dir = state.get("dir") if isinstance(state, dict) else None
@@ -676,7 +675,7 @@ def state_database_status():
         return make_status(
             "blocker",
             f"{CONFIG_PATH} does not set state.dir, without which the new es does not start, so nothing is installed: "
-            f"set it and run `es state init` once {guide}",
+            f"make the installation database, then set it, in the order that the page gives {guide}",
             **fields,
         )
     fields["path"] = os.path.join(state_dir, STATE_DATABASE_NAME)
@@ -686,7 +685,8 @@ def state_database_status():
         return make_status(
             "blocker",
             f"state.dir {state_dir} has no installation database, without which the new es does not start, so nothing is installed: "
-            f"on a new host run `es state init` once; after a loss follow the restore rule {guide}",
+            "after a loss follow the restore rule (.docs/system_overview/configuration.md, ES, \"state\"); "
+            f"otherwise put the old es.json back and make it in the order that the page gives {guide}",
             **fields,
         )
     except (OSError, ValueError) as exc:
@@ -697,7 +697,7 @@ def state_database_status():
         return make_status(
             "blocker",
             f"the installation database {fields['path']} is not a regular file, without which the new es does not start, so nothing is installed: "
-            f"put the database file itself there {guide}",
+            "put the database file itself there (.docs/system_overview/configuration.md, ES, \"state\")",
             **fields,
         )
     return make_status("pass", "the installation database is there; only ES says whether it can use it, when it starts", **fields)
@@ -1070,6 +1070,7 @@ def create_backup(summary):
         "rollback_notes": [
             f"Install {backup_dir / 'es.pre-apply'} back to {BINARY_PATH} as root:root mode 0755.",
             f"Install {backup_dir / 'es-runtime-support.pre-apply'} back to {RUNTIME_SUPPORT_PATH} as root:root mode 0755.",
+            "If the old ES refuses es.json, such as one with state, put back the copy of the es.json that it last ran with.",
             "If the old ES refuses the format of the installation database, put back the copy of the state.dir folder made before the deployment and run es state restore with the old ES before you start it (.docs/system_overview/configuration.md, ES, \"state\").",
             f"Restart {SERVICE_NAME if SERVICE_NAME.endswith('.service') else SERVICE_NAME + '.service'} once after restoring the old binaries.",
         ],
