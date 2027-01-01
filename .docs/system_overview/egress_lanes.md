@@ -111,17 +111,18 @@ endpoint and the variables that its runs get:
     {"type": "addon", "address": "10.0.0.1:8080", "name": "mags", "scope": "anthropic-coding"}
   ],
   "env": [
-    {"name": "ANTHROPIC_BASE_URL", "type": "static", "value": "http://10.0.0.1:8080"},
-    {"name": "ANTHROPIC_API_KEY", "type": "reference", "value": "run_identity"}
+    {"type": "static", "name": "ANTHROPIC_BASE_URL", "value": "http://10.0.0.1:8080"},
+    {"type": "reference", "name": "ANTHROPIC_API_KEY", "value": "run_identity"}
   ]
 }
 ```
 
 - `endpoints` is required and has exactly one entry. It is a list because
   more than one is a change that may come (section 7).
-- Each entry has an `address` and a `type`. The `address` is one private IPv4
+- Each entry has a `type` and an `address`. The `type` says what listens there
+  and which other fields the entry has. The `address` is one private IPv4
   address and one port. ES refuses a public address, a loopback address and a
-  name. The `type` says what listens there and which other fields the entry has.
+  name.
 - With `addon` it is an add-on. `name` is its entry in `addons`, and `scope` is
   what this lane asks of it (`.docs/system_overview/addons.md`, section 3). ES
   hands the scope on and does not know what it stands for. Two lanes may have
@@ -131,7 +132,7 @@ endpoint and the variables that its runs get:
   whether the program works. A run whose program is down reaches less, never
   more.
 - `env` lists the environment variables that every run on the lane gets, and
-  may be left out. Each has a `name`, a `type` and a `value`, and the `type`
+  may be left out. Each has a `type`, a `name` and a `value`, and the `type`
   says how to read the `value`. With `static` it is the text that every run
   gets. With `reference` it names what ES puts in when a run starts. One such
   name exists: `run_identity`, the identity of that run. ES does not know what
