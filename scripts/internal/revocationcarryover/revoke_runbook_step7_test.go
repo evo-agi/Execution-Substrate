@@ -458,7 +458,7 @@ func TestRevokeRunbookStep7NamesTheLinesTheCommandPrints(t *testing.T) {
 	collect(f, "-rollback")
 
 	// A rotation's backup that trusts the published AGS key (red-team D of
-	// PR #122, RT122-1): the command stops, with one line on stderr.
+	// PR #122, RT122-1): the command stops, and says why on stderr.
 	f = newFixture(t)
 	f.rotateFromThePublishedKey(t)
 	f.revoke(operatorV1Digest)

@@ -96,6 +96,8 @@ func TestSupportedLocalSecretStoreSignsForItsServices(t *testing.T) {
 	proof, port := t.TempDir(), testports.Reserve(t, testports.Scripts)
 	if output, err := startProofStore(t, proof, port); err != nil {
 		t.Fatalf("%v\n%s", err, output)
+	} else if strings.Contains(string(output), "remote_alpha") {
+		t.Errorf("setup gives advice that is for a host:\n%s", output)
 	}
 	// Vault listens at 127.0.0.1 alone, not at every address of the machine.
 	// On Linux all of 127.0.0.0/8 is the machine itself.

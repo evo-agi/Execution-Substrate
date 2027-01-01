@@ -42,7 +42,7 @@ func TestRefusesABackupThatTrustsAKeyAnyoneCanSignWith(t *testing.T) {
 			backup, _ := f.rotateFromThePublishedKey(t)
 			f.writeESConfig(filepath.Join(backup, backupESConfigName), "ags-published", tc.key)
 			f.revoke(operatorV1Digest)
-			want := "revocationcarryover: signing key backup " + backup + ": its es.json trusts a key anyone can sign with, so no record in it can be checked; move that folder out of " + f.backups + " and run this again\n"
+			want := "revocationcarryover: signing key backup " + backup + ": its es.json trusts a key anyone can sign with, so no record in it can be checked; move that folder out of " + f.backups + " and run this again\n" + stopped + "\n"
 			for _, extra := range [][]string{nil, {"-rollback"}} {
 				if code, out, errOut := f.run(extra...); code != 2 || out != "" || errOut != want {
 					t.Fatalf("%v: exit %d, want 2 and only\n%s\nstdout:\n%sstderr: %s", extra, code, want, out, errOut)
