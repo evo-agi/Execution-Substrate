@@ -5630,10 +5630,12 @@ the new unit file, before they enable and start the unit. They enable it on the
 same two conditions as the three helpers: its files have nothing below
 `[Install]` but `WantedBy=` with targets, and no link on the way to the unit
 file ends in another name. Both write the unit file anew. The setup never puts
-the old one back, so that one may be anyone's and say anything, but not be such
-a link. The firewall's `--confirm` puts it back when it fails, so there the old
-one has to pass the look like any other file. For a timer, the look has `.timer`
-where it has `.service` for a service. Neither looks for a second unit.
+the old one back, so that one may be anyone's and say anything, as long as it is
+no such link and no link gives the unit a second name, which `Alias=` does. The
+firewall's `--confirm` puts it back when it fails, so there the old one has to
+pass the look like any other file. For a timer, the look has `.timer` where it
+has `.service` for a service. Neither looks for a second unit, and the look is
+not at what a unit's program reads, such as the firewall's ruleset.
 
 A wide umask of the caller's does not let a group or others write to what the
 hardening helpers and the Vault migration make. These four leave the right to
@@ -8398,20 +8400,22 @@ Modes:
   current SSH peers stay allowed, the Vault address is on a container
   interface, every bridge is a container interface, no
   container interface has a global or unique-local IPv6 address, every
-  newly blocked listener is accepted, only root can change what systemd runs
+  newly blocked listener is accepted, only root can change what systemd reads
   for the firewall's unit and the rollback timer
   ([the look](#how-root-writes-a-services-config-and-tls-files)), the sshd
   checks, no earlier apply awaiting confirm or left unconfirmed), then it arms
   the rollback timer (`ROLLBACK_SECONDS`, default 180), loads the ruleset,
   installs and checks the drop-in and reloads sshd. Existing sessions stay
 - `--confirm`: only from an SSH connection opened after `--apply` and with
-  the same settings; looks once more at who can change what systemd runs,
+  the same settings; looks once more at who can change what systemd reads,
   installs the ruleset and unit, keeps the drop-in and cancels the timer. After
   systemd has read the new unit it looks again before it enables and starts it.
-  When this look finds something, or a step of the install fails, it puts the
-  old files back and restores the tables and sshd's settings from before
-  `--apply`. The unit is enabled then only when it was enabled before, and can
-  stay active until the host restarts. Every file it
+  When this look finds something, or a step of the install fails, it restores
+  the tables and sshd's settings from before `--apply` and puts the old files
+  back, and leaves the unit enabled only when it was enabled before. Where one
+  of these steps fails, it says so and still does the others. The unit can stay
+  active until the host restarts, and a unit file that was a link comes back as
+  a file with the same content. Every file it
   installs (and the drop-in `--apply` installs) is written to a temporary file,
   flushed to disk, renamed into place, and its directory flushed, so a crash or
   power cut leaves the old file or the new one, never an empty one. The new connection must come from an address inside
@@ -8427,7 +8431,7 @@ Modes:
   interface and no container interface has a global or unique-local IPv6
   address (so a bridge or an IPv6 network added after `--apply` shows up
   here, not only at the next `--apply`), whether only root can change what
-  systemd runs for the firewall, the source Vault sees for the box
+  systemd reads for the firewall, the source Vault sees for the box
   and the counters. Exit 0 only when both tables are loaded, the installed
   ruleset is not empty and is unchanged, and these three host checks pass
 - `--probe`: two short-lived containers from `PROBE_IMAGE` (never pulled);

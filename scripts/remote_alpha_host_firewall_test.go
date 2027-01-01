@@ -1238,9 +1238,11 @@ func TestRemoteAlphaHostFirewallRollbackScript(t *testing.T) {
 	want := strings.Join([]string{
 		"#!/bin/sh",
 		"# Restores the state from before es-host-firewall --apply.",
-		"'" + nftPath + "' -f '" + filepath.Join(runDir, "rollback.nft") + "'",
-		"'" + rmPath + "' -f '" + dropIn + "'",
+		"failed=0",
+		"'" + nftPath + "' -f '" + filepath.Join(runDir, "rollback.nft") + "' || failed=1",
+		"'" + rmPath + "' -f '" + dropIn + "' || failed=1",
 		"if '" + systemctlPath + "' is-active --quiet 'ssh.service'; then '" + systemctlPath + "' reload 'ssh.service'; fi",
+		`[ "$failed" = 0 ] || exit 1`,
 		"'" + rmPath + "' -f '" + marker + "'",
 		"",
 	}, "\n")
@@ -1512,8 +1514,11 @@ func TestRemoteAlphaHostFirewallArgumentsAndRoot(t *testing.T) {
 // makes it succeed without a waiting timer. FAKE_SYSTEMCTL_RESTART_DRIFT
 // changes the loaded rules after a successful unit restart. The one folder for
 // units is that of the unit file, and FAKE_UNIT_FOLDER another one.
-// FAKE_SYSTEMCTL_SHOW_FAIL makes each systemctl show with these words fail, and
-// FAKE_AT_RELOAD is what someone does when systemd reloads.
+// FAKE_SYSTEMCTL_SHOW_FAIL makes each systemctl show with these words fail,
+// FAKE_SYSTEMCTL_FAIL each call that is these words, and FAKE_NFT_ROLLBACK_FAIL
+// the loading of the rules from before --apply. FAKE_SYSTEMCTL_UNIT_STATIC
+// gives the firewall's unit no [Install]. FAKE_AT_RELOAD is what someone does
+// when systemd reloads.
 func hostFirewallFakes(t *testing.T, ssEstablished string) (string, string) {
 	t.Helper()
 	fakeBin := t.TempDir()
@@ -1533,6 +1538,7 @@ if [[ "$1" == "-c" ]]; then
 fi
 if [[ "$1" == "-f" ]]; then
   if [[ -n "${FAKE_NFT_REMOVE_FAIL:-}" && "$2" == *remove.nft ]]; then echo "Error: Could not process rule" >&2; exit 1; fi
+  if [[ -n "${FAKE_NFT_ROLLBACK_FAIL:-}" && "$2" == *rollback.nft ]]; then echo "Error: Could not process rule" >&2; exit 1; fi
   if [[ -n "${FAKE_NFT_LOAD_FAIL:-}" ]] && grep -q "^table inet es_host_firewall {" "$2"; then echo "Error: Could not process rule" >&2; exit 1; fi
   if grep -q "^table inet es_host_firewall {" "$2"; then cp "$2" "$state/loaded"; else rm -f "$state/loaded"; fi
   exit 0
@@ -1558,6 +1564,7 @@ echo waiting >%q/timer
 state=%q
 echo "systemctl $*" >>%q
 units=${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH%%/*}
+[[ -n "${FAKE_SYSTEMCTL_FAIL:-}" && "$*" == "$FAKE_SYSTEMCTL_FAIL" ]] && exit 1
 case "$1" in
   show)
     [[ -n "${FAKE_SYSTEMCTL_SHOW_FAIL:-}" && "$*" == *"$FAKE_SYSTEMCTL_SHOW_FAIL"* ]] && exit 1
@@ -1568,7 +1575,7 @@ case "$1" in
     esac ;;
   daemon-reload) eval "${FAKE_AT_RELOAD:-}" ;;
   stop) [[ -n "${FAKE_SYSTEMCTL_STOP_FAIL:-}" ]] && exit 1; echo dead >"$state/timer" ;;
-  is-enabled) if [[ "$*" == *nftables.service* ]]; then [[ -n "${FAKE_SYSTEMCTL_NFTABLES_ENABLED:-}" ]]; else [[ "$*" == *es-host-firewall.service* && -f "$state/enabled" ]] && { [[ "$*" == *--quiet* ]] || echo enabled; }; fi ;;
+  is-enabled) if [[ "$*" == *nftables.service* ]]; then [[ -n "${FAKE_SYSTEMCTL_NFTABLES_ENABLED:-}" ]]; else word=${FAKE_SYSTEMCTL_UNIT_STATIC:+static}; [[ ! -f "$state/enabled" ]] || word=enabled; [[ "$*" == *es-host-firewall.service* && -n "$word" ]] && { [[ "$*" == *--quiet* ]] || echo "$word"; }; fi ;;
   enable) touch "$state/enabled" ;;
   disable) rm -f "$state/enabled" ;;
   restart)
@@ -1584,7 +1591,8 @@ esac
 `, state, log))
 	// The fake sync logs what it flushes and fails for a path that does not
 	// exist, when FAKE_SYNC_FAIL is set, and for a directory when
-	// FAKE_SYNC_FAIL_DIRS is set. A directory flushed while a file
+	// FAKE_SYNC_FAIL_DIRS is set, or for the directory of FAKE_SYNC_FAIL_AFTER
+	// once that file has been flushed. A directory flushed while a file
 	// flushed earlier still exists under its temporary name means the rename
 	// had not happened yet.
 	writeExecutable(t, fakeBin, "sync", fmt.Sprintf(`#!/bin/bash
@@ -1592,6 +1600,7 @@ state=%q
 [[ -n "${FAKE_SYNC_FAIL:-}" ]] && { echo "sync: I/O error" >&2; exit 1; }
 for arg in "$@"; do
   if [[ -d "$arg" ]]; then
+    [[ -n "${FAKE_SYNC_FAIL_AFTER:-}" && "$arg" == "${FAKE_SYNC_FAIL_AFTER%%/*}" ]] && grep -qx "sync file $FAKE_SYNC_FAIL_AFTER\.[A-Za-z0-9]*" %q && { echo "sync: I/O error" >&2; exit 1; }
     [[ -n "${FAKE_SYNC_FAIL_DIRS:-}" ]] && { echo "sync: I/O error" >&2; exit 1; }
     while IFS= read -r pending; do [[ -e "$pending" ]] && echo "sync dir before rename of $pending" >>%q; done <"$state/sync-pending" 2>/dev/null
     : >"$state/sync-pending"
@@ -1603,7 +1612,7 @@ for arg in "$@"; do
     exit 1
   fi
 done
-`, state, log, log, log))
+`, state, log, log, log, log))
 	writeExecutable(t, fakeBin, "ss", fmt.Sprintf(`#!/bin/bash
 echo "ss $*" >>%q
 if [[ "$*" == *"state established"* ]]; then cat %q 2>/dev/null; exit 0; fi
@@ -3547,9 +3556,9 @@ func TestRemoteAlphaHostFirewallDocsContract(t *testing.T) {
 		"is written to a temporary file, flushed to disk, renamed into place, and its directory flushed, so a crash or power cut leaves the old file or the new one, never an empty one.",
 		"whether both tables are loaded at all (an empty installed ruleset or listing counts as not installed)",
 		"Exit 0 only when both tables are loaded, the installed ruleset is not empty and is unchanged, and these three host checks pass",
-		"every newly blocked listener is accepted, only root can change what systemd runs for the firewall's unit and the rollback timer ([the look](#how-root-writes-a-services-config-and-tls-files)), the sshd checks,",
-		"looks once more at who can change what systemd runs, installs the ruleset and unit, keeps the drop-in and cancels the timer. After systemd has read the new unit it looks again before it enables and starts it. When this look finds something, or a step of the install fails, it puts the old files back and restores the tables and sshd's settings from before `--apply`. The unit is enabled then only when it was enabled before, and can stay active until the host restarts.",
-		"whether only root can change what systemd runs for the firewall, the source Vault sees for the box and the counters.",
+		"every newly blocked listener is accepted, only root can change what systemd reads for the firewall's unit and the rollback timer ([the look](#how-root-writes-a-services-config-and-tls-files)), the sshd checks,",
+		"looks once more at who can change what systemd reads, installs the ruleset and unit, keeps the drop-in and cancels the timer. After systemd has read the new unit it looks again before it enables and starts it. When this look finds something, or a step of the install fails, it restores the tables and sshd's settings from before `--apply` and puts the old files back, and leaves the unit enabled only when it was enabled before. Where one of these steps fails, it says so and still does the others. The unit can stay active until the host restarts, and a unit file that was a link comes back as a file with the same content.",
+		"whether only root can change what systemd reads for the firewall, the source Vault sees for the box and the counters.",
 		"whether every bridge is still a container interface and no container interface has a global or unique-local IPv6 address (so a bridge or an IPv6 network added after `--apply` shows up here, not only at the next `--apply`)",
 		"a bridge created after `--apply` that is not a container interface (for example a libvirt bridge) loses every frame between its ports",
 		"the Vault address is on a container interface, every bridge is a container interface",

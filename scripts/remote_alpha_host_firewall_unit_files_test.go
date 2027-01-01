@@ -6,6 +6,7 @@ package scripts_test
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -224,7 +225,9 @@ func TestRemoteAlphaHostFirewallConfirmLooksAtTheUnitFiles(t *testing.T) {
 				t.Fatalf("confirm: exit %d\n%s", code, stderr)
 			}
 			nothingInstalled(t, env, ruleset, listing)
-			assertContainsNone(t, "calls", readCalls(t, state), "systemctl enable", "systemctl restart")
+			// Nothing was enabled, and systemctl disable would also do what the
+			// refused line says.
+			assertContainsNone(t, "calls", readCalls(t, state), "systemctl enable", "systemctl restart", "systemctl disable")
 		})
 	}
 }
@@ -235,10 +238,11 @@ func TestRemoteAlphaHostFirewallFailedConfirmLeavesTheUnitAsItWas(t *testing.T) 
 	t.Parallel()
 	const old = "[Service]\nExecStart=/old\n"
 	for _, failure := range []string{"FAKE_SYSTEMCTL_RESTART_FAIL=1", "FAKE_SYSTEMCTL_RESTART_DRIFT=1"} {
-		for name, before := range map[string]struct{ file, enabled bool }{
-			"no unit":             {},
-			"a unit":              {file: true},
-			"a unit, and enabled": {file: true, enabled: true},
+		for name, before := range map[string]struct{ file, enabled, static bool }{
+			"no unit":                  {},
+			"a unit without [Install]": {file: true, static: true},
+			"a unit":                   {file: true},
+			"a unit, and enabled":      {file: true, enabled: true},
 		} {
 			t.Run(name+", "+failure, func(t *testing.T) {
 				t.Parallel()
@@ -249,6 +253,9 @@ func TestRemoteAlphaHostFirewallFailedConfirmLeavesTheUnitAsItWas(t *testing.T) 
 				}
 				if before.enabled {
 					writeFile(t, enabled, nil, 0o644)
+				}
+				if before.static {
+					env = append(env, "FAKE_SYSTEMCTL_UNIT_STATIC=1")
 				}
 				_, stderr, code := runHostFirewall(t, hostFirewallEnvWith(env, failure), "--confirm")
 				if code != 1 || !strings.HasSuffix(stderr, "install failed; restoring the previous files and the state from before --apply\n") {
@@ -263,6 +270,202 @@ func TestRemoteAlphaHostFirewallFailedConfirmLeavesTheUnitAsItWas(t *testing.T) 
 				}
 			})
 		}
+	}
+}
+
+// Of a confirm that fails, each step that puts something back runs, also after
+// one that failed, and the one that failed is named. The rules that let people
+// in come first.
+func TestRemoteAlphaHostFirewallFailedConfirmGoesOnAfterAStepThatFails(t *testing.T) {
+	t.Parallel()
+	const old, unit = "[Service]\nExecStart=/old\n", "es-host-firewall.service"
+	// A program of this name fails for these paths, and is the real one otherwise.
+	failing := func(t *testing.T, env []string, name, paths string) []string {
+		t.Helper()
+		bin := t.TempDir()
+		program, err := exec.LookPath(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeExecutable(t, bin, name, "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in "+paths+") exit 1 ;; esac\nexec "+program+" \"$@\"\n")
+		return hostFirewallEnvWith(env, "PATH="+bin+":"+hostFirewallEnvValue(t, env, "PATH"))
+	}
+	for name, tc := range map[string]struct {
+		breaks                                 func(t *testing.T, env []string, ruleset, listing string) []string
+		says                                   func(ruleset, listing string) []string
+		nothingBefore, filesStay, rulesStay    bool
+		unitStaysEnabled, unitIsNeverActivated bool
+	}{
+		"two files cannot be put back": {
+			breaks: func(t *testing.T, env []string, ruleset, listing string) []string {
+				return failing(t, env, "cp", ruleset+"|"+listing)
+			},
+			says: func(ruleset, listing string) []string {
+				return []string{"error: could not put " + ruleset + " back; copy it from ", "error: could not put " + listing + " back; copy it from "}
+			},
+			filesStay: true,
+		},
+		"two files that were not there cannot be removed": {
+			breaks: func(t *testing.T, env []string, ruleset, listing string) []string {
+				return failing(t, env, "rm", ruleset+"|"+listing)
+			},
+			says: func(ruleset, listing string) []string {
+				return []string{"error: could not remove " + ruleset + ", which was not there before; remove it", "error: could not remove " + listing + ", which was not there before; remove it"}
+			},
+			nothingBefore: true, filesStay: true,
+		},
+		"the rules cannot be loaded": {
+			breaks: func(_ *testing.T, env []string, _, _ string) []string { return append(env, "FAKE_NFT_ROLLBACK_FAIL=1") },
+			says: func(_, _ string) []string {
+				return []string{"error: could not restore the state from before --apply; run --rollback, then --apply again"}
+			},
+			rulesStay: true,
+		},
+		"the unit cannot be disabled": {
+			breaks: func(_ *testing.T, env []string, _, _ string) []string {
+				return append(env, "FAKE_SYSTEMCTL_FAIL=disable --quiet "+unit)
+			},
+			says: func(_, _ string) []string {
+				return []string{"error: could not disable " + unit + ", which was not enabled before; run systemctl disable " + unit}
+			},
+			unitStaysEnabled: true,
+		},
+		"systemd does not reload": {
+			breaks: func(_ *testing.T, env []string, _, _ string) []string {
+				return append(env, "FAKE_SYSTEMCTL_FAIL=daemon-reload")
+			},
+			says: func(_, _ string) []string {
+				return []string{"error: systemd did not reload; run systemctl daemon-reload"}
+			},
+			unitIsNeverActivated: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			env, state, ruleset, listing := appliedHostFirewallFakes(t)
+			unitPath, runDir := hostFirewallEnvValue(t, env, "REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH"), hostFirewallEnvValue(t, env, "REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR")
+			if !tc.nothingBefore {
+				for _, path := range []string{ruleset, listing, unitPath} {
+					writeFile(t, path, []byte(old), 0o644)
+				}
+			}
+			temp := t.TempDir()
+			// The listing is the last file of the install. Its folder fails to reach
+			// the disk, so that all steps before have to be undone.
+			_, stderr, code := runHostFirewall(t, tc.breaks(t, append(env, "TMPDIR="+temp, "FAKE_SYNC_FAIL_AFTER="+listing), ruleset, listing), "--confirm")
+			if code != 1 || !strings.Contains(stderr, "install failed; restoring the previous files and the state from before --apply\n") {
+				t.Fatalf("confirm: exit %d\n%s", code, stderr)
+			}
+			says := tc.says(ruleset, listing)
+			assertContainsAll(t, "stderr", stderr, says...)
+			if n := strings.Count(stderr, "error: "); n != len(says) {
+				t.Errorf("%d errors, want %d:\n%s", n, len(says), stderr)
+			}
+			for path, stays := range map[string]bool{ruleset: tc.filesStay, listing: tc.filesStay, unitPath: false} {
+				got, err := os.ReadFile(path)
+				if back := tc.nothingBefore && os.IsNotExist(err) || !tc.nothingBefore && string(got) == old; back == stays {
+					t.Errorf("%s: back as it was: %t (%v)\n%s", path, back, err, got)
+				}
+			}
+			// The copy that a message names is there, and no copy stays otherwise.
+			// The path comes from the message, since mktemp may go by more than TMPDIR.
+			if tc.filesStay && !tc.nothingBefore {
+				for _, path := range []string{ruleset, listing} {
+					_, rest, _ := strings.Cut(stderr, "error: could not put "+path+" back; copy it from ")
+					copied, _, _ := strings.Cut(rest, "\n")
+					if got := mustRead(t, copied); got != old {
+						t.Errorf("%s holds\n%s", copied, got)
+					}
+					if folder := filepath.Dir(copied); filepath.Base(folder) == "previous" {
+						t.Cleanup(func() { os.RemoveAll(filepath.Dir(folder)) })
+					}
+				}
+			} else if left, err := os.ReadDir(temp); err != nil || len(left) != 0 {
+				t.Errorf("left behind: %v (%v)", left, err)
+			}
+			if _, err := os.Lstat(filepath.Join(state, "loaded")); (err == nil) != tc.rulesStay {
+				t.Errorf("the applied rules are loaded: %t", err == nil)
+			}
+			if _, err := os.Lstat(hostFirewallEnvValue(t, env, "REMOTE_ALPHA_HOST_FIREWALL_SSHD_DROP_IN")); !os.IsNotExist(err) {
+				t.Errorf("sshd's settings are not back (%v)", err)
+			}
+			// --status and the next --plan go by this marker.
+			if _, err := os.Lstat(filepath.Join(runDir, "unconfirmed")); (err == nil) != tc.rulesStay {
+				t.Errorf("marked as unconfirmed: %t", err == nil)
+			}
+			if _, err := os.Lstat(filepath.Join(state, "enabled")); (err == nil) != tc.unitStaysEnabled {
+				t.Errorf("the unit is enabled: %t", err == nil)
+			}
+			calls := readCalls(t, state)
+			if tc.unitIsNeverActivated {
+				assertContainsNone(t, "calls", calls, "systemctl enable", "systemctl disable")
+				return
+			}
+			rules, disabled := strings.Index(calls, "nft -f "+filepath.Join(runDir, "rollback.nft")), strings.Index(calls, "systemctl disable")
+			if rules < 0 || disabled < rules {
+				t.Errorf("the rules come back at %d, and the unit is disabled at %d:\n%s", rules, disabled, calls)
+			}
+		})
+	}
+}
+
+// Without copies of the installed files nothing can be undone, so the confirm
+// makes them while the rollback timer still runs, and leaves it running when
+// it cannot.
+func TestRemoteAlphaHostFirewallConfirmCopiesTheInstalledFilesBeforeTheTimerStops(t *testing.T) {
+	t.Parallel()
+	env, state, ruleset, listing := appliedHostFirewallFakes(t)
+	unitPath := hostFirewallEnvValue(t, env, "REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH")
+	for _, path := range []string{ruleset, listing, unitPath} {
+		writeFile(t, path, []byte("old\n"), 0o644)
+		bin := t.TempDir()
+		writeExecutable(t, bin, "cp", "#!/bin/sh\n[ \"$2\" != \""+path+"\" ] || { echo 'cp: No space left on device' >&2; exit 1; }\nexec /bin/cp \"$@\"\n")
+		_, stderr, code := runHostFirewall(t, hostFirewallEnvWith(env, "PATH="+bin+":"+hostFirewallEnvValue(t, env, "PATH")), "--confirm")
+		if code != 1 || !strings.Contains(stderr, "could not copy the installed files; free space in ") || !strings.Contains(stderr, "Nothing was installed, and the rollback timer goes on") {
+			t.Fatalf("confirm without a copy of %s: exit %d\n%s", path, code, stderr)
+		}
+		assertContainsNone(t, "calls", readCalls(t, state), "systemctl stop", "systemctl enable", "systemctl daemon-reload")
+		if timer := mustRead(t, filepath.Join(state, "timer")); timer != "waiting\n" {
+			t.Fatalf("the rollback timer is %q", timer)
+		}
+	}
+	for _, path := range []string{ruleset, listing, unitPath} {
+		if got := mustRead(t, path); got != "old\n" {
+			t.Fatalf("%s holds\n%s", path, got)
+		}
+	}
+	// With space again the same confirm goes through.
+	if stdout, stderr, code := runHostFirewall(t, env, "--confirm"); code != 0 || !strings.Contains(stdout, "RESULT: confirmed") {
+		t.Fatalf("confirm: exit %d\n%s\n%s", code, stdout, stderr)
+	}
+}
+
+// A message says that the state from before --apply is back only when it is.
+func TestRemoteAlphaHostFirewallSaysWhatCannotBeRestored(t *testing.T) {
+	t.Parallel()
+	const failed = "could not restore the state from before --apply, so run --rollback, then --apply again"
+	env, state, _, _ := appliedHostFirewallFakes(t)
+	marker := filepath.Join(hostFirewallEnvValue(t, env, "REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR"), "unconfirmed")
+	loaded := filepath.Join(state, "loaded")
+	writeFile(t, loaded, []byte(strings.Replace(mustRead(t, loaded), "tcp dport 8200 accept", "tcp dport 8201 accept", 1)), 0o644)
+	if _, stderr, code := runHostFirewall(t, append(env, "FAKE_NFT_ROLLBACK_FAIL=1"), "--confirm"); code != 1 || !strings.Contains(stderr, "the loaded tables changed since --apply (or the rollback already ran); "+failed+". Nothing was installed") {
+		t.Fatalf("confirm: exit %d\n%s", code, stderr)
+	}
+	if stdout, _, code := runHostFirewall(t, env, "--status"); code != 1 || !strings.Contains(stdout, "unconfirmed apply: ") {
+		t.Fatalf("status: exit %d\n%s", code, stdout)
+	}
+	if stdout, stderr, code := runHostFirewall(t, env, "--rollback"); code != 0 {
+		t.Fatalf("rollback: exit %d\n%s\n%s", code, stdout, stderr)
+	}
+	// The stand-in for install makes no folder.
+	if err := os.MkdirAll(filepath.Dir(marker), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := runHostFirewall(t, append(env, "FAKE_NFT_ROLLBACK_FAIL=1", "FAKE_SYNC_FAIL=1"), "--apply"); code != 1 || !strings.Contains(stderr, "could not install the sshd drop-in; "+failed) {
+		t.Fatalf("apply: exit %d\n%s", code, stderr)
+	}
+	if _, err := os.Lstat(marker); err != nil {
+		t.Fatalf("the apply is not marked as unconfirmed: %v", err)
 	}
 }
 
