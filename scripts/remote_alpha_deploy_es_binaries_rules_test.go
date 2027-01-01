@@ -1178,7 +1178,7 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesApplyWritesModesAndPreApplySn
 	}
 	joined := fmt.Sprint(notes)
 	wantNotes := []string{
-		"If drop-retired-settings ran before this deployment, first put its es.json back",
+		"Only if the old ES still gave runs the shared workload identity (this deployment came right after drop-retired-settings): first put its es.json back",
 		filepath.Join(backupPath, "es.pre-apply"),
 		filepath.Join(backupPath, "es-runtime-support.pre-apply"),
 		"put back the copy of the state.dir folder",

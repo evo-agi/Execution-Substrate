@@ -217,7 +217,9 @@ func TestRemoteAlphaUpgradeESDropRetiredSettingsOnlyRemoves(t *testing.T) {
 				t.Errorf("the second run changed the host: before %v, after %v", done, after)
 			}
 
-			// The backup holds the old file, and restore puts it back.
+			// The backup holds the old file, and restore puts all of it back:
+			// also the grants and the callers outside a bound namespace that
+			// the owner has taken out since.
 			if dirs := backupDirs(t, h); len(dirs) != 1 || dirs[0] != report.BackupDir || !strings.HasSuffix(dirs[0], "-drop-retired-settings") {
 				t.Fatalf("backups %v, reported %q", dirs, report.BackupDir)
 			}
@@ -225,6 +227,15 @@ func TestRemoteAlphaUpgradeESDropRetiredSettingsOnlyRemoves(t *testing.T) {
 				if mode := modeOf(t, dir); mode != 0o700 {
 					t.Errorf("%s is %04o, want 0700", dir, mode)
 				}
+			}
+			var since map[string]any
+			if err := json.Unmarshal([]byte(want), &since); err != nil {
+				t.Fatal(err)
+			}
+			delete(since, "admission_policy")
+			since["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"user/claude"}}
+			if err := os.WriteFile(h.path(dropSettingsESConfig), []byte(jsonText(t, since)), 0o640); err != nil {
+				t.Fatal(err)
 			}
 			if _, stderr, code := h.run("restore", "--backup-dir", report.BackupDir); code != 0 {
 				t.Fatalf("restore exited %d: %s", code, stderr)

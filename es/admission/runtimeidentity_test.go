@@ -2,6 +2,7 @@ package admission
 
 import (
 	"bytes"
+	"fmt"
 	"io/fs"
 	"path/filepath"
 	"slices"
@@ -9,35 +10,92 @@ import (
 	"testing"
 )
 
+// runJobKeys names every key that the Nomad job of a run may have, level by
+// level. Nomad can hand a task more than mounts and variables: an identity of
+// its own, a Vault or Consul token, rendered templates, volumes, devices. Each
+// of them needs a key that is not here.
+var runJobKeys = map[string]string{
+	"":                                 "Job",
+	"/Job":                             "Constraints Datacenters ID Meta Name Namespace TaskGroups Type",
+	"/Job/Constraints":                 "LTarget Operand RTarget",
+	"/Job/Meta":                        "execution_substrate.authority_handoff.runtime_profile execution_substrate.authority_handoff.schema execution_substrate.run_submitter run_id",
+	"/Job/TaskGroups":                  "Count MaxRunDuration Name ReschedulePolicy RestartPolicy Tasks",
+	"/Job/TaskGroups/ReschedulePolicy": "Attempts Delay DelayFunction MaxDelay Unlimited",
+	"/Job/TaskGroups/RestartPolicy":    "Attempts Delay Interval Mode",
+	"/Job/TaskGroups/Tasks":            "Config Driver Env LogConfig Meta Name Resources User",
+	"/Job/TaskGroups/Tasks/Config":     "args cap_add cap_drop command cpu_hard_limit entrypoint healthchecks image init logging mounts network_mode pids_limit privileged readonly_rootfs security_opt",
+	"/Job/TaskGroups/Tasks/Config/healthchecks":         "disable",
+	"/Job/TaskGroups/Tasks/Config/logging":              "config type",
+	"/Job/TaskGroups/Tasks/Config/logging/config":       "max-file max-size",
+	"/Job/TaskGroups/Tasks/Config/mounts":               "readonly source target tmpfs_options type",
+	"/Job/TaskGroups/Tasks/Config/mounts/tmpfs_options": "mode size",
+	"/Job/TaskGroups/Tasks/Env":                         "APP_MODE EXEC_ARTIFACT_DIGEST EXEC_PLATFORM_STATE_OWNER_GID EXEC_PLATFORM_STATE_OWNER_SCHEMA EXEC_PLATFORM_STATE_OWNER_UID EXEC_RUN_ID EXEC_WORK_DIR HOME SERVICE_ID TMPDIR",
+	"/Job/TaskGroups/Tasks/LogConfig":                   "MaxFileSizeMB MaxFiles",
+	"/Job/TaskGroups/Tasks/Meta":                        "artifact_digest derivation_spec_digest mount_artifact_digests output_id run_id",
+	"/Job/TaskGroups/Tasks/Resources":                   "CPU MemoryMB",
+}
+
+// unknownJobKeys lists the keys of value, which is at path in the job, that
+// runJobKeys does not name. A list and its items have the same path.
+func unknownJobKeys(path string, value any) []string {
+	var unknown []string
+	switch value := value.(type) {
+	case []any:
+		for _, item := range value {
+			unknown = append(unknown, unknownJobKeys(path, item)...)
+		}
+	case map[string]any:
+		for key, item := range value {
+			if !slices.Contains(strings.Fields(runJobKeys[path]), key) {
+				unknown = append(unknown, path+"/"+key)
+				continue
+			}
+			unknown = append(unknown, unknownJobKeys(path+"/"+key, item)...)
+		}
+	}
+	return unknown
+}
+
 // Everything ES hands a run is in its Nomad job and its staging tree. Neither
 // may hold a part of a workload identity or of a Vault, and no job may mount
 // a host folder outside the run's own staging tree: ES used to mount the
-// folder of the SPIRE agent's socket into every run.
+// folder of the SPIRE agent's socket into every run. An agent's run has no case
+// with a network, because ES refuses it.
 func TestNoRunIsHandedAnIdentityOrAVault(t *testing.T) {
-	for _, test := range []struct {
+	const mountTarget = "/execution/mounts/config"
+	type runKind struct {
 		name          string
-		agent         bool
+		annotations   map[string]string
 		networkAccess bool
-		networkMode   string
-	}{
-		{name: "default profile, no network", networkMode: "none"},
-		{name: "default profile, a granted network", networkAccess: true, networkMode: "bridge"},
-		{name: "agent profile", agent: true, networkMode: "none"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
+		mounts        []string
+	}
+	var kinds []runKind
+	for _, mounts := range [][]string{nil, {mountTarget}} {
+		for _, networkAccess := range []bool{false, true} {
+			kinds = append(kinds,
+				runKind{"default profile", nil, networkAccess, mounts},
+				runKind{"default profile, another annotation", map[string]string{"example.test/purpose": "report"}, networkAccess, mounts})
+		}
+		kinds = append(kinds, runKind{"agent profile", agentProfileAnnotation(), false, mounts})
+	}
+	for _, test := range kinds {
+		t.Run(fmt.Sprintf("%s, network %t, %d mounts", test.name, test.networkAccess, len(test.mounts)), func(t *testing.T) {
 			// A run that is handed a CA bundle gets the one of the ES host,
 			// and this one cannot be read.
 			t.Setenv("SSL_CERT_FILE", filepath.Join(physicalTestTempDir(t), "missing.pem"))
-			run := newAgentRun(t, test.networkAccess)
-			if !test.agent {
-				run.request.Invocation.Annotations = nil
-			}
+			run := newAgentRun(t, test.networkAccess, test.mounts...)
+			run.request.Invocation.Annotations = test.annotations
 			result, decoded := run.submit(t)
 			job := run.submitted[0]
 
+			if unknown := unknownJobKeys("", decoded); len(unknown) != 0 {
+				slices.Sort(unknown)
+				t.Errorf("the job has the keys %q, which are not in runJobKeys: if one of them hands the run something, this test has to check what", unknown)
+			}
+			networkMode := map[bool]string{false: "none", true: "bridge"}[test.networkAccess]
 			config := decoded.(map[string]any)["Job"].(map[string]any)["TaskGroups"].([]any)[0].(map[string]any)["Tasks"].([]any)[0].(map[string]any)["Config"].(map[string]any)
-			if config["network_mode"] != test.networkMode {
-				t.Fatalf("the run has network mode %v, want %s", config["network_mode"], test.networkMode)
+			if config["network_mode"] != networkMode {
+				t.Fatalf("the run has network mode %v, want %s", config["network_mode"], networkMode)
 			}
 			// The job names the caller by its SPIFFE ID, and this test's folder
 			// holds this test's name: neither is something the run is handed.
@@ -68,13 +126,8 @@ func TestNoRunIsHandedAnIdentityOrAVault(t *testing.T) {
 					t.Errorf("the job mounts %v, which is not in the run's staging tree", mount)
 				}
 			}
-			if binds != 2 {
-				t.Errorf("the job has %d bind mounts, want the payload and the run folder", binds)
-			}
-			for _, key := range []string{"volumes", "devices", "ipc_mode", "pid_mode", "userns_mode", "cgroupns"} {
-				if value, present := config[key]; present {
-					t.Errorf("the job sets %s to %v", key, value)
-				}
+			if want := 2 + len(test.mounts); binds != want {
+				t.Errorf("the job has %d bind mounts, want %d: the payload, the run folder and the caller's mounts", binds, want)
 			}
 
 			var files []string
@@ -94,7 +147,11 @@ func TestNoRunIsHandedAnIdentityOrAVault(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if want := []string{"payload/artifact.tar.gz", "run/platform/es-runtime-support"}; !slices.Equal(files, want) {
+			want := []string{"payload/artifact.tar.gz", "run/platform/es-runtime-support"}
+			if len(test.mounts) != 0 {
+				want = slices.Insert(want, 0, "mounts/00/contents/entrypoint")
+			}
+			if !slices.Equal(files, want) {
 				t.Errorf("the run's staging tree holds %q, want %q", files, want)
 			}
 		})

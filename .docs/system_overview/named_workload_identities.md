@@ -115,9 +115,11 @@ What goes with it:
 
 Tests hold ES to this. `TestNoRunIsHandedAnIdentityOrAVault` in `es/admission`
 searches the job and the files of a run with a network, of one without and of
-an agent's run, and finds none of the items above and no mount from outside the
-run's own folder. `TestSubmitFlowStartsTheWorkloadConfinedAndWithoutAnIdentity`
-in `es/app` looks inside a real container.
+an agent's run, each with and without a mounted artifact. It finds none of the
+items above and no mount from outside the run's own folder, and it fails for
+any key in a run's Nomad job that it does not know.
+`TestSubmitFlowStartsTheWorkloadConfinedAndWithoutAnIdentity` in `es/app` looks
+inside a real container.
 
 What is left is a step of its own on a host that has the shared SPIRE entry, as
 the Remote Supported Host Alpha box does:

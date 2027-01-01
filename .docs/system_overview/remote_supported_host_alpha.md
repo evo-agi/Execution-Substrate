@@ -6746,10 +6746,12 @@ The required operator flow for this binary-deployment surface is:
    `es.json` no longer lets apply probe ES, both are blockers too, never a
    pass that was not observed. Either way the installed binaries stay in
    place, and the summary of an apply that installed them holds the backup
-   path and rollback notes. After a `drop-retired-settings` the way back
-   starts with its `restore --backup-dir <dir>` ("The retired settings"
-   below), because the old ES does not start on the new `es.json`, and the
-   rollback notes say so first.
+   path and rollback notes. When the deployment came right after
+   `drop-retired-settings`, the way back starts with that command's
+   `restore --backup-dir <dir>` ("The retired settings" below), because the
+   ES before it does not start on the new `es.json`. The rollback notes say so
+   first, and for which case. After any later deployment, leave that step out:
+   the ES before it refuses the old file.
    Apply also reads the program that the main process of `es.service` runs,
    from `/proc/<MainPID>/exe`, since a file can change on disk while the old
    program keeps running. When that program is not the payload's `es`, or
@@ -8819,7 +8821,12 @@ and the folder. When there is nothing to take out it writes nothing and prints
 no folder. It refuses an `es.json` that is a link, that is not JSON, or that
 Go could read otherwise than it does. It restarts nothing. `restore` puts the
 old file back, which current ES refuses; `rollback` refuses that folder,
-because it does not hold what `apply` backs up.
+because it does not hold what `apply` backs up. `restore` puts the whole file
+back, whatever changed in `es.json` since. What it refuses to bring back, such
+as a revoked user name, is under "ES upgrade rollback interaction" above.
+Anything else that was taken out in the meantime, such as a workload grant or
+a caller outside a bound namespace, is there again and counts as soon as ES
+restarts. So take it out again before you restart ES.
 
 `migrate-config`, the step of `apply` that writes the grants, changes nothing
 in an `es.json` that already reaches Nomad over HTTPS: it refuses one that

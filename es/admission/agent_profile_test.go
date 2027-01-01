@@ -137,7 +137,8 @@ func TestAgentProfileIsRefusedWhereItDoesNotApply(t *testing.T) {
 	}
 }
 
-// agentRun is one submission on the agent profile. A test that clears the
+// agentRun is one submission on the agent profile, with the run's own artifact
+// mounted at each of newAgentRun's mount targets. A test that clears the
 // request's annotations gets the same submission on the default profile. ES may
 // ask ARS for the artifact's own blobs only.
 type agentRun struct {
@@ -148,9 +149,12 @@ type agentRun struct {
 	submitted   [][]byte
 }
 
-func newAgentRun(t *testing.T, networkAccess bool) *agentRun {
+func newAgentRun(t *testing.T, networkAccess bool, mountTargets ...string) *agentRun {
 	t.Helper()
 	fixture := newPreparedArtifactFixture(t)
+	if len(mountTargets) != 0 {
+		fixture = fixture.withMountTargets(t, mountTargets...)
+	}
 	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
@@ -175,6 +179,13 @@ func newAgentRun(t *testing.T, networkAccess bool) *agentRun {
 	run := &agentRun{service: service, fixture: fixture, stagingRoot: stagingRoot, request: fixture.prepareRequest()}
 	run.request.Invocation.Argv = []string{"--task", "one"}
 	run.request.Invocation.Annotations = agentProfileAnnotation()
+	for _, target := range mountTargets {
+		run.request.Invocation.Mounts = append(run.request.Invocation.Mounts, RuntimeMount{
+			Source:     MountSource{ArtifactDigest: fixture.discovery.Artifact.ArtifactDigest},
+			TargetPath: target,
+			ReadOnly:   true,
+		})
+	}
 	service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		if request.Method != http.MethodPost || request.URL.Path != "/v1/jobs" {
 			t.Errorf("unexpected Nomad request %s %s", request.Method, request.URL.Path)
