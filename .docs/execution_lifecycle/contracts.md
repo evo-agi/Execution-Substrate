@@ -249,9 +249,9 @@ These labels are intentionally different. A contract may be live today, relied o
 - `status`, `logs`, `result` and `cancel` answer only the run's submitter.
   Any other allowed caller gets exactly the answer for a `run_id` that names
   no run, but for the one exception at the end of the next point: `404
-  execution_not_found` with the message `execution was not found`. Both get the
-  same also while Nomad fails or keeps ES waiting, as a rule
-  `503 execution_runtime_unavailable`, because ES takes the same steps for both:
+  execution_not_found` with the message `execution was not found`. What keeps ES
+  from that answer, such as a Nomad that fails or keeps ES waiting, does so for
+  both alike, because ES takes the same steps for both:
   it reads the run record, for `result` it checks the results root, and it looks
   the job up. For that caller ES reads no allocation, logs or
   result bytes, retains nothing and sends no stop request.

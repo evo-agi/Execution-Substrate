@@ -241,7 +241,7 @@ const runRecordDecision = "- Run record (accepted direction; the submitter and t
 // answers a caller that may not.
 var runRecordRules = []string{
 	"- `status`, `logs`, `result` and `cancel` answer only the run's submitter. Any other allowed caller gets exactly the answer for a `run_id` that names no run, but for the one exception at the end of the next point: `404 execution_not_found` with the message `execution was not found`. " +
-		"Both get the same also while Nomad fails or keeps ES waiting, as a rule `503 execution_runtime_unavailable`, because ES takes the same steps for both: it reads the run record, for `result` it checks the results root, and it looks the job up. For that caller ES reads no allocation, logs or result bytes, retains nothing and sends no stop request.",
+		"What keeps ES from that answer, such as a Nomad that fails or keeps ES waiting, does so for both alike, because ES takes the same steps for both: it reads the run record, for `result` it checks the results root, and it looks the job up. For that caller ES reads no allocation, logs or result bytes, retains nothing and sends no stop request.",
 	"- When the run of another caller has a run record, ES takes the steps after that one with a `run_id` that it draws for this request and that names no run. So nothing that Nomad or a disk tells about the run can reach the answer. " +
 		"When such a run has no run record, ES looks up the run's own job, and for `result` opens the run's retained folder before and authenticates its record, when one exists. " +
 		"An answer about that job that ES cannot read, as when Nomad breaks it off, then gives `503 execution_runtime_unavailable`, which shows that the run is there.",
