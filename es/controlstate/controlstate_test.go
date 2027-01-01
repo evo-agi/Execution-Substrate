@@ -275,8 +275,8 @@ func TestInitMakesANewInstallationWithTheGivenFloor(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if storedApplicationID != 0x45535354 || storedVersion != 2 {
-		t.Fatalf("the database has application ID 0x%x and format %d, want 0x45535354 and format 2", storedApplicationID, storedVersion)
+	if storedApplicationID != 0x45535354 || storedVersion != 3 {
+		t.Fatalf("the database has application ID 0x%x and format %d, want 0x45535354 and format 3", storedApplicationID, storedVersion)
 	}
 	store := openAt(t, dir)
 	stored, err := store.Installation(context.Background())
@@ -974,7 +974,7 @@ func TestOpenRefusesADatabaseOfAnotherKindFormatOrSchema(t *testing.T) {
 		want      error
 	}{
 		"another application ID":          {`PRAGMA application_id = 1`, ErrUnsupported},
-		"a newer format":                  {`PRAGMA user_version = 3`, ErrUnsupported},
+		"a newer format":                  {`PRAGMA user_version = 4`, ErrUnsupported},
 		"an older format than its schema": {`PRAGMA user_version = 1`, ErrCorrupt},
 		"a dropped trigger of the record": {`DROP TRIGGER es_decision_kept`, ErrCorrupt},
 		"no format":                       {`PRAGMA user_version = 0`, ErrUnsupported},
@@ -1361,7 +1361,7 @@ func runChild(mode, dir string) int {
 			return 3
 		}
 		_ = store.Close()
-		fmt.Println("ok 2")
+		fmt.Println("ok 3")
 		return 0
 	case "init":
 		fmt.Println("start")

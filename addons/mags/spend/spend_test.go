@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -421,6 +422,26 @@ func TestARunIsServedAtOneAddress(t *testing.T) {
 	isRefused("while the disk fails")
 	if failures := f.store.runs[runID].failures; failures != 0 {
 		t.Errorf("%d requests from elsewhere count as failures of the run", failures)
+	}
+	// What an earlier MAGS left open ends with the run's own next request, also
+	// when one from elsewhere comes first, and whether the disk works or not.
+	for _, fails := range []bool{false, true} {
+		f = newFixture(t)
+		f.reserve(usd)
+		f.crash()
+		before := f.ledger()
+		if fails {
+			f.store.sync = func(*os.File) error { return errors.New("a broken disk") }
+		}
+		isRefused("first after a crash")
+		if after := f.ledger(); after != before {
+			t.Errorf("a request from elsewhere changed the ledger to %s", after)
+		}
+		if failures := f.store.runs[runID].failures; failures != 0 {
+			t.Errorf("after a crash, %d requests from elsewhere count as failures of the run", failures)
+		}
+		f.store.sync = (*os.File).Sync
+		f.hasEnded("at home after a crash")
 	}
 	// Another run that came first with the identity can use up the requests.
 	// What comes from elsewhere still hears why it is refused.
@@ -1465,7 +1486,7 @@ func TestADiskWithoutRoomForOneMoreRun(t *testing.T) {
 	store.folder, store.maxBytes = folder, room
 
 	left, broken := int64(MaxLedgerBytes+4<<10), error(nil)
-	store.hasSpace = func(of string, bytes int64) (bool, error) {
+	store.hasSpace = func(of string, bytes int64, _ uint64) (bool, error) {
 		if of != folder {
 			t.Errorf("asked about %s", of)
 		}
@@ -1510,6 +1531,61 @@ func TestADiskWithoutRoomForOneMoreRun(t *testing.T) {
 	left = 0
 	if err := begin(); err != nil {
 		t.Errorf("a run that has its ledger: %v", err)
+	}
+}
+
+// MAGS is ready exactly when a new run can begin, however few places for files
+// the disk has. A run that has its ledger needs one place.
+func TestADiskWithFewPlacesForFilesAsRoot(t *testing.T) {
+	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
+		t.Skip("needs root on Linux to make a disk with few places")
+	}
+	for places := range 4 {
+		folder := t.TempDir()
+		mount := exec.Command("mount", "-t", "tmpfs", "-o", "size=200m,nr_inodes=20", "tmpfs", folder)
+		mount.Dir = "/"
+		if output, err := mount.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, output)
+		}
+		unmount := exec.Command("umount", "--lazy", folder)
+		unmount.Dir = "/"
+		t.Cleanup(func() { _ = unmount.Run() })
+		f := newFixture(t) // with a run that has its ledger
+		content := f.ledger()
+		f.folder = folder
+		if err := os.WriteFile(f.path(), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.restart()
+		f.store.maxBytes = math.MaxInt64
+		for taken := 0; ; taken++ {
+			var disk syscall.Statfs_t
+			if err := syscall.Statfs(folder, &disk); err != nil {
+				t.Fatal(err)
+			}
+			if disk.Ffree == uint64(places) {
+				break
+			}
+			if err := os.WriteFile(filepath.Join(folder, fmt.Sprint("other-", taken)), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		begin := func(id string) error {
+			run := f.run
+			run.ID = id
+			request, err := f.store.Begin(run, budget)
+			if err == nil {
+				request.Close()
+			}
+			return err
+		}
+		if err := begin(runID); (err == nil) != (places >= 1) {
+			t.Errorf("%d places: a run with a ledger gets %v", places, err)
+		}
+		ready := f.store.HasRoom()
+		if err := begin("run-1"); ready != (places >= 2) || (err == nil) != ready {
+			t.Errorf("%d places: ready %v, and a new run gets %v", places, ready, err)
+		}
 	}
 }
 

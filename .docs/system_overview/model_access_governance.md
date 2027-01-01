@@ -119,32 +119,32 @@ runs in progress too, and what they have spent stays spent.
   request off, also when the connection from the run stays open. Section 6 says
   what the request then costs.
 - An add-on can have 256 questions open at ES. So MAGS can have a question
-  waiting for at most that many runs at the same time. It works for at most two
-  identities of one run at a time, so one run keeps at most two questions
-  waiting. Beside them come short ones: about a value that MAGS does not know
-  yet (section 5 limits how many), and about a run whose last answer is older
-  than 15 seconds while its question is still waiting. A question that is
+  waiting for at most that many runs at the same time. It begins such a
+  question only after it has compared the address (below), and works for at
+  most two identities of one run from one address at a time. So a run keeps at
+  most two questions waiting. What another address shows takes no place from it
+  and keeps no question waiting. Beside them come short ones: about a value
+  that MAGS does not know yet (section 5 limits how many), and about an
+  identity whose last answer is older than 15 seconds. A question that is
   waiting when the last request of a run ends goes on, and keeps its place. So
   the limit of connections for one scope (section 5) does not limit these
-  questions, and the runs of one scope can take all 256 places. Then ES has none
-  for the next question, whichever run it is about, and MAGS goes on as if ES
-  had not answered (section 3). With a low `max_answer_age_seconds`, 0 included,
-  that can cut off what is in progress for the run.
+  questions, and the runs of one scope can take all 256 places. Then ES has
+  none for the next question, whichever run it is about, and MAGS goes on as if
+  ES had not answered (section 3). With a low `max_answer_age_seconds`, 0
+  included, that can cut off what is in progress for the run.
 - MAGS serves a run at one address only (`.docs/system_overview/addons.md`,
-  section 7, rule 8): that of the request with which it begins the ledger of the
-  run, or first tries to. The first line of the ledger keeps it. A request with
-  the same identity from another address gets `403` with `run_identity_refused`.
-  MAGS compares the address before it counts a request, so this one takes none
-  of the run's requests, nothing of its cap and no line in its ledger. But when
-  it shows another identity of the run, MAGS works for that one until ES has
-  answered the question about it, which takes up to 15 seconds and the time
-  limit of a question. Two such identities keep the run's own one out with
-  `429` for that time. For the first such request of each run since MAGS started, it
-  writes one line with both addresses into its own log. When the address of the
-  run itself changes, the same happens: the run has to be started anew. While
-  MAGS has not been able to read the ledger and write it anew, or to begin it,
-  since its start, it cannot tell the addresses apart. It refuses every request
-  then, and each counts toward the 10,000 of section 6, "When the disk fails".
+  section 7, rule 8): that of the request with which it begins the ledger of
+  the run, or first tries to. The first line of the ledger keeps it. A request
+  with the same identity from another address is refused, as a rule with `403`
+  and `run_identity_refused`. MAGS compares the address before it counts a
+  request, so this one takes none of the run's requests, none of its places for
+  identities, nothing of its cap and no line in its ledger. For the first `403`
+  of this kind for each run since MAGS started, it writes one line with both
+  addresses into its own log. When the address of the run itself changes, the
+  same happens: the run has to be started anew. While MAGS has not been able to
+  read the ledger and write it anew since its start, it cannot tell the
+  addresses apart. It refuses every request then, and each counts toward the
+  10,000 of section 6, "When the disk fails".
 - When ES gives no answer, a run that ES has called active goes on for as long
   as `max_answer_age_seconds` lets it (section 3). Then MAGS refuses it and cuts
   off what is in progress. It refuses a run that it does not know.
@@ -274,7 +274,7 @@ Every limit is always on:
 | Requests at the same time for one run | 8 |
 | Bodies that MAGS checks at the same time, over all runs | 4. More wait |
 | Connections at the same time for one scope | 64, of which one address has at most 16 |
-| Identities of one run that MAGS works for at the same time | 2 |
+| Identities of one run that MAGS works for at the same time | 2 for each address that shows them |
 | Questions to ES about identities that MAGS does not know, open or begun in the last second | 8 for one scope, of which one address has at most 2 |
 | Requests of one run with a line in its ledger, refused ones included | 10,000, then its budget ends |
 | One line of a ledger | 2 KiB |
@@ -349,13 +349,14 @@ comes from an address outside the scope's own network.
 - **Write first.** The reservation is safely on disk before the request goes
   out. When it cannot be written, the request is refused.
 - **Settle.** When the answer is complete, the vendor's own token counts
-  replace the reservation, before the run sees the end of the answer. The full
-  reservation is charged when the answer breaks off, when the run hangs up or
-  is not active any more, when a count is missing or MAGS cannot read it, when
-  the answer names a price that the table does not hold, or when it is unclear
-  whether the vendor did the work. If the counts that MAGS
-  has read by then cost more than the reservation, that cost is charged
-  instead.
+  replace the reservation, before the run sees the end of the answer. Whenever
+  MAGS cannot tell for certain what the request cost, it charges the full
+  reservation: for example when the answer breaks off, when the run hangs up or
+  is not active any more, when `input_tokens`, the final `output_tokens` or the
+  name of the model is missing, or when the answer names a price that the table
+  does not hold. A count of the cache that is missing counts as none. If the
+  counts that MAGS has read by then cost more than the reservation, that cost
+  is charged instead.
 - **Release.** A reservation is released only when MAGS sent nothing, or for
   answers on a closed list of those that are not billed. That list is empty.
   The vendor documents that a refusal before any output is free in some
@@ -372,24 +373,20 @@ comes from an address outside the scope's own network.
 - **One run, one budget.** The ledger goes by the run ID that ES names, so a
   run has one budget however many identities of its own it shows. A budget that
   has ended stays ended.
-- **Restart.** A reservation can still be open when MAGS reads a ledger for the
-  first time after a start. Then MAGS crashed before it wrote the end of that
-  request, or the disk failed when MAGS wrote the reservation or its end. MAGS cannot know whether the answer ended the
-  budget. So it charges the full reservation and ends the budget of that run.
-  When the disk did not fail and MAGS stopped in good order, no reservation is
-  open, and the run goes on after the restart. A last line that a crash cut off
-  is dropped. If it was a reservation, nothing was sent for it. If it was the
-  end of a request, the reservation is still open. A ledger that is damaged in
-  any other way refuses its run's requests.
+- **Restart.** After a start, MAGS knows only what is in the ledger. When the
+  end of a request is missing there, for whatever reason, MAGS cannot know what
+  the request cost, or whether its answer ended the budget. So it charges the
+  full reservation and ends the budget of that run. A crash while a request has
+  a reservation does this, for example. A last line that a crash cut off is
+  dropped. If it was a reservation, nothing was sent for it. A ledger that is
+  damaged in any other way refuses its run's requests.
 - **When the disk fails.** When the end of a request cannot be written, MAGS
-  keeps it in memory and writes it before it accepts another request of the
-  run, or when it stops. An end that gets lost all the same leaves its
-  reservation open for the next start. So does a reservation that MAGS could not
-  write safely, when its line is in the ledger all the same. While MAGS cannot
-  read or write the ledger of a run, it refuses the requests of that run. After
-  10,000 of them it refuses the run until MAGS restarts (section 8,
-  `spend_record_unavailable`), and writes nothing more into that ledger, also no
-  end that it has kept.
+  keeps it in memory. It writes it at the latest before it accepts another
+  request of the run, and tries to when it stops. While MAGS cannot read or
+  write the ledger of a run, it refuses the requests of that run. After 10,000
+  of them it refuses the run until MAGS restarts (section 8,
+  `spend_record_unavailable`), and writes nothing more into that ledger, also
+  no end that it has kept.
 
 MAGS has one price table. For each model it holds the price of each kind of
 token, every prompt size from which a higher price applies and the prices from
@@ -412,9 +409,9 @@ second cap, because a bill can pass it.
 The ledger is also the access record. It is a file of JSON lines. The first
 line names the format, the run, its address, its scope and its end. A request
 with a reservation has one line when it is reserved and one when it ends, also
-when nothing could be sent. When the disk failed in between, the second one can
-be missing until the next start. A request that MAGS refuses before that has one
-line:
+when nothing could be sent. Where the second one is missing, the request is
+still going on, or MAGS has not written its end. A request that MAGS refuses
+before it has a reservation has one line:
 
 ```jsonl
 {"schema":{"name":"model-access-governance.spend-ledger","version":"v1"},"run":{"id":"run-0123456789abcdef","address":"10.0.0.7"},"scope":"anthropic-coding","expires_at":"2027-01-02T16:04:05Z"}
@@ -423,11 +420,11 @@ line:
 {"event":"refused","request":2,"started_at":"2027-01-02T15:04:31Z","duration_ms":3,"model_api":"anthropic-messages","path":"/v1/messages","request_bytes":812,"status":403,"refusal":"model_not_allowed"}
 ```
 
-`tokens` in a line of an end are there when the answer is complete, or when
-the charge comes from the counts of an incomplete one. `ends_budget` says why
-that request ended the run's budget. Beside `event` and `request`, an end that
-MAGS writes for a reservation that was open after a start has only
-`charged_usd` and `ends_budget`.
+`tokens` in a line of an end are there when an answer with status `200` is
+complete, or when the charge comes from the counts of an incomplete one.
+`ends_budget` says why that request ended the run's budget. Beside `event` and
+`request`, an end that MAGS writes for a reservation that was open after a
+start has only `charged_usd` and `ends_budget`.
 
 MAGS itself writes no body, no run identity and no key into a ledger. Of the
 text in the vendor's answer it keeps the ID of the request and the name of the
@@ -442,8 +439,9 @@ model, as the vendor wrote them (section 5).
   ledger may be missing in the ledger too.
 - The request that ends a budget by being the 10,000th is the last one with a
   line. A later request of that run leaves none.
-- A line has no `status` when the run hung up or was cut off, or MAGS stopped,
-  before the vendor answered, and no `refusal` when a refusal has no code.
+- A line of an end has no `status` when the run hung up or was cut off, or MAGS
+  stopped, before the vendor answered. A line has no `refusal` when the refusal
+  has no code.
 - A run must not choose what fills the disk. So the path and the model asked
   for are recorded only when the closed list and the scope hold them, and a
   value from the vendor that is too long or in an unexpected form is left out.

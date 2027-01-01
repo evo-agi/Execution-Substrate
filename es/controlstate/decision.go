@@ -238,11 +238,12 @@ type DecisionRecord interface {
 	TrimDecisions(ctx context.Context, through int64, hash [32]byte) (DecisionRange, error)
 }
 
-// Database is an open installation database: the floors and the record of
-// admission decisions.
+// Database is an open installation database: the floors, the record of
+// admission decisions and the run records.
 type Database interface {
 	Store
 	DecisionRecord
+	RunRecords
 }
 
 const (
@@ -267,6 +268,16 @@ func (s *sqliteStore) AppendDecision(ctx context.Context, decision Decision) (St
 	if err := s.decisionsStopped(); err != nil {
 		return StoredDecision{}, DecisionRoom{}, err
 	}
+	return s.appendDecision(ctx, decision, nil)
+}
+
+// appendDecision stores decision as the next entry, and calls add with the
+// stored entry in the same transaction when add is not nil. The caller holds
+// mu and has checked that the database is open and that the record is not
+// stopped. AppendDecision and AdmitRun share it: the check of the entry, the
+// limits, the salt, the count of the caller's entries, the room and what an
+// error means for the next entry.
+func (s *sqliteStore) appendDecision(ctx context.Context, decision Decision, add decisionAdd) (StoredDecision, DecisionRoom, error) {
 	if err := decision.check(); err != nil {
 		return StoredDecision{}, DecisionRoom{}, err
 	}
@@ -287,7 +298,8 @@ func (s *sqliteStore) AppendDecision(ctx context.Context, decision Decision) (St
 		}
 		var salt [16]byte
 		rand.Read(salt[:]) // never fails: Go ends the program instead
-		entry, err := encodeDecision(installation, before.Last+1, previous, s.now(), salt, decision)
+		now := s.now()
+		entry, err := encodeDecision(installation, before.Last+1, previous, now, salt, decision)
 		if err != nil {
 			return err
 		}
@@ -300,12 +312,16 @@ func (s *sqliteStore) AppendDecision(ctx context.Context, decision Decision) (St
 		}
 		stored = StoredDecision{Sequence: before.Last + 1, Hash: sha256.Sum256(entry), Entry: entry}
 		held = before.Count() + 1
+		if add != nil {
+			return add(ctx, tx, stored, installation, now)
+		}
 		return nil
 	})
 	if err != nil {
-		// These three say nothing about the next entry: the first two are about
-		// this one, and CheckDecisionRecord looks for the third itself.
-		if !errors.Is(err, ErrCallerRoomUsed) && !errors.Is(err, ErrDecisionTooLong) && !errors.Is(err, ErrRecordFull) {
+		// These four say nothing about the next entry: the first two are about
+		// this one, CheckDecisionRecord looks for the third itself, and a run
+		// that has a record is about the run.
+		if !errors.Is(err, ErrCallerRoomUsed) && !errors.Is(err, ErrDecisionTooLong) && !errors.Is(err, ErrRecordFull) && !errors.Is(err, ErrRunRecorded) {
 			// SQLite undoes a refused write when the next transaction begins, and a
 			// disk without room can refuse that too, with an error of another kind.
 			// The room stays the reason, so that CheckDecisionRecord tries the disk.
@@ -319,6 +335,10 @@ func (s *sqliteStore) AppendDecision(ctx context.Context, decision Decision) (St
 	s.entriesOf[caller]++
 	return stored, DecisionRoom{Record: s.maxDecisions - held, Caller: s.maxDecisionsPerCaller - s.entriesOf[caller]}, nil
 }
+
+// decisionAdd is what a decision write adds to its transaction after the
+// entry is stored, if anything.
+type decisionAdd func(context.Context, *sql.Tx, StoredDecision, Installation, time.Time) error
 
 func (s *sqliteStore) CheckDecisionRecord(ctx context.Context) error {
 	s.mu.Lock()
@@ -348,11 +368,11 @@ func (s *sqliteStore) CheckDecisionRecord(ctx context.Context) error {
 	return s.decisionFailure
 }
 
-// decisionsStopped refuses every entry after one whose outcome is unknown. The
-// caller holds mu.
+// decisionsStopped refuses every entry and every handoff after one whose outcome
+// is unknown. The caller holds mu.
 func (s *sqliteStore) decisionsStopped() error {
 	if errors.Is(s.decisionFailure, ErrCommitUnknown) {
-		return fmt.Errorf("%w: of an earlier entry, so the record takes no further one until it is opened again", ErrCommitUnknown)
+		return fmt.Errorf("%w: of an earlier write, so the record takes no further entry until it is opened again", ErrCommitUnknown)
 	}
 	return nil
 }

@@ -17,8 +17,9 @@ func ReplaceFile(path string, content []byte) error {
 	// A crash can leave one behind. One that stays makes the next step fail.
 	_ = os.Remove(next)
 	// A try that does not fit would take the last room from all other files
-	// for as long as it lasts, so it does not begin.
-	if fits, err := hasRoom(filepath.Dir(path), int64(len(content))); err == nil && !fits {
+	// for as long as it lasts, so it does not begin. It is one more file: an old
+	// one has its place already.
+	if fits, err := hasRoom(filepath.Dir(path), int64(len(content)), 1); err == nil && !fits {
 		return &os.PathError{Op: "write", Path: next, Err: syscall.ENOSPC}
 	}
 	file, err := os.OpenFile(next, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
