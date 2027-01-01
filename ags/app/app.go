@@ -80,7 +80,7 @@ func (a *App) Addr() string {
 }
 
 // prepare does everything that a start needs before it listens. What a start
-// comes to need later belongs here too: `ags diagnose` runs only this
+// comes to need later belongs here too, where `ags diagnose` runs it
 // (.docs/system_overview/configuration.md, "Ask a service before it starts").
 func (a *App) prepare(ctx context.Context) (*tls.Config, error) {
 	tlsConfig, err := a.loadTLSConfig()
@@ -93,11 +93,19 @@ func (a *App) prepare(ctx context.Context) (*tls.Config, error) {
 	return tlsConfig, nil
 }
 
-// Diagnose says whether Start would come as far as listening. It leaves the
-// address and the port alone, so it can run beside AGS.
+// Diagnose says whether Start can listen, as far as that shows without the
+// configured port: it listens for a moment on the configured address, with a
+// port that the host picks, so it can run beside AGS.
 func (a *App) Diagnose(ctx context.Context) error {
-	_, err := a.prepare(ctx)
-	return err
+	if _, err := a.prepare(ctx); err != nil {
+		return err
+	}
+	listener, err := net.Listen("tcp", net.JoinHostPort(a.cfg.HTTP.BindAddress, "0"))
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	_ = listener.Close()
+	return nil
 }
 
 func (a *App) Start(ctx context.Context) (string, error) {

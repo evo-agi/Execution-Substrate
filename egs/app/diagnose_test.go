@@ -1,11 +1,13 @@
 package app_test
 
 import (
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	egsconfig "execution-substrate/egs/config"
 )
@@ -68,6 +70,15 @@ func TestEGSDiagnoseSaysWhatAStartSays(t *testing.T) {
 			store.Memory.SetAvailable(false)
 			cfg.SecretStore = store.Config()
 		}, "start app: check the signing key: secret store unavailable: "},
+		"an address that the host does not have": {func(_ *testing.T, cfg *egsconfig.Config) {
+			cfg.HTTP.BindAddress = "203.0.113.7"
+		}, "start app: listen: listen tcp 203.0.113.7:"},
+		"an address with a port behind it": {func(_ *testing.T, cfg *egsconfig.Config) {
+			cfg.HTTP.BindAddress = "127.0.0.1:8443"
+		}, "start app: listen: listen tcp: lookup 127.0.0.1:8443: "},
+		"an address that is none": {func(_ *testing.T, cfg *egsconfig.Config) {
+			cfg.HTTP.BindAddress = "not an address"
+		}, "start app: listen: listen tcp: lookup not an address: "},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -79,6 +90,8 @@ func TestEGSDiagnoseSaysWhatAStartSays(t *testing.T) {
 			if code != 1 || stdout != "" || !strings.HasPrefix(started, row.want) {
 				t.Fatalf("a start: exit %d stdout %q stderr %q, want exit 1 and %q", code, stdout, started, row.want)
 			}
+			// What they say about the address names the port that each tried.
+			started = strings.Replace(started, fmt.Sprintf("listen tcp %s:%d: ", cfg.HTTP.BindAddress, cfg.HTTP.Port), "listen tcp "+cfg.HTTP.BindAddress+":0: ", 1)
 			stdout, stderr, code = StartRulesRunCommand(t, bin, "diagnose", "-config", path)
 			if diagnosed := ownWords(stderr); code != 1 || stdout != "" || diagnosed != started {
 				t.Fatalf("diagnose: exit %d stdout %q stderr %q, want what a start says: %q", code, stdout, diagnosed, started)
@@ -95,21 +108,30 @@ func TestEGSDiagnoseSaysWhatAStartSays(t *testing.T) {
 		"a file that is missing":  {[]string{"-config", filepath.Join(t.TempDir(), "missing.json")}, "load config: ", 1},
 		"a file that is no JSON":  {[]string{"-config", file(t, "no JSON")}, "load config: ", 1},
 		"a word after the option": {[]string{"-config", file(t, "{}"), "diagnose"}, "unexpected argument \"diagnose\"; usage: egs [diagnose] -config <egs.json>\n", 2},
+		"another word":            {[]string{"-config", file(t, "{}"), "other"}, "unexpected argument \"other\"; usage: egs [diagnose] -config <egs.json>\n", 2},
+		"an empty word":           {[]string{"-config", file(t, "{}"), ""}, "unexpected argument \"\"; usage: egs [diagnose] -config <egs.json>\n", 2},
+		"two words":               {[]string{"-config", file(t, "{}"), "one", "two"}, "unexpected argument \"one\"; usage: egs [diagnose] -config <egs.json>\n", 2},
 		"an option that is none":  {[]string{"-other"}, "flag provided but not defined: -other\n", 2},
+		"a question for help":     {[]string{"-config", file(t, "{}"), "-h"}, "Usage of ", 0},
 	} {
 		t.Run(name, func(t *testing.T) {
+			var started string
 			for _, word := range [][]string{nil, {"diagnose"}} {
 				args := append(word, row.args...)
 				if stdout, stderr, code := StartRulesRunCommand(t, bin, args...); code != row.code || stdout != "" || !strings.HasPrefix(stderr, row.want) {
 					t.Errorf("egs %q: exit %d stdout %q stderr %q, want exit %d and %q", args, code, stdout, stderr, row.code, row.want)
+				} else if word == nil {
+					started = stderr
+				} else if stderr != started {
+					t.Errorf("egs %q says %q, want what a start says: %q", args, stderr, started)
 				}
 			}
 		})
 	}
 }
 
-// TestEGSDiagnoseRunsBesideEGS: it passes while a program has the address, does
-// not go there, and signs once.
+// TestEGSDiagnoseRunsBesideEGS: it passes while a program has the port, does not
+// go there, and signs once.
 func TestEGSDiagnoseRunsBesideEGS(t *testing.T) {
 	t.Parallel()
 	bin := StartRulesBuildBinary(t, "execution-substrate/cmd/egs")
@@ -124,14 +146,21 @@ func TestEGSDiagnoseRunsBesideEGS(t *testing.T) {
 
 	before := fixture.store.Signatures()
 	stdout, stderr, code := StartRulesRunCommand(t, bin, "diagnose", "-config", path)
-	if want := "EGS can start with " + path + "; whether its address and port are free was not tried\n"; code != 0 || stdout != want || ownWords(stderr) != "" {
+	if want := fmt.Sprintf("EGS can start with %s; port %d itself was not tried, so it can still be taken or not allowed\n", path, cfg.HTTP.Port); code != 0 || stdout != want || ownWords(stderr) != "" {
 		t.Fatalf("diagnose: exit %d stdout %q stderr %q, want exit 0 and %q", code, stdout, stderr, want)
 	}
 	if made := fixture.store.Signatures() - before; made != 1 {
 		t.Errorf("diagnose had the store sign %d times, want 1", made)
 	}
+	if err := taken.(*net.TCPListener).SetDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if conn, err := taken.Accept(); err == nil {
+		_ = conn.Close()
+		t.Error("diagnose went to the configured port")
+	}
 	if _, stderr, code := StartRulesRunCommand(t, bin, "-config", path); code != 1 || !strings.HasPrefix(ownWords(stderr), "start app: listen: ") {
-		t.Fatalf("a start at an address that is taken: exit %d stderr %q, want start app: listen: ", code, stderr)
+		t.Fatalf("a start at a port that is taken: exit %d stderr %q, want start app: listen: ", code, stderr)
 	}
 	if err := taken.Close(); err != nil {
 		t.Fatal(err)

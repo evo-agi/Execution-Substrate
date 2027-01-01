@@ -66,7 +66,7 @@ func run() int {
 			fmt.Fprintf(os.Stderr, "start app: %v\n", err)
 			return 1
 		}
-		fmt.Printf("EGS can start with %s; whether its address and port are free was not tried\n", *configPath)
+		fmt.Printf("EGS can start with %s; port %d itself was not tried, so it can still be taken or not allowed\n", *configPath, cfg.HTTP.Port)
 		return 0
 	}
 
