@@ -8275,9 +8275,11 @@ What it owns, and nothing else:
   and never writes it
 - unit `/etc/systemd/system/es-host-firewall.service`, which loads the
   installed ruleset at boot and then fails unless both tables exist (`nft -f`
-  succeeds on an empty file and loads nothing). A restart or a reload of
+  succeeds on an empty file and loads nothing). A restart of
   `nftables.service`, and so an update of its package while it runs, empties
-  the tables of every program; this unit then loads its ruleset again
+  the tables of every program. So does a reload of it when its file begins
+  with `flush ruleset`, as Ubuntu's does. While this unit is active, it loads
+  its ruleset again when that has ended
 - sshd drop-in `/etc/ssh/sshd_config.d/00-execution-substrate-host-access.conf`
 - a transient `es-host-firewall-rollback` timer and the records of an apply
   that awaits `--confirm`, under `/var/lib/es-host-firewall`. They are on
@@ -8335,7 +8337,8 @@ Rules (`execution-substrate.remote-alpha.host-firewall.v1`, golden file
   traffic and no Docker rule changes
 - named counters for every drop and for the kept-source connections
   (`host_to_vault_source_kept`); `--status` prints them. They go on counting
-  when the rules are loaded again, and start from 0 after an undo
+  when the rules are loaded again, and start from 0 when the tables are made
+  anew: after an undo, a restart of `nftables.service` or a boot
 - a rule that drops, or that leads to another chain, has no list (`{ ... }`).
   The kernel looks up a list in a step of its own and can find it empty while
   rules with it come in. Rules that accept may have lists: a packet that
@@ -8396,7 +8399,7 @@ Modes:
   peers, listening sockets and what the firewall does to each, the ruleset,
   the drop-in, and every check `--apply` makes
 - `--apply`: the checks (the kernel accepts the ruleset with `nft -c`, every
-  loaded chain of the tables is one of the ruleset, current SSH peers stay allowed, the Vault address is on a container
+  chain, set and counter of the loaded tables is one of the ruleset, current SSH peers stay allowed, the Vault address is on a container
   interface, every bridge is a container interface, no
   container interface has a global or unique-local IPv6 address, every
   newly blocked listener is accepted, the sshd checks, no earlier apply
@@ -8416,15 +8419,19 @@ Modes:
   new-connection check
 - `--status`: read-only; whether both tables are loaded at all (an empty
   installed ruleset or listing counts as not installed), whether the
-  installed ruleset is loaded and unchanged, whether every loaded chain is
-  one of it, whether the drop-in matches the settings and `sshd -T` agrees,
-  the unit, a pending rollback, whether every bridge is still a container
-  interface and no container interface has a global or unique-local IPv6
+  installed ruleset is loaded and unchanged, whether every chain, set and
+  counter of the loaded tables is one of it, whether the drop-in matches the
+  settings and `sshd -T` agrees, whether the unit is enabled and active,
+  whether the rules come back after a restart of `nftables.service` when that
+  service is enabled or running, a pending rollback, whether every bridge is
+  still a container interface and no container interface has a global or unique-local IPv6
   address (so a bridge or an IPv6 network added after `--apply` shows up
   here, not only at the next `--apply`), the source Vault sees for the box
   and the counters. Exit 0 only when both tables are loaded, the installed
-  ruleset is not empty and is unchanged, no other chain is loaded, and both
-  host checks pass
+  ruleset is not empty and is unchanged, nothing else is in the tables, the
+  drop-in and `sshd -T` are as the settings say, the unit is enabled and
+  active, the rules come back after such a restart, no apply is pending, and
+  both host checks pass
 - `--probe`: two short-lived containers from `PROBE_IMAGE` (never pulled);
   Vault, DNS and the internet must work, and the box's LAN services (at
   `PROBE_LAN_ADDRESS`, default `auto`: the source address of the default
@@ -8453,14 +8460,23 @@ Known limits:
 
 - rules that an earlier version installed have lists in more places. A start
   of the unit before `--confirm` loads them, and a packet can miss one then
-- a load keeps the chains of the tables. One that somebody added stays, and
-  one that stands at another type, hook or priority makes the load fail.
-  `--status` names both kinds and `--apply` refuses over them. `--rollback`
-  and then `--apply` takes them away; in between the box has no such rules
-- between the moment when `nftables.service` empties all tables and the load
-  by this unit the rules are missing. They stay away after a stop of that
-  service, and after a start of it by hand when its file begins with `flush
-  ruleset`, until this unit is restarted; `--status` says so
+- a load takes nothing out of the tables but rules. A chain, a set or a
+  counter that somebody added stays, and a chain that stands at another
+  type, hook or priority makes the load fail. `--status` names both kinds
+  and `--apply` refuses over them. `--rollback` and then `--apply` takes them
+  away; in between the box has no such rules
+- from the moment when `nftables.service` empties all tables until it has
+  ended its restart or reload and this unit has loaded them again, the rules
+  are missing. That is well under a second, and longer when its file names
+  hosts that have to be looked up. A connection to the box that opens in that
+  time goes on afterwards, until one side ends it. What one into a container
+  sends still arrives then, but no answer comes back
+- the rules stay away after a restart of `nftables.service` while this unit is
+  not active (somebody stopped it, or its last start failed), while it is one
+  that an earlier version installed, and before the first `--confirm`. They
+  also stay away after a stop of that service, and after a start of it by
+  hand when its file begins with `flush ruleset`. `--status` names each of
+  these and the next step, and does not exit with 0
 - listener classification treats a UDP socket on a port in the ephemeral
   range as a client socket that only gets replies; a real UDP service on
   such a port is blocked like any other unlisted listener, and the
@@ -8512,7 +8528,9 @@ Validation:
   they need root and skip themselves without it
 - a test on the machine's own systemd restarts and reloads a service in the
   place of `nftables.service` and checks that the unit loads after it each
-  time; it needs root and a running systemd
+  time, that it does not while it is stopped, has failed or is one of an
+  earlier version, and that `--status` says each of these; it needs root and
+  a running systemd
 - a real-sshd test checks the drop-in with `sshd -t` and `sshd -T`; it needs
   root, `sshd` and `ssh-keygen`
 - `--probe` on the box itself

@@ -7,8 +7,9 @@ DefaultDependencies=no
 Wants=network-pre.target
 Before=network-pre.target docker.service nomad.service shutdown.target
 After=nftables.service
-# A restart or a reload of that service empties the tables of every program.
-# This unit does the same right after it, and so loads its own again.
+# A restart of that service empties the tables of every program, and so does a
+# reload when its file begins with flush ruleset. While this unit is active it
+# does the same afterwards, and so loads its own again.
 PartOf=nftables.service
 ReloadPropagatedFrom=nftables.service
 StartLimitIntervalSec=0
