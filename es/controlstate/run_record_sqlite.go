@@ -10,9 +10,14 @@ import (
 )
 
 // runRecordSchema is the run records, which format 3 adds. A run has one row,
-// made before ES stages or sends anything for it. Triggers keep it after the
-// handoff: a record is never deleted, made twice or changed except in its
-// handoff while the handoff is not confirmed.
+// made before ES stages or sends anything for it. Triggers keep it: they refuse
+// a DELETE, a second row of a run, and every change but the one of a handoff
+// that is not confirmed.
+//
+// An OR REPLACE removes the row whose key it takes without firing the DELETE
+// trigger. The triggers refuse that for the run ID. WITHOUT ROWID leaves the
+// table no other key: with SQLite's hidden rowid, a statement could give another
+// row the rowid of a stored record, and so remove that record.
 var runRecordSchema = []schemaObject{
 	{"table", "es_run", `CREATE TABLE es_run (
     run_id TEXT PRIMARY KEY CHECK (length(run_id) BETWEEN 1 AND 128),
@@ -27,7 +32,7 @@ var runRecordSchema = []schemaObject{
     handoff_at INTEGER,
     CHECK ((handoff = 'not_confirmed' AND handoff_at IS NULL)
         OR (handoff <> 'not_confirmed' AND handoff_at IS NOT NULL))
-) STRICT`},
+) STRICT, WITHOUT ROWID`},
 	{"trigger", "es_run_kept", `CREATE TRIGGER es_run_kept BEFORE DELETE ON es_run
 BEGIN SELECT RAISE(ABORT, 'a run record is never deleted'); END`},
 	{"trigger", "es_run_first", `CREATE TRIGGER es_run_first BEFORE INSERT ON es_run
