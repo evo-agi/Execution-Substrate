@@ -388,6 +388,18 @@ func TestARunIsServedAtOneAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	isRefused("once the disk is well")
+	// Another run that came first with the identity can use up the requests.
+	// What comes from elsewhere still hears why it is refused.
+	for f.store.runs[runID] == nil || f.store.runs[runID].begun < MaxRequests {
+		request, err := f.store.Begin(f.run, budget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Close()
+	}
+	isRefused("after the last request")
+	f.hasNoRequestLeft("at home")
+	f.restart()
 	f.reserve(budget).End(Outcome{Status: 200, Charge: 0, EndsBudget: "test"})
 	isRefused("after the end of the budget")
 	f.hasEnded("at home")
@@ -962,12 +974,16 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 	f := newFixture(t)
 	stranger := f.run
 	stranger.Address = away
+	// Also when the run has no request left.
+	f.begin().Close()
+	f.store.runs[runID].begun = MaxRequests
 	for range 2 {
 		if _, err := f.store.Begin(stranger, budget); !errors.Is(err, ErrOtherAddress) {
 			t.Fatal(err)
 		}
 	}
 	says("mags: the identity of " + runID + " came from 10.0.0.8, but the run is at 10.0.0.7, so MAGS refuses it there")
+	f.store.runs[runID].begun = 1
 
 	refused, sent := f.begin(), f.reserve(usd)
 	f.store.sync = func(*os.File) error { return syscall.EIO }
@@ -1064,19 +1080,42 @@ func TestALedgerThatCannotBegin(t *testing.T) {
 	f.store.maxBytes = 1
 	fails("no room", "state.max_bytes")
 	f.store.maxBytes = room
-	if got := f.store.runs["run-1"].begun; got != 2 {
-		t.Errorf("%d requests begun, want 2", got)
-	}
-	f.store.runs["run-1"].begun = MaxRequests
-	if request, err := f.store.Begin(other, budget); request != nil || !errors.Is(err, ErrBudgetEnded) {
-		t.Errorf("after all requests: %v, %v", request, err)
-	}
-	f.store.runs["run-1"].begun = MaxRequests - 1
+	// MAGS does not know yet whose requests these were, so the run has all of
+	// its own left.
 	request, err := f.store.Begin(other, budget)
 	if err != nil {
 		t.Fatal(err)
 	}
 	request.Close()
+	if got := f.store.runs["run-1"].begun; got != 1 {
+		t.Errorf("%d requests begun, want 1", got)
+	}
+}
+
+// While the disk fails, nobody can keep MAGS reading a ledger forever. That is
+// no end of a budget, and the run does not hear that it is.
+func TestALedgerThatNeverBegins(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	f.store.maxBytes = 1
+	other := Run{ID: "run-1", Scope: "agents", ExpiresAt: f.run.ExpiresAt, Address: home}
+	isRefused := func(permanent bool, why string) {
+		t.Helper()
+		var record *RecordError
+		request, err := f.store.Begin(other, budget)
+		if request != nil || !errors.As(err, &record) || record.Permanent != permanent || !strings.Contains(err.Error(), why) {
+			t.Fatalf("Begin = %v, %v", request, err)
+		}
+	}
+	for range MaxRequests {
+		isRefused(false, "state.max_bytes")
+	}
+	f.store.maxBytes = room
+	isRefused(true, "MAGS could not read or begin it 10000 times")
+	if _, err := os.Lstat(filepath.Join(f.folder, "run-1.jsonl")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the ledger: %v", err)
+	}
 }
 
 func TestANewLedgerNeedsToSeeTheRoomThatIsTaken(t *testing.T) {
