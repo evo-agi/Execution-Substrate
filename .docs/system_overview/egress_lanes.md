@@ -203,6 +203,8 @@ a credential can run on them.
 
 These are settled by the change that needs them:
 
-- how the lane, the add-on and the scope of a run get into the run record and
-  the decision record, beside the run's submitter;
+- how the add-on and the scope of a run get into the record of admission
+  decisions, which names the lane already
+  (`.docs/execution_lifecycle/contracts.md`, section 5C), and how all three get
+  into the run record, beside the run's submitter;
 - how a run on a lane is delivered by a reliable submit.
