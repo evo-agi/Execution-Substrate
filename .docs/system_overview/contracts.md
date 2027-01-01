@@ -817,8 +817,9 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
   [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
   accepts three additions, each in its own change: Cedar rules that ES
   evaluates itself, rules that the owner signs and an ES-owned record of each
-  admission decision, which may come while ES still decides by v0. None of
-  them is implemented.
+  admission decision. The record is implemented, for v0's decisions
+  (`.docs/execution_lifecycle/contracts.md`, section 5C). The two kinds of
+  rules are not.
 - ES does not own artifact publication, artifact storage, runtime-trust publication, scheduler state, Control Plane orchestration, checkpoint, review, finalization, Vault token brokerage, or Codex token brokerage.
 - Orchestration, workflow state, review, checkpoint, finalization,
   intervention, and operator-facing control semantics belong to a
@@ -1127,7 +1128,7 @@ Current successful response shapes:
   - absolute
   - already cleaned
   - under `/execution/mounts`
-  - at a target path of at most 1,024 bytes, in names of at most 255 bytes
+  - at a target path of at most 512 bytes, in names of at most 255 bytes
   - non-overlapping
   - at a target path the artifact declares in its signed `mount_targets`; an artifact that declares none admits no caller mount
 - Caller environment keys are limited to portable names that the artifact declares in its signed `environment_variables` and that ES does not reserve; an empty list admits none (`.docs/execution_lifecycle/contracts.md`, section 5).
