@@ -2176,7 +2176,9 @@ Successful response is `200` JSON with these current fields:
   private keys, API keys, proof secrets, secret payloads, lease IDs, or lease
   durations.
 - If Nomad shows no allocation of the run and the run is not over (section 12), status still succeeds with `status = "submitted"`.
-- While Nomad shows an allocation of the run and the run is not over (section 12), status returns `status = "running"`.
+- While Nomad shows an allocation of the run and the run is not over (section 12), status returns `status = "submitted"` until Nomad shows a start of the task in any allocation of the run or reports its task state as `running`; from then on it returns `status = "running"`.
+- A start that the runtime supervisor refused counts as a start of the task for these status values, and an end that Nomad shows without its start counts as a start too, because Nomad keeps only the last ten events of a task (section 12).
+- Once Nomad has shown a start of the task in any allocation of the run, status does not return `status = "submitted"` again while the run is not over, also when Nomad has placed another allocation.
 - Once the run is over (section 12), status returns `status = "terminal"`.
 - Failed workloads still return `200`; failure is expressed through terminal state plus `exit_code` when available. A status that is not terminal has no `exit_code`. `exit_code` is `0` only when the run's supervisor recorded that (section 12).
 - `exit_code` `125` says that the runtime started the run's container again, that this start ran nothing (section 12A), and that nobody saw how the start before it ended, unless the workload itself exited with `125`.
@@ -2411,6 +2413,10 @@ printed. These rules hold on every runtime profile:
 
 How ES knows what the log of a run has to be:
 
+- The run's stdout holds only what the workload printed. The lines
+  `RUNTIME-HELPER-CAPS`, `RUNTIME-HELPER-READY` and
+  `RUNTIME-WORKLOAD-BOUNDARY` go to the task's standard error, which the logs
+  response does not include.
 - The supervisor passes the run's stdout on and works out the log that Docker
   makes of it. When the workload has ended, it writes the stdout record,
   `platform/stdout-record.json`, in the run's staging folder. That folder and
@@ -2885,12 +2891,12 @@ Successful response is `200` JSON with these fields:
 
 **Current contract invariants**
 
-- Current logs and detailed status fields are derived from that selected allocation.
+- Current logs and detailed status fields are derived from that selected allocation. Whether status is `running` considers every allocation of the run that Nomad shows started or whose task state it reports as `running` (section 7).
 - Status, logs and result use the same rule for when a run is over, and ES retains no result before.
 - The end record also gives the run's exit code, whatever Nomad reports: Nomad says how the container ended, and that can be later and in another way than the workload. Only without an end record does the exit code come from Nomad.
 - Nomad removes the allocations of a stopped job before the job itself, also one that had not ended. So when Nomad shows no allocation, or only starts that the supervisor refused, and the supervisor recorded a start in the run's folder and no end, the workload may still be running, and ES answers `execution_not_found`, as it does once Nomad has removed the job. A folder that is gone counts as one with a start and no end. When ES cannot read the folder or its end record, it answers `execution_runtime_unavailable`.
-- A run whose client does not come back, or whose end neither the supervisor recorded nor Nomad saw, for example because the host lost power, stays `running` until Nomad removes it, also when its workload does not run any more. Nomad removes only a job that is `dead`, so the caller must cancel a run that still waits for its client. After that, ES answers `execution_not_found`.
-- A run whose end the supervisor recorded stays `running` too, for as long as Nomad does not see that its container ended. When that lasts, the caller can cancel the run: once the container is gone, ES gives the exit code from the record, and the result.
+- A run whose client does not come back, or whose end neither the supervisor recorded nor Nomad saw, for example because the host lost power, stays `running` once Nomad showed its task started, or `submitted` if it never did, until Nomad removes it, also when its workload does not run any more. Nomad removes only a job that is `dead`, so the caller must cancel a run that still waits for its client. After that, ES answers `execution_not_found`.
+- A run whose end the supervisor recorded stays non-terminal too, `running` once Nomad showed its task started and `submitted` otherwise, for as long as Nomad does not see that its container ended. When that lasts, the caller can cancel the run: once the container is gone, ES gives the exit code from the record, and the result.
 - That allocation-selection rule does not define public `lifecycle_projection.revision` semantics or a scheduler ordering promise.
 
 **Bounded slice contract**

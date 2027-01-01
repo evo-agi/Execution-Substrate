@@ -211,12 +211,16 @@ func TestSupervisorCountsTheOutputAndWaitsForItsCopy(t *testing.T) {
 		// least and most are how long the supervisor takes once the workload has
 		// ended or the supervisor is told to stop.
 		least, most time.Duration
+		// wantLogError says that the supervisor reports an incomplete copy.
+		wantLogError bool
 	}{
-		{name: "the copy is there", lineBreak: "\n", copied: boundary + printed + "\n", most: 4 * time.Second},
-		{name: "no last line break", copied: boundary, most: 4 * time.Second},
-		{name: "no copy", lineBreak: "\n", least: 5 * time.Second, most: 9 * time.Second},
-		{name: "no copy, the workload fails", lineBreak: "\n", script: "exit 3", exitCode: 3, least: 5 * time.Second, most: 9 * time.Second},
-		{name: "no copy, a run that is stopped", lineBreak: "\n", script: "exec sleep 60", stop: true, exitCode: 143, least: 2 * time.Second, most: 4500 * time.Millisecond},
+		{name: "the copy is there", lineBreak: "\n", copied: printed + "\n", most: 4 * time.Second},
+		{name: "no last line break", most: 4 * time.Second},
+		{name: "no copy", lineBreak: "\n", least: 5 * time.Second, most: 9 * time.Second, wantLogError: true},
+		{name: "no copy, the workload fails", lineBreak: "\n", script: "exit 3", exitCode: 3,
+			least: 5 * time.Second, most: 9 * time.Second, wantLogError: true},
+		{name: "no copy, a run that is stopped", lineBreak: "\n", script: "exec sleep 60", stop: true, exitCode: 143,
+			least: 2 * time.Second, most: 4500 * time.Millisecond, wantLogError: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -243,6 +247,13 @@ func TestSupervisorCountsTheOutputAndWaitsForItsCopy(t *testing.T) {
 				t.Fatal(err)
 			}
 			messages := bufio.NewReader(stderr)
+			boundaryLine, err := messages.ReadString('\n')
+			if err != nil {
+				t.Fatalf("the workload boundary line did not arrive: %q (%v)", boundaryLine, err)
+			}
+			if boundaryLine != boundary {
+				t.Errorf("stderr begins with %q, want %q", boundaryLine, boundary)
+			}
 			line, err := messages.ReadString('\n')
 			if err != nil {
 				t.Fatalf("the workload did not start: %q (%v)", line, err)
@@ -266,11 +277,12 @@ func TestSupervisorCountsTheOutputAndWaitsForItsCopy(t *testing.T) {
 			if got := command.ProcessState.ExitCode(); got != test.exitCode {
 				t.Errorf("exit code %d, want %d", got, test.exitCode)
 			}
-			output := boundary + printed + test.lineBreak
+			output := printed + test.lineBreak
 			if stdout.String() != output {
 				t.Errorf("stdout = %q, want %q", stdout.String(), output)
 			}
-			if incomplete := strings.Contains(string(message), "the run's log is incomplete: Nomad copied 0 of "+strconv.Itoa(len(output))+" bytes\n"); incomplete != (test.copied == "") {
+			wantIncomplete := "the run's log is incomplete: Nomad copied 0 of " + strconv.Itoa(len(output)) + " bytes\n"
+			if incomplete := strings.Contains(string(message), wantIncomplete); incomplete != test.wantLogError {
 				t.Errorf("stderr = %q", message)
 			}
 			if took < test.least || took > test.most {
@@ -288,7 +300,7 @@ func TestSupervisorCountsTheOutputAndWaitsForItsCopy(t *testing.T) {
 // While the supervisor waits for the copy of the log, something can kill it, for
 // example Nomad at its own time limit. How the run ended is on record by then.
 func TestTheEndOfARunIsOnRecordBeforeTheWaitForItsLog(t *testing.T) {
-	container := newSupervisorContainer(t, "#!/bin/sh\nexit 3\n")
+	container := newSupervisorContainer(t, "#!/bin/sh\necho text\nexit 3\n") // without a text there is no log to wait for
 	allocation := filepath.Join(container.rootDir, "alloc")
 	if err := os.MkdirAll(filepath.Join(allocation, "logs"), 0o755); err != nil {
 		t.Fatal(err)
@@ -333,7 +345,7 @@ func waitForRunningLog(t *testing.T, stack *submitStack, runID string, want stri
 	deadline := time.Now().Add(60 * time.Second)
 	for {
 		response := executionLogsRequestWithCaller(t, stack, runID, "operator/local")
-		body := workloadOutput(string(mustReadBody(t, response.Body)))
+		body := string(mustReadBody(t, response.Body))
 		_ = response.Body.Close()
 		if response.StatusCode == http.StatusOK && body == want {
 			if complete := response.Header.Get(admission.LogsHeaderComplete); complete != "false" {
@@ -346,15 +358,6 @@ func waitForRunningLog(t *testing.T, stack *submitStack, runID string, want stri
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-}
-
-// workloadOutput is log without the lines that ES's own programs print before
-// the workload starts.
-func workloadOutput(log string) string {
-	for strings.HasPrefix(log, "RUNTIME-") {
-		_, log, _ = strings.Cut(log, "\n")
-	}
-	return log
 }
 
 func requireRunLog(t *testing.T, stack *submitStack, runID string, query string, complete string) string {
@@ -378,5 +381,5 @@ func requireRunLog(t *testing.T, stack *submitStack, runID string, query string,
 	if got := response.Header.Get(admission.LogsHeaderComplete); got != complete {
 		t.Fatalf("logs%s: complete = %q, want %q", query, got, complete)
 	}
-	return workloadOutput(body)
+	return body
 }

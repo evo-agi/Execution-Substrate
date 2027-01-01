@@ -305,15 +305,16 @@ def start_until_ready(binary, endpoint, audience):
                 "EXEC_WORKLOAD_VAULT_JWT_AUDIENCE": audience,
             },
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE,
             text=True,
         )
         output = []
-        for line in helper.stdout:
+        for line in helper.stderr:
             output.append(line.rstrip("\n"))
             if line.startswith("RUNTIME-HELPER-READY "):
                 return helper, earlier, output
         helper.wait()
+        output.extend(helper.stdout.read().splitlines())
         if "initial jwt-svid fetch failed" not in "\n".join(output) or time.monotonic() >= deadline:
             return helper, earlier, output
         earlier.append(output[-1] if output else "")
@@ -344,8 +345,9 @@ try:
     if result["ready"]:
         result["response"] = ask_endpoint(endpoint)
         helper.send_signal(signal.SIGTERM)
-        rest, _ = helper.communicate(timeout=15)
-        output.extend(rest.splitlines())
+        remaining_stdout, remaining_stderr = helper.communicate(timeout=60)
+        result["stdout"] = remaining_stdout
+        output.extend(remaining_stderr.splitlines())
     result["exit_code"] = helper.returncode
     print(json.dumps(result))
 finally:
@@ -412,6 +414,7 @@ func assertRuntimeHelperFetchesJWTSVIDFromSPIREAgent(t *testing.T, rootDir strin
 		Ready           bool     `json:"ready"`
 		ExitCode        int      `json:"exit_code"`
 		Output          []string `json:"output"`
+		Stdout          string   `json:"stdout"`
 		Response        struct {
 			JWT       string `json:"jwt"`
 			ExpiresAt string `json:"expires_at"`
@@ -430,6 +433,9 @@ func assertRuntimeHelperFetchesJWTSVIDFromSPIREAgent(t *testing.T, rootDir strin
 	}
 	if result.ExitCode != 0 {
 		t.Fatalf("runtime helper exited %d after SIGTERM, want 0:\n%s", result.ExitCode, helperOutput)
+	}
+	if result.Stdout != "" {
+		t.Fatalf("runtime helper wrote to standard output: %q", result.Stdout)
 	}
 	if result.Response.Error != "" || result.Response.JWT == "" {
 		t.Fatalf("runtime helper endpoint answered error=%q jwt-empty=%t:\n%s", result.Response.Error, result.Response.JWT == "", helperOutput)

@@ -594,6 +594,42 @@ func TestStatusVanishedAllocationHTTPRawBody(t *testing.T) {
 	assertVanishedAllocationTwoRequests(t, recorder)
 }
 
+func TestStatusPendingAllocationHTTPRawBody(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/job/" + testVanishedAllocationJobID:
+			_, _ = w.Write([]byte(`{"ID":"` + testVanishedAllocationJobID + `","Status":"running","ModifyIndex":11,` +
+				`"Meta":{"execution_substrate.run_submitter":"` + testVanishedAllocationCaller + `"}}`))
+		case testVanishedAllocationListPath:
+			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ClientStatus":"pending","ModifyIndex":4,` +
+				`"TaskStates":{"task":{"State":"pending","Events":[{"Type":"Received"}]}}}]`))
+		default:
+			t.Errorf("unexpected pending allocation Nomad path %q", r.URL.Path)
+			http.Error(w, "unexpected path", http.StatusInternalServerError)
+		}
+	})
+	service, _, _ := newVanishedAllocationService(t, handler)
+	server := esapi.NewServer(service, "bootstrap", []string{testVanishedAllocationCallerPath}, func() bool { return true })
+	credential := callerauthtest.IssueCredential(t, callerauthtest.RuntimeIssuer, callerauthtest.LeafProfile{},
+		testVanishedAllocationCaller)
+	response := callerauthtest.ServeConnection(t, server.Handler(), http.MethodGet,
+		"/v1/executions/"+testVanishedAllocationRunID+"/status", "", credential)
+	if response.Code != http.StatusOK {
+		t.Fatalf("pending allocation HTTP status = %d body=%q", response.Code, response.Body.String())
+	}
+	hasher := sha256.New()
+	_, _ = hasher.Write([]byte("nomad-lifecycle-projection/v1\n11\n4\n"))
+	revision := hex.EncodeToString(hasher.Sum(nil))
+	wantBody := `{"success":true,"run_id":"` + testVanishedAllocationRunID + `","status":"submitted",` +
+		`"lifecycle_projection":{"source":"nomad","revision":"` + revision + `"},` +
+		`"outcome_evidence":{"source":"nomad","observation":"nomad_task_state_projection",` +
+		`"lifecycle_projection":{"source":"nomad","revision":"` + revision + `"},` +
+		`"provider_terminal_observed":false},"terminal":false}` + "\n"
+	if got := response.Body.String(); got != wantBody {
+		t.Fatalf("pending allocation raw status body = %q, want %q", got, wantBody)
+	}
+}
+
 func TestResultVanishedAllocationDeadJobRetainsStagedResultAndReusesKeptResult(t *testing.T) {
 	recorder := &testVanishedAllocationRequestRecorder{}
 	handler := testVanishedAllocationNomadHandler(t, "dead", http.StatusOK, recorder)

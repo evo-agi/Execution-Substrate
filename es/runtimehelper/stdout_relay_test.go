@@ -159,6 +159,70 @@ func (output *brokenOutput) Read([]byte) (int, error) {
 
 func (*brokenOutput) Close() error { return nil }
 
+// stepOutput returns its reads one after the other.
+type stepOutput []struct {
+	data string
+	err  error
+}
+
+func (output *stepOutput) Read(buffer []byte) (int, error) {
+	step := (*output)[0]
+	*output = (*output)[1:]
+	return copy(buffer, step.data), step.err
+}
+
+func (*stepOutput) Close() error { return nil }
+
+// A read that returns no bytes and no error does not end the copy or lose what
+// comes after it.
+func TestRelayGoesOnAfterAReadOfNoBytes(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := reader.Close(); err != nil {
+			t.Errorf("close reader: %v", err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Errorf("close writer: %v", err)
+		}
+	})
+	target, err := os.CreateTemp(t.TempDir(), "target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := target.Close(); err != nil {
+			t.Errorf("close target: %v", err)
+		}
+	})
+	const want = "one\ntwo\n"
+	output := stepOutput{
+		{data: "one\n"},
+		{data: ""},
+		{data: "two\n"},
+		{err: io.EOF},
+	}
+	relay := &stdoutRelay{writer: writer, reader: reader, output: &output, target: target, log: runlog.NewDockerLog()}
+	if err := relay.copyOutput(); !errors.Is(err, io.EOF) {
+		t.Fatalf("copyOutput = %v, want %v", err, io.EOF)
+	}
+	if _, err := target.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want {
+		t.Fatalf("the target holds %q, want %q", got, want)
+	}
+	if sum := relay.log.End(); sum != sumOf(want) {
+		t.Fatalf("the log is %+v, want %+v", sum, sumOf(want))
+	}
+}
+
 // A relay that cannot read everything says so: what it has is then not all that
 // the run printed.
 func TestRelaySaysWhenItCannotReadEverything(t *testing.T) {
@@ -353,6 +417,35 @@ func TestSupervisorLeavesTheRecordAndWaitsForNomadsCopy(t *testing.T) {
 	entries, err := filepath.Glob(filepath.Join(platformDir, "stdout-record*"))
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("the platform folder holds %q (%v)", entries, err)
+	}
+}
+
+// A run that prints nothing still has a whole log: its record is the sum of no
+// bytes, and Nomad's empty copy of it matches.
+func TestSupervisorCountsAnEmptyRunAsComplete(t *testing.T) {
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	for _, test := range []struct {
+		name string
+		copy bool
+	}{
+		{name: "no copy of the log", copy: false},
+		{name: "an empty copy of the log", copy: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, platformDir := newPostWorkloadNormalizationFixture(t, "run-0123456789abcdef")
+			folder := nomadLogFolder(t)
+			if test.copy {
+				appendTo(t, filepath.Join(folder, "task.stdout.0"), "")
+			}
+			if err := finishRunLog(finishedRelay(t, ""), platformDir, false, nil); err != nil {
+				t.Fatal(err)
+			}
+			want, err := json.Marshal(stdoutRecordOf(""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireFile(t, filepath.Join(platformDir, "stdout-record.json"), string(want)+"\n", 0o640)
+		})
 	}
 }
 
@@ -695,5 +788,54 @@ func TestSupervisorDoesNotWaitForALogOverTheLimit(t *testing.T) {
 	}
 	if err := json.Unmarshal(content, &record); err != nil || record.Log.Bytes != runlog.MaximumBytes+1 {
 		t.Fatalf("record %s (%v)", content, err)
+	}
+}
+
+// ES returns a log of exactly its limit, so the run waits for Nomad's copy of
+// it to finish.
+func TestSupervisorWaitsForALogAtTheLimit(t *testing.T) {
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	_, platformDir := newPostWorkloadNormalizationFixture(t, "run-0123456789abcdef")
+	folder := nomadLogFolder(t)
+	output := strings.Repeat("x", runlog.MaximumBytes)
+	want := sumOf(output)
+	relay := finishedRelay(t, output)
+	recordPath := filepath.Join(platformDir, "stdout-record.json")
+	copied := make(chan struct{})
+	t.Cleanup(func() { <-copied })
+	go func() {
+		defer close(copied)
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			if _, err := os.Lstat(recordPath); err == nil {
+				break
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+		appendTo(t, filepath.Join(folder, "task.stdout.0"), output)
+	}()
+	if err := finishRunLog(relay, platformDir, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(filepath.Join(folder, "task.stdout.0"))
+	if err != nil {
+		t.Fatalf("the supervisor did not wait for Nomad's copy: %v", err)
+	}
+	tally := runlog.NewTally()
+	if _, err := io.Copy(tally, file); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := tally.Sum(); got != want {
+		t.Fatalf("Nomad's copy is %+v, want %+v", got, want)
+	}
+	content, err := os.ReadFile(recordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record runlog.Record
+	if err := json.Unmarshal(content, &record); err != nil || record.Log != want {
+		t.Fatalf("record %s (%v), want log %+v", content, err, want)
 	}
 }

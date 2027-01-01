@@ -105,6 +105,32 @@ func TestLogsAreCompleteOrSayThatTheyAreNot(t *testing.T) {
 			change(t, filepath.Join(stagingRoot, testLogRunID, "run", "platform", "stdout-record.json"))
 		}
 	}
+	rewrite := func(edit func(*runlog.Record)) func(*testing.T, string) {
+		return changed(func(t *testing.T, path string) {
+			content, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var record runlog.Record
+			if err := json.Unmarshal(content, &record); err != nil {
+				t.Fatal(err)
+			}
+			edit(&record)
+			content, err = json.Marshal(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, content, 0o640); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	wrongLength := rewrite(func(record *runlog.Record) {
+		record.Log.Bytes++
+	})
+	capitalSHA := rewrite(func(record *runlog.Record) {
+		record.Log.SHA256 = strings.ToUpper(record.Log.SHA256)
+	})
 	chmod := func(mode os.FileMode) func(*testing.T, string) {
 		return changed(func(t *testing.T, path string) {
 			if err := os.Chmod(path, mode); err != nil {
@@ -143,6 +169,8 @@ func TestLogsAreCompleteOrSayThatTheyAreNot(t *testing.T) {
 		{name: "a byte that Docker replaced", log: "one\ntwo\ufffd\nthree\n", record: leave(testLogRunID, "alloc-1", "one\ntwo\xff\nthree\n"), complete: true},
 		{name: "characters are missing from a log that Docker made longer", log: "\ufffd\ufffd\n", record: leave(testLogRunID, "alloc-1", "\xff東\xff\n"), refusal: missing},
 		{name: "other characters", log: "東\n", record: leave(testLogRunID, "alloc-1", "京\n"), refusal: missing},
+		{name: "the right SHA-256 and a wrong length", log: printed, record: wrongLength, refusal: missing},
+		{name: "the right SHA-256 in capital letters", log: printed, record: capitalSHA, refusal: missing},
 		{name: "the end is missing", log: "one\ntwo\n", record: record, refusal: missing},
 		{name: "the middle is missing", log: "one\nthree\n", record: record, refusal: missing},
 		{name: "the start is missing", log: "two\nthree\n", record: record, refusal: missing},
