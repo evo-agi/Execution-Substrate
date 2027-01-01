@@ -119,17 +119,17 @@ runs in progress too, and what they have spent stays spent.
   request off, also when the connection from the run stays open. Section 6 says
   what the request then costs.
 - An add-on can have 256 questions open at ES. So MAGS can have a question
-  waiting for at most that many runs at the same time, and for fewer on one
-  scope, which takes 64 connections (section 5). It works for at most two
+  waiting for at most that many runs at the same time. It works for at most two
   identities of one run at a time, so one run keeps at most two questions
   waiting. Beside them come short ones: about a value that MAGS does not know
   yet (section 5 limits how many), and about a run whose last answer is older
   than 15 seconds while its question is still waiting. A question that is
-  waiting when the last request of a run ends goes on, and keeps its place. When
-  all 256 places are taken, ES has none for the next question, whichever run it
-  is about, and MAGS goes on as if ES had not answered (section 3). With a low
-  `max_answer_age_seconds`, 0 included, that can cut off what is in progress for
-  the run.
+  waiting when the last request of a run ends goes on, and keeps its place. So
+  the limit of connections for one scope (section 5) does not limit these
+  questions, and the runs of one scope can take all 256 places. Then ES has none
+  for the next question, whichever run it is about, and MAGS goes on as if ES
+  had not answered (section 3). With a low `max_answer_age_seconds`, 0 included,
+  that can cut off what is in progress for the run.
 - MAGS serves a run at one address only (`.docs/system_overview/addons.md`,
   section 7, rule 8): that of the request with which it begins the ledger of the
   run, or first tries to. The first line of the ledger keeps it. A request with
@@ -158,7 +158,9 @@ runs in progress too, and what they have spent stays spent.
 
 MAGS takes these steps in this order, and stops at the first that fails:
 
-1. It finds out which run is calling, and that the run may go on (section 4).
+1. It finds out which run is calling, that the run may go on (section 4), that
+   MAGS can read or begin its ledger, that its budget has not ended (section 6),
+   and that it has at most 8 requests in progress, this one included.
 2. It accepts only the methods, paths and query strings on the closed list of
    the model API.
 3. It reads the whole body, which must be a single JSON object in valid UTF-8
@@ -357,11 +359,12 @@ comes from an address outside the scope's own network.
   it does not say. So an answer with an error, such as `429` or `529`, costs
   the full reservation, and an agent that keeps trying can use up its cap.
 - **Stop on surprise.** When a charge is above its reservation, or the answer
-  names a price the table does not hold, the bound was wrong, and the budget
-  ends at once. Such a price is another model than the one asked for, another
-  speed, service tier or region, a tool that the vendor ran, or a cache time
-  that the table lacks. A dated version of the model asked for is that model.
-  Requests already sent run to their end and are charged.
+  names a price the table does not hold, the bound was wrong. The budget then
+  ends when that answer ends. Until then the run can send further requests. Such
+  a price is another model than the one asked for, another speed, service tier
+  or region, a tool that the vendor ran, or a cache time that the table lacks. A
+  dated version of the model asked for is that model. Requests that are out when
+  the budget ends run to their own end and are charged.
 - **One run, one budget.** The ledger goes by the run ID that ES names, so a
   run has one budget however many identities of its own it shows. A budget that
   has ended stays ended.
@@ -401,8 +404,9 @@ second cap, because a bill can pass it.
 
 The ledger is also the access record. It is a file of JSON lines. The first
 line names the format, the run, its address, its scope and its end. A request
-that goes out has one line when it is reserved and one when it ends, and a
-request that MAGS refuses has one line:
+with a reservation has one line when it is reserved and one when it ends, also
+when nothing could be sent. A request that MAGS refuses before that has one
+line:
 
 ```jsonl
 {"schema":{"name":"model-access-governance.spend-ledger","version":"v1"},"run":{"id":"run-0123456789abcdef","address":"10.0.0.7"},"scope":"anthropic-coding","expires_at":"2027-01-02T16:04:05Z"}

@@ -247,11 +247,11 @@ add-on tests them.
 8. It serves a run at one network address only: that of the request with which
    it begins its record of the run, or first tries to. It keeps that address in
    the record, so that from the first record on a restart changes nothing, and
-   refuses the identity from every other address until the run ends. It compares
-   the address before it counts anything for the run. A runtime gives a run one
-   address for as long as it lasts (`.docs/system_overview/egress_lanes.md`,
-   section 4, item 3). Should it change all the same, the add-on refuses the run
-   from then on and says why.
+   refuses the identity from every other address until the run ends. Once it
+   can read or begin that record, it compares the address before it counts
+   anything for the run. A runtime gives a run one address for as long as it
+   lasts (`.docs/system_overview/egress_lanes.md`, section 4, item 3). Should it
+   change all the same, the add-on refuses the run from then on and says why.
 
 ## 8. What ES does not take on
 
