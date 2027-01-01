@@ -245,7 +245,7 @@ It asks for the secret first and then for the unseal key, and shows neither. Rig
 the secret mags/agent-runs is stored, 108 characters
 ```
 
-Compare the number of characters with that of the key. To replace the key later, run the same command with the new one: MAGS uses it from its next request on. To take the key away, run it with `delete-secret` in place of `put-secret`: MAGS then refuses its runs. A key that somebody else may have read has to be disabled where it was made, because a copy of it still works there.
+Compare the number of characters with that of the key. To replace the key later, run the same command with the new one: while Vault answers, MAGS uses it from its next request on. To take the key away, run it with `delete-secret` in place of `put-secret`: once Vault has told MAGS that the key is gone, MAGS refuses its runs. While Vault is sealed or stopped, MAGS goes on with the key that it read last. A key that somebody else may have read has to be disabled where it was made, because a copy of it still works there.
 
 To take the add-on away again, stop it first. Then this deletes its role, its secrets and its files for Vault, also after a wrong name in the first command:
 

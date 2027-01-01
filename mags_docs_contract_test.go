@@ -41,12 +41,12 @@ var magsConfigurationText = []string{
 	"### Vendor keys",
 	"- The key is an API key that starts with `sk-ant-api`. MAGS refuses the token of a subscription login.",
 	"- The operator puts it into the store. In Vault it is the field `value` of the secret `<role>/<key_name>` in the engine `secrets/`, such as `mags/agent-runs` ([secret_store.md](secret_store.md#6-vault)). MAGS's role may read that folder and nothing else. `scripts/vault_setup.sh configure --addon mags` makes this role, and `scripts/vault_setup.sh put-secret mags/agent-runs` asks for the key and stores it.",
-	"- To replace a key, store the new one under the same name. MAGS needs no restart: the new key serves every request that starts after that.",
-	"- To take a key away, delete the secret, with `scripts/vault_setup.sh delete-secret mags/agent-runs`. MAGS then refuses every request that needs it with `vendor_key_unavailable`, and says that it is not ready.",
+	"- To replace a key, store the new one under the same name. MAGS needs no restart: while the store answers, the new key serves every request that starts after that.",
+	"- To take a key away, delete the secret, with `scripts/vault_setup.sh delete-secret mags/agent-runs`. Once the store has told MAGS that it is gone, MAGS refuses every request that needs it with `vendor_key_unavailable`, and says that it is not ready. While the store is unavailable, MAGS goes on with the key that it read last. So also end a key at the vendor.",
 	"- There is no file, variable or command that gives MAGS a key.",
 	"### How much `state.max_bytes` must allow",
 	"A run may write a ledger of up to 40 MiB, so MAGS counts that much for each run whose `expires_at` has not passed. It counts the real size for each other run. It begins no new ledger, and refuses that run with `spend_record_unavailable`, when the total would pass `state.max_bytes` or the disk has no room for 40 MiB more. While one more would not fit, MAGS says that it is not ready. For example, 4 GiB is room for about 100 runs at the same time.",
-	"- MAGS deletes nothing. Remove the file `<state.dir>/<run ID>.jsonl` only after the `expires_at` in its first line. Until then the run would get its cap once more.",
+	"- MAGS deletes no ledger. Remove the file `<state.dir>/<run ID>.jsonl` only after the `expires_at` in its first line. Without it, the run can get its cap once more after a restart of MAGS.",
 	"- After a restart or a failed write MAGS writes a run's ledger anew before it goes on, so for a moment that ledger is there twice. Leave that room on the disk.",
 }
 

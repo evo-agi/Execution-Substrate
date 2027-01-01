@@ -40,7 +40,7 @@ func TestTheLimitsOnTheContractPage(t *testing.T) {
 
 	testutil.ContainsAll(t, page, testutil.Read(t, page),
 		"| Requests at the same time for one run | 8 |",
-		"| Requests of one run that MAGS counts, refused ones included | 10,000, then its budget ends |",
+		"| Requests of one run with a line in its ledger, refused ones included | 10,000, then its budget ends |",
 		"| One line of a ledger | 2 KiB |",
 	)
 	if MaxConcurrentRequests != 8 || MaxRequests != 10_000 || MaxLineBytes != 2<<10 {
