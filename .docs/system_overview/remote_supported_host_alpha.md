@@ -8840,30 +8840,41 @@ any of these settings, and an `es.json` that `drop-retired-settings` refuses. It
 keeps the file's owner, group and mode, and it restarts nothing. It makes no
 backup: `drop-retired-settings` takes the settings out again.
 
-With that older ES every run on `static-script/default` has the shared identity
-again, whoever submits it. One whose network reaches the workload-zone Vault
-can log in there and read whatever any other such run can. This is the one
-exception to the rule that going back gives nobody, and no run, more than they
-have now. So whoever was let in since goes out of `es.json` first. The command
-refuses while `es.json` has an allowlist entry, a workload grant or an egress
-lane that the older file does not have exactly so, and names it. One that was
-only made narrower counts too. The command sees only `es.json`. A caller that
-got its certificate since, under an entry that both files have, does not show
-there: take that entry out too. Take a user name out with the user identity
-helper's `revoke`, and the rest by hand. Where one of them has to stay, keep
-the current ES.
+Going back to that older ES gives more than the current ES does:
+
+- Every run on `static-script/default` has the shared identity again, whoever
+  submits it. One whose network reaches the workload-zone Vault can log in
+  there and read whatever any other such run can.
+- An ES from before the run submitter rule
+  (`.docs/execution_lifecycle/contracts.md` section 4) answers every run to
+  every allowed caller, so each of them can see and stop the others' runs.
+- It lacks every other limit that a later ES added. For example, an ES that
+  does not ask EGS at each request reads the revoked artifacts only when it
+  starts, so a later revocation takes effect only once ES restarts too.
+
+So take every caller who may not have that out of `es.json` first. Whoever was
+let in since always goes out. The command refuses while `es.json` has an
+allowlist entry, a workload grant or an egress lane that the older file does
+not have exactly so, and names up to five of them. One that was only made
+narrower counts too. The command sees only `es.json`. A caller that got its
+certificate since, under an entry that both files have, does not show there:
+take that entry out too. Take a user name out with the user identity helper's
+`revoke`, and the rest by hand. Where one of them has to stay, keep the current
+ES. To keep the current ES after this command, run `drop-retired-settings`
+again.
 
 An older ES refuses a setting that it does not know, and does not start. Do not
 take only that setting out of `es.json`: it can be a limit, and the older ES
 would then run without it. Take out with it whatever it limits, such as a
 caller, a grant or a client CA, and put nothing in its place. Apart from the
-shared identity, nobody may be allowed more than the current `es.json` allows;
-where that is not possible, keep the current ES. One case is an ES from before
-`security.namespace_issuers`: without that setting it accepts a certificate for
-the operator that the user CA signed. For such an ES, first revoke every user
-name and run `revoke --remove-ca` ("ES upgrade rollback interaction" above),
-and only then `put-back-identity-settings`. `revoke --remove-ca` takes the user
-CA out of ES's client CA file, and then its binding out of `es.json`.
+shared identity, the changed file may allow nobody more than the current one
+does; where that is not possible, keep the current ES. One case is an ES from
+before `security.namespace_issuers`: without that setting it accepts a
+certificate for the operator that the user CA signed. For such an ES, first
+revoke every user name and run `revoke --remove-ca` ("ES upgrade rollback
+interaction" above), and only then `put-back-identity-settings`.
+`revoke --remove-ca` takes the user CA out of ES's client CA file, and then its
+binding out of `es.json`.
 
 `migrate-config`, the step of `apply` that writes the grants, changes nothing
 in an `es.json` that already reaches Nomad over HTTPS: it refuses one that
