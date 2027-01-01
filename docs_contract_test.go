@@ -753,8 +753,9 @@ func TestMountAndRequestStringLimitsAreDocumented(t *testing.T) {
 			"Each `argv` element and each environment entry (the key, an equals sign and the value) is at most 131,071 bytes, the longest single argument or environment entry with which Linux starts a program (`MAX_ARG_STRLEN`, 32 pages of 4 KiB, less the closing NUL).",
 			"ES refuses a longer one with `400 invalid_request` before anything is staged or sent, because Nomad would take the run and it could never start.",
 			"Larger data goes in a mount.",
-			"each target path at most 1,024 bytes long, and each name in it at most 255 bytes, the longest name Linux creates.",
-			"The whole path is held far below the 4,095 bytes Linux takes, because Docker creates the target below the container's root folder on the host, whose own path counts too, and the workload opens files below the target.",
+			"each target path at most 512 bytes long, and each name in it at most 255 bytes, the longest name Linux creates.",
+			"The whole path is held far below the 4,095 bytes Linux takes, because Docker creates the target below the container's root folder on the host, whose own path counts too, and the workload opens files below the target. " +
+				"The record of admission decisions names target paths too (section 5C).",
 			"Each expected child is then checked descriptor-relative and no-follow for type, device, retained identity, owner/group, mode, and link-count policy.",
 			"The revalidation walks down from the run root and opens each directory by its name in the parent it still holds, never again from the root, so its work is linear in the staged files and folders however deep they are.",
 			"It holds one descriptor for each directory on its current path and none for siblings.",
@@ -781,20 +782,21 @@ func TestMountAndRequestStringLimitsAreDocumented(t *testing.T) {
 			"No global concurrency/capacity budget is selected.",
 			"Oversize material, unstable files, invalid roots, unavailable filesystem capabilities, malformed archives and unsafe links now reject.",
 			"- `invocation.output_id` is required and is at most 256 bytes. ES refuses a longer one with `400 invalid_request` before it reads the artifact. Nomad puts it, as job meta, in the environment of the run's processes, so with one longer than Linux takes there Nomad would take the run and it could never start.",
-			"| Nomad submission failed | `503` | `submission_failed` | | Request ended while ES resolved the run, checked Nomad's access control, or staged or checked the run's files, and no refusal of a step stands (below) | `500` | `submission_failed` |",
-			"| The caller left while ES resolved the run, checked Nomad's access control, or staged or checked the run's files | `500` | `submission_failed` | `the request ended before ES sent the run to Nomad, so no run was started: submit again` |",
-			"| The Submit ran out of time while ES staged or checked the run's files, or earlier, when the step that ran gave no refusal | `500` | `submission_failed` | `ES ran out of time before it sent the run to Nomad, so no run was started: submit again, with fewer files in the mounts if this repeats` |",
-			"| The caller sent more while ES resolved the run, checked Nomad's access control, or staged or checked the run's files | `500` | `submission_failed` | `more data arrived on the connection before ES answered, so no run was started: submit again, and send nothing more until the answer arrives` |",
+			"| Nomad submission failed | `503` | `submission_failed` | | Request ended while ES resolved the run, checked Nomad's access control, stored the run's admit or a newer trust floor, or staged or checked the run's files, and no refusal of a step stands (below) | `500` | `submission_failed` |",
+			"| The caller left while ES resolved the run, checked Nomad's access control, stored the run's admit or a newer trust floor, or staged or checked the run's files | `500` | `submission_failed` | `the request ended before ES sent the run to Nomad, so no run was started: submit again` |",
+			"| The Submit ran out of time while ES staged or checked the run's files, or at another step before ES sent the job to Nomad, when that step gave no refusal | `500` | `submission_failed` | `ES ran out of time before it sent the run to Nomad, so no run was started: submit again, with fewer files in the mounts if this repeats` |",
+			"| The caller sent more while ES resolved the run, checked Nomad's access control, stored the run's admit or a newer trust floor, or staged or checked the run's files | `500` | `submission_failed` | `more data arrived on the connection before ES answered, so no run was started: submit again, and send nothing more until the answer arrives` |",
 			"A Submit ends before ES has answered it in three cases: - Its caller closes the connection, for example at the caller's own time limit. - Four fifths of `http.write_timeout_seconds` have passed since ES read the request's headers: 4 seconds with the 5 of the generated configurations. After the whole write timeout ES's HTTP server closes the connection without an answer. - More data arrives on the connection after the request. From then on ES's HTTP server no longer notices that the caller leaves. Data that arrives together with the end of the request can go unnoticed. It then ends nothing, and ES's HTTP server still notices that the caller leaves.",
 			"Once it has ended, ES stages no further mount entry and checks no further directory, reads no further trust model and sends no job to Nomad.",
 			"The run root stays, like that of every other failed submission.",
-			"A Submit that ends while ES resolves the run, checks Nomad's access control, or stages or checks the run's files gets the `500` `submission_failed` answer for its cause above, and no run was started.",
-			"Two refusals stand instead: one that came before the end of the request, and, when the time limit ended it, the one of the step that ran then.",
+			"A Submit that ends while ES resolves the run, checks Nomad's access control, stores the run's admit (section 5C), or stages or checks the run's files gets the `500` `submission_failed` answer for its cause above, and no run was started.",
+			"Two refusals stand instead: one that came before the end of the request, and, when the time limit ended it, the one of the step that ran then. When ES cannot store its decision, it answers `503` `decision_record_unavailable` instead, as section 5C says.",
 			"If the limit cut off a request to EGS, ARS or Nomad's access control, that is the refusal ES gives whenever this request fails: for example `503` `trust_model_unavailable` for EGS, and `403` `admission_policy_input_unavailable` for the payload that the admission policy reads from ARS. No run was started then either.",
 			"One that ends while ES reads the second trust model, after it stages and checks the files, gets `503` `trust_model_unavailable`, and no run was started.",
+			"One that ends while ES stores a newer trust floor from that read gets the refusal of the read, when ES could not store the floor or the newer lists refuse an artifact or a signer, and otherwise one of the three `500` messages above. No run was started in either case.",
 			"One that ends while ES waits for Nomad's answer to the job gets `503` `execution submission failed`, like every submission Nomad did not confirm: the run may have started.",
 			"A Prepare ends only when its caller closes the connection.",
-			"| Submit ended while ES resolved the run, checked Nomad's access control, or staged or checked the run's files, and no refusal of a step stands | `:submit` | `500` | JSON | `submission_failed`; no run was started |",
+			"| Submit ended while ES resolved the run, checked Nomad's access control, stored the run's admit or a newer trust floor, or staged or checked the run's files, and no refusal of a step stands | `:submit` | `500` | JSON | `submission_failed`; no run was started |",
 			"This structural repair preserves repeated directories, implicit-parent completion, normalized-alias behavior, duplicate/file-directory/ancestor refusals, entry order, and all existing compressed, body, aggregate, and complete decompressed-stream limits.",
 			"The ledger also says how many files and folders a name creates, which is what the file-and-folder limit in section 6 counts, so ES keeps no second index for it.",
 			"Reachable PAX/GNU deep/shared-prefix fixtures and the exact 32,768-header EOF boundary instrument real production probe, comparison, lookup, allocation, and commit sites.",
@@ -805,7 +807,7 @@ func TestMountAndRequestStringLimitsAreDocumented(t *testing.T) {
 			"The exact reachable suite covers namespace/error semantics, 32,768 EOF-terminated empty headers at the 16-MiB boundary with the 4,096 file-and-folder limit raised for the measurement, PAX/GNU names at the deepest path and longest names ES admits, their refusal above that, shared-prefix names, and separately labeled dependency refusals above the pinned reader's hidden special-file limit.",
 		}},
 		{path: ".docs/execution_lifecycle/implementation.md", sentences: []string{
-			"target paths of at most 1,024 bytes, in names of at most 255 bytes",
+			"target paths of at most 512 bytes, in names of at most 255 bytes",
 			"preserves PAX local-header and GNU long-name support under the stream budget",
 			"refuses a path of more than 64 names or a name of more than 255 bytes before the namespace ledger sees it, and stops at the entry that brings all mounts of the request above 4,096 files and folders; the ledger's probe says how many of them each entry creates",
 			"Revalidation keeps a directory's identity descriptor separate, opens a fresh independent no-follow open-file description at `\".\"`, proves the fresh description identifies the expected directory, and uses that fresh description directly as the enumeration stream.",
@@ -837,7 +839,7 @@ func TestMountAndRequestStringLimitsAreDocumented(t *testing.T) {
 			"All mounts of a request together hold at most 4,096 files and folders, counting folders that only a path names, and an entry that names a folder again once more.",
 			"A path in a mount archive has at most 64 names of at most 255 bytes.",
 			"A change to this work keeps staging and handoff validation linear in the files and folders, and bounds any new cost that grows with depth.",
-			"A mount target is at most 1,024 bytes long, in names of at most 255 bytes.",
+			"A mount target is at most 512 bytes long, in names of at most 255 bytes.",
 			"One `argv` element, and one environment key with its equals sign and value, is at most 131,071 bytes, the most Linux starts a program with.",
 			"ES stops staging and checking once a Submit has ended, and then starts no run.",
 			"A Submit ends when its caller leaves or sends more on the connection, and at four fifths of `http.write_timeout_seconds`, so ES sends no run to Nomad once it can tell that the caller will not get the answer.",
@@ -849,7 +851,7 @@ func TestMountAndRequestStringLimitsAreDocumented(t *testing.T) {
 		{path: ".docs/system_overview/contracts.md", sentences: []string{
 			"Each `argv` element and each mount `target_path` must also be in Unicode Normalization Form C, hold only code points assigned in the Unicode version of ES's normalization tables and not begin with a byte order mark, because Nomad's client would pass it on in another form (`.docs/execution_lifecycle/contracts.md`).",
 			"Each `argv` element, and each `env` key with its equals sign and value, is at most 131,071 bytes, the most Linux starts a program with.",
-			"at a target path of at most 1,024 bytes, in names of at most 255 bytes",
+			"at a target path of at most 512 bytes, in names of at most 255 bytes",
 			"All mounts of a request together hold at most 4,096 files and folders, and a path in a mount archive has at most 64 names of at most 255 bytes (`.docs/execution_lifecycle/contracts.md`, \"Tranche A resource and filesystem custody contract\").",
 			"- `internal/callerauth` owns caller authentication only, including the namespace issuer rule, and, because it alone reads ES's accepted connections, tells ES when a caller sends more before its request is answered.",
 		}},
@@ -3355,7 +3357,7 @@ func TestReliableSubmitPublicOptInAndVersioningDocsContract(t *testing.T) {
 	)
 	assertContainsAll(t, "current submit handler source", serverSource,
 		"func (s *Server) handleSubmit",
-		"ctx, request, ok := s.decodeAuthorizedExecutionRequest(w, r)",
+		"ctx, request, ok := s.decodeAuthorizedExecutionRequest(w, r.WithContext(submitCtx), admission.OperationSubmit)",
 		"result, err := s.service.Submit(ctx, request)",
 	)
 	assertContainsAll(t, "current schema version default source", serviceSource,
@@ -14465,7 +14467,7 @@ func operationalV1RemovalRule(owner string) bool {
 func operationalAdmissionOutcomeRule(owner string) bool {
 	return strings.Contains(owner, "| Retained original: signer not allowed or revoked, artifact revoked, built-in policy denies | `OperationalDenied` | No |") &&
 		strings.Contains(owner, "| Retained evidence does not verify under the current verifier | `OperationalDenied`.") &&
-		strings.Contains(owner, "| First delivery that ordinary resolution refuses, whatever the cause: the rules, an unsupported request or an unavailable dependency | `OperationalUnavailable`. Nothing is stored. | No |") &&
+		strings.Contains(owner, "| First delivery that ordinary resolution refuses, whatever the cause: the rules, an unsupported request or an unavailable dependency | `OperationalUnavailable`. No claim is stored. | No |") &&
 		strings.Contains(owner, "| The context of the call has ended and the admission returned no refusal of its own in this call | `OperationalCanceled`. `OperationalTimeout` where the deadline of the call passes while the provider is asked about the job (below) | No, except while a durable marker is reconciled, where the stored run is returned (below) |") &&
 		strings.Contains(owner, "When the deadline of the call passes while the provider\nis asked about the job, the exchange reports `OperationalTimeout`") &&
 		strings.Contains(owner, "the result is the same\nambiguous one with the run") &&
@@ -14984,7 +14986,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2Contract(t *testing.T) {
 		}
 	}
 
-	wantIDs := []string{"CP-ROLLBACK", "CP-EPOCH", "CP-POLICY-CUSTODY", "CP-NATIVE", "CP-RELEASE", "CP-NOMAD-ACL", "CP-PUBLIC-MAPPING"}
+	wantIDs := []string{"CP-ROLLBACK", "CP-EPOCH", "CP-POLICY-CUSTODY", "CP-NATIVE", "CP-RELEASE", "CP-NOMAD-ACL", "CP-PUBLIC-MAPPING", "CP-DECISION-RECORD"}
 	docIDs := operationalCommissioningPrerequisiteIDs(owner)
 	gateIDs := operationalCommissioningGateIDs(mustRead(t, "es/admission/reliable_submit_guardrails_test.go"))
 	if !slices.Equal(docIDs, wantIDs) || !slices.Equal(gateIDs, wantIDs) {
@@ -15041,7 +15043,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 	for _, tc := range []struct{ name, from, to string }{
 		{"DenialReportedUnavailable", "built-in policy denies | `OperationalDenied` | No |", "built-in policy denies | `OperationalUnavailable` | No |"},
 		{"DenialNotLimitedToRetainedOriginals", "| Retained original: signer not allowed or revoked", "| Signer not allowed or revoked"},
-		{"FirstDeliveryReportedDenied", "an unavailable dependency | `OperationalUnavailable`. Nothing is stored. | No |", "an unavailable dependency | `OperationalDenied`. Nothing is stored. | No |"},
+		{"FirstDeliveryReportedDenied", "an unavailable dependency | `OperationalUnavailable`. No claim is stored. | No |", "an unavailable dependency | `OperationalDenied`. No claim is stored. | No |"},
 		{"CancellationRowDropped", "returned no refusal of its own in this call | `OperationalCanceled`. `OperationalTimeout` where", "returned no refusal of its own in this call | `OperationalUnavailable`. `OperationalTimeout` where"},
 		{"CancelledAnswerNeverReturnsTheRun", "is asked about the job (below) | No, except while a durable marker is reconciled, where the stored run is returned (below) |", "is asked about the job (below) | No |"},
 		{"DeadlineAtTheObservationReportedCanceled", "`OperationalCanceled`. `OperationalTimeout` where the deadline of the call passes while the provider is asked about the job (below) |", "`OperationalCanceled` |"},
@@ -15346,7 +15348,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 			t.Fatalf("prerequisite row anchor count %d", strings.Count(owner, row))
 		}
 		ids := operationalCommissioningPrerequisiteIDs(strings.Replace(owner, row, "| CP-EPOCH (answered) |", 1))
-		if slices.Contains(ids, "CP-EPOCH") || len(ids) != 6 {
+		if slices.Contains(ids, "CP-EPOCH") || len(ids) != 7 {
 			t.Fatalf("a removed prerequisite was still read: %q", ids)
 		}
 	})
@@ -15356,7 +15358,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 			t.Fatalf("prerequisite row anchor count %d", strings.Count(owner, row))
 		}
 		ids := operationalCommissioningPrerequisiteIDs(strings.Replace(owner, row, "| CP-PUBLIC-MAPPING (later) |", 1))
-		if slices.Contains(ids, "CP-PUBLIC-MAPPING") || len(ids) != 6 {
+		if slices.Contains(ids, "CP-PUBLIC-MAPPING") || len(ids) != 7 {
 			t.Fatalf("a removed prerequisite was still read: %q", ids)
 		}
 	})
@@ -15367,7 +15369,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 			t.Fatalf("gate anchor count %d", strings.Count(gate, entry))
 		}
 		ids := operationalCommissioningGateIDs(strings.Replace(gate, entry, "", 1))
-		if slices.Contains(ids, "CP-PUBLIC-MAPPING") || len(ids) != 6 {
+		if slices.Contains(ids, "CP-PUBLIC-MAPPING") || len(ids) != 7 {
 			t.Fatalf("a removed gate prerequisite was still read: %q", ids)
 		}
 	})
@@ -15377,7 +15379,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 			t.Fatalf("prerequisite row anchor count %d", strings.Count(owner, row))
 		}
 		ids := operationalCommissioningPrerequisiteIDs(strings.Replace(owner, row, "| CP-NOMAD-ACL (done by PR #31) |", 1))
-		if slices.Contains(ids, "CP-NOMAD-ACL") || len(ids) != 6 {
+		if slices.Contains(ids, "CP-NOMAD-ACL") || len(ids) != 7 {
 			t.Fatalf("a removed prerequisite was still read: %q", ids)
 		}
 	})
@@ -15388,7 +15390,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 			t.Fatalf("gate anchor count %d", strings.Count(gate, entry))
 		}
 		ids := operationalCommissioningGateIDs(strings.Replace(gate, entry, "", 1))
-		if slices.Contains(ids, "CP-NOMAD-ACL") || len(ids) != 6 {
+		if slices.Contains(ids, "CP-NOMAD-ACL") || len(ids) != 7 {
 			t.Fatalf("a removed gate prerequisite was still read: %q", ids)
 		}
 	})
@@ -15399,7 +15401,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 			t.Fatalf("gate anchor count %d", strings.Count(gate, entry))
 		}
 		ids := operationalCommissioningGateIDs(strings.Replace(gate, entry, "", 1))
-		if slices.Contains(ids, "CP-ROLLBACK") || len(ids) != 6 {
+		if slices.Contains(ids, "CP-ROLLBACK") || len(ids) != 7 {
 			t.Fatalf("a removed gate prerequisite was still read: %q", ids)
 		}
 	})
@@ -15554,7 +15556,7 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 		"- the v2 trust model from EGS, asked for by this admission",
 		"- Runtime trust is read from EGS at startup and for each admission, with no cache and no timer. Every read is judged against ES's trust floor, the highest sequence it has seen, which the installation database in `state.dir` keeps across restarts, so neither a running nor a restarted ES accepts older trust",
 		"no submit decision is re-derived after it except the trust check of step 13.",
-		"step 13's trust read is the one exception. 13. Read the trust model again through `currentTrustModel` (`Service.recheckTrustBeforeRegister`), after the tree's revalidation and immediately before the register, and judge the frozen main artifact and every mount (artifact digest and seal key ID) under that answer with `enforceTrustModel`. A revocation refuses with the code the first read would have given (403 `artifact_revoked`, `signer_revoked` or `signer_not_allowed`; 409 `mount_artifact_invalid` for a mount), and a failed or refused read with 503 `trust_model_unavailable`. Either way no job reaches Nomad and, as after every post-claim failure, the staged run root stays. 14. Submit the job once through `nomadClient.submitJob`.",
+		"step 13's trust read is the one exception. 13. Read the trust model again through `currentTrustModel` (`Service.recheckTrustBeforeRegister`), after the tree's revalidation and immediately before the register, and judge the frozen main artifact and every mount (artifact digest and seal key ID) under that answer with `enforceTrustModel`. A revocation refuses with the code the first read would have given (403 `artifact_revoked`, `signer_revoked` or `signer_not_allowed`; 409 `mount_artifact_invalid` for a mount), and a failed or refused read with 503 `trust_model_unavailable`. A Submit that has ended by then refuses with `requestEndedSubmissionError`. In each case no job reaches Nomad and, as after every post-claim failure, the staged run root stays. 14. Submit the job once through `nomadClient.submitJob`.",
 		"- Its task meta records `run_id`, `artifact_digest`, `derivation_spec_digest` and `output_id`, and, for a run with mounts, `mount_artifact_digests`: the mounts' artifact digests, sorted, each once, separated by commas. The revocation runbook's step 5 lists runs by these digests.")
 	assertContainsNone(t, "ES implementation", implementation,
 		"13. Submit the job once through `nomadClient.submitJob`.",

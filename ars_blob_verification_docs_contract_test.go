@@ -13,7 +13,8 @@ const arsBlobVerificationContractHeading = "## 5A. ARS blob byte verification co
 
 // arsBlobVerificationContractSection returns contracts.md section 5A, which
 // must sit directly before the workload grants contract (section 5B), which
-// in turn sits directly before the Submit contract.
+// in turn sits directly before the admission decision record contract (section
+// 5C) and that one before the Submit contract.
 func arsBlobVerificationContractSection(t *testing.T) string {
 	t.Helper()
 	contracts := mustRead(t, ".docs/execution_lifecycle/contracts.md")
@@ -31,8 +32,13 @@ func arsBlobVerificationContractSection(t *testing.T) string {
 	}
 	after := rest[end+1+len("## 5B. Workload grants contract\n"):]
 	next := strings.Index(after, "\n## ")
+	if next < 0 || !strings.HasPrefix(after[next+1:], "## 5C. Admission decision record contract\n") {
+		t.Fatal("contracts.md section 5B must come directly before section 5C, the admission decision record contract")
+	}
+	after = after[next+1+len("## 5C. Admission decision record contract\n"):]
+	next = strings.Index(after, "\n## ")
 	if next < 0 || !strings.HasPrefix(after[next+1:], "## 6. Submit contract\n") {
-		t.Fatal("contracts.md section 5B must come directly before the Submit contract")
+		t.Fatal("contracts.md section 5C must come directly before the Submit contract")
 	}
 	return rest[:end]
 }
@@ -99,7 +105,7 @@ func TestARSBlobVerificationContractNamesEveryCoveredReadAndRule(t *testing.T) {
 		"| Admission-policy payload input | `403` | `admission_policy_input_unavailable` | the existing fixed admission-policy input message |",
 		"Staged files after the Submit freeze point are protected by the Tranche A staging custody contract, not re-hashed.",
 		"The ARS discovery record (`GET /v1/artifacts/{artifact_digest}/discovery`) is not read by digest. ES has no trusted digest for it and does not verify its bytes.",
-		"its artifact digest must equal the requested one (the invocation's `artifact_digest`, or a governed mount's source `artifact_digest`), and its payload digest, artifact type and intent digest must equal the signature-verified evidence claims. Its evidence digest is used only to choose which evidence blob to read.",
+		"its artifact digest must equal the requested one (the invocation's `artifact_digest`, or a governed mount's source `artifact_digest`), and its payload digest, artifact type and intent digest must equal the signature-verified evidence claims. Its evidence digest is used only to choose which evidence blob to read, and to name that evidence in the record of admission decisions once ES has read it (section 5C).",
 		"claim the requested `artifact_digest`; for the primary artifact it must also claim the requested `derivation_spec_digest` and `output_id`.",
 		"ES does not check that it is the only such document.",
 		"When more than one exists, ARS chooses which of them ES admits.",

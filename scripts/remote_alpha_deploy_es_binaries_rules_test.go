@@ -1173,7 +1173,7 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesApplyWritesModesAndPreApplySn
 		t.Fatalf("contract probe status is %v, want the raw body", contract)
 	}
 	notes, _ := backup["rollback_notes"].([]any)
-	if len(notes) != 4 {
+	if len(notes) != 5 {
 		t.Fatalf("rollback notes are %v", backup["rollback_notes"])
 	}
 	joined := fmt.Sprint(notes)
@@ -1181,6 +1181,7 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesApplyWritesModesAndPreApplySn
 		"If drop-retired-settings ran before this deployment, first put its es.json back",
 		filepath.Join(backupPath, "es.pre-apply"),
 		filepath.Join(backupPath, "es-runtime-support.pre-apply"),
+		"put back the copy of the state.dir folder",
 		"Restart es.service once",
 	}
 	for _, want := range wantNotes {

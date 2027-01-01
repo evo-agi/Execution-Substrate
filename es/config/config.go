@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -41,6 +42,8 @@ type Config struct {
 	// trust floor (.docs/system_overview/configuration.md, "state"). The
 	// loader accepts a config without it; ES does not start without it.
 	State StateConfig `json:"state,omitempty"`
+	// documentDigest is the SHA-256 of the file Load read (DocumentDigest).
+	documentDigest *[sha256.Size]byte
 }
 
 type StateConfig struct {
@@ -266,7 +269,19 @@ func Load(path string) (Config, error) {
 		return Config{}, err
 	}
 
+	digest := sha256.Sum256(document)
+	cfg.documentDigest = &digest
 	return cfg, nil
+}
+
+// DocumentDigest returns the SHA-256 of the exact bytes of the file Load read
+// c from, as sha256sum prints it for that file. It has none when c was not
+// read from a file.
+func (c Config) DocumentDigest() (digest [sha256.Size]byte, ok bool) {
+	if c.documentDigest == nil {
+		return digest, false
+	}
+	return *c.documentDigest, true
 }
 
 func (c Config) Validate() error {
