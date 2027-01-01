@@ -716,10 +716,17 @@ remote_alpha_host_firewall_apply() {
   rm -rf "${work}"
 
   # The rollback file restores exactly what is loaded now: the current
-  # tables if they exist, otherwise no tables.
+  # tables if they exist, otherwise no tables. Tables that exist keep their
+  # chains, for the reason that the ruleset gives.
   {
-    printf 'table inet %s\ndelete table inet %s\n' "${remote_alpha_host_firewall_table}" "${remote_alpha_host_firewall_table}"
-    printf 'table bridge %s\ndelete table bridge %s\n' "${remote_alpha_host_firewall_table}" "${remote_alpha_host_firewall_table}"
+    for family in inet bridge; do
+      action=delete
+      if nft list table "${family}" "${remote_alpha_host_firewall_table}" >/dev/null 2>&1; then
+        action=flush
+      fi
+      printf 'table %s %s\n%s table %s %s\n' "${family}" "${remote_alpha_host_firewall_table}" \
+        "${action}" "${family}" "${remote_alpha_host_firewall_table}"
+    done
     remote_alpha_host_firewall_live_listing
   } >"${rollback}"
   chmod 0600 "${rollback}" "${candidate}" "${sshd_candidate}"

@@ -214,6 +214,7 @@ skips-itself execution-substrate/es/app TestESLauncherStateDirCheckAcceptsFolder
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallRealKernelTraffic
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallRealKernelApplyConfirmRollback
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallRealKernelBridgeIsolation
+skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallRealKernelLoads
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallSSHDDropInWithRealSSHD
 
 # Scripts package: the SPIRE agent helper's pin must refuse a copy directory

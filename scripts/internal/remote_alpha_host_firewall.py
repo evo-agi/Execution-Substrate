@@ -289,22 +289,10 @@ def render(settings):
     lines = []
     add = lines.append
     ports = nft_set(settings["service_ports"])
-    exact_ifnames = [name for name in settings["container_interfaces"] if not name.endswith("*")]
-    wildcard_ifnames = [name for name in settings["container_interfaces"] if name.endswith("*")]
 
-    def iif_matches():
-        matches = []
-        if exact_ifnames:
-            matches.append("iifname " + nft_set(f'"{name}"' for name in exact_ifnames))
-        matches.extend(f'iifname "{name}"' for name in wildcard_ifnames)
-        return matches
-
-    def oif_matches():
-        matches = []
-        if exact_ifnames:
-            matches.append("oifname " + nft_set(f'"{name}"' for name in exact_ifnames))
-        matches.extend(f'oifname "{name}"' for name in wildcard_ifnames)
-        return matches
+    def for_containers(direction):
+        """One rule for each interface, never a list: the ruleset says why."""
+        return [f'{direction} "{name}"' for name in settings["container_interfaces"]]
 
     add("#!/usr/sbin/nft -f")
     add("# Managed by Execution-Substrate scripts/remote_alpha_host_firewall.sh.")
@@ -325,13 +313,17 @@ def render(settings):
         + f" (from {settings['dns_source']})"
     )
     add("")
-    add("# Replace both tables in one transaction. The empty declarations make the")
-    add("# deletes succeed when a table does not exist yet. Nothing outside these")
-    add("# two tables is touched: Docker's and any other rules stay as they are.")
+    add("# Both tables get their rules in one transaction and keep their chains, so")
+    add("# each packet meets the rules from before or these. If the chains were made")
+    add("# anew, a packet could pass the new one before it has rules and then the old")
+    add("# one when its rules are gone. The kernel looks up a list ({ ... }) in a step")
+    add("# of its own and can find it empty during the change: so a rule that drops or")
+    add("# leads to another chain has no list. Nothing outside these two tables is")
+    add("# touched: Docker's and any other rules stay as they are.")
     add(f"table inet {TABLE}")
-    add(f"delete table inet {TABLE}")
+    add(f"flush table inet {TABLE}")
     add(f"table bridge {TABLE}")
-    add(f"delete table bridge {TABLE}")
+    add(f"flush table bridge {TABLE}")
     add("")
     add(f"table inet {TABLE} {{")
     for name in COUNTERS_INET:
@@ -346,7 +338,7 @@ def render(settings):
     add('\t\tiifname "lo" accept')
     add('\t\tct state invalid counter name "invalid_in" drop')
     add("\t\tct state { established, related } accept")
-    for match in iif_matches():
+    for match in for_containers("iifname"):
         add(f"\t\t{match} goto container_to_host")
     add("\t\tgoto lan_to_host")
     add("\t}")
@@ -394,9 +386,9 @@ def render(settings):
     add("\t# DNAT) included. Other forwarded traffic is left to Docker.")
     add("\tchain forward {")
     add("\t\ttype filter hook forward priority filter - 10; policy accept;")
-    for match in iif_matches():
+    for match in for_containers("iifname"):
         add(f"\t\t{match} goto container_egress")
-    for match in oif_matches():
+    for match in for_containers("oifname"):
         add(f'\t\t{match} ct state new counter name "into_container" drop')
     add("\t}")
     add("")
@@ -408,8 +400,9 @@ def render(settings):
         if servers:
             add(f"\t\t{family} daddr {nft_set(servers)} udp dport 53 accept")
             add(f"\t\t{family} daddr {nft_set(servers)} tcp dport 53 accept")
-    add(f'\t\tip daddr {nft_set(BLOCKED_V4)} counter name "container_to_private" drop')
-    add(f'\t\tip6 daddr {nft_set(BLOCKED_V6)} counter name "container_to_private" drop')
+    for family, networks in (("ip", BLOCKED_V4), ("ip6", BLOCKED_V6)):
+        for network in networks:
+            add(f'\t\t{family} daddr {network} counter name "container_to_private" drop')
     add("\t}")
     add("")
     add("\t# The box's own connections to Vault keep the bridge address as their")

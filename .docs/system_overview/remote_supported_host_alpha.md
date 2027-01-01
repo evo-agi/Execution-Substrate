@@ -8264,9 +8264,10 @@ Scripts:
 
 What it owns, and nothing else:
 
-- nftables tables `inet es_host_firewall` and `bridge es_host_firewall`,
-  replaced atomically in one transaction; Docker's, ufw's and every other
-  table stay as they are
+- nftables tables `inet es_host_firewall` and `bridge es_host_firewall`.
+  They get new rules in one transaction and keep their chains, so each packet
+  meets the rules from before or the new ones. Docker's, ufw's and every
+  other table stay as they are
 - files it installs under `/etc/execution-substrate/host-firewall`
   (`es-host-firewall.nft` and its listing); it reads the settings file there
   and never writes it
@@ -8329,7 +8330,12 @@ Rules (`execution-substrate.remote-alpha.host-firewall.v1`, golden file
   would not do this. It is the only address rewrite in the ruleset; no other
   traffic and no Docker rule changes
 - named counters for every drop and for the kept-source connections
-  (`host_to_vault_source_kept`); `--status` prints them
+  (`host_to_vault_source_kept`); `--status` prints them. They go on counting
+  when the rules are loaded again
+- a rule that drops, or that leads to another chain, names one interface or
+  one network. The kernel looks up a list in a step of its own and can find
+  it empty while the rules change. Rules that accept may have lists: a packet
+  that misses one is dropped, and its sender repeats it
 
 Settings:
 
@@ -8439,6 +8445,8 @@ interface, the tables, the unit, the rollback timer and the source check.
 
 Known limits:
 
+- rules that an earlier version wrote have lists in more places. Their
+  replacement by `--apply` is the last load in which a packet can miss one
 - listener classification treats a UDP socket on a port in the ephemeral
   range as a client socket that only gets replies; a real UDP service on
   such a port is blocked like any other unlisted listener, and the
@@ -8478,6 +8486,8 @@ Validation:
 - real-kernel tests in network namespaces load the rendered ruleset and
   check real traffic (LAN, containers, Vault, DNS, a Docker-style published
   port that must stay closed, IPv4 and, where the kernel has it, IPv6); one
+  loads the rules again and again while the LAN and a container send what the
+  firewall refuses, of which nothing may arrive; one
   turns `br_netfilter` off in the lab and sends forged-source IPv4, raw
   IPv6, VLAN-tagged and ARP frames between two containers, which must not
   arrive; they run `--apply`, `--confirm`,

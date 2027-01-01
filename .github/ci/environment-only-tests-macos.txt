@@ -173,6 +173,7 @@ skips-itself execution-substrate/scripts TestRemoteAlphaResetDisposableVaultKnow
 # runner runs the tests without root.
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallRealKernelApplyConfirmRollback
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallRealKernelBridgeIsolation
+skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallRealKernelLoads
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallRealKernelTraffic
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallSSHDDropInWithRealSSHD
 
