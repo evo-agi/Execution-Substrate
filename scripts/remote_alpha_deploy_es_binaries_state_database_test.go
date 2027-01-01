@@ -36,12 +36,12 @@ func TestRemoteAlphaESBinaryDeploymentStopsWithoutTheInstallationDatabase(t *tes
 	database := esStateDatabaseName(t)
 
 	const state = `(.docs/system_overview/configuration.md, ES, "state")`
-	const order = `in the order that the page gives (.docs/system_overview/remote_supported_host_alpha.md, "Remote ES Binary Deployment Surface", step 3)`
+	const older = `an ES from before that database moves only together with AGS and EGS (.docs/system_overview/remote_supported_host_alpha.md, "Remote ES Binary Deployment Surface", step 3)`
 	const notSet = "/config/es.json does not set state.dir, without which the new es does not start, so nothing is installed: " +
-		"make the installation database, then set it, " + order
+		"set it to the folder of ES's installation database; " + older
 	noDatabase := func(dir string) string {
 		return "state.dir " + dir + " has no installation database, without which the new es does not start, so nothing is installed: " +
-			"after a loss follow the restore rule " + state + "; otherwise put the old es.json back and make it " + order
+			"after a loss follow the restore rule " + state + "; " + older
 	}
 	notRegular := "the installation database /es-state/" + database + " is not a regular file, without which the new es does not start, " +
 		"so nothing is installed: put the database file itself there " + state

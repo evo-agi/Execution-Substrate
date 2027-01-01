@@ -1173,16 +1173,17 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesApplyWritesModesAndPreApplySn
 		t.Fatalf("contract probe status is %v, want the raw body", contract)
 	}
 	notes, _ := backup["rollback_notes"].([]any)
-	if len(notes) != 5 {
+	if len(notes) != 6 {
 		t.Fatalf("rollback notes are %v", backup["rollback_notes"])
 	}
 	joined := fmt.Sprint(notes)
 	wantNotes := []string{
 		filepath.Join(backupPath, "es.pre-apply"),
 		filepath.Join(backupPath, "es-runtime-support.pre-apply"),
-		"If the old ES refuses es.json, such as one with state, put back the copy of the es.json that it last ran with.",
+		"If the old ES refuses es.json, such as one with state, put back the copy of the es.json that it last ran with, with its owner and mode.",
+		"If the old ES does not verify what a newer EGS or AGS signs, put that service's old binary and the copy of its egs.json or ags.json back too, with their owner and mode, and restart it.",
 		"put back the copy of the state.dir folder",
-		"Restart es.service once",
+		"Restart es.service once after restoring the old binaries. Run systemctl reset-failed es.service first: systemd can refuse a start after too many failed ones.",
 	}
 	for _, want := range wantNotes {
 		if !strings.Contains(joined, want) {

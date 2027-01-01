@@ -129,14 +129,9 @@ func TestDeploymentLooksForTheInstallationDatabaseIsDocumented(t *testing.T) {
 			"So check-only and apply also look for the file `es-state.sqlite3` in the folder that `state.dir` names. "+
 			"When `state.dir` is not set, or no regular file is there, that is the blocker `state_database`, and apply installs nothing and restarts nothing. "+
 			"They look no further, as root and outside the unit. Whether the new ES starts only ES says. "+
-			"It also needs a database that it can use (its owner and modes, the folders above it, the file system, its format and content), an `es.service` whose own mounts and sandbox settings let ES see and write the folder, and EGS's trust above the database's floor.",
-		"Where the ES on the host has no such database yet, go by the order below instead.",
-		"An ES from before the installation database has none, and refuses an `es.json` with `state`. The new ES needs both. Make them in this order, in which the old ES can start again until step 4: "+
-			"1. Copy `es.json`, and keep the copy. Going back to the old binaries needs it. "+
-			"2. Make a second copy with the same owner and mode, and change it into the `es.json` that the new ES needs, with `state`. "+
-			"Make the database with it, as the user ES runs as, with the `es` of the payload's tree: `es state init -config <second copy> -trust-floor <n>`. "+
-			"What `<n>` is, and what the folder must be, says `.docs/system_overview/configuration.md`, ES, \"state\". "+
-			"3. Set EGS's `publication.update_revision` above `<n>` and restart EGS. Where `es.service` has `Requires=` on EGS, systemd restarts the old ES with it, so `es.json` must still be the old one here. "+
-			"4. Put the second copy in the place of `es.json`, and run check-only and apply right after that. The old ES runs on, but does not start again. If it stops before apply, put the first copy back, start it, and do this step again. "+
-			"This first time, leave out the copy of the folder described above: stopping the old ES for it after step 4 would keep it down. Going back does not need that copy, because the old ES never used the database.")
+			"It also needs a database that it can use (its owner and modes, the folders above it, the file system, its format and content), an `es.service` whose own mounts and sandbox settings let ES see and write the folder, and an EGS whose trust is above the database's floor and whose signatures the new ES verifies.",
+		"An ES from before the installation database is also from before the signed statements (`.docs/system_overview/contracts.md`, section 3). "+
+			"No EGS serves both that ES and the new one, so on such a host AGS, EGS and ES move together, and ES can be down in between. "+
+			"This deployment replaces ES alone, and this page has no order of steps for that move. "+
+			"Do not add `state` to `es.json` only to get past the blocker: the old ES refuses it and would not start again, and the new ES does not start on the old EGS.")
 }
