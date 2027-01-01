@@ -201,6 +201,15 @@ func (f *runRecordFixture) submit() (SubmitResult, *Error) {
 	return result, refusal
 }
 
+// requireNoRunRecord fails when ES stored an opening or a handoff.
+func (f *runRecordFixture) requireNoRunRecord() {
+	f.t.Helper()
+	settleRunHandoffs(f.t, f.service)
+	if admits, sets := f.runs.callsOf("AdmitRun"), f.runs.callsOf("SetHandoff"); len(admits) != 0 || len(sets) != 0 {
+		f.t.Fatalf("AdmitRun calls %+v and SetHandoff calls %+v, want none", admits, sets)
+	}
+}
+
 // comparableSubmitResult removes the run-specific values that two fresh
 // fixtures draw differently from the run ID.
 func comparableSubmitResult(result SubmitResult, runID string) SubmitResult {
@@ -603,6 +612,18 @@ func TestSubmitRecordsHandoffOnlyWhenNomadAcceptedTheJob(t *testing.T) {
 			},
 		},
 		{
+			name: "Nomad answers 403",
+			setup: func(t *testing.T, f *runRecordFixture) func() {
+				return answer(f, http.StatusForbidden, "Permission denied")
+			},
+		},
+		{
+			name: "Nomad answers 429",
+			setup: func(t *testing.T, f *runRecordFixture) func() {
+				return answer(f, http.StatusTooManyRequests, "too many")
+			},
+		},
+		{
 			name:  "Nomad answers 200 with a body that is no answer",
 			setup: func(t *testing.T, f *runRecordFixture) func() { return answer(f, http.StatusOK, "not an answer") },
 		},
@@ -767,8 +788,13 @@ func submitWithNomadWorking(t *testing.T, withRuns bool) (SubmitResult, *Error, 
 func TestSubmitAdmitRunFailureAdmitsNothing(t *testing.T) {
 	const canary = "CANARY_ADMIT_RETURN_DATA_9c"
 	for name, failure := range map[string]error{
-		"a plain failure": errors.New("the disk is full"),
-		"a failed commit": fmt.Errorf("%w: the disk stopped", controlstate.ErrCommitUnknown),
+		"a plain failure":     errors.New("the disk is full"),
+		"a failed commit":     fmt.Errorf("%w: the disk stopped", controlstate.ErrCommitUnknown),
+		"a full record":       fmt.Errorf("%w: 1000000 entries", controlstate.ErrRecordFull),
+		"a closed database":   fmt.Errorf("%w: it was closed", controlstate.ErrClosed),
+		"a damaged database":  fmt.Errorf("%w: a page is missing", controlstate.ErrCorrupt),
+		"a busy database":     fmt.Errorf("%w: it waits for the disk", controlstate.ErrUnavailable),
+		"a run with a record": fmt.Errorf("%w: run-0123456789abcdef", controlstate.ErrRunRecorded),
 	} {
 		t.Run(name, func(t *testing.T) {
 			logs := captureLog(t)
@@ -991,6 +1017,7 @@ func TestSubmitDoesNotStoreNeverTakenWhenAPanicEndsTheHandoff(t *testing.T) {
 	if recovered != panicValue {
 		t.Fatalf("recovered %v with result %+v and refusal %+v, want the panic %q", recovered, result, refusal, panicValue)
 	}
+	settleRunHandoffs(t, f.service)
 	if calls := f.runs.callsOf("SetHandoff"); len(calls) != 0 {
 		t.Fatalf("SetHandoff calls %+v, want none after a panic", calls)
 	}

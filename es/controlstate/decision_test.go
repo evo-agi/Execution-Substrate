@@ -982,7 +982,8 @@ func (e codeError) Error() string { return fmt.Sprintf("result code %d", int(e))
 func (e codeError) Code() int     { return int(e) }
 
 // failures are the errors that a failingStore gives in place of a step of a
-// transaction, while they are set. It calls beforeCommit, if set, before each
+// transaction, while they are set. It calls beforeStep, if set, before each
+// BEGIN, query, statement and commit, and beforeCommit, if set, before each
 // commit, which can wait there as for a slow disk.
 type failures struct {
 	begin, insert, commit error
@@ -990,8 +991,16 @@ type failures struct {
 	statementErr          error
 	query                 string
 	queryErr              error
+	rowsErr               error // ends the rows of query after the first one
 	rowsAffectedErr       error
 	beforeCommit          func()
+	beforeStep            func(step string)
+}
+
+func (f *failures) step(step string) {
+	if f.beforeStep != nil {
+		f.beforeStep(step)
+	}
 }
 
 // failingStore opens the record in a fresh folder over a driver that fails as
@@ -1033,6 +1042,7 @@ type failingConn struct {
 }
 
 func (c failingConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.fail.step(query)
 	if query == appendDecisionSQL && c.fail.insert != nil {
 		return nil, c.fail.insert
 	}
@@ -1063,13 +1073,34 @@ func (r failingResult) RowsAffected() (int64, error) {
 }
 
 func (c failingConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.fail.step(query)
 	if c.fail.queryErr != nil && query == c.fail.query {
 		return nil, c.fail.queryErr
 	}
-	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+	rows, err := c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+	if err == nil && c.fail.rowsErr != nil && query == c.fail.query {
+		return &failingRows{Rows: rows, err: c.fail.rowsErr}, nil
+	}
+	return rows, err
+}
+
+// failingRows gives the first row and then err.
+type failingRows struct {
+	driver.Rows
+	err  error
+	read bool
+}
+
+func (r *failingRows) Next(values []driver.Value) error {
+	if r.read {
+		return r.err
+	}
+	r.read = true
+	return r.Rows.Next(values)
 }
 
 func (c failingConn) BeginTx(ctx context.Context, options driver.TxOptions) (driver.Tx, error) {
+	c.fail.step("BEGIN")
 	if c.fail.begin != nil {
 		return nil, c.fail.begin
 	}
@@ -1084,6 +1115,7 @@ type failingTx struct {
 
 // Commit undoes the transaction when it is to fail.
 func (t failingTx) Commit() error {
+	t.fail.step("COMMIT")
 	if t.fail.beforeCommit != nil {
 		t.fail.beforeCommit()
 	}
