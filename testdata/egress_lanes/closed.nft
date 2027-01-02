@@ -1,0 +1,53 @@
+# Written by scripts/egress_lanes.sh. It closes every lane when the rules of the lanes do not load.
+table inet es_egress_lanes
+delete table inet es_egress_lanes
+table bridge es_egress_lanes
+delete table bridge es_egress_lanes
+
+table inet es_egress_lanes {
+	chain input {
+		type filter hook input priority filter - 20; policy accept;
+		iifname "esl*" drop
+	}
+	chain input_again {
+		type filter hook input priority filter - 19; policy accept;
+		iifname "esl*" drop
+	}
+	chain forward {
+		type filter hook forward priority filter - 20; policy accept;
+		iifname "esl*" drop
+		oifname "esl*" drop
+	}
+	chain forward_again {
+		type filter hook forward priority filter - 19; policy accept;
+		iifname "esl*" drop
+		oifname "esl*" drop
+	}
+	chain output {
+		type filter hook output priority filter - 20; policy accept;
+		ip saddr 10.231.0.1 drop
+		ip saddr 10.231.1.1 drop
+		ip saddr 10.231.2.1 drop
+		meta skuid 1 drop
+		meta skuid 300000 drop
+	}
+	chain output_again {
+		type filter hook output priority filter - 19; policy accept;
+		ip saddr 10.231.0.1 drop
+		ip saddr 10.231.1.1 drop
+		ip saddr 10.231.2.1 drop
+		meta skuid 1 drop
+		meta skuid 300000 drop
+	}
+}
+
+table bridge es_egress_lanes {
+	chain forward {
+		type filter hook forward priority filter - 20; policy accept;
+		meta ibrname "esl*" drop
+	}
+	chain forward_again {
+		type filter hook forward priority filter - 19; policy accept;
+		meta ibrname "esl*" drop
+	}
+}

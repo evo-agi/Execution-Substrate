@@ -1,0 +1,17 @@
+# Written by scripts/egress_lanes.sh.
+[Unit]
+Description=Rules around the closed networks of agent runs
+DefaultDependencies=no
+Wants=network-pre.target
+After=nftables.service
+Before=network-pre.target docker.service nomad.service shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/etc/execution-substrate
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c '/usr/sbin/nft -f /etc/execution-substrate/egress-lanes.nft || { /usr/sbin/nft -f /etc/execution-substrate/egress-lanes-closed.nft; exit 1; }'
+
+[Install]
+WantedBy=sysinit.target
