@@ -181,6 +181,7 @@ skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallSSHDDropInWi
 skips-itself execution-substrate/scripts TestEgressLanesAnswerOverTheSocketAsRoot
 skips-itself execution-substrate/scripts TestEgressLanesHoldAsRoot
 skips-itself execution-substrate/scripts TestEgressLanesHoldWhileNftablesLoadsAsRoot
+skips-itself execution-substrate/scripts TestEgressLanesKnowWhoOpenedAConnectionAsRoot
 
 # The host firewall's --probe, which runs only on the box, keeps its drop
 # counters in a bash associative array. The runner's /bin/bash is 3.2, which
@@ -261,6 +262,13 @@ skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerI
 # runner runs the tests without root, so it skips itself. go.yml runs it as
 # root.
 skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESDropRetiredProfileKeepsTheOwnerAsRoot
+
+# The same test of narrow-config. go.yml runs it as root.
+skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESNarrowConfigKeepsTheOwnerAsRoot
+
+# The test that put-back-state runs what opens ES's database as ES's user needs
+# root to run a program as another account. go.yml runs it as root.
+skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESPutBackStateActsOnNothingESsUserPlantsAsRoot
 
 # The test that the host updates refuse a host where one of Nomad's or the
 # update window's files or folders is not root's alone gives them to another

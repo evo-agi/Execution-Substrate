@@ -1,0 +1,4 @@
+# Written by scripts/egress_lanes.sh. The kernel takes both files or neither.
+include "/etc/nftables.conf"
+
+include "/etc/execution-substrate/egress-lanes-closed.nft"

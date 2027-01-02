@@ -81,6 +81,7 @@ class Layout:
     rules: str = "/etc/execution-substrate/egress-lanes.nft"
     with_host: str = "/etc/execution-substrate/egress-lanes-with-host.nft"
     closed: str = "/etc/execution-substrate/egress-lanes-closed.nft"
+    closed_with_host: str = "/etc/execution-substrate/egress-lanes-closed-with-host.nft"
     host_rules: str = "/etc/nftables.conf"
     unit: str = "execution-substrate-egress-lanes.service"
     # ES asks at the socket, and systemd starts the other unit for each question.
@@ -406,20 +407,33 @@ def rules_text(L: Layout, services: tuple[Service, ...]) -> str:
         *twice("output", [*outgoing, *(f"meta skuid {s.uid} goto service_{s.uid}" for s in services)]),
     ]
     for s in services:
-        # The service answers the programs of the host that connect to it. Nothing
-        # else of it goes out because a connection is there already: the kernel
-        # knows a UDP one by its addresses and ports, so it can be another program's.
-        lines += [f"\tchain service_{s.uid} {{", '\t\toifname "lo" meta l4proto tcp ct direction reply ct state established accept']
+        # The first packet of a TCP connection decides who opened it, and gives the
+        # connection the mark of the service: its answer to a program of the host, or
+        # its own first packet to where it may go. Without the mark nothing more goes
+        # out. So a connection that began without these rules carries nothing, even
+        # when the kernel has lost its list of connections and takes the wrong side
+        # for the one that began. What the service sends first has to begin the
+        # connection, too: an answer to port 443 of another machine looks like a
+        # packet to a server there. The kernel knows a UDP one by its addresses and
+        # ports, so it can be another program's, and has to fit the list each time.
+        ours = f"ct direction original ct mark set {s.uid} accept"
+        answers = '\t\toifname "lo" tcp flags & '
+        lines += [
+            f"\tchain service_{s.uid} {{",
+            f"{answers}(syn | ack) == (syn | ack) ct direction reply ct mark set {s.uid} accept",
+            f"{answers}syn == 0 ct direction reply ct mark {s.uid} accept",
+            f"\t\ttcp flags & (syn | ack) != syn ct mark != {s.uid} drop",
+        ]
         for resolver in resolvers(L):
             family = "ip6" if ":" in resolver else "ip"
-            lines.append(f"\t\t{family} daddr {resolver} meta l4proto {{ tcp, udp }} th dport 53 accept")
+            lines.append(f"\t\t{family} daddr {resolver} meta l4proto {{ tcp, udp }} th dport 53 {ours}")
         if s.local_ports:
-            lines.append(f"\t\tip daddr 127.0.0.1 tcp dport {{ {', '.join(map(str, s.local_ports))} }} accept")
+            lines.append(f"\t\tip daddr 127.0.0.1 tcp dport {{ {', '.join(map(str, s.local_ports))} }} {ours}")
         lines += [
             *(f"\t\tip daddr {network} drop" for network in NOT_PUBLIC_V4),
             f"\t\tip6 daddr != {PUBLIC_V6} drop",
             *(f"\t\tip6 daddr {network} drop" for network in NOT_PUBLIC_V6),
-            "\t\ttcp dport 443 accept",
+            f"\t\ttcp dport 443 {ours}",
             "\t\tdrop",
             "\t}",
         ]
@@ -435,7 +449,6 @@ def closed_text(L: Layout, services: tuple[Service, ...]) -> str:
     """What holds when the rules of the lanes do not load: no run and no service reaches anything."""
     lanes = f'"{L.bridge}*"'
     return "\n".join([
-        "",  # the file of the host in front of it can end in the middle of a line
         "# Written by scripts/egress_lanes.sh. It closes every lane when the rules of the lanes do not load.",
         f"table inet {L.table}", f"delete table inet {L.table}",
         f"table bridge {L.table}", f"delete table bridge {L.table}",
@@ -455,7 +468,8 @@ LIST = 'for family in inet bridge; do "$1" -s list table "$family" "$2" || exit;
 def rules_problem(L: Layout, services: tuple[Service, ...]) -> str:
     """Compares what the kernel holds with what it makes of the rules."""
     text = rules_text(L, services)
-    for path, wanted in ((L.rules, text), (L.with_host, with_host_text(L)), (L.closed, closed_text(L, services))):
+    closed = (L.closed, closed_text(L, services)), (L.closed_with_host, with_host_text(L, L.closed))
+    for path, wanted in ((L.rules, text), (L.with_host, with_host_text(L, L.rules)), *closed):
         try:
             with open(path, encoding="utf-8") as f:
                 if f.read() != wanted:
@@ -545,12 +559,12 @@ RuntimeMaxSec=60
 """
 
 
-def with_host_text(L: Layout) -> str:
+def with_host_text(L: Layout, rules: str) -> str:
     # Without the empty line, a file that ends in the middle of a line breaks the next.
     return f"""# Written by scripts/egress_lanes.sh. The kernel takes both files or neither.
 include "{L.host_rules}"
 
-include "{L.rules}"
+include "{rules}"
 """
 
 
@@ -563,8 +577,8 @@ def host_commands(L: Layout) -> dict[str, list[str]]:
     """What nftables.service does on a host with lanes, in place of its own commands."""
     return {
         # A fault in the rules of the lanes must not leave the host without its own,
-        # and no lane open.
-        "ExecStart": ["/bin/sh", "-c", f"{L.nft} -f {L.with_host} || /bin/cat {L.host_rules} {L.closed} | {L.nft} -f -"],
+        # and no lane open. Without the file of the host, neither command does anything.
+        "ExecStart": ["/bin/sh", "-c", f"{L.nft} -f {L.with_host} || {L.nft} -f {L.closed_with_host}"],
         "ExecReload": [L.nft, "-f", L.with_host],
         "ExecStop": [L.nft, f'flush ruleset; include "{L.rules}"'],
     }
@@ -737,6 +751,13 @@ def write_file(path: str, text: str, accept=lambda path: None) -> None:
         os.close(folder)
 
 
+def write_rules(L: Layout, rules: str, closed: str) -> None:
+    """Changes no file to one that nft does not take."""
+    for path, text, with_host in ((L.rules, rules, L.with_host), (L.closed, closed, L.closed_with_host)):
+        write_file(path, text, lambda new: run([L.nft, "-c", "-f", new]))
+        write_file(with_host, with_host_text(L, path))
+
+
 # --- the commands ---
 
 
@@ -790,9 +811,7 @@ def apply(L: Layout) -> None:
     for found in networks(L):
         if found["Name"] not in endpoints or network_problem(L, endpoints[found["Name"]]):
             remove_network(L, found["Name"])
-    write_file(L.rules, text, lambda path: run([L.nft, "-c", "-f", path]))
-    write_file(L.with_host, with_host_text(L))
-    write_file(L.closed, closed_text(L, services), lambda path: run([L.nft, "-c", "-f", path]))
+    write_rules(L, text, closed_text(L, services))
     if problem := together_problem(L, L.with_host):
         raise Failure(problem)
     for path in (L.tool, f"{L.unit_dir}/{L.dropin}"):
@@ -822,7 +841,7 @@ def remove(L: Layout) -> None:
     with contextlib.suppress(OSError):  # others may have settings there too
         os.rmdir(os.path.dirname(f"{L.unit_dir}/{L.dropin}"))
     run([L.systemctl, "daemon-reload"])
-    for path in (L.with_host, L.closed, L.rules):
+    for path in (L.with_host, L.closed_with_host, L.closed, L.rules):
         with contextlib.suppress(FileNotFoundError):
             os.unlink(path)
     for family in ("inet", "bridge"):
