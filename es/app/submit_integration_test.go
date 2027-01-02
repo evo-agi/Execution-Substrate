@@ -1374,6 +1374,8 @@ type submitStackOptions struct {
 	// nomadESConfig, when set, changes ES's Nomad config after the stack
 	// fills it in (for example a pin for another key).
 	nomadESConfig func(*esconfig.NomadConfig)
+	// changeES, when set, changes ES's config after the stack fills it in.
+	changeES func(*tlsFixture, *esconfig.Config)
 	// esConfig, when set, takes a copy of ES's whole config, for a test that
 	// builds a part of ES itself.
 	esConfig *esconfig.Config
@@ -1838,6 +1840,9 @@ func startSubmitStackWithOptions(t *testing.T, opts submitStackOptions) *submitS
 	}
 	if opts.nomadESConfig != nil {
 		opts.nomadESConfig(&esCfg.Nomad)
+	}
+	if opts.changeES != nil {
+		opts.changeES(fixture, &esCfg)
 	}
 	if opts.esConfig != nil {
 		*opts.esConfig = esCfg
