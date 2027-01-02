@@ -480,8 +480,10 @@ func TestInitLeavesAnotherDatabaseAlone(t *testing.T) {
 					exists++
 				}
 			}
-			if exists == 0 {
-				t.Fatal("no moment before es state init gave its database the name was tried")
+			// Both right after es state init made its file and right before it gives
+			// that one the name, where the folder that came has no such file.
+			if exists < 2 {
+				t.Fatal("es state init did not say at each such moment that there is a database")
 			}
 		})
 	}
@@ -538,11 +540,11 @@ func TestInitNamesOnlyAWholeDatabase(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			refused := 0
+			refused, refusedWhole := 0, 0
 			for ask := int64(1); ; ask++ {
 				dir, aside, _ := writtenHost(t, databases, true)
 				path := filepath.Join(dir, FileName)
-				named := false
+				named, whole := false, false
 				left := new(atomic.Int64)
 				left.Store(ask)
 				var failed error
@@ -550,6 +552,11 @@ func TestInitNamesOnlyAWholeDatabase(t *testing.T) {
 					own, globErr := filepath.Glob(path + ".init-????????????????????????????????")
 					_, lstatErr := os.Lstat(path)
 					named = lstatErr == nil
+					// es state init has closed its database: SQLite's journal is gone.
+					if _, err := os.Lstat(strings.Join(own, "") + "-journal"); len(own) == 1 && errors.Is(err, fs.ErrNotExist) {
+						info, err := os.Lstat(own[0])
+						whole = err == nil && info.Size() > 0
+					}
 					failed = errors.Join(globErr, c.disturb(dir, aside, own))
 				}}, dir, 77)
 				if failed != nil {
@@ -569,13 +576,16 @@ func TestInitNamesOnlyAWholeDatabase(t *testing.T) {
 				}
 				if errors.Is(err, c.want) && strings.Contains(err.Error(), c.text) {
 					refused++
+					if whole {
+						refusedWhole++
+					}
 				}
 				if name != "no folder" {
 					requireNoScratchFiles(t, dir)
 				}
 			}
-			if refused < 2 {
-				t.Fatalf("es state init was refused with %q %d times", c.text, refused)
+			if refused < 2 || refusedWhole == 0 {
+				t.Fatalf("es state init was refused with %q %d times, and %d times after it had made the database", c.text, refused, refusedWhole)
 			}
 		})
 	}
@@ -693,6 +703,62 @@ func TestADatabaseGetsOnlyAFreeName(t *testing.T) {
 	}
 	if text, err := os.ReadFile(to); err != nil || string(text) != "own" {
 		t.Fatalf("after the rename %s has %q, %v", to, text, err)
+	}
+}
+
+// Something can also take the name between the look for it and the step that takes
+// it. That step then fails, and es state init says what is there.
+func TestANameThatIsTakenInTheLastMomentIsRefused(t *testing.T) {
+	dir := newFolder(t)
+	own, path, others := filepath.Join(dir, "own"), filepath.Join(dir, FileName), filepath.Join(dir, "others")
+	named, refused := 0, 0
+	for try := range 2000 {
+		for name, text := range map[string]string{own: "own", others: "another's"} {
+			if err := os.WriteFile(name, []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		start, taken := make(chan struct{}), make(chan error)
+		// Each of the two is the later one in turn, by a time that grows from nothing,
+		// and the first two times by one that is always enough.
+		wait := func(later int) {
+			if try%2 != later {
+				return
+			}
+			if try < 2 {
+				time.Sleep(20 * time.Millisecond)
+			}
+			for range try % 200 {
+				_, _ = os.Lstat(dir)
+			}
+		}
+		go func() {
+			<-start
+			wait(0)
+			taken <- os.Link(others, path)
+		}()
+		close(start)
+		wait(1)
+		err := nameDatabase(own, path)
+		linkErr := <-taken
+		text, readErr := os.ReadFile(path)
+		switch {
+		case readErr != nil:
+			t.Fatal(readErr)
+		case err == nil && errors.Is(linkErr, fs.ErrExist) && string(text) == "own":
+			named++
+		case errors.Is(err, ErrExists) && linkErr == nil && string(text) == "another's":
+			refused++
+		default:
+			t.Fatalf("try %d: the name: %v, the other file: %v, and the path has %q", try, err, linkErr, text)
+		}
+		for _, name := range []string{own, path, others} {
+			_ = os.Remove(name)
+		}
+	}
+	t.Logf("named %d, refused %d", named, refused)
+	if named == 0 || refused == 0 {
+		t.Fatal("control: one of the two was always first")
 	}
 }
 
