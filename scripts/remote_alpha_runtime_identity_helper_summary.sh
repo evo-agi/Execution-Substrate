@@ -164,6 +164,7 @@ remote_alpha_runtime_identity_helper_main() {
   REMOTE_ALPHA_WORKLOAD_SPIFFE_ID="${workload_spiffe_id}" \
   REMOTE_ALPHA_SPIRE_JWT_AUDIENCE="${audience}" \
   python3 -I <<'PY'
+import ctypes
 import datetime
 import getpass
 import grp
@@ -212,7 +213,21 @@ def sanitize(value, *, max_len=240):
     return text
 
 
-def run_command(args, *, timeout=10, discard_stdout=False, sanitize_stdout=True):
+def join_new_session_keyring():
+    """Give this process a new, empty session keyring. Call it while still root,
+    before a change of the account: a session keyring goes along to every
+    program that a process starts, also past such a change, and who has it can
+    use the keys in it."""
+    system = os.uname()
+    KEYCTL = {("Linux", "x86_64"): 250, ("Linux", "aarch64"): 219}[system.sysname, system.machine]
+    JOIN_SESSION_KEYRING = 1
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None) < 0:
+        raise OSError(ctypes.get_errno(), "cannot join a new session keyring")
+
+
+def run_command(args, *, timeout=10, discard_stdout=False, sanitize_stdout=True, before=None):
+    """Run a command. before: what its process does first."""
     try:
         proc = subprocess.run(
             args,
@@ -221,6 +236,7 @@ def run_command(args, *, timeout=10, discard_stdout=False, sanitize_stdout=True)
             stdout=subprocess.DEVNULL if discard_stdout else subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=timeout,
+            preexec_fn=before,
         )
     except FileNotFoundError:
         return {
@@ -457,6 +473,10 @@ def can_connect_socket_as(uid, gid):
     pid = os.fork()
     if pid == 0:
         try:
+            join_new_session_keyring()
+        except Exception:
+            os._exit(12)
+        try:
             os.setgroups([])
             os.setgid(gid)
             os.setuid(uid)
@@ -508,7 +528,11 @@ def passwordless_sudo_for_ds():
         return "unknown"
     if not pathlib.Path("/usr/bin/sudo").exists() and not pathlib.Path("/bin/sudo").exists():
         return "unknown"
-    proc = run_command(["sudo", "-u", "ds", "-H", "sh", "-lc", "sudo -n true >/dev/null 2>&1"], timeout=5)
+    try:
+        proc = run_command(["sudo", "-u", "ds", "-H", "sh", "-lc", "sudo -n true >/dev/null 2>&1"], timeout=5, before=join_new_session_keyring)
+    except subprocess.SubprocessError:
+        # Without a new session keyring, sudo did not run.
+        return "unknown"
     return "true" if proc["ok"] else "false"
 
 

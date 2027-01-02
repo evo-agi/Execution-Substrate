@@ -413,6 +413,24 @@ remote_alpha_egs_hardening_systemctl_state() {
   fi
 }
 
+# Runs a command in a new, empty session keyring. A session keyring goes along
+# to every program that a process starts, also past a change of the account,
+# and who has it can use the keys in it. So this joins a new one while it is
+# still root, and then becomes the command.
+# TestSessionKeyringStepIsTheSameEverywhere keeps its copies the same.
+remote_alpha_in_new_session_keyring() {
+  python3 -I -c '
+import ctypes, os, sys
+system = os.uname()
+KEYCTL = {("Linux", "x86_64"): 250, ("Linux", "aarch64"): 219}[system.sysname, system.machine]
+JOIN_SESSION_KEYRING = 1
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None) < 0:
+    sys.exit("cannot join a new session keyring: " + os.strerror(ctypes.get_errno()))
+os.execvp(sys.argv[1], sys.argv[1:])
+' "$@"
+}
+
 remote_alpha_egs_hardening_passwordless_sudo_for_ds() {
   local override_value="${REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS:-}"
 
@@ -430,11 +448,13 @@ remote_alpha_egs_hardening_passwordless_sudo_for_ds() {
     return 0
   fi
 
-  if sudo -u ds -H sh -lc 'sudo -n true >/dev/null 2>&1'; then
-    printf 'true'
-  else
-    printf 'false'
-  fi
+  remote_alpha_in_new_session_keyring sh -c '
+    if sudo -u ds -H sh -lc "sudo -n true >/dev/null 2>&1"; then
+      printf true
+    else
+      printf false
+    fi
+  ' || printf 'unknown'
 }
 
 remote_alpha_egs_hardening_ds_not_in_docker_group() {

@@ -1095,15 +1095,29 @@ def listens(L: Layout, pid: int) -> bool:
     return False
 
 
+def join_new_session_keyring() -> None:
+    """Give this process a new, empty session keyring. Call it while still root,
+    before a change of the account: a session keyring goes along to every
+    program that a process starts, also past such a change, and who has it can
+    use the keys in it."""
+    system = os.uname()
+    KEYCTL = {("Linux", "x86_64"): 250, ("Linux", "aarch64"): 219}[system.sysname, system.machine]
+    JOIN_SESSION_KEYRING = 1
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None) < 0:
+        raise Failure(f"cannot join a new session keyring: {os.strerror(ctypes.get_errno())}")
+
+
 def as_account(account: pwd.struct_passwd, task):
-    """Run task in a process that has only the rights of account, and return
-    what it returns, which must fit in JSON."""
+    """Run task in a process that has only the rights of account, and none of
+    the caller's keys, and return what it returns, which must fit in JSON."""
     read_end, write_end = os.pipe()
     child = os.fork()
     if child == 0:
         with contextlib.suppress(BaseException), open(write_end, "w", encoding="ascii") as pipe:
             try:
                 if os.geteuid() == 0:
+                    join_new_session_keyring()
                     os.initgroups(account.pw_name, account.pw_gid)
                     os.setgid(account.pw_gid)
                     os.setuid(account.pw_uid)

@@ -246,7 +246,7 @@ func TestScriptsStartPythonInIsolatedMode(t *testing.T) {
 // TestScriptsPythonIsolatedModeDocs pins the rule in the Remote Alpha docs,
 // which cover the supported-local scripts too.
 func TestScriptsPythonIsolatedModeDocs(t *testing.T) {
-	section := compactDocSection(t, mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"), "## Python In The Scripts", "## Non-Goals")
+	section := compactDocSection(t, mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"), "## Python In The Scripts", "## Other Accounts In The Scripts")
 	assertContainsAll(t, "Python In The Scripts docs", section,
 		"Every Python run that a script under `scripts/` starts, the remote alpha scripts and the supported-local ones alike, starts in isolated mode: `python3 -I`, and `#!/usr/bin/env -S python3 -I` as the first line of a Python file.",
 		"A root run started from a folder that another account can write would then import that account's module in place of a standard one.",

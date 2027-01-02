@@ -225,7 +225,8 @@ esac
 exit 1
 `
 
-const remoteAlphaIdentityHelperRulesPreamble = `import errno
+const remoteAlphaIdentityHelperRulesPreamble = `import ctypes
+import errno
 import grp
 import json
 import os
@@ -233,10 +234,20 @@ import pathlib
 import pwd
 import socket
 import subprocess
+import types
 
 cfg = json.loads(os.environ.get("IHR_SIM_JSON", "{}"))
 calls_path = os.environ.get("IHR_CALLS_PATH", "")
 orig_run = subprocess.run
+sim_log = os.environ.get("IHR_SIM_LOG", "")
+
+
+def note(kind, value=""):
+    if not sim_log:
+        return
+    line = kind if value == "" else kind + " " + str(value)
+    with open(sim_log, "a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
 
 
 def log_call(cmd, kwargs):
@@ -265,6 +276,12 @@ def wrapped_run(cmd, *args, **kwargs):
     if base in cfg.get("timeout_commands", []):
         raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 0))
     if base == "sudo":
+        if kwargs.get("preexec_fn") is not None:
+            try:
+                kwargs["preexec_fn"]()
+            except Exception:
+                raise subprocess.SubprocessError("Exception occurred in preexec_fn.")
+        note("sudo")
         out = cfg.get("sudo_stdout", "")
         err = cfg.get("sudo_stderr", "")
         return subprocess.CompletedProcess(cmd, int(cfg.get("sudo_exit", 0)), out, err)
@@ -287,6 +304,22 @@ if "replace_fail_target" in cfg:
 if "euid" in cfg:
     sim_euid = int(cfg["euid"])
     os.geteuid = lambda: sim_euid
+    # Only Linux has session keyrings. This kernel has them on every host.
+    os.uname = lambda: types.SimpleNamespace(sysname="Linux", machine="x86_64")
+
+    class SimLibrary:
+        def __init__(self, name, use_errno=False):
+            assert name is None and use_errno
+
+        def syscall(self, number, operation, name):
+            assert (number.value, operation.value, name) == (250, 1, None)
+            if cfg.get("no_new_keyring"):
+                ctypes.set_errno(errno.EPERM)
+                return -1
+            note("new session keyring")
+            return 7
+
+    ctypes.CDLL = SimLibrary
 
 if "sudo_paths" in cfg:
     allowed_sudo = set(cfg["sudo_paths"])
@@ -345,14 +378,6 @@ if "identity" in cfg:
 if "socket_access" in cfg:
     access = cfg["socket_access"]
     sim_state = {"uid": None}
-    sim_log = os.environ.get("IHR_SIM_LOG", "")
-
-    def note(kind, value=""):
-        if not sim_log:
-            return
-        line = kind if value == "" else kind + " " + str(value)
-        with open(sim_log, "a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
 
     def sim_setgroups(groups):
         note("setgroups", repr(list(groups)))
@@ -2511,12 +2536,16 @@ func TestRemoteAlphaRuntimeIdentityHelperRules(t *testing.T) {
 			t.Fatalf("root exposure checks = %v", exposureChecks)
 		}
 		wantSimLog := []string{
+			"new session keyring",
 			"setgroups []",
 			"setgid 10000",
 			"setuid 10000",
 			"settimeout 1",
 			"connect " + fixture.defaultAgentPath,
 			"close",
+			"new session keyring",
+			"sudo",
+			"new session keyring",
 			"setgroups []",
 			"setgid 20",
 			"setuid 501",
@@ -2556,6 +2585,29 @@ func TestRemoteAlphaRuntimeIdentityHelperRules(t *testing.T) {
 		sudoFailChecks := remoteAlphaIdentityHelperRulesObject(t, remoteAlphaIdentityHelperRulesDecode(t, []byte(sudoFail.stdout)), "exposure_checks")
 		if sudoFailChecks["passwordless_sudo_for_ds"] != "false" {
 			t.Fatalf("sudo fail result = %v", sudoFailChecks)
+		}
+		noKeyringSim := map[string]any{
+			"euid":           0,
+			"identity":       exposurePassSim["identity"],
+			"socket_access":  map[string]any{"501": true, "10000": true},
+			"sudo_paths":     []any{"/usr/bin/sudo"},
+			"sudo_exit":      0,
+			"no_new_keyring": true,
+		}
+		noKeyring := runRemoteAlphaIdentityHelperRules(t, fixture,
+			remoteAlphaIdentityHelperRulesArgs(fixture, filepath.Join(t.TempDir(), "no-keyring.json"), "--dry-run"),
+			map[string]string{}, noKeyringSim)
+		if noKeyring.exitCode != 0 {
+			t.Fatalf("dry-run without a new keyring failed: %d\n%s%s", noKeyring.exitCode, noKeyring.stdout, noKeyring.stderr)
+		}
+		noKeyringChecks := remoteAlphaIdentityHelperRulesObject(t, remoteAlphaIdentityHelperRulesDecode(t, []byte(noKeyring.stdout)), "exposure_checks")
+		for _, check := range []string{"uid_10000_direct_socket_access", "passwordless_sudo_for_ds", "ds_direct_socket_access"} {
+			if noKeyringChecks[check] != "unknown" {
+				t.Errorf("without a new keyring %s = %v, want unknown", check, noKeyringChecks[check])
+			}
+		}
+		if len(noKeyring.simLog) != 0 {
+			t.Errorf("without a new keyring this ran: %v", noKeyring.simLog)
 		}
 		sudoNoPathSim := map[string]any{
 			"euid":          0,
