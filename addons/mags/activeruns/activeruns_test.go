@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net/netip"
 	"os"
 	"slices"
@@ -92,6 +93,13 @@ func (p *platform) open() int {
 	return p.underWay
 }
 
+// waits are how many questions wait, and how many at most did so at once.
+func (p *platform) waits() (now, most int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.waiting, p.most
+}
+
 func (p *platform) Ask(ctx context.Context, identity string, wait time.Duration) (runlookup.Answer, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -144,10 +152,11 @@ func (p *platform) Ask(ctx context.Context, identity string, wait time.Duration)
 
 // follow does what the door does when the request came from the run itself.
 func follow(use *Use, err error) (*Use, error) {
-	if err == nil {
-		use.Follow()
+	if err != nil {
+		return nil, err
 	}
-	return use, err
+	use.Follow()
+	return use, nil
 }
 
 // serves begins a use and expects it.
@@ -434,7 +443,7 @@ func TestOneQuestionWaitsAtATime(t *testing.T) {
 				defer serves(t, runs, coding).End()
 				time.Sleep(time.Minute)
 				use.End()
-				if p.set(func() {}); p.most != 1 {
+				if _, most := p.waits(); most != 1 {
 					t.Errorf("%d questions waited at once", p.most)
 				}
 			})
@@ -863,14 +872,14 @@ func TestOnlyWhatIsFollowedKeepsAQuestionWaiting(t *testing.T) {
 		}
 		long := looks(identity)
 		time.Sleep(time.Minute)
-		if p.set(func() {}); p.most != 0 || p.questions() != 25 {
-			t.Errorf("%d questions waited at once, and there were %d in all, want 0 and 25", p.most, p.questions())
+		if _, most := p.waits(); most != 0 || p.questions() != 25 {
+			t.Errorf("%d questions waited at once, and there were %d in all, want 0 and 25", most, p.questions())
 		}
 		long.Follow()
 		time.Sleep(pause)
 		alive(t, long, "followed after a minute")
-		if p.set(func() {}); p.waiting != 1 {
-			t.Errorf("%d questions wait for the use that is followed, want 1", p.waiting)
+		if waiting, _ := p.waits(); waiting != 1 {
+			t.Errorf("%d questions wait for the use that is followed, want 1", waiting)
 		}
 
 		// A question that waits for the run itself keeps no place elsewhere.
@@ -911,11 +920,13 @@ func TestFollowSeesWhatEndedTheRunBefore(t *testing.T) {
 				c.happens(t, p, runs)
 				asked := p.questions()
 				use.Follow()
-				if got := use.Err(); got != c.want { // without a wait for anything
+				if got := use.Err(); got != c.want {
 					t.Errorf("%v, want %v", got, c.want)
 				}
+				time.Sleep(pause)
 				synctest.Wait()
-				if more := p.questions() - asked; (more == 0) != (c.want != nil) {
+				// One that has an answer at once, and one that waits for the end.
+				if more := p.questions() - asked; more != 2 && c.want == nil || more != 0 && c.want != nil {
 					t.Errorf("%d more questions", more)
 				}
 			})
@@ -931,6 +942,7 @@ func TestFollowAfterTheEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		time.Sleep(time.Minute)
 		use.End()
 		use.Follow()
 		time.Sleep(time.Minute)
@@ -938,6 +950,287 @@ func TestFollowAfterTheEnd(t *testing.T) {
 			t.Errorf("%d questions, want 1", got)
 		}
 	})
+}
+
+// Between Begin and Follow nobody hears of the end of a run, and the last answer
+// gets older. So Follow asks again when that took a pause or longer, or when the
+// answer is older than one may be for something new.
+func TestFollowAsksAgainAfterAWait(t *testing.T) {
+	const timeout = 5 * time.Second
+	silent := func(p *platform) { p.slow(2 * time.Hour) }
+	ends := func(p *platform) { p.stop(identity) }
+	for _, c := range []struct {
+		name      string
+		age, wait time.Duration // from the last answer to Begin, and from there to Follow
+		meanwhile func(*platform)
+		owner     time.Duration
+		want      error
+		asks      int           // the questions of Follow that wait for nothing
+		takes     time.Duration // how long Follow takes
+	}{
+		{"a moment", 0, pause - 1, nil, 0, nil, 0, 0},
+		{"a pause", 0, pause, nil, 0, nil, 1, 0},
+		{"the answer is as old as it may be", freshFor - time.Millisecond, time.Millisecond, nil, 0, nil, 0, 0},
+		{"the answer gets too old", freshFor - time.Millisecond, 2 * time.Millisecond, nil, 0, nil, 1, 0},
+		{"the run ends", 0, pause, ends, time.Hour, ErrRefused, 1, 0},
+		{"nobody answers any more", 0, pause, silent, 0, ErrNoAnswer, 1, timeout},
+		{"nobody answers, and the owner allows it", 0, pause, silent, time.Minute, nil, 1, timeout},
+		{"nobody answers for longer than the owner allows", 0, time.Minute - timeout, silent, time.Minute, ErrNoAnswer, 1, timeout},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T) {
+				p, _ := begin(t)
+				runs := New(timed{p, timeout}, time.Now)
+				defer runs.Close()
+				scope := Scope{Name: coding.Name, MaxAnswerAge: c.owner}
+				for range 2 {
+					use, err := runs.Begin(t.Context(), identity, scope, address)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer use.End()
+					if p.questions() != 1 {
+						t.Fatalf("%d questions", p.questions())
+					}
+					if c.age > 0 {
+						time.Sleep(c.age)
+						c.age = 0
+						continue
+					}
+					if c.meanwhile != nil {
+						c.meanwhile(p)
+					}
+					time.Sleep(c.wait)
+					began := time.Now()
+					use.Follow()
+					if got := use.Err(); got != c.want {
+						t.Errorf("%v, want %v", got, c.want)
+					}
+					if took := time.Since(began); took != c.takes {
+						t.Errorf("it took %v, want %v", took, c.takes)
+					}
+					p.mu.Lock()
+					asked := slices.DeleteFunc(slices.Clone(p.asked), func(wait time.Duration) bool { return wait > 0 })
+					p.mu.Unlock()
+					if len(asked)-1 != c.asks {
+						t.Errorf("%d questions, want %d", len(asked)-1, c.asks)
+					}
+					return
+				}
+			})
+		})
+	}
+}
+
+// Follow does not wait for an answer that nobody needs any more.
+func TestHangingUpWhileFollowAsks(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
+		p, runs := begin(t)
+		ctx, hangUp := context.WithCancel(t.Context())
+		use, err := runs.Begin(ctx, identity, coding, address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer use.End()
+		p.slow(3 * time.Second)
+		time.Sleep(pause)
+		time.AfterFunc(time.Second, hangUp)
+		began := time.Now()
+		use.Follow()
+		if took := time.Since(began); took != time.Second || use.Context().Err() == nil {
+			t.Errorf("it took %v, %v", took, use.Context().Err())
+		}
+	})
+}
+
+// Requests that are followed while a question is open wait for its answer.
+func TestFollowSharesAQuestion(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
+		p, runs := begin(t)
+		uses := make([]*Use, 2)
+		for i := range uses {
+			var err error
+			if uses[i], err = runs.Begin(t.Context(), identity, coding, address); err != nil {
+				t.Fatal(err)
+			}
+			defer uses[i].End()
+		}
+		p.slow(3 * time.Second)
+		time.Sleep(pause)
+		began := time.Now()
+		var all sync.WaitGroup
+		for i, use := range uses {
+			all.Go(func() {
+				time.Sleep(time.Duration(i) * 2 * time.Second)
+				use.Follow()
+				if took := time.Since(began); took != 3*time.Second || use.Err() != nil {
+					t.Errorf("request %d: %v after %v", i, use.Err(), took)
+				}
+				if got := p.questions(); got > 3 { // the two before, and one that waits for the end
+					t.Errorf("request %d: %d questions", i, got)
+				}
+			})
+		}
+		all.Wait()
+	})
+}
+
+// told keeps when the platform was last asked about each identity, and when it
+// last called its run active.
+type told struct {
+	timed
+	way         time.Duration // how long an answer is on its way
+	mu          sync.Mutex
+	asked, last map[string]time.Time
+}
+
+func (p *told) Ask(ctx context.Context, identity string, wait time.Duration) (runlookup.Answer, error) {
+	p.mu.Lock()
+	p.asked[identity] = time.Now()
+	p.mu.Unlock()
+	answer, err := p.timed.Ask(ctx, identity, wait)
+	if err == nil {
+		time.Sleep(p.way)
+		if answer.Active {
+			p.mu.Lock()
+			p.last[identity] = time.Now()
+			p.mu.Unlock()
+		}
+	}
+	return answer, err
+}
+
+// Random histories of three runs with two identities each, which others show
+// too, on a host whose disk holds requests up before they are followed. One run
+// ends, and in one history of two nobody answers from some time on.
+func TestHistoriesWithWaitsBeforeFollow(t *testing.T) {
+	t.Parallel()
+
+	const timeout, length = 5 * time.Second, 3 * time.Minute
+	const longest = freshFor + runlookup.MaxWait + timeout // model_access_governance.md, section 3
+	scope := Scope{Name: coding.Name}                      // its owner allows no time without an answer
+	var faults []string                                    // a failure within a bubble would end the test
+	followed, refused, waited := 0, 0, 0
+	for seed := range uint64(150) {
+		synctest.Test(t, func(t *testing.T) {
+			random := rand.New(rand.NewPCG(seed, 9))
+			upTo := func(d time.Duration) time.Duration { return time.Duration(random.Int64N(int64(d))) }
+			p, _ := begin(t)
+			p.slow(upTo(400 * time.Millisecond))
+			platform := &told{timed: timed{p, timeout}, way: upTo(300 * time.Millisecond), asked: map[string]time.Time{}, last: map[string]time.Time{}}
+			runs := New(platform, time.Now)
+			start := time.Now()
+			ends, silence := start.Add(upTo(length)), start.Add(2*length)
+			if seed%2 == 0 {
+				silence = start.Add(upTo(length))
+			}
+			var mu sync.Mutex // for what follows, and for random from here on
+			roll := func(d time.Duration) time.Duration {
+				mu.Lock()
+				defer mu.Unlock()
+				return upTo(d)
+			}
+			fault := func(format string, arguments ...any) {
+				mu.Lock()
+				defer mu.Unlock()
+				faults = append(faults, fmt.Sprintf("history %d: ", seed)+fmt.Sprintf(format, arguments...))
+			}
+			// request is one of a run, or of somebody else who shows its identity.
+			request := func(run int, from netip.Addr, own bool) {
+				identity := fmt.Sprintf("identity.%d.%d", run, roll(2))
+				use, err := runs.Begin(t.Context(), identity, scope, from)
+				over := run == 0 && !time.Now().Before(ends)
+				if err != nil {
+					if !over && time.Now().Before(silence) {
+						fault("an active run is refused: %v", err)
+					}
+					return
+				}
+				defer use.End()
+				began := time.Now()
+				if time.Sleep(roll(20 * time.Millisecond)); roll(4) == 0 {
+					time.Sleep(roll(time.Minute))
+				}
+				if !own {
+					return
+				}
+				asks := time.Now()
+				platform.mu.Lock()
+				before := asks.Sub(platform.asked[identity])
+				platform.mu.Unlock()
+				use.Follow()
+				err = use.Err()
+				over = run == 0 && !time.Now().Before(ends)
+				mu.Lock()
+				if followed++; err != nil {
+					refused++
+				}
+				if asks.Sub(began) >= pause {
+					waited++
+				}
+				mu.Unlock()
+				switch {
+				case err != nil && !over && time.Now().Before(silence):
+					fault("an active run is not followed: %v", err)
+				case err != nil:
+					return
+				case run == 0 && asks.Sub(began) >= pause && before >= pause && asks.Sub(ends) > 0:
+					fault("followed %v after the end of the run", asks.Sub(ends))
+				}
+				select {
+				case <-time.After(roll(50 * time.Second)):
+				case <-use.Context().Done():
+				}
+				platform.mu.Lock()
+				age := time.Since(platform.last[identity])
+				platform.mu.Unlock()
+				if age > longest+platform.way {
+					fault("the last answer is %v old", age)
+				}
+			}
+			var all sync.WaitGroup
+			for run := range 3 {
+				for i := range 2 {
+					p.start(fmt.Sprintf("identity.%d.%d", run, i), fmt.Sprintf("run-%d", run), coding.Name, 24*time.Hour)
+				}
+				for actor := range 5 { // three requests of the run at a time, and two of others
+					own := actor < 3
+					from := netip.AddrFrom4([4]byte{10, 0, 0, byte(run)})
+					if !own {
+						from = netip.AddrFrom4([4]byte{10, 0, byte(1 + actor), byte(run)})
+					}
+					all.Go(func() {
+						for time.Since(start) < length {
+							time.Sleep(roll(6 * time.Second))
+							request(run, from, own)
+						}
+					})
+				}
+			}
+			all.Go(func() {
+				time.Sleep(time.Until(ends))
+				p.set(func() { delete(p.runs, "identity.0.0"); delete(p.runs, "identity.0.1") })
+			})
+			if seed%2 == 0 {
+				all.Go(func() {
+					time.Sleep(time.Until(silence))
+					p.slow(24 * time.Hour)
+				})
+			}
+			all.Wait()
+			runs.Close()
+			if _, most := p.waits(); most > 6 {
+				fault("%d questions of three runs waited at once", most)
+			}
+		})
+	}
+	if len(faults) > 0 {
+		t.Errorf("%d faults, the first: %s", len(faults), strings.Join(faults[:min(len(faults), 5)], "\n"))
+	}
+	t.Logf("%d requests, %d of them after a pause or more, %d refused then", followed, waited, refused)
+	if followed < 3000 || waited < 500 || refused < 50 {
+		t.Errorf("only %d requests, %d of them after a pause or more, and %d refused then", followed, waited, refused)
+	}
 }
 
 // Each address has two places for the identities of a run.

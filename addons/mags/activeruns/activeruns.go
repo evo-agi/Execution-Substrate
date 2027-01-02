@@ -167,9 +167,11 @@ func (e *entry) final(now time.Time) bool {
 	return e.known() && (e.over || !now.Before(e.run.ExpiresAt))
 }
 
-// stale reports whether something new for the run needs a question first.
-func (e *entry) stale(now time.Time) bool {
-	return !e.final(now) && now.Sub(e.asked) >= pause && (!e.known() || now.Sub(e.answered) > freshFor)
+// stale reports whether something new for the run needs a question first. began
+// is when the work for it began: once that has waited for a pause, an answer
+// from before does not count.
+func (e *entry) stale(now, began time.Time) bool {
+	return !e.final(now) && now.Sub(e.asked) >= pause && (!e.known() || now.Sub(e.answered) > freshFor || now.Sub(began) >= pause)
 }
 
 // judge says whether the run may do something in scope now.
@@ -213,6 +215,7 @@ type Use struct {
 	runs     *Runs
 	entry    *entry
 	identity string
+	began    time.Time
 	followed bool // Runs.mu guards it
 }
 
@@ -240,12 +243,21 @@ func (u *Use) End() {
 // as soon as the run may not go on. Call it once it is certain that the request
 // came from the run itself. Whoever else has an identity of the run could
 // otherwise keep questions waiting, of which the platform takes only a number.
+//
+// What nobody watched since Begin can have ended. So Follow first asks again when
+// the last answer is too old by now, or when Begin was a pause ago, and waits
+// for the answer.
 func (u *Use) Follow() {
 	r, e := u.runs, u.entry
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if now := r.now(); u.ctx.Err() == nil && e.question == nil && e.stale(now, u.began) {
+		// The run is known, so no limit refuses this question.
+		_ = r.ask(e, u.identity, u.scope, u.address, now)
+	}
+	_ = r.await(u.ctx, e)
 	u.followed = true
-	r.cutOff(e, r.now()) // What nobody watched until now can have ended.
+	r.cutOff(e, r.now())
 	if !e.watched {
 		e.watched = true
 		r.wait.Go(func() { r.watch(e, u.identity) })
@@ -255,8 +267,8 @@ func (u *Use) Follow() {
 
 // Begin finds out which run an identity stands for and whether it may do
 // something in scope. address is where the request came from. What takes longer
-// than a look at the run needs Use.Follow. An error is one of this package, or
-// the cause for which ctx ended.
+// than a look at the run needs Use.Follow, which looks again. An error is one of
+// this package, or the cause for which ctx ended.
 func (r *Runs) Begin(ctx context.Context, identity string, scope Scope, address netip.Addr) (*Use, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -267,7 +279,7 @@ func (r *Runs) Begin(ctx context.Context, identity string, scope Scope, address 
 		r.sweep(now)
 		e = &entry{uses: map[*Use]struct{}{}, changed: make(chan struct{}, 1)}
 	}
-	if e.question == nil && e.stale(now) {
+	if e.question == nil && e.stale(now, now) {
 		if !r.hasPlace(e, address) {
 			return nil, ErrTooManyIdentities
 		}
@@ -276,16 +288,8 @@ func (r *Runs) Begin(ctx context.Context, identity string, scope Scope, address 
 		}
 		r.entries[name] = e
 	}
-	if question := e.question; question != nil {
-		r.mu.Unlock()
-		select {
-		case <-question:
-		case <-ctx.Done():
-		}
-		r.mu.Lock()
-		if ctx.Err() != nil {
-			return nil, context.Cause(ctx)
-		}
+	if err := r.await(ctx, e); err != nil {
+		return nil, err
 	}
 	if err := e.judge(scope, r.now()); err != nil {
 		return nil, err
@@ -293,10 +297,30 @@ func (r *Runs) Begin(ctx context.Context, identity string, scope Scope, address 
 	if !r.hasPlace(e, address) {
 		return nil, ErrTooManyIdentities
 	}
-	use := &Use{Run: e.run, scope: scope, address: address, runs: r, entry: e, identity: identity}
+	use := &Use{Run: e.run, scope: scope, address: address, runs: r, entry: e, identity: identity, began: r.now()}
 	use.ctx, use.cancel = context.WithCancelCause(ctx)
 	e.uses[use] = struct{}{}
 	return use, nil
+}
+
+// await waits for the answer of the question that a request waits for, if there
+// is one. It gives r.mu back while it waits. An error is the cause for which ctx
+// ended meanwhile.
+func (r *Runs) await(ctx context.Context, e *entry) error {
+	question := e.question
+	if question == nil {
+		return nil
+	}
+	r.mu.Unlock()
+	defer r.mu.Lock()
+	select {
+	case <-question:
+	case <-ctx.Done():
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	return nil
 }
 
 // hasPlace reports whether the run of the entry leaves room for questions about

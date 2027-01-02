@@ -39,7 +39,7 @@ const (
 
 // limits are the times that the parts of a request may take.
 type limits struct {
-	body    time.Duration // to send the body, once MAGS knows the run
+	body    time.Duration // to send the body, once MAGS has the ledger and has looked at the run again
 	request time.Duration // from the start of the request to the end of its answer
 	write   time.Duration // for the run to accept the next piece of the answer
 }
@@ -283,7 +283,6 @@ func (d *Door) ServeHTTP(plain http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer use.End()
-	limitBody() // The question about the run has taken a part of the time.
 
 	run := use.Run
 	request, err := d.Store.Begin(spend.Run{ID: run.RunID, Scope: run.Scope, ExpiresAt: run.ExpiresAt, Address: address}, d.scope.MaxRunSpend)
@@ -297,7 +296,9 @@ func (d *Door) ServeHTTP(plain http.ResponseWriter, r *http.Request) {
 	var no *refusal
 	if err == nil {
 		// The ledger has compared the address, so the request is the run's own.
+		// It can have waited for the disk, and the run can have ended meanwhile.
 		use.Follow()
+		limitBody() // All this has taken a part of the time.
 		// A run that may not go on must not keep MAGS waiting for its body.
 		stop := context.AfterFunc(use.Context(), func() { _ = control.SetReadDeadline(past) })
 		order, no = d.prepare(ctx, plain, r, access, &asked)
