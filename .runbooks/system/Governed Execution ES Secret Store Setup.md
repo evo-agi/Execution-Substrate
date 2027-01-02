@@ -171,7 +171,7 @@ Then run step 8 with the unseal key of the Vault from before. It says that the s
 
 ### 10. If somebody else may have read a login key
 
-Whoever has a service's private key in `/etc/execution-substrate/secret-store/` can log in to Vault as that service, from this host. Remove the certificate, then run step 8:
+Whoever has a service's private key in `/etc/execution-substrate/secret-store/` can log in to Vault as that service, from this host. So can whoever could change its CA there, `<service>-ca.pem`. Remove the certificate, then run step 8:
 
 ```bash
 ssh "$BOX_SSH" "sudo rm /etc/execution-substrate/secret-store/<service>.pem"

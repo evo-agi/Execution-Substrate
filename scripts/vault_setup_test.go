@@ -11,12 +11,15 @@ package scripts_test
 import (
 	"bytes"
 	"crypto/aes"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -28,9 +31,11 @@ import (
 	"io/fs"
 	"log"
 	"maps"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
@@ -1391,11 +1396,20 @@ func TestVaultSetupFindsOtherRightsAndSettings(t *testing.T) {
 		"etc/vault/server.pem": "Vault's certificate", "etc/secret-store/vault-ca.pem": "Vault's certificate",
 		"etc/secret-store/egs.pem": "egs's login certificate", "etc/secret-store/egs-ca.pem": "egs's login certificate", "etc/secret-store/egs.json": "egs's settings",
 	} {
+		// What somebody wrote into a certificate's file may not stay.
+		changed, repair := h.path(name)+" has the mode 666, not 64", ""
+		if holder, found := map[string]string{"Vault's certificate": "vault", "egs's login certificate": "secret store login egs"}[line]; found {
+			repair = "new certificate for " + holder + ": " + changed
+		}
 		damages = append(damages, vaultDamage{"everybody may change " + filepath.Base(name), func(t *testing.T, _ *vaultRoot) {
 			if err := os.Chmod(h.path(name), 0o666); err != nil {
 				t.Fatal(err)
 			}
-		}, line + ": " + h.path(name) + " has the mode 666, not 64", ""})
+			if line == "Vault's certificate" {
+				// Somebody with a CA of their own there could be asking for the unseal key.
+				h.run(t, "unseal").requireFailure(t, "vault setup: "+changed+"4: run this script's action configure")
+			}
+		}, line + ": " + changed, repair})
 	}
 	// An access control list can let somebody read a file whose mode shows no
 	// such thing. A folder can give one to every new file.
@@ -3088,12 +3102,14 @@ func TestVaultSetupRenewsCertificates(t *testing.T) {
 	}
 	// A run that ends early has made the new certificates too, and the next one
 	// can't know that a service still has the old ones.
-	if err := os.Chmod(h.path("etc/vault/server-key.pem"), 0o644); err != nil {
-		t.Fatal(err)
+	for name, mode := range map[string]os.FileMode{"etc/vault/server-key.pem": 0o644, "etc/vault/server.pem": 0o646, "etc/secret-store/vault-ca.pem": 0o646} {
+		if err := os.Chmod(h.path(name), mode); err != nil {
+			t.Fatal(err)
+		}
+		run = h.run(t, "configure", [2]string{"paste): ", "\x03"})
+		run.requireFailure(t, "vault setup: stopped by SIGINT")
+		restarts(run, "ags", "egs", "es")
 	}
-	run = h.run(t, "configure", [2]string{"paste): ", "\x03"})
-	run.requireFailure(t, "vault setup: stopped by SIGINT")
-	restarts(run, "ags", "egs", "es")
 	run = h.configure(t)
 	run.requireGood(t)
 	restarts(run)
@@ -3119,6 +3135,62 @@ func TestVaultSetupRenewsCertificates(t *testing.T) {
 	}
 	h.run(t, "unseal", [2]string{"paste): ", h.key + "\n"}).requireOpen(t)
 	h.run(t, "check").requireGood(t)
+}
+
+// Whoever could write into a service's files once can have put a CA of their own
+// there, with a certificate for the key that the service has: then nothing in the
+// files is wrong. After configure, Vault takes no login from that CA.
+func TestVaultSetupKeepsNoCAThatOthersCouldWrite(t *testing.T) {
+	t.Parallel()
+	h := newVaultHost(t)
+	h.init(t)
+	uri, err := url.Parse("spiffe://execution.internal/secret-store-login/es")
+	if err != nil {
+		t.Fatal(err)
+	}
+	theirs, caKey := newStrangersKey(t), newStrangersKey(t)
+	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "somebody"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().AddDate(2, 0, 0),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	issue := func(template *x509.Certificate, key any) []byte {
+		t.Helper()
+		der, err := x509.CreateCertificate(rand.Reader, template, ca, key, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return der
+	}
+	login := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "es"}, NotBefore: ca.NotBefore, NotAfter: time.Now().AddDate(1, 0, 0), URIs: []*url.URL{uri},
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+	for name, der := range map[string][]byte{
+		"etc/secret-store/es-ca.pem": issue(ca, &caKey.PublicKey),
+		"etc/secret-store/es.pem":    issue(login, h.certificate(t, "etc/secret-store/es.pem").PublicKey),
+	} {
+		h.write(t, name, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+		if err := os.Chmod(h.path(name), 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changed := h.path("etc/secret-store/es-ca.pem") + " has the mode 666, not 644"
+	h.run(t, "check").requireFailure(t, "es's login certificate: "+changed+": run configure")
+	run := h.configure(t)
+	run.requireGood(t)
+	if !strings.Contains(run.output, "new certificate for secret store login es: "+changed+"\n") {
+		t.Errorf("configure does not say that it made a new certificate:\n%s", run.output)
+	}
+	vault := h.client(t)
+	vault.client.Transport.(*http.Transport).TLSClientConfig.Certificates = []tls.Certificate{{Certificate: [][]byte{issue(login, &theirs.PublicKey)}, PrivateKey: theirs}}
+	if status, answer := vault.request(t, http.MethodPost, "auth/cert/login", map[string]any{"name": "es"}); status != http.StatusBadRequest {
+		t.Errorf("a login with a certificate of the other CA: HTTP %d, not 400: %v", status, answer["errors"])
+	}
+}
+
+func newStrangersKey(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
 }
 
 func TestVaultSetupRefusals(t *testing.T) {

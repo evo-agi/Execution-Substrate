@@ -293,10 +293,13 @@ operator are in the runbook
   copy of its data, as the runbook says, or `init` makes a new Vault.
 - **Only root changes the script's files.** `check` names one that somebody
   else can change, or that has an access control list, and `configure` gives it
-  back its rights. A private key that somebody else could read is replaced.
+  back its rights. When somebody else could read a private key, or change a
+  certificate or its CA, `configure` makes all three new: they could have put a
+  CA of their own there, and go on with that.
 - **Only the unit's own Vault gets the unseal key.** While `vault.service` does
   not run, or runs with another configuration, another program could answer at
-  Vault's address, if it ever got hold of Vault's private key. So before
+  Vault's address, if it ever got hold of Vault's private key or could change
+  the file with the CA that the script trusts. So before
   it asks for the key, the script looks whether the program that listens there
   is the unit's, started as the script says. If not, it restarts the unit,
   whose start fails while another program has Vault's port. It looks again
