@@ -8,8 +8,9 @@ Wants=network-pre.target
 Before=network-pre.target docker.service nomad.service shutdown.target
 After=nftables.service
 # A restart of that service empties the tables of every program, and so does a
-# reload when its file begins with flush ruleset. While this unit is active it
-# does the same afterwards, and so loads its own again.
+# reload when its file begins with flush ruleset. While this unit is active,
+# systemd passes both on to it, and it loads its own again. A reload that comes
+# while it still loads may not be passed on.
 PartOf=nftables.service
 ReloadPropagatedFrom=nftables.service
 StartLimitIntervalSec=0

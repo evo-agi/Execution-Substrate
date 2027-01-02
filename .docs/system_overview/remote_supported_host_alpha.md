@@ -8278,8 +8278,9 @@ What it owns, and nothing else:
   succeeds on an empty file and loads nothing). A restart of
   `nftables.service`, and so an update of its package while it runs, empties
   the tables of every program. So does a reload of it when its file begins
-  with `flush ruleset`, as Ubuntu's does. While this unit is active, it loads
-  its ruleset again when that has ended
+  with `flush ruleset`, as Ubuntu's does. While this unit is active, systemd
+  passes both on to it, and it loads its ruleset again when that has ended;
+  the known limits below name the cases where it does not
 - sshd drop-in `/etc/ssh/sshd_config.d/00-execution-substrate-host-access.conf`
 - a transient `es-host-firewall-rollback` timer and the records of an apply
   that awaits `--confirm`, under `/var/lib/es-host-firewall`. They are on
@@ -8418,20 +8419,22 @@ Modes:
   `REMOTE_ALPHA_HOST_FIREWALL_CONFIRM_WITHOUT_NEW_SSH=1` skips the
   new-connection check
 - `--status`: read-only; whether both tables are loaded at all (an empty
-  installed ruleset or listing counts as not installed), whether the
-  installed ruleset is loaded and unchanged, whether every chain, set and
+  installed ruleset or listing counts as not installed), whether they are as
+  the last `--confirm` left them, whether nft accepts the installed ruleset,
+  whether every chain, set and
   counter of the loaded tables is one of it, whether the drop-in matches the
   settings and `sshd -T` agrees, whether the unit is enabled and active,
-  whether the rules come back after a restart of `nftables.service` when that
-  service is enabled or running, a pending rollback, whether every bridge is
+  whether it follows `nftables.service` when that service is enabled or
+  running, a pending rollback, whether every bridge is
   still a container interface and no container interface has a global or unique-local IPv6
   address (so a bridge or an IPv6 network added after `--apply` shows up
   here, not only at the next `--apply`), the source Vault sees for the box
-  and the counters. Exit 0 only when both tables are loaded, the installed
-  ruleset is not empty and is unchanged, nothing else is in the tables, the
-  drop-in and `sshd -T` are as the settings say, the unit is enabled and
-  active, the rules come back after such a restart, no apply is pending, and
-  both host checks pass
+  and the counters. Exit 0 only when both tables are loaded and as the last
+  `--confirm` left them, nothing else is in them, nft accepts the installed
+  ruleset, the drop-in and `sshd -T` are as the settings say, the unit is
+  enabled and active and follows `nftables.service` if that is in use, no
+  apply is pending, and both host checks pass. What it does not look at stands
+  in the known limits
 - `--probe`: two short-lived containers from `PROBE_IMAGE` (never pulled);
   Vault, DNS and the internet must work, and the box's LAN services (at
   `PROBE_LAN_ADDRESS`, default `auto`: the source address of the default
@@ -8451,7 +8454,8 @@ or by changing `SSH_SOURCES` and running `--apply` and then `--confirm` with
 `REMOTE_ALPHA_HOST_FIREWALL_CONFIRM_WITHOUT_NEW_SSH=1`.
 
 Host facts (`--plan`): interfaces, the default route, whether
-`nftables.service` is enabled or running and what its restart does, ufw, iptables, whether `br_netfilter` is active (read from
+`nftables.service` is enabled or running and whether the unit is set up to
+load the rules again after its restart, ufw, iptables, whether `br_netfilter` is active (read from
 `/proc/sys/net/bridge/bridge-nf-call-iptables`, which exists whether it is
 a module or built in), every bridge and whether it is a container
 interface, the tables, the unit, the rollback timer and the source check.
@@ -8469,14 +8473,29 @@ Known limits:
   ended its restart or reload and this unit has loaded them again, the rules
   are missing. That is well under a second, and longer when its file names
   hosts that have to be looked up. A connection to the box that opens in that
-  time goes on afterwards, until one side ends it. What one into a container
-  sends still arrives then, but no answer comes back
+  time goes on afterwards, until one side ends it. So does one into a
+  container from a public address. What one from a private address sends still
+  arrives there, but no answer gets back to it
 - the rules stay away after a restart of `nftables.service` while this unit is
   not active (somebody stopped it, or its last start failed), while it is one
-  that an earlier version installed, and before the first `--confirm`. They
+  that an earlier version installed, while the installed ruleset is missing,
+  empty or one that nft refuses, and before the first `--confirm`. They
   also stay away after a stop of that service, and after a start of it by
   hand when its file begins with `flush ruleset`. `--status` names each of
   these and the next step, and does not exit with 0
+- they can stay away, too, when `nftables.service` is reloaded while this unit
+  is still loading them, for example right after a restart or another reload:
+  systemd may then not pass the reload on. Then the tables are missing until
+  `systemctl restart es-host-firewall.service`. `--status` says so afterwards,
+  not before. Leave a few seconds between two such commands and run
+  `--status` after them
+- `--status` and `--plan` judge the next start of this unit by what systemd has
+  loaded of it and by what nft says of the installed file now. They do not see
+  an addition to the unit that changes what it runs or when, or a unit file
+  that systemd has not read yet. Nor do they compare the rules in the file with
+  the loaded ones: one that somebody edited into other rules that nft accepts
+  shows only as "current settings: do not render the installed ruleset", which
+  a change of the settings causes too, and the next start loads it
 - listener classification treats a UDP socket on a port in the ephemeral
   range as a client socket that only gets replies; a real UDP service on
   such a port is blocked like any other unlisted listener, and the
@@ -8528,8 +8547,9 @@ Validation:
   they need root and skip themselves without it
 - a test on the machine's own systemd restarts and reloads a service in the
   place of `nftables.service` and checks that the unit loads after it each
-  time, that it does not while it is stopped, has failed or is one of an
-  earlier version, and that `--status` says each of these; it needs root and
+  time, that it does not while it is stopped, has failed, is one of an
+  earlier version or has a ruleset that nft refuses, and that the tool tells
+  these states apart; it needs root and
   a running systemd
 - a real-sshd test checks the drop-in with `sshd -t` and `sshd -T`; it needs
   root, `sshd` and `ssh-keygen`

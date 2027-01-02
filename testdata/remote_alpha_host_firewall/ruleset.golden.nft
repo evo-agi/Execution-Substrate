@@ -2,7 +2,8 @@
 # Managed by Execution-Substrate scripts/remote_alpha_host_firewall.sh.
 # Schema: execution-substrate.remote-alpha.host-firewall.v1
 # Do not edit by hand. Change the settings and run the script again;
-# --status reports any difference between this file and the kernel.
+# --status compares the loaded tables with what the last --confirm left,
+# not with this file.
 #
 # Settings:
 #   ssh_port = 22

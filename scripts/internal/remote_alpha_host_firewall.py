@@ -298,7 +298,8 @@ def render(settings):
     add("# Managed by Execution-Substrate scripts/remote_alpha_host_firewall.sh.")
     add(f"# Schema: {SCHEMA}")
     add("# Do not edit by hand. Change the settings and run the script again;")
-    add("# --status reports any difference between this file and the kernel.")
+    add("# --status compares the loaded tables with what the last --confirm left,")
+    add("# not with this file.")
     add("#")
     add("# Settings:")
     add(f"#   ssh_port = {settings['ssh_port']}")
@@ -467,8 +468,9 @@ def render_unit(ruleset_path, nft_path):
             "Before=network-pre.target docker.service nomad.service shutdown.target",
             "After=nftables.service",
             "# A restart of that service empties the tables of every program, and so does a",
-            "# reload when its file begins with flush ruleset. While this unit is active it",
-            "# does the same afterwards, and so loads its own again.",
+            "# reload when its file begins with flush ruleset. While this unit is active,",
+            "# systemd passes both on to it, and it loads its own again. A reload that comes",
+            "# while it still loads may not be passed on.",
             "PartOf=nftables.service",
             "ReloadPropagatedFrom=nftables.service",
             "StartLimitIntervalSec=0",
