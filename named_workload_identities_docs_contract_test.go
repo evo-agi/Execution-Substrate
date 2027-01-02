@@ -159,20 +159,7 @@ var namedWorkloadIdentitiesText = []string{
 // TestNamedWorkloadIdentitiesDesignIsDocumented holds the page to its text,
 // and the pages that point to it to what they say about it.
 func TestNamedWorkloadIdentitiesDesignIsDocumented(t *testing.T) {
-	blocks := markdownBlocks(mustRead(t, namedWorkloadIdentitiesDoc))
-	for i := range max(len(blocks), len(namedWorkloadIdentitiesText)) {
-		got, want := "", ""
-		if i < len(blocks) {
-			got = compactText(blocks[i])
-		}
-		if i < len(namedWorkloadIdentitiesText) {
-			want = namedWorkloadIdentitiesText[i]
-		}
-		if got != want {
-			t.Errorf("%s differs from the reviewed text at entry %d:\n got: %q\nwant: %q\nupdate namedWorkloadIdentitiesText in the same change", namedWorkloadIdentitiesDoc, i, got, want)
-			break
-		}
-	}
+	assertReviewedText(t, namedWorkloadIdentitiesDoc, mustRead(t, namedWorkloadIdentitiesDoc), namedWorkloadIdentitiesText)
 
 	decision := mustRead(t, ".docs/system_overview/runtime_identity_handoff.md")
 	assertContainsAll(t, "the decision points to the design of the agent's Docker access", compactDocSection(t, decision, "### 11.7 SPIRE and Vault posture", "#### Cutting off one named workload"),

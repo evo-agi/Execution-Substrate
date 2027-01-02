@@ -219,6 +219,9 @@ Supporting references:
 - [.docs/history/plans-record.md](.docs/history/plans-record.md) for the closed dated record that moved out of `PLANS.md` on 2026-11-24 (status entries and selection history); it is historical evidence, so read it only when a change touches a surface it names
 - [.docs/execution_lifecycle/run_record.md](.docs/execution_lifecycle/run_record.md) for the run record: what ES itself keeps about each run it admits, and what it is to keep later
 - [.docs/system_overview/configuration.md](.docs/system_overview/configuration.md) for current config requirements
+- [.docs/system_overview/egress_lanes.md](.docs/system_overview/egress_lanes.md) for the planned egress lanes: what a run may reach over the network
+- [.docs/system_overview/addons.md](.docs/system_overview/addons.md) for the planned add-ons: optional services that give runs something, and what ES and an add-on ask each other
+- [.docs/system_overview/model_access_governance.md](.docs/system_overview/model_access_governance.md) for the planned first add-on, MAGS: the service that holds the model keys and stops a run at its spending cap
 - [.docs/system_overview/secret_store.md](.docs/system_overview/secret_store.md) for how the services get their secrets and signatures from a secret store
 - [.docs/system_overview/named_workload_identities.md](.docs/system_overview/named_workload_identities.md) for the planned build of named workload identities: the order of the work, SPIRE, Vault and what the owner has to do
 - [.docs/system_overview/observability.md](.docs/system_overview/observability.md) for observability rules
