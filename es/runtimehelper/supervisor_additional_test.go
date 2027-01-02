@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestParseSupervisorArgsRequiresFieldsAndPreservesWorkloadArgv(t *testing.T) {
@@ -63,6 +64,40 @@ func TestParseSupervisorArgsRefusesATimeLimitOutOfRange(t *testing.T) {
 		}
 		if err == nil || err.Error() != "--timeout-seconds must be from 0 to 2147483647" {
 			t.Errorf("--timeout-seconds %s: error = %v", value, err)
+		}
+	}
+}
+
+func TestParseSupervisorArgsReadsTheTimeToFinish(t *testing.T) {
+	parse := func(options ...string) (supervisorConfig, error) {
+		return parseSupervisorArgs(append([]string{
+			"--payload-archive", "/a.tar.gz", "--work-dir", "/run/work", "--result-dir", "/run/result", "--entrypoint", "/run/work/entrypoint",
+		}, options...))
+	}
+	for _, test := range []struct {
+		options      []string
+		time         time.Duration
+		whenStopped  time.Duration
+		wantsRefusal bool
+	}{
+		// Nomad's own default leaves a stopped supervisor 5 seconds.
+		{nil, 5 * time.Second, 2 * time.Second, false},
+		{[]string{"--time-to-finish-seconds", "0"}, 5 * time.Second, 2 * time.Second, false},
+		{[]string{"--time-to-finish-seconds", "1"}, time.Second, time.Second, false},
+		{[]string{"--time-to-finish-seconds", "20"}, 20 * time.Second, 20 * time.Second, false},
+		{[]string{"--time-to-finish-seconds", "600"}, 600 * time.Second, 600 * time.Second, false},
+		{[]string{"--time-to-finish-seconds", "601"}, 0, 0, true},
+		{[]string{"--time-to-finish-seconds", "-1"}, 0, 0, true},
+	} {
+		cfg, err := parse(test.options...)
+		if test.wantsRefusal {
+			if err == nil || err.Error() != "--time-to-finish-seconds must be from 0 to 600" {
+				t.Errorf("%q: %v, want a refusal", test.options, err)
+			}
+			continue
+		}
+		if err != nil || cfg.timeToFinish != test.time || cfg.timeToFinishWhenStopped != test.whenStopped {
+			t.Errorf("%q: %s, when stopped %s, %v; want %s and %s", test.options, cfg.timeToFinish, cfg.timeToFinishWhenStopped, err, test.time, test.whenStopped)
 		}
 	}
 }

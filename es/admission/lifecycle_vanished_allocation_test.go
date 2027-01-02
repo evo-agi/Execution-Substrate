@@ -14,6 +14,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"io"
 	"math/big"
@@ -33,6 +34,7 @@ import (
 	esapi "execution-substrate/es/api"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
+	"execution-substrate/es/internal/ownershipnorm"
 	"execution-substrate/internal/callerauth/callerauthtest"
 	"execution-substrate/internal/contracts/runtimeconfig"
 )
@@ -402,15 +404,18 @@ func seedVanishedAllocationRunFolder(t *testing.T, stagingRoot string) {
 	}
 }
 
+// seedVanishedAllocationStagedResult stages a finished run that left one result
+// file, with the marker by which its supervisor handed the files back.
 func seedVanishedAllocationStagedResult(t *testing.T, stagingRoot string, content string) {
 	t.Helper()
 	runRoot := filepath.Join(stagingRoot, testVanishedAllocationRunID)
 	runDir := filepath.Join(runRoot, "run")
 	resultDir := filepath.Join(runDir, "result")
-	if err := os.MkdirAll(resultDir, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	for _, dir := range []string{runRoot, runDir, resultDir} {
+	platformDir := filepath.Join(runDir, "platform")
+	for _, dir := range []string{runRoot, runDir, resultDir, platformDir} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.Chmod(dir, 0o750); err != nil {
 			t.Fatal(err)
 		}
@@ -418,12 +423,21 @@ func seedVanishedAllocationStagedResult(t *testing.T, stagingRoot string, conten
 			t.Fatal(err)
 		}
 	}
-	resultPath := filepath.Join(resultDir, "summary.txt")
-	if err := os.WriteFile(resultPath, []byte(content), 0o640); err != nil {
+	marker, err := json.Marshal(ownershipnorm.NewNormalizedMarker(testVanishedAllocationRunID, os.Getuid(), os.Getgid(),
+		ownershipnorm.WorkloadExited, time.Date(2026, 4, 25, 12, 0, 0, 0, time.UTC)))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chown(resultPath, os.Getuid(), os.Getgid()); err != nil {
-		t.Fatal(err)
+	for path, data := range map[string][]byte{
+		filepath.Join(resultDir, "summary.txt"): []byte(content),
+		ownershipnorm.MarkerPath(platformDir):   marker,
+	} {
+		if err := os.WriteFile(path, data, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(path, os.Getuid(), os.Getgid()); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -504,7 +518,7 @@ func TestStatusLogsResultVanishedAllocation(t *testing.T) {
 					bundle, err := service.Result(ctx, testVanishedAllocationRunID)
 					if jobStatus == "dead" {
 						assertVanishedAllocationError(t, err, http.StatusNotFound, "result_not_found",
-							"execution completed without a retained result bundle")
+							"ES has no result of this run: it wrote no file to /execution/run/result, or its staging folder is gone")
 					} else {
 						assertVanishedAllocationError(t, err, http.StatusConflict, "result_unavailable", "execution is not terminal")
 					}

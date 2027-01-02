@@ -12,13 +12,9 @@ import (
 )
 
 const (
-	ownershipNormalizationMarkerName          = ownershipnorm.MarkerFileName
-	ownershipNormalizationMarkerSchemaVersion = ownershipnorm.SchemaVersion
-	ownershipNormalizationMarkerStatus        = ownershipnorm.MarkerStatus
-	maxOwnershipNormalizationMarkerBytes      = 256 << 10
+	ownershipNormalizationMarkerName     = ownershipnorm.MarkerFileName
+	maxOwnershipNormalizationMarkerBytes = 256 << 10
 )
-
-var ownershipNormalizationRequiredPaths = ownershipnorm.RequiredPaths()
 
 type ownershipNormalizationMarker = ownershipnorm.Marker
 
