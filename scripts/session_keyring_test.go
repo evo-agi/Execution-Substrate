@@ -43,6 +43,12 @@ var accountChangesAfterTheStep = map[string][]string{
         ] + argv
 `,
 	},
+	"scripts/internal/remote_alpha_upgrade_es.py": {
+		`    account = [] if test_mode() else [sys.executable, "-I", "-c", IN_NEW_SESSION_KEYRING, shutil.which("setpriv") or "setpriv",
+                                      f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--inh-caps=-all", "--",
+                                      sys.executable, "-I", "-c", ONLY_ES_USER, str(uid), str(gid)]
+`,
+	},
 	"scripts/internal/remote_alpha_upgrade_service.py": {
 		`        sys.executable, "-I", "-c", IN_NEW_SESSION_KEYRING, program("SETPRIV", SETPRIV),
         f"--reuid={account[0]}", f"--regid={account[1]}", "--clear-groups", "--inh-caps=-all", "--",
@@ -208,7 +214,7 @@ var accountChangeShape = func() *regexp.Regexp {
 var sessionKeyringSteps = regexp.MustCompile(`\b(?:IN_NEW_SESSION_KEYRING|join_new_session_keyring|remote_alpha_in_new_session_keyring)\b`)
 
 // looksAtTheAccount are the names of the look, and how its text starts.
-var looksAtTheAccount = regexp.MustCompile(`\bONLY_THIS_ACCOUNT\b|\brequire_only_this_account\(|\$\(remote_alpha_only_this_account\)|\bwith open\("/proc/self/status"\)`)
+var looksAtTheAccount = regexp.MustCompile(`\bONLY_(?:THIS_ACCOUNT|ES_USER)\b|\brequire_only_this_account\(|\$\(remote_alpha_only_this_account\)|\bwith open\("/proc/self/status"\)`)
 
 // accountChangeProblems says what is wrong in the text of a file, and how many
 // places in it change the account after the step.
@@ -532,6 +538,7 @@ func TestSessionKeyringStepIsTheSameEverywhere(t *testing.T) {
 	looks := []string{
 		"ONLY_THIS_ACCOUNT = \"\"\"" + onlyThisAccount + "\"\"\"\n",
 		"ONLY_THIS_ACCOUNT = \"\"\"" + withNoGroups.Replace(onlyThisAccount) + "\"\"\"\n",
+		"ONLY_ES_USER = \"\"\"" + strings.Replace(onlyThisAccount, `f"not exactly the account {uid}, but "`, `"not exactly ES's user, but "`, 1) + "\"\"\"\n",
 		"remote_alpha_only_this_account() {\n  cat <<'PY'" + onlyThisAccount + "PY\n}\n",
 		inFunction(look, "OSError"), inFunction(look, "Failure"),
 	}

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -320,6 +321,24 @@ except mod.CommandError as exc:
 		},
 		answer: "0", as: []int{0},
 		refused: because("look  exited 1: "),
+	},
+	{
+		name: "ES upgrade", script: "scripts/internal/remote_alpha_upgrade_es.py",
+		start: func(k *sessionKey, script string, uid int, real bool) string {
+			var env []string
+			if !real {
+				k.fakes(uid, real)
+				env = []string{"PATH=" + k.dir + ":" + os.Getenv("PATH")}
+			}
+			return k.python(script, `
+done = mod.run_as_es(uid, account.pw_gid, "a step", [look], 60)
+print(done.returncode, done.stderr.strip())
+`, env, strconv.Itoa(uid))
+		},
+		answer: "0", as: []int{0},
+		refused: func(reason string) string {
+			return "1 " + regexp.MustCompile(`the account \d+`).ReplaceAllString(reason, "ES's user")
+		},
 	},
 	{
 		name: "service upgrade", script: "scripts/internal/remote_alpha_upgrade_service.py",
