@@ -55,6 +55,11 @@ func New(cfg config.Config) (*App, error) {
 		return nil, err
 	}
 	server := api.NewServer(service, cfg.Security.BootstrapIssuerCommonName, cfg.Authorization.AllowedSPIFFEPathPrefixes, app.Started, namespaceIssuers...)
+	addons := make([]api.Addon, len(cfg.Addons))
+	for i, addon := range cfg.Addons {
+		addons[i] = api.Addon{Name: addon.Name, SPIFFEID: addon.SPIFFEID}
+	}
+	server.WithAddons(service, addons...)
 	// ConnContext keeps each connection the server accepts through
 	// callerauth.NewListener (Start) with that connection's requests, where
 	// the API's AuthenticateConnection reads the caller from it: ES never
