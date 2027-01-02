@@ -269,10 +269,33 @@ operator are in the runbook
   change one of them, put another in its place, or turn a link that leads to
   it. The same goes for the folder of Vault's configuration, and for every
   folder in which systemd looks for the unit, for its drop-ins or for what to
-  start with it, also when that folder is empty or not there yet. A link that
-  starts something with Vault must belong to root too. Otherwise `check` names
-  it, and the other actions refuse. What belongs to the whole host, such as
-  systemd's own settings or `/usr/bin/python3`, is not looked at.
+  start with it, also when that folder is empty or not there yet. The script
+  judges each folder by its name and from inside, because a file system can be
+  mounted there when somebody goes in. A link that starts something with Vault
+  must belong to root too. Otherwise `check` names it, and the other actions
+  refuse. What belongs to the whole host, such as systemd's own settings or
+  `/usr/bin/python3`, is not looked at.
+- **The unit file is no link.** `systemctl enable`, which the script runs,
+  follows a link and can enable another unit instead. So `check` names a unit
+  file that is a link, wherever it leads, and the other actions refuse before
+  they have systemd read its files.
+- **No other unit runs this Vault.** Another unit that starts with the host and
+  runs Vault's server with this configuration file, or with its folder, would
+  have nothing of what the script sets, and could be the one that gets Vault's
+  port. `check` names it, and the other actions refuse. The script asks systemd
+  about `default.target`, `vault.service` and each unit that one of these asks
+  for, directly or through other units, that a timer, a socket or a path among
+  them starts, or that `OnSuccess=` or `OnFailure=` starts when one of them
+  ends. A unit counts when its commands have the word `server`, a program that
+  is Vault's or has the same name, and the file or its folder. A path can have
+  more slashes or dots, begin in the folder that `WorkingDirectory=` names by
+  its path, or lead through links. Anything else the script does not see: for
+  example one of the three in a variable or in a script that the unit starts,
+  what `udev` starts for a device, what a socket with `Accept=yes` starts for a
+  connection, what only another target starts that the kernel command line names
+  (`systemd.unit=`), what `Also=` in Vault's own unit file names, what a unit
+  asks for with `Upholds=` where systemd does not tell it (249), and for
+  `check` a unit that systemd has not read yet.
 - **What lies there is what systemd has read.** A unit file, a drop-in or
   another name for the unit can be new, or changed since systemd read its
   files. Then the next start takes it, and systemd does not always say so.
