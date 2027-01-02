@@ -61,7 +61,8 @@ HOST_UNIT = "nftables.service"
 # Where a service at an endpoint must not go: every address that is not public.
 NOT_PUBLIC_V4 = (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
-    "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
+    "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
+    "224.0.0.0/4", "240.0.0.0/4",
 )
 # In IPv6 all public addresses are in one range. These parts of it are not.
 PUBLIC_V6 = "2000::/3"
@@ -76,6 +77,7 @@ class Layout:
     settings: str = "/etc/execution-substrate/egress-lanes.json"
     rules: str = "/etc/execution-substrate/egress-lanes.nft"
     with_host: str = "/etc/execution-substrate/egress-lanes-with-host.nft"
+    closed: str = "/etc/execution-substrate/egress-lanes-closed.nft"
     host_rules: str = "/etc/nftables.conf"
     unit: str = "execution-substrate-egress-lanes.service"
     dropin: str = "nftables.service.d/execution-substrate-egress-lanes.conf"
@@ -395,7 +397,10 @@ def rules_text(L: Layout, services: tuple[Service, ...]) -> str:
         *twice("output", [*outgoing, *(f"meta skuid {s.uid} goto service_{s.uid}" for s in services)]),
     ]
     for s in services:
-        lines += [f"\tchain service_{s.uid} {{", "\t\tct state { established, related } accept"]
+        # The service answers the programs of the host that connect to it. Nothing
+        # else of it goes out because a connection is there already: the kernel
+        # knows a UDP one by its addresses and ports, so it can be another program's.
+        lines += [f"\tchain service_{s.uid} {{", '\t\toifname "lo" meta l4proto tcp ct direction reply ct state established accept']
         for resolver in resolvers(L):
             family = "ip6" if ":" in resolver else "ip"
             lines.append(f"\t\t{family} daddr {resolver} meta l4proto {{ tcp, udp }} th dport 53 accept")
@@ -417,12 +422,31 @@ def rules_text(L: Layout, services: tuple[Service, ...]) -> str:
     return "\n".join(lines)
 
 
+def closed_text(L: Layout, services: tuple[Service, ...]) -> str:
+    """What holds when the rules of the lanes do not load: no run and no service reaches anything."""
+    lanes = f'"{L.bridge}*"'
+    return "\n".join([
+        "",  # the file of the host in front of it can end in the middle of a line
+        "# Written by scripts/egress_lanes.sh. It closes every lane when the rules of the lanes do not load.",
+        f"table inet {L.table}", f"delete table inet {L.table}",
+        f"table bridge {L.table}", f"delete table bridge {L.table}",
+        "", f"table inet {L.table} {{",
+        *twice("input", [f"iifname {lanes} drop"]),
+        *twice("forward", [f"iifname {lanes} drop", f"oifname {lanes} drop"]),
+        *twice("output", [*(f"ip saddr {e.address} drop" for s in services for e in s.endpoints), *(f"meta skuid {s.uid} drop" for s in services)]),
+        "}", "", f"table bridge {L.table} {{",
+        *twice("forward", [f"meta ibrname {lanes} drop"]),
+        "}", "",
+    ])
+
+
 LIST = 'for family in inet bridge; do "$1" -s list table "$family" "$2" || exit; done'
 
 
-def rules_problem(L: Layout, text: str) -> str:
-    """Compares what the kernel holds with what it makes of the text."""
-    for path, wanted in ((L.rules, text), (L.with_host, with_host_text(L))):
+def rules_problem(L: Layout, services: tuple[Service, ...]) -> str:
+    """Compares what the kernel holds with what it makes of the rules."""
+    text = rules_text(L, services)
+    for path, wanted in ((L.rules, text), (L.with_host, with_host_text(L)), (L.closed, closed_text(L, services))):
         try:
             with open(path, encoding="utf-8") as f:
                 if f.read() != wanted:
@@ -433,6 +457,11 @@ def rules_problem(L: Layout, text: str) -> str:
     # In a network namespace of its own, which ends with the command.
     wanted = run([L.unshare, "--net", "/bin/sh", "-c", f'"$1" -f "$3" && {LIST}', "sh", L.nft, L.table, L.rules])
     return "" if held.stdout == wanted.stdout else "the kernel does not hold the rules of the lanes"
+
+
+def words(argv: list[str]) -> str:
+    """A command as systemd reads it."""
+    return " ".join(f"'{part}'" if " " in part else part for part in argv)
 
 
 def unit_text(L: Layout) -> str:
@@ -449,7 +478,7 @@ RequiresMountsFor={os.path.dirname(L.rules)}
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart={L.nft} -f {L.rules}
+ExecStart={words(lanes_commands(L)["ExecStart"])}
 
 [Install]
 WantedBy=sysinit.target
@@ -466,15 +495,16 @@ include "{L.rules}"
 
 
 def lanes_commands(L: Layout) -> dict[str, list[str]]:
-    """What the unit of the lanes does."""
-    return {"ExecStart": [L.nft, "-f", L.rules]}
+    """What the unit of the lanes does. When their rules do not load, it closes the lanes, and fails."""
+    return {"ExecStart": ["/bin/sh", "-c", f"{L.nft} -f {L.rules} || {{ {L.nft} -f {L.closed}; exit 1; }}"]}
 
 
 def host_commands(L: Layout) -> dict[str, list[str]]:
     """What nftables.service does on a host with lanes, in place of its own commands."""
     return {
-        # A fault in the rules of the lanes must not leave the host without its own.
-        "ExecStart": ["/bin/sh", "-c", f"{L.nft} -f {L.with_host} || {L.nft} -f {L.host_rules}"],
+        # A fault in the rules of the lanes must not leave the host without its own,
+        # and no lane open.
+        "ExecStart": ["/bin/sh", "-c", f"{L.nft} -f {L.with_host} || /bin/cat {L.host_rules} {L.closed} | {L.nft} -f -"],
         "ExecReload": [L.nft, "-f", L.with_host],
         "ExecStop": [L.nft, f'flush ruleset; include "{L.rules}"'],
     }
@@ -488,7 +518,7 @@ def dropin_text(L: Layout) -> str:
         "[Service]",
     ]
     for name, argv in host_commands(L).items():
-        lines += [f"{name}=", f"{name}=" + " ".join(f"'{part}'" if " " in part else part for part in argv)]
+        lines += [f"{name}=", f"{name}=" + words(argv)]
     return "\n".join(lines) + "\n"
 
 
@@ -503,12 +533,21 @@ def unit_folders(L: Layout) -> tuple[str, ...]:
     return tuple(systemd(L, "get-property", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "UnitPath"))
 
 
+def first_of(L: Layout, name: str) -> str:
+    """The file or link with this name that counts for systemd, or nothing."""
+    return next((f"{place}/{name}" for place in unit_folders(L) if os.path.lexists(f"{place}/{name}")), "")
+
+
 def files_of_unit(L: Layout, unit: str) -> tuple[str, list[str]]:
-    """The file of a unit, or nothing, and all additions to it. systemd may not have read them yet."""
+    """The file of a unit, or nothing, and all that adds to it. systemd may not have read that yet."""
     name, _, kind = unit.rpartition(".")
-    folders = [f"{unit}.d", f"{kind}.d", *(f"{name[:dash.end()]}.{kind}.d" for dash in re.finditer("-", name))]
-    file = next((f"{place}/{unit}" for place in unit_folders(L) if os.path.lexists(f"{place}/{unit}")), "")
-    return file, [path for place in unit_folders(L) for folder in folders for path in sorted(glob.glob(f"{glob.escape(place)}/{folder}/*.conf"))]
+    names = [unit, kind, *(f"{name[:dash.end()]}.{kind}" for dash in re.finditer("-", name))]
+    folders = [name + more for name in names for more in (".d/*.conf", ".wants/*", ".requires/*", ".upholds/*")]
+    found = [path for place in unit_folders(L) for folder in folders for path in sorted(glob.glob(f"{glob.escape(place)}/{folder}"))]
+    # A link gives the unit a second name, and what adds to that one adds to the unit.
+    links = [path for place in unit_folders(L) for path in sorted(glob.glob(f"{glob.escape(place)}/*.{kind}")) if os.path.islink(path)]
+    found += [path for path in links if os.path.basename(os.readlink(path)) == unit != os.path.basename(path)]
+    return first_of(L, unit), found
 
 
 def host_problem(L: Layout) -> str:
@@ -545,6 +584,14 @@ def unit_problem(L: Layout) -> str:
                     return f"{name} differs from what this tool writes"
         except FileNotFoundError:
             return f"{name} is missing"
+    # systemd calls a unit enabled, too, whose link is gone since it looked, or
+    # that only another target wants.
+    wanted = f"{L.unit_dir}/sysinit.target.wants/{L.unit}"
+    found = first_of(L, f"sysinit.target.wants/{L.unit}")
+    if not found:
+        return f"{wanted} is missing, so the next start of the host does not load the rules; run apply"
+    if found != wanted or os.path.realpath(found) != os.path.realpath(f"{L.unit_dir}/{L.unit}"):
+        return f"{found} keeps the next start of the host from loading the rules; delete it and run apply"
     lanes, addition, host = f"{L.unit_dir}/{L.unit}", f"{L.unit_dir}/{L.dropin}", files_of_unit(L, HOST_UNIT)[0]
     return (
         systemd_problem(L, L.unit, LoadState="loaded", Names=[L.unit], FragmentPath=lanes, DropInPaths=[], NeedDaemonReload=False,
@@ -598,7 +645,7 @@ def problems(L: Layout, services: tuple[Service, ...]) -> list[str]:
     endpoints = [e for s in services for e in s.endpoints]
     found = [
         docker_problem(L), kernel_problem(L), host_problem(L) or unit_problem(L),
-        rules_problem(L, rules_text(L, services)) or together_problem(L, L.with_host), *(network_problem(L, e) for e in endpoints),
+        rules_problem(L, services) or together_problem(L, L.with_host), *(network_problem(L, e) for e in endpoints),
     ]
     names = {network_name(L, e) for e in endpoints}
     found += [f"the network {n['Name']} is not in the settings" for n in networks(L) if n["Name"] not in names]
@@ -630,6 +677,7 @@ def apply(L: Layout) -> None:
             remove_network(L, found["Name"])
     write_file(L.rules, text, lambda path: run([L.nft, "-c", "-f", path]))
     write_file(L.with_host, with_host_text(L))
+    write_file(L.closed, closed_text(L, services), lambda path: run([L.nft, "-c", "-f", path]))
     if problem := together_problem(L, L.with_host):
         raise Failure(problem)
     os.makedirs(os.path.dirname(f"{L.unit_dir}/{L.dropin}"), mode=0o755, exist_ok=True)
@@ -656,7 +704,7 @@ def remove(L: Layout) -> None:
     with contextlib.suppress(OSError):  # others may have settings there too
         os.rmdir(os.path.dirname(f"{L.unit_dir}/{L.dropin}"))
     run([L.systemctl, "daemon-reload"])
-    for path in (L.with_host, L.rules):
+    for path in (L.with_host, L.closed, L.rules):
         with contextlib.suppress(FileNotFoundError):
             os.unlink(path)
     for family in ("inet", "bridge"):

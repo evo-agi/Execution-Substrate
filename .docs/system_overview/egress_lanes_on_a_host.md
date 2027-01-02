@@ -41,7 +41,10 @@ gone, whatever other rules say. They keep these, also without Docker's own walls
   While its queue of new connections is full, further ones wait.
 - The account of the service opens connections only to the host's name
   resolvers, to port 443 of public addresses, and to the ports at `127.0.0.1`
-  that its settings name.
+  that its settings name. No address counts as public there that is in a range
+  which IANA's registries of special addresses call not globally reachable.
+  Besides the runs, only programs of the host get answers from the service, on
+  TCP connections that they opened.
 
 What a run sends to anything but its endpoint leaves a record on the host: a
 line that begins with `egress lane refused:` in the log of the kernel
@@ -130,19 +133,25 @@ with another program's long rules in between, and nothing gets through.
 - `apply` and `check` refuse a host where `nftables.service` has other commands
   than on Ubuntu, or where the rules in `/etc/nftables.conf` and those of the
   lanes do not load together.
-- They also refuse one where that unit or the unit of the lanes is not as
-  `apply` leaves it, because another command, such as an `ExecStopPost`, could
-  take the rules away. Nobody else may have a file that adds to one of the two,
-  also none that adds to every service, whether systemd has read it yet or not.
-  And systemd has to show for each that it has loaded the files that are there,
-  without a fault and not as masked, with no second name for the unit, and with
-  exactly the commands that `apply` gives it. The unit of the lanes also has to
-  be on for the next start, and active. In the host's own file for
-  `nftables.service` they compare nothing but the commands.
-- When the rules of the lanes do not load at a start of `nftables.service`, it
-  loads those in `/etc/nftables.conf` alone, so that the host is not without
-  them. Then the rules of the lanes are missing until `apply` has run, and
-  `check` says so.
+- They also refuse one where others have changed that unit or the unit of the
+  lanes, because another command, such as an `ExecStopPost`, could take the rules
+  away. In systemd's folders nobody else may have a file that adds to one of the
+  two or to every service, a link that gives one of them another unit to start
+  with it, or a link that gives it a second name, whether systemd has read it yet
+  or not. The link by which a start of the host starts the unit of the lanes has
+  to be there. And systemd has to show for each of the two that it has loaded the
+  files that are there, without a fault and not as masked, with no second name,
+  and with exactly the commands that `apply` gives it, and for the unit of the
+  lanes that it is active. In the host's own file for `nftables.service` they
+  compare nothing but the commands.
+- They do not see what other units say about these two, such as a `Conflicts=`
+  that stops one of them, or which units a start of the host runs.
+- When the rules of the lanes do not load at a start of `nftables.service` or of
+  the unit of the lanes, others take their place that close every lane: no run
+  reaches anything, its endpoint included, and no service does either. That
+  lasts until the right ones load, for example by `apply`, and `check` says so.
+  `nftables.service` loads those in `/etc/nftables.conf` with them, so that the
+  host is not without its own.
 - When `/etc/nftables.conf` itself has a mistake, a start fails as it would
   without the lanes, and the host has none of its own rules until somebody
   repairs that file and starts the unit again. The rules of the lanes stay, and
@@ -183,9 +192,6 @@ with another program's long rules in between, and nothing gets through.
   item 7).
 - systemd answers over the system bus (`busctl`). Without that, `apply` changes
   nothing and `check` does not say "ready".
-- A connection that the service itself opened before `apply` ran for the first
-  time, or while the rules were missing, goes on once they are there. So start
-  the service after `apply`, and start it again when the rules were missing.
 - While the rules are missing, a run can connect to another program that listens
   in the place of the service. That connection goes on once the rules are there
   when its ports are those of an earlier connection to the service. So end the

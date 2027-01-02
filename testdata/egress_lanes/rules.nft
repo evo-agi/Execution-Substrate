@@ -101,7 +101,7 @@ table inet es_egress_lanes {
 		meta skuid 300000 goto service_300000
 	}
 	chain service_1 {
-		ct state { established, related } accept
+		oifname "lo" meta l4proto tcp ct direction reply ct state established accept
 		ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept
 		ip6 daddr 2001:db8::53 meta l4proto { tcp, udp } th dport 53 accept
 		ip daddr 127.0.0.1 tcp dport { 8200, 8445 } accept
@@ -112,8 +112,12 @@ table inet es_egress_lanes {
 		ip daddr 169.254.0.0/16 drop
 		ip daddr 172.16.0.0/12 drop
 		ip daddr 192.0.0.0/24 drop
+		ip daddr 192.0.2.0/24 drop
+		ip daddr 192.88.99.0/24 drop
 		ip daddr 192.168.0.0/16 drop
 		ip daddr 198.18.0.0/15 drop
+		ip daddr 198.51.100.0/24 drop
+		ip daddr 203.0.113.0/24 drop
 		ip daddr 224.0.0.0/4 drop
 		ip daddr 240.0.0.0/4 drop
 		ip6 daddr != 2000::/3 drop
@@ -125,7 +129,7 @@ table inet es_egress_lanes {
 		drop
 	}
 	chain service_300000 {
-		ct state { established, related } accept
+		oifname "lo" meta l4proto tcp ct direction reply ct state established accept
 		ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept
 		ip6 daddr 2001:db8::53 meta l4proto { tcp, udp } th dport 53 accept
 		ip daddr 0.0.0.0/8 drop
@@ -135,8 +139,12 @@ table inet es_egress_lanes {
 		ip daddr 169.254.0.0/16 drop
 		ip daddr 172.16.0.0/12 drop
 		ip daddr 192.0.0.0/24 drop
+		ip daddr 192.0.2.0/24 drop
+		ip daddr 192.88.99.0/24 drop
 		ip daddr 192.168.0.0/16 drop
 		ip daddr 198.18.0.0/15 drop
+		ip daddr 198.51.100.0/24 drop
+		ip daddr 203.0.113.0/24 drop
 		ip daddr 224.0.0.0/4 drop
 		ip daddr 240.0.0.0/4 drop
 		ip6 daddr != 2000::/3 drop
