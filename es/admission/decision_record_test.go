@@ -1343,6 +1343,9 @@ func TestEveryMessageThatIsNotFixedIsKnown(t *testing.T) {
 			// Why a log may have parts missing: one of two fixed texts, and no
 			// answer to a prepare or a submit.
 			`logsIncompleteError: reason + ": ask again with ?allow_incomplete=true to get what is there"`,
+			// How a run ended whose result may be incomplete: one of five fixed
+			// texts, and no answer to a prepare or a submit.
+			`resultIncompleteError: how + ": ask again with ?allow_incomplete=true to get what is there"`,
 			// Another ES error's message, itself one of these.
 			`remapMountArtifactPreparationError: err.Message`,
 			// Errors of functions whose errors are all fixed text
