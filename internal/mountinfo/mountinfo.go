@@ -5,7 +5,11 @@
 package mountinfo
 
 import (
+	"bufio"
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"path"
 	"strconv"
 	"strings"
@@ -22,6 +26,10 @@ type Record struct {
 	// path in it. "/" is the whole file system; a bind mount of something
 	// below it shows another path. An nsfs mount holds no path but a
 	// namespace, and Root is then its label, such as "net:[4026531833]".
+	//
+	// Root is empty when the kernel writes a path that nothing has: once the
+	// source of a bind mount was removed or replaced ("/a//deleted"), and for a
+	// cgroup outside the one that this process sees as the root ("/..").
 	Root string
 	// MountPoint is where the mount is, by its path for this process.
 	MountPoint string
@@ -75,8 +83,11 @@ func ParseRecord(line string) (Record, error) {
 	if record.Major, record.Minor, err = parseDevice(fields[2]); err != nil {
 		return Record{}, err
 	}
-	if record.MountPoint, err = decodePath(fields[4]); err != nil {
+	if record.MountPoint, err = unescape(fields[4]); err != nil {
 		return Record{}, err
+	}
+	if !isPath(record.MountPoint) {
+		return Record{}, errNoPath
 	}
 	if record.IsNamespace() {
 		if !isNamespaceLabel(fields[3]) {
@@ -85,8 +96,14 @@ func ParseRecord(line string) (Record, error) {
 		record.Root = fields[3]
 		return record, nil
 	}
-	if record.Root, err = decodePath(fields[3]); err != nil {
+	if record.Root, err = unescape(fields[3]); err != nil {
 		return Record{}, err
+	}
+	if !strings.HasPrefix(record.Root, "/") {
+		return Record{}, errNoPath
+	}
+	if !isPath(record.Root) {
+		record.Root = ""
 	}
 	return record, nil
 }
@@ -134,9 +151,14 @@ func parseNumber(value string, bits int) (uint64, error) {
 	return number, nil
 }
 
-// decodePath undoes the kernel's four escapes. A mount whose source was removed
-// has a root that ends in "//deleted", which is no path, so it is refused.
-func decodePath(value string) (string, error) {
+var errNoPath = errors.New("mountinfo path is not absolute and component-clean")
+
+func isPath(value string) bool {
+	return strings.HasPrefix(value, "/") && path.Clean(value) == value
+}
+
+// unescape undoes the kernel's four escapes.
+func unescape(value string) (string, error) {
 	var decoded strings.Builder
 	decoded.Grow(len(value))
 	for index := 0; index < len(value); index++ {
@@ -162,9 +184,57 @@ func decodePath(value string) (string, error) {
 		}
 		index += 3
 	}
-	result := decoded.String()
-	if !strings.HasPrefix(result, "/") || path.Clean(result) != result {
-		return "", fmt.Errorf("mountinfo path is not absolute and component-clean")
+	return decoded.String(), nil
+}
+
+// ReadTable reads the whole table, and refuses one of more than limit bytes: a
+// path in it can be of any length. The refusal shows the longest record, so
+// that an operator finds that mount.
+func ReadTable(table io.Reader, limit int) ([]byte, error) {
+	var content []byte
+	var record, longest ends
+	for reader := bufio.NewReader(table); ; {
+		part, err := reader.ReadSlice('\n')
+		if len(content) <= limit {
+			content = append(content, part...)
+		}
+		record.add(bytes.TrimSuffix(part, []byte("\n")))
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		if record.length > longest.length {
+			longest = record
+		}
+		record = ends{}
+		if len(content) > limit {
+			return nil, fmt.Errorf("the table of mounts is longer than %d bytes: unmount what its longest record names, %s", limit, longest)
+		}
+		if err == io.EOF {
+			return content, nil
+		}
 	}
-	return result, nil
+}
+
+// ends are the length of a text and its first and last bytes.
+type ends struct {
+	length      int
+	first, last []byte
+}
+
+func (e *ends) add(part []byte) {
+	const most = 200
+	e.length += len(part)
+	e.first = append(e.first, part[:min(len(part), most-len(e.first))]...)
+	e.last = append(e.last, part...)
+	e.last = e.last[max(0, len(e.last)-most):]
+}
+
+func (e ends) String() string {
+	if e.length == len(e.first) {
+		return fmt.Sprintf("%q", e.first)
+	}
+	return fmt.Sprintf("%q ... %q (%d bytes)", e.first, e.last, e.length)
 }

@@ -5,7 +5,6 @@ package admission
 import (
 	"bytes"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"strings"
@@ -25,6 +24,7 @@ type linuxMountInfoRootKind uint8
 const (
 	linuxMountInfoRootPathname linuxMountInfoRootKind = iota + 1
 	linuxMountInfoRootNamespaceObject
+	linuxMountInfoRootNoPath
 )
 
 type linuxMountInfoRoot struct {
@@ -70,12 +70,9 @@ func readBoundedLinuxMountInfo() ([]byte, error) {
 		return nil, err
 	}
 	defer file.Close()
-	payload, err := io.ReadAll(io.LimitReader(file, linuxMountInfoByteLimit+1))
+	payload, err := mountinfo.ReadTable(file, linuxMountInfoByteLimit)
 	if err != nil {
 		return nil, err
-	}
-	if len(payload) > linuxMountInfoByteLimit {
-		return nil, fmt.Errorf("mountinfo exceeds the bounded byte limit")
 	}
 	if len(payload) == 0 || payload[len(payload)-1] != '\n' {
 		return nil, fmt.Errorf("mountinfo is empty or truncated")
@@ -102,8 +99,11 @@ func parseLinuxMountInfo(payload []byte) ([]linuxMountInfoRecord, error) {
 			return nil, fmt.Errorf("mountinfo contains a duplicate mount ID")
 		}
 		root := linuxMountInfoRoot{kind: linuxMountInfoRootPathname, value: parsed.Root}
-		if parsed.IsNamespace() {
+		switch {
+		case parsed.IsNamespace():
 			root.kind = linuxMountInfoRootNamespaceObject
+		case parsed.Root == "":
+			root.kind = linuxMountInfoRootNoPath
 		}
 		record := linuxMountInfoRecord{
 			mountID:        parsed.ID,

@@ -832,6 +832,15 @@ func TestCheckNeedsTheWholeTableOfMounts(t *testing.T) {
 			return lines
 		}
 	}
+	// The kernel writes such a root once the source of a mount was removed.
+	rooted := func(root string) func([]string, int, string, int) []string {
+		return func(lines []string, held int, _ string, _ int) []string {
+			fields := strings.Split(lines[held], " ")
+			fields[3] = root
+			lines[held] = strings.Join(fields, " ")
+			return lines
+		}
+	}
 	tooLong := "/" + strings.Repeat("x", 300)
 	for _, test := range []struct {
 		name   string
@@ -847,6 +856,12 @@ func TestCheckNeedsTheWholeTableOfMounts(t *testing.T) {
 		{"every read has its ID elsewhere", elsewhere(3),
 			"check storage.root_dir: /proc/self/mountinfo has no complete record of the mounts on the way to {state}",
 			"cannot check storage.root_dir on this host: /proc/self/mountinfo has no complete record of the mounts on the way to {state}"},
+		{"its root is no path", rooted("/a//deleted"),
+			"check storage.root_dir: /proc/self/mountinfo has no complete record of the mounts on the way to {state}",
+			"cannot check storage.root_dir on this host: /proc/self/mountinfo has no complete record of the mounts on the way to {state}"},
+		{"the root of one beside it is no path", func(lines []string, held int, mount string, read int) []string {
+			return append(rooted("/a//deleted")(slices.Clone(lines), held, mount, read)[held:held+1], lines...)
+		}, "", ""},
 		{"what holds the root folder was mounted on itself", func(lines []string, _ int, _ string, _ int) []string {
 			for i, line := range lines {
 				if fields := strings.Fields(line); len(fields) > 4 && fields[4] == "/" {

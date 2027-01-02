@@ -94,9 +94,12 @@ func TestParseRecordRefusesWhatTheKernelDoesNotWrite(t *testing.T) {
 	for _, device := range []string{"98", "98:", ":7", ":", "98:7:", "98:7:1", "098:7", "98:07", "00:7", "+98:7", "98:+7", "-98:7", "4294967296:7", "98:4294967296"} {
 		refused(with(2, device), "mountinfo record has an invalid device")
 	}
+	for _, name := range []string{"//a", "/a/", "/a//b", "/a/.", "/a/../b", "/a//deleted"} {
+		refused(with(4, name), unclean)
+	}
 	for _, index := range []int{3, 4} {
 		for name, want := range map[string]string{
-			"a": unclean, "./a": unclean, "//a": unclean, "/a/": unclean, "/a//b": unclean, "/a/.": unclean, "/a/../b": unclean, "/a//deleted": unclean,
+			"a": unclean, "./a": unclean, "../a": unclean, "a//deleted": unclean,
 			`/a\043`: escape, `/a\400`: escape, `/a\x20`: escape, `\057a`: escape, `/a\0400\`: truncated, `/a\04`: truncated, `/a\`: truncated,
 		} {
 			refused(with(index, name), want)
@@ -158,6 +161,12 @@ func randomRecord(random *rand.Rand) (Record, string) {
 		inSource += "#" // since Linux 6.1
 	}
 	root := kernelEscape(record.Root, inPath)
+	switch random.Intn(6) { // a root that is no path
+	case 0:
+		root, record.Root = root+"//deleted", ""
+	case 1:
+		root, record.Root = "/.."+root, ""
+	}
 	switch random.Intn(3) {
 	case 0:
 		record.Type = "ext4"
@@ -210,9 +219,11 @@ func referenceRecord(line string) (Record, bool) {
 	}
 	record := Record{ID: numbers[0], ParentID: numbers[1], Major: uint32(numbers[2]), Minor: uint32(numbers[3]),
 		Root: unescape(found[5]), MountPoint: unescape(found[6]), Type: found[7], Options: found[8]}
-	rootFits := clean(record.Root)
+	rootFits := record.Root[0] == '/'
 	if record.Type == "nsfs" {
 		record.Root, rootFits = found[5], kernelLabel.MatchString(found[5])
+	} else if !clean(record.Root) {
+		record.Root = ""
 	}
 	return record, record.ID != 0 && record.ParentID != 0 && rootFits && clean(record.MountPoint)
 }

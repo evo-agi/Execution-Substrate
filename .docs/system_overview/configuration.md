@@ -132,6 +132,8 @@ can write.
   in the container's image too. The check goes into every folder on the way,
   and into the path when it is one, so an automount there mounts its file
   system, and the check judges what the service will find.
+- A table of mounts of more than 8 MiB is refused. The refusal shows its longest
+  record, so that the operator finds that mount and unmounts it.
 - A service on the host must be allowed to enter the folders above the source
   of a bind mount that one of its paths goes through: the service's user needs
   search permission on these folders, or the service refuses to start.
@@ -824,7 +826,9 @@ turns into `operator/local`.
     rejects same-FSID distinct presentations as unprovable
   - Linux keeps complete valid `nsfs` namespace-object records in the bounded
     mount snapshot but classifies their source-grounded `kind:[decimal-inode]`
-    roots as opaque, never as pathname coordinates; only canonical pathname
+    roots as opaque, never as pathname coordinates; a root that begins with `/`
+    but is no clean path, such as that of a removed bind source, is opaque too;
+    only canonical pathname
     roots are coordinate-eligible, and a descriptor-selected opaque root fails
     before effects rather than using its mountpoint or configured spelling
   - supported opaque namespace kinds are exactly `mnt`, `net`, `uts`, `ipc`,
