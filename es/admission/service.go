@@ -671,11 +671,6 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		}
 	}
 
-	// To hash the running program takes a moment. It is done before the
-	// installation database is opened, because a database that is replaced between
-	// its opening and the first write ends ES (endsAtStart).
-	release := operationalReleaseOf(debug.ReadBuildInfo, runningExecutableSHA256)
-
 	// The installation database is opened last, so that a refusal above
 	// never leaves its lock held.
 	trustFloor, floor, err := openTrustFloor(cfg.State)
@@ -693,7 +688,7 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		provenanceVerifier:         provenanceVerifier,
 		nomadClient:                nomadClient,
 		admissionPolicyEvaluator:   admissionPolicyEvaluatorFromConfig(cfg.AdmissionPolicy),
-		operationalRelease:         release,
+		operationalRelease:         operationalReleaseOf(debug.ReadBuildInfo, runningExecutableSHA256),
 		trustFloor:                 trustFloor,
 		decisions:                  trustFloor,
 		runs:                       trustFloor,
