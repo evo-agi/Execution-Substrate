@@ -259,6 +259,7 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 		`run(["systemctl", "start", "nomad"], timeout=120, check=True)`,
 		`run(["systemctl", "start", "es"], timeout=120, check=True)`,
 		`run(["systemctl", "start", "es"], timeout=120, check=True)`,
+		`state = run(["systemctl", "is-active", "es"]).stdout.strip()`, // put-back-state starts nothing
 	}
 	var systemctlLines []string
 	for _, line := range strings.Split(upgradeES, "\n") {
