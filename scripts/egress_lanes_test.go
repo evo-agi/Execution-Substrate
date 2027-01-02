@@ -237,7 +237,7 @@ func TestEgressLanesRefuseTheAccountOfES(t *testing.T) {
 	for es, service := range map[string]string{"daemon": "daemon", "1": "daemon", "300000": "second-service", "second-service": "second-service", "2": "", "root": "", "no-such-account": ""} {
 		rules := at("rules-" + es)
 		places := map[string]any{"calm": true, "es": es, "uid": os.Getuid(), "lock": at("lock"), "settings": at("settings.json"), "resolvers": at("resolv.conf"),
-			"rules": rules, "with_host": at("with-host.nft"), "closed": at("closed.nft"), "unit_dir": folder, "tool": at("libexec/egress_lanes.py")}
+			"rules": rules, "with_host": at("with-host.nft"), "closed": at("closed.nft"), "closed_with_host": at("closed-with-host.nft"), "unit_dir": folder, "tool": at("libexec/egress_lanes.py")}
 		problem := ""
 		if service != "" {
 			problem = service + " is also the account of es.service, which the rules would cut off; give the service an account of its own"
@@ -662,7 +662,7 @@ func TestEgressLanesPutTheirUnitsInPlaceAndAway(t *testing.T) {
 	writeFile(t, at("settings.json"), []byte(egressLanesSettings), 0o600)
 	writeFile(t, at("resolv.conf"), nil, 0o600)
 	places := map[string]any{"calm": true, "uid": os.Getuid(), "lock": at("lock"), "settings": at("settings.json"), "resolvers": at("resolv.conf"),
-		"rules": at("rules.nft"), "with_host": at("with-host.nft"), "closed": at("closed.nft"), "unit_dir": folder, "tool": at("libexec/egress_lanes.py"), "nft": "nft", "systemctl": "systemctl", "docker": "docker"}
+		"rules": at("rules.nft"), "with_host": at("with-host.nft"), "closed": at("closed.nft"), "closed_with_host": at("closed-with-host.nft"), "unit_dir": folder, "tool": at("libexec/egress_lanes.py"), "nft": "nft", "systemctl": "systemctl", "docker": "docker"}
 	const lanes, ask = "execution-substrate-egress-lanes.service", "execution-substrate-egress-lanes-state.socket"
 	files := func() []string {
 		var found []string
