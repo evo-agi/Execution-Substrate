@@ -253,10 +253,12 @@ Modes:
               empty installed file counts as not installed), whether the
               sshd drop-in matches the settings and sshd -T agrees, the unit
               state, a pending rollback, whether every bridge is still a
-              container interface and no container interface has IPv6, the
-              source Vault sees for the box and the counters. Exit 0 only
-              when both tables are loaded, the installed rules are not empty
-              and unchanged, and both host checks pass.
+              container interface and no container interface has IPv6, whether
+              only root can change what systemd reads for the firewall and
+              enabling it does nothing else, the source Vault sees for the
+              box and the counters. Exit 0 only when both tables are loaded,
+              the installed rules are not empty and unchanged, and these
+              three host checks pass.
   --probe     Start two short-lived containers from PROBE_IMAGE and check
               from inside one of them that Vault, DNS and the internet work
               and that the box's LAN services (at PROBE_LAN_ADDRESS, by
@@ -288,8 +290,9 @@ Scope:
   login only from SSH_PASSWORD_SOURCES, no keyboard-interactive login, no X11
   forwarding), the records of an --apply in RUN_DIR (/var/lib/es-host-firewall
   by default; they survive a reboot, so --status and --apply can tell an
-  apply that was never confirmed) and a transient es-host-firewall-rollback
-  timer. It reloads
+  apply that was never confirmed), a transient es-host-firewall-rollback
+  timer, and the empty file RUN_DIR.lock, which lets only one --apply,
+  --confirm or --rollback run at a time and stays. It reloads
   sshd and does not touch Docker's, ufw's or any other rules, other sshd
   files, Vault, Nomad or ES. One chain in table inet es_host_firewall keeps
   the source address of the box's own connections to Vault (Docker's
@@ -320,6 +323,22 @@ remote_alpha_host_firewall_die() {
 remote_alpha_host_firewall_require_root() {
   if [[ "$(id -u)" != "0" ]]; then
     remote_alpha_host_firewall_die "this mode must run as root (sudo)"
+    return 1
+  fi
+}
+
+# Of the modes that change something, one runs at a time: two at once could
+# take each other's records and undo what the other one installs. The lock ends
+# with this run. Its empty file stays, for root only, since everyone who can
+# open it can hold the lock.
+remote_alpha_host_firewall_lock() {
+  local lock="${REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR%/}.lock"
+  if ! { mkdir -p "$(dirname "${lock}")" && (umask 077; : >>"${lock}") && exec 9<"${lock}"; }; then
+    remote_alpha_host_firewall_die "could not open ${lock}, for the reason above; nothing was changed"
+    return 1
+  fi
+  if ! python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null; then
+    remote_alpha_host_firewall_die "another run holds ${lock}; wait until it ends, then run --status. This one changed nothing"
     return 1
   fi
 }
@@ -385,6 +404,25 @@ remote_alpha_host_firewall_live_listing() {
 # or missing timer is not pending.
 remote_alpha_host_firewall_rollback_pending() {
   [[ "$(systemctl show -p SubState --value "${remote_alpha_host_firewall_rollback_unit}.timer" 2>/dev/null)" == "waiting" ]]
+}
+
+# Prints what is wrong with the files that systemd reads for the firewall's
+# unit and the rollback timer, and fails then: another account than root could
+# change what systemd runs as root, or enabling the firewall's unit would do
+# more than start it with a target. The unit file has to pass also when
+# --confirm is about to replace it, because a failed one puts it back.
+remote_alpha_host_firewall_unit_files() {
+  local enable="enable" unit searched shown
+  for unit in "${remote_alpha_host_firewall_unit}" "${remote_alpha_host_firewall_rollback_unit}.service" "${remote_alpha_host_firewall_rollback_unit}.timer"; do
+    if ! shown=$(systemctl show "${unit}" -p Names -p FragmentPath -p DropInPaths) \
+      || ! searched=$(systemctl show -p UnitPath --value); then
+      printf '  cannot ask systemd for the files of %s\n' "${unit}"
+      return 1
+    fi
+    remote_alpha_host_firewall_py unit-file "${unit}" "${shown}" "${searched}" "${enable}" || return 1
+    # Only the firewall's unit, the first one, is ever enabled.
+    enable=""
+  done
 }
 
 # --apply writes this marker before it arms the timer; --confirm, rollback.sh
@@ -595,6 +633,15 @@ remote_alpha_host_firewall_checks() {
   fi
   rm -f "${candidate}.ipv6"
 
+  if remote_alpha_host_firewall_unit_files >"${candidate}.unit-files"; then
+    printf 'the files that systemd reads for the firewall: pass\n'
+  else
+    printf 'the files that systemd reads for the firewall: FAIL\n'
+    cat "${candidate}.unit-files"
+    failed=1
+  fi
+  rm -f "${candidate}.unit-files"
+
   printf 'inbound SSH connections:\n'
   if remote_alpha_host_firewall_ssh_connections | remote_alpha_host_firewall_py ssh-peers; then
     printf 'current SSH peers stay allowed: pass\n'
@@ -660,8 +707,9 @@ remote_alpha_host_firewall_plan() {
 }
 
 # Write RUN_DIR/rollback.sh: it restores the rules loaded before --apply
-# and the sshd drop-in as it was before --apply, then reloads sshd. Tool
-# paths are resolved now, so the transient timer unit does not depend on
+# and the sshd drop-in as it was before --apply, then reloads sshd. When it
+# cannot restore one of the two it fails, and the unconfirmed marker stays.
+# Tool paths are resolved now, so the transient timer unit does not depend on
 # its PATH.
 remote_alpha_host_firewall_write_rollback_script() {
   local run_dir=$1
@@ -675,20 +723,31 @@ remote_alpha_host_firewall_write_rollback_script() {
   {
     printf '#!/bin/sh\n'
     printf '# Restores the state from before es-host-firewall --apply.\n'
-    printf "'%s' -f '%s'\n" "${nft_path}" "${run_dir}/rollback.nft"
+    printf 'failed=0\n'
+    printf "'%s' -f '%s' || failed=1\n" "${nft_path}" "${run_dir}/rollback.nft"
     if [[ -f "${run_dir}/sshd-previous.conf" ]]; then
-      printf "'%s' -p '%s' '%s'\n" "${cp_path}" "${run_dir}/sshd-previous.conf" "${drop_in}"
+      printf "'%s' -p '%s' '%s' || failed=1\n" "${cp_path}" "${run_dir}/sshd-previous.conf" "${drop_in}"
     else
-      printf "'%s' -f '%s'\n" "${rm_path}" "${drop_in}"
+      printf "'%s' -f '%s' || failed=1\n" "${rm_path}" "${drop_in}"
     fi
     printf "if '%s' is-active --quiet '%s'; then '%s' reload '%s'; fi\n" "${systemctl_path}" "${service}" "${systemctl_path}" "${service}"
+    printf '[ "$failed" = 0 ] || exit 1\n'
     printf "'%s' -f '%s'\n" "${rm_path}" "$(remote_alpha_host_firewall_unconfirmed_marker)"
   } >"${run_dir}/rollback.sh"
   chmod 0700 "${run_dir}/rollback.sh"
 }
 
+# Runs RUN_DIR/rollback.sh and prints what came of it, for an error message.
+remote_alpha_host_firewall_restore() {
+  if /bin/sh "${REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR}/rollback.sh" >&2; then
+    printf 'restored the state from before --apply'
+  else
+    printf 'could not restore the state from before --apply, so run --rollback, then --apply again'
+  fi
+}
+
 remote_alpha_host_firewall_apply() {
-  local run_dir candidate rollback applied peers at work sshd_candidate
+  local run_dir candidate rollback applied peers at work sshd_candidate restored
   remote_alpha_host_firewall_require_root || return 1
   remote_alpha_host_firewall_require_commands nft ip ss systemctl systemd-run python3 sha256sum install sshd sync || return 1
   run_dir="${REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR}"
@@ -766,24 +825,24 @@ remote_alpha_host_firewall_apply() {
   # Existing SSH sessions are not affected by a reload.
   if ! remote_alpha_host_firewall_install_file "${sshd_candidate}" "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_DROP_IN}"; then
     systemctl stop "${remote_alpha_host_firewall_rollback_unit}.timer" >/dev/null 2>&1 || true
-    /bin/sh "${run_dir}/rollback.sh" || true
-    remote_alpha_host_firewall_die "could not install the sshd drop-in; restored the state from before --apply"
+    restored=$(remote_alpha_host_firewall_restore)
+    remote_alpha_host_firewall_die "could not install the sshd drop-in; ${restored}"
     return 1
   fi
   printf 'sshd with the drop-in installed:\n'
   if ! remote_alpha_host_firewall_sshd_check "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_CONFIG}" >"${run_dir}/sshd-check.out"; then
     sed 's/^/  /' "${run_dir}/sshd-check.out"
     systemctl stop "${remote_alpha_host_firewall_rollback_unit}.timer" >/dev/null 2>&1 || true
-    /bin/sh "${run_dir}/rollback.sh" || true
-    remote_alpha_host_firewall_die "sshd does not do what the drop-in says; restored the state from before --apply"
+    restored=$(remote_alpha_host_firewall_restore)
+    remote_alpha_host_firewall_die "sshd does not do what the drop-in says; ${restored}"
     return 1
   fi
   sed 's/^/  /' "${run_dir}/sshd-check.out"
   rm -f "${run_dir}/sshd-check.out"
   if ! remote_alpha_host_firewall_sshd_reload; then
     systemctl stop "${remote_alpha_host_firewall_rollback_unit}.timer" >/dev/null 2>&1 || true
-    /bin/sh "${run_dir}/rollback.sh" || true
-    remote_alpha_host_firewall_die "sshd did not reload; restored the state from before --apply"
+    restored=$(remote_alpha_host_firewall_restore)
+    remote_alpha_host_firewall_die "sshd did not reload; ${restored}"
     return 1
   fi
   at=$(date -u -d "+${REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS} seconds" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "in ${REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS} s")
@@ -815,7 +874,7 @@ remote_alpha_host_firewall_install_file() {
 }
 
 remote_alpha_host_firewall_confirm() {
-  local run_dir candidate rollback applied peers rendered work ruleset_path listing_path backup_dir nft_path sshd_candidate
+  local run_dir candidate rollback applied peers rendered work ruleset_path listing_path backup_dir nft_path sshd_candidate was_enabled="" enabling="" name target restored
   remote_alpha_host_firewall_require_root || return 1
   remote_alpha_host_firewall_require_commands nft ss systemctl python3 install sshd sync || return 1
   run_dir="${REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR}"
@@ -852,6 +911,26 @@ remote_alpha_host_firewall_confirm() {
     remote_alpha_host_firewall_die "confirm needs an SSH connection opened after --apply, to prove SSH still works; nothing was changed"
     return 1
   fi
+  if ! remote_alpha_host_firewall_unit_files >&2; then
+    rm -rf "${work}"
+    remote_alpha_host_firewall_die "the files that systemd reads for the firewall are not in order; nothing was installed, and the rollback timer goes on"
+    return 1
+  fi
+
+  # What the undo below puts back. The timer still runs, so a copy that fails
+  # leaves the restoring to it.
+  backup_dir="${work}/previous"
+  if ! {
+    mkdir "${backup_dir}" \
+      && { [[ ! -f "${ruleset_path}" ]] || cp -p "${ruleset_path}" "${backup_dir}/ruleset"; } \
+      && { [[ ! -f "${listing_path}" ]] || cp -p "${listing_path}" "${backup_dir}/listing"; } \
+      && { [[ ! -f "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}" ]] || cp -p "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}" "${backup_dir}/unit"; }
+  }; then
+    rm -rf "${work}"
+    remote_alpha_host_firewall_die "could not copy the installed files; free space in ${TMPDIR:-/tmp} and run --confirm again. Nothing was installed, and the rollback timer goes on"
+    return 1
+  fi
+  if [[ "$(systemctl is-enabled "${remote_alpha_host_firewall_unit}" 2>/dev/null)" == enabled ]]; then was_enabled=1; fi
 
   # Stop the timer first, so it cannot fire half way through the install.
   # From here on a failure restores the previous rules itself.
@@ -862,25 +941,19 @@ remote_alpha_host_firewall_confirm() {
     return 1
   fi
   if ! remote_alpha_host_firewall_live_listing | cmp -s - "${applied}"; then
-    /bin/sh "${run_dir}/rollback.sh" || true
+    restored=$(remote_alpha_host_firewall_restore)
     rm -rf "${work}"
-    remote_alpha_host_firewall_die "the loaded tables changed since --apply (or the rollback already ran); restored the state from before --apply. Nothing was installed"
+    remote_alpha_host_firewall_die "the loaded tables changed since --apply (or the rollback already ran); ${restored}. Nothing was installed"
     return 1
   fi
   if ! cmp -s "${sshd_candidate}" "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_DROP_IN}" \
     || ! remote_alpha_host_firewall_sshd_check "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_CONFIG}" >"${work}/sshd-check.out"; then
     sed 's/^/  /' "${work}/sshd-check.out" 2>/dev/null || true
-    /bin/sh "${run_dir}/rollback.sh" || true
+    restored=$(remote_alpha_host_firewall_restore)
     rm -rf "${work}"
-    remote_alpha_host_firewall_die "the sshd drop-in changed since --apply or sshd no longer does what it says; restored the state from before --apply. Nothing was installed"
+    remote_alpha_host_firewall_die "the sshd drop-in changed since --apply or sshd no longer does what it says; ${restored}. Nothing was installed"
     return 1
   fi
-
-  backup_dir="${work}/previous"
-  mkdir -p "${backup_dir}"
-  if [[ -f "${ruleset_path}" ]]; then cp -p "${ruleset_path}" "${backup_dir}/ruleset"; fi
-  if [[ -f "${listing_path}" ]]; then cp -p "${listing_path}" "${backup_dir}/listing"; fi
-  if [[ -f "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}" ]]; then cp -p "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}" "${backup_dir}/unit"; fi
 
   nft_path=$(command -v nft)
   if ! {
@@ -889,23 +962,37 @@ remote_alpha_host_firewall_confirm() {
       && remote_alpha_host_firewall_py render-unit "${ruleset_path}" "${nft_path}" >"${work}/unit" \
       && remote_alpha_host_firewall_install_file "${work}/unit" "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}" \
       && systemctl daemon-reload \
+      && remote_alpha_host_firewall_unit_files >&2 \
+      && enabling=1 \
       && systemctl enable --quiet "${remote_alpha_host_firewall_unit}" \
       && systemctl restart "${remote_alpha_host_firewall_unit}" \
       && remote_alpha_host_firewall_live_listing | cmp -s - "${applied}" \
       && remote_alpha_host_firewall_install_file "${applied}" "${listing_path}"
   }; then
     printf 'install failed; restoring the previous files and the state from before --apply\n' >&2
-    if [[ -f "${backup_dir}/ruleset" ]]; then cp -p "${backup_dir}/ruleset" "${ruleset_path}"; else rm -f "${ruleset_path}"; fi
-    if [[ -f "${backup_dir}/listing" ]]; then cp -p "${backup_dir}/listing" "${listing_path}"; else rm -f "${listing_path}"; fi
-    if [[ -f "${backup_dir}/unit" ]]; then
-      cp -p "${backup_dir}/unit" "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}"
-    else
-      systemctl disable --quiet "${remote_alpha_host_firewall_unit}" >/dev/null 2>&1 || true
-      rm -f "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}"
+    # The rules that let people in come first. A step that fails says so and
+    # does not keep the next ones from running.
+    /bin/sh "${run_dir}/rollback.sh" || printf 'error: could not restore the state from before --apply; run --rollback, then --apply again\n' >&2
+    if [[ -n "${enabling}" && -z "${was_enabled}" ]]; then
+      systemctl disable --quiet "${remote_alpha_host_firewall_unit}" >/dev/null 2>&1 \
+        || printf 'error: could not disable %s, which was not enabled before; run systemctl disable %s\n' "${remote_alpha_host_firewall_unit}" "${remote_alpha_host_firewall_unit}" >&2
     fi
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    /bin/sh "${run_dir}/rollback.sh" || printf 'error: could not restore the state from before --apply\n' >&2
-    rm -rf "${work}"
+    for name in ruleset listing unit; do
+      case "${name}" in
+        ruleset) target="${ruleset_path}" ;;
+        listing) target="${listing_path}" ;;
+        unit) target="${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}" ;;
+      esac
+      if [[ ! -f "${backup_dir}/${name}" ]]; then
+        rm -f "${target}" || printf 'error: could not remove %s, which was not there before; remove it\n' "${target}" >&2
+      elif ! cmp -s "${backup_dir}/${name}" "${target}" && ! cp -p "${backup_dir}/${name}" "${target}"; then
+        # Its only copy stays.
+        printf 'error: could not put %s back; copy it from %s\n' "${target}" "${backup_dir}/${name}" >&2
+        work=""
+      fi
+    done
+    systemctl daemon-reload >/dev/null 2>&1 || printf 'error: systemd did not reload; run systemctl daemon-reload\n' >&2
+    [[ -z "${work}" ]] || rm -rf "${work}"
     return 1
   fi
 
@@ -1000,9 +1087,10 @@ remote_alpha_host_firewall_status() {
     && grep -Eq '^[[:space:]]*flush[[:space:]]+ruleset' "${REMOTE_ALPHA_HOST_FIREWALL_NFTABLES_CONF}" 2>/dev/null; then
     printf 'warning: nftables.service is enabled and flushes the whole ruleset when restarted\n'
   fi
-  # Two checks of --apply that a later change on the host can break: a
+  # Three checks of --apply that a later change on the host can break: a
   # bridge that is not a container interface loses every frame between its
-  # ports, and a container network given IPv6 reaches the LAN's IPv6 hosts.
+  # ports, a container network given IPv6 reaches the LAN's IPv6 hosts, and
+  # the unit's files decide what root runs at the next boot.
   work=$(mktemp)
   if ip -o link show type bridge 2>/dev/null | remote_alpha_host_firewall_py bridges >"${work}"; then
     printf 'every bridge is a container interface: pass\n'
@@ -1015,6 +1103,13 @@ remote_alpha_host_firewall_status() {
     printf 'no container interface has IPv6: pass\n'
   else
     printf 'no container interface has IPv6: FAIL\n'
+    cat "${work}"
+    [[ "${status}" -eq 0 ]] && status=1
+  fi
+  if remote_alpha_host_firewall_unit_files >"${work}"; then
+    printf 'the files that systemd reads for the firewall: pass\n'
+  else
+    printf 'the files that systemd reads for the firewall: FAIL\n'
     cat "${work}"
     [[ "${status}" -eq 0 ]] && status=1
   fi
@@ -1222,6 +1317,12 @@ remote_alpha_host_firewall_main() {
   remote_alpha_host_firewall_defaults
   remote_alpha_host_firewall_validate_numbers || return 2
   remote_alpha_host_firewall_require_commands python3 || return 1
+  case "${mode}" in
+    apply|confirm|rollback)
+      remote_alpha_host_firewall_require_root || return 1
+      remote_alpha_host_firewall_lock || return 1
+      ;;
+  esac
   case "${mode}" in
     render) remote_alpha_host_firewall_py render ;;
     plan) remote_alpha_host_firewall_plan ;;

@@ -11,10 +11,10 @@ import (
 	"execution-substrate/internal/testutil"
 )
 
-// The checks of TestScriptsJudgeAFolderFromInside go into a folder. Here it is
-// one with an automount: debugfs mounts tracefs on its folder "tracing". The
-// test changes nothing in either file system, and each question has a mount
-// namespace of its own.
+// The checks of TestScriptsJudgeAFolderFromInside and the look at what systemd
+// reads for a service go into a folder. Here it is one with an automount:
+// debugfs mounts tracefs on its folder "tracing". The test changes nothing in
+// either file system, and each question has a mount namespace of its own.
 func TestScriptsGoIntoAFolderToJudgeIt(t *testing.T) {
 	if !testutil.ContinueAsRoot(t) {
 		return
@@ -49,6 +49,8 @@ except (m.Refusal, OSError) as exc:
 		{"the ES deployment's build", python(deployBuildPython, build), true},
 		{"the key rotation's folders", python(rotateSigningKeysPython, folders), true},
 		{"the host updates' folders", python(hostUpdatesTool, `m.entry_problem(auto, "folder")`), true},
+		{"the way to a unit file", python(remoteAlphaServiceUnitFilesDefinitionPath, `m.foreign_on_the_way(auto)`), true},
+		{"a folder of drop-ins", python(remoteAlphaServiceUnitFilesDefinitionPath, `m.foreign_dropin(auto)`), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			top, err := filepath.EvalSymlinks(t.TempDir())

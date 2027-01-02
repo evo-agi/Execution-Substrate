@@ -1,9 +1,9 @@
 package scripts_test
 
-// Tests for the look at a service's unit file, its drop-ins and the folders
-// where systemd finds them. The ARS, EGS and AGS hardening helpers and the
-// Vault service-user migration each carry a copy of it, and refuse to go on
-// when another account than root could change one of these.
+// Tests for the look at a unit's file, its drop-ins and the folders where
+// systemd finds them. The tools that change a service or a timer as root have
+// it, most of them as a copy, and refuse to go on when another account than
+// root could change one of these.
 
 import (
 	"cmp"
@@ -36,7 +36,7 @@ func TestRemoteAlphaServiceUnitFileCopiesMatch(t *testing.T) {
 	if want == "" {
 		t.Fatalf("%s does not have the functions", remoteAlphaServiceUnitFilesDefinitionPath)
 	}
-	copies := []string{"scripts/internal/remote_alpha_migrate_vault_service_user.sh"}
+	copies := []string{"scripts/internal/remote_alpha_migrate_vault_service_user.sh", "scripts/70_linux_setup.sh"}
 	for _, helper := range serviceDropinHelpers {
 		copies = append(copies, "scripts/internal/remote_alpha_harden_"+helper.service+"_service.sh")
 	}
@@ -45,6 +45,23 @@ func TestRemoteAlphaServiceUnitFileCopiesMatch(t *testing.T) {
 			t.Errorf("%s holds no copy of %s, or one that differs; change it there and copy it here", path, remoteAlphaServiceUnitFilesDefinitionPath)
 		}
 	}
+}
+
+// TestRemoteAlphaUnitFileDocs pins what the docs say about the look in the
+// Linux setup and the host firewall. The firewall's own section has its test.
+func TestRemoteAlphaUnitFileDocs(t *testing.T) {
+	const heading = "### How Root Writes A Service's Config And TLS Files"
+	guide := mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")
+	start := strings.Index(guide, heading+"\n")
+	if start < 0 {
+		t.Fatalf("the guide has no %q", heading)
+	}
+	section, _, _ := strings.Cut(guide[start:], "\n### Landed ARS De-root Step\n")
+	assertContainsAll(t, heading, compactText(section),
+		"Two more tools take the same look at the units that they start: the [host firewall](#remote-alpha-host-firewall) at its own unit and those of its rollback timer, and `scripts/70_linux_setup.sh` at `nomad.service`.",
+		"They look before they change anything of the unit, and once more after systemd has loaded the new unit file, before they enable and start the unit. They enable it on the same two conditions as the three helpers: its files have nothing below `[Install]` but `WantedBy=` with targets, and no link on the way to the unit file ends in another name. Both write the unit file anew. The setup never puts the old one back, so that one may be anyone's and say anything, as long as it is no such link and no link gives the unit a second name, which `Alias=` does. The firewall's `--confirm` puts it back when it fails, so there the old one has to pass the look like any other file. For a timer, the look has `.timer` where it has `.service` for a service. Neither looks for a second unit, and the look is not at what a unit's program reads, such as the firewall's ruleset.")
+	assertContainsAll(t, "configuration docs", compactText(mustRead(t, ".docs/system_overview/configuration.md")),
+		"and it writes and loads Nomad's unit only where nobody else can change [what systemd reads for it](remote_supported_host_alpha.md#how-root-writes-a-services-config-and-tls-files);")
 }
 
 // unitFileWord is a path as a word of a shell, as the tools show it.
@@ -114,6 +131,9 @@ func TestRemoteAlphaServiceUnitFilesAreRootsAlone(t *testing.T) {
 		searched string
 		// other belongs to another account.
 		other string
+		// unit is another one than a-b.service, and own the unit file that the
+		// tool replaces.
+		unit, own string
 		// Refused is a file, a place where systemd looks, or a folder of
 		// drop-ins; without one of them, want is the whole answer. The place
 		// is to be left to its owner when it was reached through link.
@@ -214,6 +234,23 @@ func TestRemoteAlphaServiceUnitFilesAreRootsAlone(t *testing.T) {
 		{name: "an empty folder for the drop-ins of all services", files: []string{unit, "more/service.d/ 775"}, searched: "ROOT/units ROOT/more", folder: "more/service.d"},
 		{name: "an empty folder for another unit's drop-ins", files: []string{unit, "units/d.service.d/ 775"}},
 
+		{name: "the file that the tool replaces, which a group can write", files: []string{"units/a-b.service 664"}, own: "units/a-b.service"},
+		{name: "the file that the tool replaces, of another account", files: []string{unit}, other: "units/a-b.service", own: "units/a-b.service"},
+		{name: "the file that the tool replaces, a link into a folder that a group can write", files: []string{"units/ 755", "far/x.service 644", "far/ 775", "units/a-b.service -> ../far/x.service"}, own: "units/a-b.service"},
+		{name: "the file that the tool replaces, in a folder that a group can write", files: []string{unit, "units/ 775"}, own: "units/a-b.service", place: "units"},
+		{name: "the file that the tool replaces, and another one for the unit", files: []string{unit, "more/a-b.service 664"}, searched: "ROOT/units ROOT/more", own: "units/a-b.service", file: "more/a-b.service"},
+		{name: "a folder for the drop-ins of the file that the tool replaces", files: []string{unit, "units/a-b.service.d/ 775"}, own: "units/a-b.service", folder: "units/a-b.service.d"},
+
+		{name: "a timer of root's", files: []string{"units/a-b.timer 644", "units/a-b.timer.d/50.conf 644"}, unit: "a-b.timer"},
+		{name: "a timer that a group can write", files: []string{"units/a-b.timer 664"}, unit: "a-b.timer", file: "units/a-b.timer"},
+		{name: "an empty folder for a timer's drop-ins", files: []string{"units/a-b.timer 644", "units/a-b.timer.d/ 775"}, unit: "a-b.timer", folder: "units/a-b.timer.d"},
+		{name: "an empty folder for a timer's drop-ins by the beginning of the name", files: []string{"units/a-b.timer 644", "units/a-.timer.d/ 775"}, unit: "a-b.timer", folder: "units/a-.timer.d"},
+		{name: "an empty folder for the drop-ins of all timers", files: []string{"units/a-b.timer 644", "units/timer.d/ 775"}, unit: "a-b.timer", folder: "units/timer.d"},
+		{name: "an empty folder for a timer's drop-ins by a name that is not loaded yet", files: []string{"units/a-b.timer 644", "units/c.timer -> a-b.timer", "units/c.timer.d/ 775"}, unit: "a-b.timer", folder: "units/c.timer.d"},
+		{name: "a file for the template of a timer, which a group can write", files: []string{"units/a@.timer 664"}, unit: "a@b.timer", file: "units/a@.timer"},
+		{name: "a folder of units that start with a timer, which a group can write", files: []string{"units/a-b.timer 644", "units/a-b.timer.wants/ 775"}, unit: "a-b.timer", place: "units/a-b.timer.wants"},
+		{name: "folders for the timer's service", files: []string{"units/a-b.timer 644", "units/a-b.service.d/ 775", "units/a-.service.d/ 775", "units/service.d/ 775", "units/a-b.service.wants/ 775"}, unit: "a-b.timer"},
+
 		{name: "systemd has no name", files: []string{unit}, says: []string{"Names="}, want: "systemd does not say which files a-b.service is made of"},
 		{name: "systemd has no word on the unit file", files: []string{unit}, says: []string{"FragmentPath"}, want: "systemd does not say which files a-b.service is made of"},
 		{name: "systemd has no folder", files: []string{unit}, searched: " ", want: "systemd does not say which files a-b.service is made of"},
@@ -231,7 +268,14 @@ func TestRemoteAlphaServiceUnitFilesAreRootsAlone(t *testing.T) {
 			if tc.other != "" {
 				owners.giveToOther(t, filepath.Join(root, tc.other))
 			}
-			shown := map[string]string{"Names": "a-b.service", "FragmentPath": "ROOT/units/a-b.service", "DropInPaths": ""}
+			asked, own := tc.unit, ""
+			if asked == "" {
+				asked = "a-b.service"
+			}
+			if tc.own != "" {
+				own = filepath.Join(root, tc.own)
+			}
+			shown := map[string]string{"Names": asked, "FragmentPath": "ROOT/units/" + asked, "DropInPaths": ""}
 			for _, line := range tc.says {
 				name, value, found := strings.Cut(line, "=")
 				if shown[name] = value; !found {
@@ -247,7 +291,7 @@ func TestRemoteAlphaServiceUnitFilesAreRootsAlone(t *testing.T) {
 				searched = "ROOT/units"
 			}
 			below := strings.NewReplacer("ROOT", root)
-			cmd := exec.Command(filepath.Join(bin, "python3"), "-I", "-", "a-b.service", below.Replace(says.String()), below.Replace(searched), filepath.Join(root, "own", "a-b.service.d"))
+			cmd := exec.Command(filepath.Join(bin, "python3"), "-I", "-", asked, below.Replace(says.String()), below.Replace(searched), filepath.Join(root, "own", asked+".d"), own)
 			cmd.Dir = root
 			cmd.Stdin = strings.NewReader(mustRead(t, remoteAlphaServiceUnitFilesDefinitionPath) + "\nimport sys\nprint(unit_file_problem(*sys.argv[1:]), end='')\n")
 			output, err := cmd.CombinedOutput()
@@ -258,11 +302,11 @@ func TestRemoteAlphaServiceUnitFilesAreRootsAlone(t *testing.T) {
 			const loose = " belongs to another account than root, or can be written by others, and systemd "
 			switch {
 			case tc.file != "":
-				want = filepath.Join(root, tc.file) + loose + "runs what it says as root; read it, then replace it with a new file of root's that says only what you want, and run this tool again"
+				want = serviceUnitFileRefusal(filepath.Join(root, tc.file))
 			case tc.link != "":
-				want = filepath.Join(root, tc.place) + loose + "looks there for what a-b.service runs, because the link " + unitFileWord(filepath.Join(root, tc.link)) + " leads there; read what it leads to, then replace the link with a new file or folder of root's that has only what you want, and run this tool again"
+				want = filepath.Join(root, tc.place) + loose + "looks there for what " + asked + " runs, because the link " + unitFileWord(filepath.Join(root, tc.link)) + " leads there; read what it leads to, then replace the link with a new file or folder of root's that has only what you want, and run this tool again"
 			case tc.place != "":
-				want = unitFileWord(filepath.Join(root, tc.place)) + loose + "looks there for what a-b.service runs; look for what root did not put there, then make it root's, so that only root can write it, and run this tool again"
+				want = unitFileWord(filepath.Join(root, tc.place)) + loose + "looks there for what " + asked + " runs; look for what root did not put there, then make it root's, so that only root can write it, and run this tool again"
 			case tc.folder != "":
 				want = serviceDropinRefusal(filepath.Join(root, tc.folder), true, true)
 			}
@@ -273,23 +317,96 @@ func TestRemoteAlphaServiceUnitFilesAreRootsAlone(t *testing.T) {
 	}
 }
 
+// unitFileEnables says that the tool enables the unit.
+const unitFileEnables = "enables=True"
+
 // unitFilesProblem is what the look says about the unit with ROOT/units and
-// ROOT/more as the folders for units. enables says that the tool enables the
-// unit.
-func unitFilesProblem(t *testing.T, root, unit, dropins string, enables bool) string {
+// ROOT/more as the folders for units. more has further settings of the look,
+// such as unitFileEnables, and before is Python that runs before it.
+func unitFilesProblem(t *testing.T, root, unit, dropins, more string, before ...string) string {
 	t.Helper()
-	run := "print(unit_file_problem(*sys.argv[1:]), end='')\n"
-	if enables {
-		run = "print(unit_file_problem(*sys.argv[1:], enables=True), end='')\n"
-	}
 	cmd := exec.Command("python3", "-I", "-", unit, "Names="+unit+" c.service\nFragmentPath="+filepath.Join(root, "units", unit)+"\nDropInPaths="+dropins, filepath.Join(root, "units")+" "+filepath.Join(root, "more"), filepath.Join(root, "own", unit+".d"))
 	cmd.Dir = root
-	cmd.Stdin = strings.NewReader(mustRead(t, remoteAlphaServiceUnitFilesDefinitionPath) + "\nimport sys\n" + run)
+	cmd.Stdin = strings.NewReader(mustRead(t, remoteAlphaServiceUnitFilesDefinitionPath) + strings.Join(before, "") + "\nimport sys\nprint(unit_file_problem(*sys.argv[1:], " + more + "), end='')\n")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("%v: %s", err, output)
 	}
 	return string(output)
+}
+
+// A file system can be mounted on a folder when somebody goes in, so the look
+// judges a folder by its name and by its entry ".". Here these two have rights
+// and an owner of their own, or the entry gives an error.
+func TestRemoteAlphaServiceUnitFilesAreJudgedFromInside(t *testing.T) {
+	const looks = `
+def two_folders(real):
+    def look(path, **more):
+        says = {FOLDER: NAME, FOLDER + "/.": INSIDE}.get(os.fspath(path))
+        if not says:
+            return real(path, **more)
+        if says == "gone":
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+        shown = list(real(FOLDER, **more))
+        shown[0] = statmod.S_IFDIR | int(says.split()[-1], 8)
+        shown[4] += "other" in says
+        return os.stat_result(shown)
+    return look
+os.stat, os.lstat = two_folders(os.stat), two_folders(os.lstat)
+`
+	const loose = " belongs to another account than root, or can be written by others, and systemd looks there for what a-b.service runs"
+	for _, tc := range []struct {
+		name, folder string
+		// above says that a sticky folder is right there, and dropins that the
+		// folder is one of drop-ins.
+		above, dropins bool
+	}{
+		{name: "a folder above", folder: ".", above: true},
+		{name: "a folder for units", folder: "units"},
+		{name: "a folder of units that start with it", folder: "units/a-b.service.wants"},
+		{name: "a folder of drop-ins", folder: "units/a-b.service.d", dropins: true},
+	} {
+		for _, looked := range []struct {
+			name, inside  string
+			right, sticky bool
+		}{
+			{name: "755", inside: "755", right: true},
+			{name: "755", inside: "777"},
+			{name: "755", inside: "775"},
+			{name: "755", inside: "757"},
+			{name: "755", inside: "other 755"},
+			{name: "755", inside: "1777", sticky: true},
+			{name: "755", inside: "gone"},
+			{name: "777", inside: "755"},
+			{name: "other 755", inside: "755"},
+			{name: "1777", inside: "755", sticky: true},
+			{name: "1777", inside: "1777", sticky: true},
+			{name: "1777", inside: "777"},
+			{name: "777", inside: "1777"},
+		} {
+			t.Run(tc.name+", "+looked.name+" with "+looked.inside+" inside", func(t *testing.T) {
+				root, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				makeUnitFiles(t, root, []string{"units/a-b.service 644", "units/a-b.service.wants/ 755", "units/a-b.service.d/ 755", "more/ 755", "own/ 755"})
+				folder, want := filepath.Join(root, tc.folder), ""
+				switch {
+				case looked.right || looked.sticky && tc.above:
+				case looked.inside == "gone":
+					want = "cannot look at " + folder + "/.: No such file or directory"
+				case tc.dropins:
+					want = serviceDropinRefusal(folder, true, true)
+				default:
+					want = folder + loose
+				}
+				got := unitFilesProblem(t, root, "a-b.service", "", unitFileEnables, fmt.Sprintf("\nFOLDER, NAME, INSIDE = %q, %q, %q", folder, looked.name, looked.inside)+looks)
+				if want == "" && got != "" || !strings.HasPrefix(got, want) {
+					t.Errorf("the look says %q, want %q", got, want)
+				}
+			})
+		}
+	}
 }
 
 // What systemctl enable makes of a line below [Install] is a start with a
@@ -346,10 +463,10 @@ func TestRemoteAlphaServiceInstallSectionAsksForTargets(t *testing.T) {
 			if tc.line != "" {
 				want = serviceInstallRefusal("a-b.service", path, tc.line)
 			}
-			if got := unitFilesProblem(t, root, "a-b.service", "", true); got != want {
+			if got := unitFilesProblem(t, root, "a-b.service", "", unitFileEnables); got != want {
 				t.Errorf("the look says %q, want %q", got, want)
 			}
-			if got := unitFilesProblem(t, root, "a-b.service", "", false); got != "" {
+			if got := unitFilesProblem(t, root, "a-b.service", "", ""); got != "" {
 				t.Errorf("the look for a tool that does not enable the unit says %q", got)
 			}
 		})
@@ -391,7 +508,7 @@ func TestRemoteAlphaServiceInstallSectionIsReadInEachFile(t *testing.T) {
 			if !tc.passes {
 				want = serviceInstallRefusal("a-b.service", path, "Alias=e.service")
 			}
-			if got := unitFilesProblem(t, root, "a-b.service", dropins, true); got != want {
+			if got := unitFilesProblem(t, root, "a-b.service", dropins, unitFileEnables); got != want {
 				t.Errorf("the look says %q, want %q", got, want)
 			}
 		})
@@ -399,14 +516,14 @@ func TestRemoteAlphaServiceInstallSectionIsReadInEachFile(t *testing.T) {
 	t.Run("a file where systemd looks for a folder of units", func(t *testing.T) {
 		root := t.TempDir()
 		makeUnitFiles(t, root, []string{"units/a-b.service 644", "more 644"})
-		if got := unitFilesProblem(t, root, "a-b.service", "", true); got != "" {
+		if got := unitFilesProblem(t, root, "a-b.service", "", unitFileEnables); got != "" {
 			t.Errorf("the look says %q", got)
 		}
 	})
 	t.Run("a drop-in that cannot be read", func(t *testing.T) {
 		root := t.TempDir()
 		makeUnitFiles(t, root, []string{"units/a-b.service 644", "units/a-b.service.d/50-other.conf/ 755"})
-		if got, want := unitFilesProblem(t, root, "a-b.service", "", true), "cannot look at "+filepath.Join(root, "units/a-b.service.d/50-other.conf")+": Is a directory"; got != want {
+		if got, want := unitFilesProblem(t, root, "a-b.service", "", unitFileEnables), "cannot look at "+filepath.Join(root, "units/a-b.service.d/50-other.conf")+": Is a directory"; got != want {
 			t.Errorf("the look says %q, want %q", got, want)
 		}
 	})
@@ -417,10 +534,16 @@ func TestRemoteAlphaServiceInstallSectionIsReadInEachFile(t *testing.T) {
 		if err := os.WriteFile(path, []byte("[Install]\nAlias=e.service\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if got, want := unitFilesProblem(t, root, "a-b.service", "", true), path+" belongs to another account than root, or can be written by others, "; !strings.HasPrefix(got, want) {
+		if got, want := unitFilesProblem(t, root, "a-b.service", "", unitFileEnables), path+" belongs to another account than root, or can be written by others, "; !strings.HasPrefix(got, want) {
 			t.Errorf("the look says %q, want %q", got, want)
 		}
 	})
+}
+
+// serviceUnitFileRefusal is what a tool says about a unit file that another
+// account than root can change.
+func serviceUnitFileRefusal(path string) string {
+	return path + " belongs to another account than root, or can be written by others, and systemd runs what it says as root; read it, then replace it with a new file of root's that says only what you want, and run this tool again"
 }
 
 // serviceLinkRefusal is what a tool that enables the unit says about its unit
@@ -479,6 +602,8 @@ func TestRemoteAlphaServiceUnitFileLinksKeepTheName(t *testing.T) {
 		{name: "an instance with a file elsewhere", unit: "a@b.service", files: []string{"far/a@.service 644", "far/a@b.service -> a@.service", "units/a@b.service -> ../far/a@b.service"}},
 		{name: "an instance of another unit", unit: "a@b.service", files: []string{"units/d@.service 644", "far/ 755", "far/a@.service -> ../units/d@.service", "units/a@.service -> ../far/a@.service"}, link: "units/a@.service"},
 		{name: "another instance", unit: "a@b.service", files: []string{"units/a@.service 644", "units/a@b.service -> ../far/a@c.service"}, link: "units/a@b.service"},
+		{name: "an instance of a timer", unit: "a@b.timer", files: []string{"far/a@.timer 644", "units/a@b.timer -> ../far/a@.timer"}},
+		{name: "an instance of a timer with a service's file", unit: "a@b.timer", files: []string{"far/a@.service 644", "units/a@b.timer -> ../far/a@.service"}, link: "units/a@b.timer"},
 		{name: "another instance, in a later folder than the template", unit: "a@b.service", files: []string{"units/a@.service 644", "more/ 755", "more/a@b.service -> ../far/a@c.service"}, link: "more/a@b.service"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -496,10 +621,10 @@ func TestRemoteAlphaServiceUnitFileLinksKeepTheName(t *testing.T) {
 			if tc.link != "" {
 				want = serviceLinkRefusal(unit, "'"+filepath.Join(root, tc.link)+"'")
 			}
-			if got := unitFilesProblem(t, root, unit, "", true); got != want {
+			if got := unitFilesProblem(t, root, unit, "", unitFileEnables); got != want {
 				t.Errorf("the look says %q, want %q", got, want)
 			}
-			if got := unitFilesProblem(t, root, unit, "", false); (got != "") != tc.open || strings.Contains(got, "systemctl enable") {
+			if got := unitFilesProblem(t, root, unit, "", ""); (got != "") != tc.open || strings.Contains(got, "systemctl enable") {
 				t.Errorf("the look for a tool that does not enable the unit says %q", got)
 			}
 		})
@@ -511,7 +636,50 @@ func TestRemoteAlphaServiceUnitFileLinksKeepTheName(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
 			makeUnitFiles(t, root, append([]string{"units/ 755"}, files...))
-			if got, want := unitFilesProblem(t, root, unit, "", true), "cannot look at "+filepath.Join(root, "units/a-b.service")+": Too many levels of symbolic links"; got != want {
+			if got, want := unitFilesProblem(t, root, unit, "", unitFileEnables), "cannot look at "+filepath.Join(root, "units/a-b.service")+": Too many levels of symbolic links"; got != want {
+				t.Errorf("the look says %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// A tool can write the unit file anew. The old one may then be anyone's and say
+// anything, but a link to another unit still tells what was enabled before.
+func TestRemoteAlphaUnitFileThatTheToolReplaces(t *testing.T) {
+	const own = "units/a-b.service"
+	replaces := func(root string) string {
+		return fmt.Sprintf("own_file=%q, %s", filepath.Join(root, own), unitFileEnables)
+	}
+	for _, tc := range []struct {
+		name  string
+		files []string
+		// says is what the look says about path.
+		path string
+		says func(path string) string
+	}{
+		{name: "a file that everyone can write", files: []string{own + " 666"}},
+		{name: "a link to a file of its name that everyone can write", files: []string{"units/ 755", "far/a-b.service 666", own + " -> ../far/a-b.service"}},
+		{name: "a link to another unit", files: []string{"units/d.service 644", own + " -> d.service"}, path: own, says: func(path string) string { return serviceLinkRefusal("a-b.service", path) }},
+		{name: "a file next to it for another name of the unit, that everyone can write", files: []string{own + " 666", "units/c.service 666"}, path: "units/c.service", says: serviceUnitFileRefusal},
+		{name: "a file for another name of the unit", files: []string{own + " 644", "more/c.service 644"}, path: "more/c.service", says: func(path string) string { return serviceInstallRefusal("a-b.service", path, "Alias=e.service") }},
+		{name: "a drop-in", files: []string{own + " 644", "more/a-b.service.d/50.conf 644"}, path: "more/a-b.service.d/50.conf", says: func(path string) string { return serviceInstallRefusal("a-b.service", path, "Alias=e.service") }},
+		{name: "a folder for drop-ins that a group can write", files: []string{own + " 666", "units/a-b.service.d/ 775"}, path: "units/a-b.service.d", says: func(path string) string { return serviceDropinRefusal(path, true, true) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			makeUnitFiles(t, root, tc.files)
+			for _, path := range []string{own, tc.path} {
+				if info, err := os.Lstat(filepath.Join(root, path)); err == nil && info.Mode().IsRegular() {
+					if err := os.WriteFile(filepath.Join(root, path), []byte("[Install]\nAlias=e.service\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			want := ""
+			if tc.path != "" {
+				want = tc.says(filepath.Join(root, tc.path))
+			}
+			if got := unitFilesProblem(t, root, "a-b.service", "", replaces(root)); got != want {
 				t.Errorf("the look says %q, want %q", got, want)
 			}
 		})

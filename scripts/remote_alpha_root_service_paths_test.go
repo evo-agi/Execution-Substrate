@@ -943,7 +943,7 @@ func byPathOwnershipChangeLines(source string) []string {
 // service_paths_host_check.py, so only root and its owner can replace it, or it
 // is ES's token folder, which private_folder has just made itself.
 var byPathOwnershipChangeAllowance = map[string]int{
-	"scripts/70_linux_setup.sh":                                       11,
+	"scripts/70_linux_setup.sh":                                       10,
 	"scripts/72_supported_local_setup.sh":                             3,
 	"scripts/internal/bringup.sh":                                     2,
 	"scripts/internal/client_failures.sh":                             1,
