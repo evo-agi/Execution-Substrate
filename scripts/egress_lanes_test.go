@@ -1897,6 +1897,7 @@ for f in /proc/sys/net/bridge/bridge-nf-call-*; do [ ! -e "$f" ] || echo 0 >"$f"
 		{"a run to a neighbour", run, machine, egressNeighbour, "9000"},
 		{"a run to the host", run, host, "10.231.0.1", "9000"},
 		{"a run to another", run, otherRun, "10.231.0.3", "9000"},
+		{"another machine to a run", machine, run, "10.231.0.2", "9000"},
 	}
 	names := []string{}
 	for _, way := range ways {
