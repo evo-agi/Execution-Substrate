@@ -401,7 +401,7 @@ var modelAccessGovernanceText = []string{
 	"- MAGS does not protect against someone who controls its host.",
 	"## 10. Still open",
 	"These are settled by the change that needs them:",
-	"- what a long run against the real vendor adds to the first closed list, since the measurement used short runs (section 5), whether the vendor's answers keep to the closed form there, which is made from its documentation, and whether the vendor's counts stay under the reservations of section 6, above all for thinking that the agent sends back;",
+	"- what a long run against the real vendor adds to the first closed list, since the measurement used short runs (section 5), whether the vendor's answers keep to the closed form there, which is made from its documentation and its client libraries, and whether the vendor's counts stay under the reservations of section 6, above all for thinking that the agent sends back;",
 	"- which failed requests the vendor does not bill (section 6, \"Release\");",
 	"- whether ES copies a summary of the ledger into its evidence of the run.",
 }
