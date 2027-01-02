@@ -110,12 +110,13 @@ runs in progress too, and what they have spent stays spent.
 - It asks ES before a request when it has no answer about the run or the last
   one is older than 15 seconds, unless it began a question about the identity
   within the last second. Then MAGS needs the run's ledger, which can take long
-  when the disk is slow, and does not hear of the end of the run meanwhile. So
-  it looks again once it has the ledger, by the same rule, and asks also when a
-  second or more has passed since it looked first. While it does something for a
-  run, it keeps one question waiting that ES answers when the run ends. As soon
-  as ES says that the run is not active, or its `expires_at` passes, MAGS cuts
-  the vendor's request off, also when the connection from the run stays open.
+  when the disk is slow, and may not hear of the end of the run meanwhile. So it
+  looks again once it has the ledger, by the same rule. It then asks also when a
+  second or more has passed since it looked first, with the same exception. While
+  it does something for a run, it keeps one question waiting that ES answers when
+  the run ends. As soon as ES says that the run is not active, or its
+  `expires_at` passes, MAGS cuts the vendor's request off, also when the
+  connection from the run stays open.
   Section 6 says what the request then costs.
 - An add-on can have 256 questions open at ES. So MAGS can have a question
   waiting for at most that many runs at the same time. It begins such a question
@@ -262,7 +263,7 @@ Every limit is always on:
 | Headers of a request | 32 KiB |
 | Time to send the headers | 10 seconds |
 | Body of a request | 8 MiB |
-| Time to send the body, from when MAGS knows the run | 60 seconds |
+| Time to send the body, from when MAGS has the run's ledger and has looked at the run again | 60 seconds |
 | Time to connect to the vendor, name lookup and TLS handshake included | 10 seconds |
 | Wait for the vendor's first answer | 10 minutes |
 | Silence within an answer | 5 minutes |
@@ -351,11 +352,13 @@ comes from an address outside the scope's own network.
   the reservation, before the run sees the end of the answer. Whenever MAGS
   cannot tell for certain what the request cost, it charges the full
   reservation: for example when the answer breaks off, when the run hangs up or
-  is not active any more, when `input_tokens`, the final `output_tokens` or the
-  name of the model is missing, when a count is not a number, or when the answer
-  names a price that the table does not hold. A count of the cache that is
-  missing counts as none. If the counts that MAGS has read by then cost more
-  than the reservation, that cost is charged instead.
+  is not active any more, when `input_tokens` or the final `output_tokens` is
+  missing or `null`, when the name of the model is missing, when a count that
+  MAGS charges by is there and is neither a whole number from 0 up nor `null`,
+  when an event of the answer names a field twice, or when the answer names a
+  price that the table does not hold. A count of the cache that is missing or
+  `null` counts as none. If the counts that MAGS has read by then cost more than
+  the reservation, that cost is charged instead.
 - **Release.** A reservation is released only when MAGS sent nothing, or for
   answers on a closed list of those that are not billed. That list is empty.
   The vendor documents that a refusal before any output is free in some
