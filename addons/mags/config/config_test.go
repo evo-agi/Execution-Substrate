@@ -106,6 +106,10 @@ func TestWhatAConfigMustNotBe(t *testing.T) {
 		{`"read_timeout_seconds": 10`, `"read_timeout_seconds": 0`, "http.read_timeout_seconds must be"},
 		{`"write_timeout_seconds": 11`, `"write_timeout_seconds": 0`, "http.write_timeout_seconds must be"},
 		{`"shutdown_timeout_seconds": 12`, `"shutdown_timeout_seconds": 0`, "http.shutdown_timeout_seconds must be"},
+		// So many seconds are 0 as a time.Duration.
+		{`"read_timeout_seconds": 10`, `"read_timeout_seconds": 36028797018963968`, "http.read_timeout_seconds is 36028797018963968, above the limit of 3600"},
+		{`"write_timeout_seconds": 11`, `"write_timeout_seconds": 3601`, "http.write_timeout_seconds is 3601, above the limit of 3600"},
+		{`"shutdown_timeout_seconds": 12`, `"shutdown_timeout_seconds": 3601`, "http.shutdown_timeout_seconds is 3601, above the limit of 3600"},
 		{`"https://127.0.0.1:8445/v1/executions:lookup"`, `"http://127.0.0.1:8445/v1/executions:lookup"`, "run_lookup.url must be an https address"},
 		{`"server_name": "platform.internal", `, ``, "run_lookup.server_name is required"},
 		{`"/etc/mags/client.pem"`, `"client.pem"`, "run_lookup.client_cert_file must be an absolute path"},

@@ -107,6 +107,23 @@ func TestTheRequestsOfTheFirstAgentAreOnTheList(t *testing.T) {
 	}
 }
 
+// What the vendor can make of a text counts for every model, up to the longest
+// input that one of them takes.
+func TestTheSizeOfARequestCountsWhatItCanGrowBy(t *testing.T) {
+	t.Parallel()
+
+	body := `{"model":"m","messages":[{"role":"user","content":"` + strings.Repeat("\ufdfa", 1_000) + `"}],"stream":true}`
+	request, err := api.Check(agentRequest(), []byte(body))
+	if want := int64(len(body) + 1_000*30); err != nil || request.TextBytes != want {
+		t.Errorf("the request counts %d bytes, want %d, %v", request.TextBytes, want, err)
+	}
+	for _, row := range priceTable {
+		if row.ContextTokens > mostContextTokens() {
+			t.Errorf("a request to %s may count for more than %d tokens", row.Model, mostContextTokens())
+		}
+	}
+}
+
 func TestTheSmallestRequest(t *testing.T) {
 	t.Parallel()
 
