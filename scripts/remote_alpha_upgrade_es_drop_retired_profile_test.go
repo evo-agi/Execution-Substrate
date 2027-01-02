@@ -327,6 +327,10 @@ func TestRemoteAlphaUpgradeESDropRetiredProfileRefusals(t *testing.T) {
 		{"a repeated key", func(t *testing.T, h *upgradeHost) {
 			h.write(dropProfileESConfig, strings.Replace(withProfile(t), "{\n", "{\n  \"http\": {},\n", 1), 0o640)
 		}, unread + "the key 'http' is repeated)"},
+		// Go reads it as the key in lower case.
+		{"a key in another case", func(t *testing.T, h *upgradeHost) {
+			h.write(dropProfileESConfig, strings.Replace(withProfile(t), "\"runtime_profiles\": {\n", "\"runtime_profiles\": {\n      \"Agent\": {},\n", 1), 0o640)
+		}, unread + "it has the key 'Agent'; only lower-case ASCII keys are read)"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := dropProfileHost(t, withProfile(t))

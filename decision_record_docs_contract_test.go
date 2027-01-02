@@ -224,7 +224,7 @@ var decisionRecordProcedures = []string{
 		"The first ES or `es state` command that reads the record and opens a database of format 1 or 2 brings it to format 3, " +
 		"and keeps the installation, the floor and any entries of the record of admission decisions. " +
 		"An older ES refuses a database of format 3. So before you upgrade ES on a host where you may go back, stop ES and copy the folder. " +
-		"To go back, stop ES, keep the folder of format 3 elsewhere for its record, put the copy in its place, and apply the restore rule above with the older ES.",
+		"To go back, stop ES, keep the folder of format 3 elsewhere for its record, put the copy in its place, and apply the restore rule above with the older ES. On a Remote Alpha box, `sudo scripts/remote_alpha_upgrade_es.sh put-back-state` does this in an order in which ES can't start on the copy before the rule is applied (`.docs/system_overview/remote_supported_host_alpha.md`, \"Putting a copy of the installation database back\").",
 }
 
 func TestTheDecisionRecordContractIsPinned(t *testing.T) {

@@ -7,9 +7,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/testutil"
 )
 
 type esBinaryDeploymentFixture struct {
@@ -29,6 +33,9 @@ type esBinaryDeploymentFixture struct {
 	// ConfigCheckLog holds one line per run of a payload config check:
 	// its name and the config it judged.
 	ConfigCheckLog string
+	// StateDir is es.json's state.dir. It holds a stand-in for the
+	// installation database, which the deployment only looks for.
+	StateDir string
 }
 
 // esBinaryDeploymentConfigChecks are the payload's config checks and the
@@ -90,6 +97,17 @@ remote_alpha_deploy_es_binaries_expected_healthcheck_env_path=%q
 remote_alpha_deploy_es_binaries_expected_service_unit_path=%q
 remote_alpha_deploy_es_binaries_proc_root=%q
 `, f.RepoRoot, f.LiveESBinaryPath, f.LiveRuntimePath, f.ConfigPath, f.HealthEnvPath, f.ServiceUnitPath, f.ProcRoot)
+}
+
+// esStateDatabaseName is the file name of ES's installation database in
+// state.dir, as ES's own source gives it: the deployment names it again.
+func esStateDatabaseName(t *testing.T) string {
+	t.Helper()
+	match := regexp.MustCompile(`(?m)^const FileName = "([^"/]+)"$`).FindStringSubmatch(testutil.Read(t, "es/controlstate/controlstate.go"))
+	if match == nil {
+		t.Fatal("es/controlstate/controlstate.go has no line const FileName = \"...\"")
+	}
+	return match[1]
 }
 
 func setupESBinaryDeploymentFixture(t *testing.T, tmpDir string) esBinaryDeploymentFixture {
@@ -166,11 +184,19 @@ echo "%s config accepted"
 		t.Fatalf("write live runtime support: %v", err)
 	}
 
+	stateDir := filepath.Join(tmpDir, "es-state")
+	if err := os.Mkdir(stateDir, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", stateDir, err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, esStateDatabaseName(t)), nil, 0o600); err != nil {
+		t.Fatalf("write the installation database: %v", err)
+	}
 	configPayload := map[string]any{
 		"http": map[string]any{
 			"bind_address": "127.0.0.1",
 			"port":         8445,
 		},
+		"state": map[string]any{"dir": stateDir},
 	}
 	configBytes, err := json.MarshalIndent(configPayload, "", "  ")
 	if err != nil {
@@ -199,6 +225,7 @@ echo "%s config accepted"
 		ProcRoot:         procRoot,
 		ProcExePath:      procExePath,
 		ConfigCheckLog:   configCheckLog,
+		StateDir:         stateDir,
 	}
 }
 
@@ -724,16 +751,7 @@ remote_alpha_deploy_es_binaries_main --apply --summary-path %q
 	if _, err := os.Stat(filepath.Join(backupPath, "es-runtime-support.pre-apply")); err != nil {
 		t.Fatalf("expected pre-apply runtime-support backup: %v", err)
 	}
-	rollbackNotes, ok := backup["rollback_notes"].([]any)
-	if !ok || len(rollbackNotes) == 0 {
-		t.Fatalf("expected rollback notes, got %+v", backup["rollback_notes"])
-	}
-	// The old ES can refuse a database that the new one has used, so the notes
-	// say what to do before the restart.
-	const database = `If the old ES refuses the format of the installation database, put back the copy of the state.dir folder made before the deployment and run es state restore with the old ES before you start it (.docs/system_overview/configuration.md, ES, "state").`
-	if last := len(rollbackNotes) - 1; last < 1 || rollbackNotes[last-1] != any(database) || !strings.HasPrefix(fmt.Sprint(rollbackNotes[last]), "Restart ") {
-		t.Fatalf("the rollback notes do not say what to do about the installation database before the restart: %q", rollbackNotes)
-	}
+	requireESBinaryDeploymentBackup(t, payload, fixture)
 
 	liveESBytes, err := os.ReadFile(fixture.LiveESBinaryPath)
 	if err != nil {
@@ -840,6 +858,45 @@ remote_alpha_deploy_es_binaries_main --apply --summary-path %q
 	}
 }
 
+// esBinaryDeploymentRevocationRunbook holds the rule that the first rollback
+// note names.
+const esBinaryDeploymentRevocationRunbook = ".runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md"
+
+// requireESBinaryDeploymentBackup compares what the summary of an apply says
+// about its backup, word for word, however the apply ended: what it kept and
+// its rollback notes, or that it made no backup. The notes are a way back for
+// ES alone. None may send anyone to an older es.json, egs.json or ags.json, or
+// give back what was limited or taken away.
+func requireESBinaryDeploymentBackup(t *testing.T, summary map[string]any, fixture esBinaryDeploymentFixture) {
+	t.Helper()
+	backup := nestedMap(t, summary, "backup")
+	want := map[string]any{"status": "not_created", "path": "", "rollback_notes": []any{}}
+	if path, _ := backup["path"].(string); path != "" {
+		es, runtimeSupport := filepath.Join(path, "es.pre-apply"), filepath.Join(path, "es-runtime-support.pre-apply")
+		want = map[string]any{
+			"status":                         "created",
+			"path":                           path,
+			"pre_apply_snapshot":             filepath.Join(path, "pre-apply-snapshot.json"),
+			"pre_apply_es_binary_copy":       es,
+			"pre_apply_runtime_support_copy": runtimeSupport,
+			"rollback_notes": []any{
+				"These notes put back ES alone. They may not be enough when EGS, AGS, egs.json or ags.json changed too. Never put an older egs.json or ags.json back (" + esBinaryDeploymentRevocationRunbook + ").",
+				"First keep a copy of " + fixture.LiveESBinaryPath + " and " + fixture.LiveRuntimePath + ", with owner and mode (cp -p). To keep the new ES after all, stop es.service, put these two back and leave es.json as it is: what was taken out of it stays out until the owner allows it again. If put-back-state replaced the state.dir folder, run it again, now for the new ES, with --from the folder that it kept, and raise EGS as the database note says. Then restart as the last note says.",
+				"Install " + es + " back to " + fixture.LiveESBinaryPath + " as root:root mode 0755.",
+				"Install " + runtimeSupport + " back to " + fixture.LiveRuntimePath + " as root:root mode 0755.",
+				"If the old ES refuses the current es.json, its log names what it refuses. Do not edit " + fixture.ConfigPath + " itself. In a copy of it, take out only what the log names, with whatever it limits, such as a caller or a grant. Then run, from a checkout of the new ES on this host: sudo scripts/remote_alpha_upgrade_es.sh narrow-config --from <the copy>. It compares the copy with the current es.json and puts it in place only if nobody, and no run, gets more by it. Where it refuses, or the old ES needs a setting that es.json does not have, keep the new ES, as the second note says. Never put an older es.json back.",
+				"If the old ES refuses the format of the installation database, stop es.service and run, from a checkout of the new ES on this host: sudo scripts/remote_alpha_upgrade_es.sh put-back-state --from <the copy of the state.dir folder made before the deployment> --trust-floor <the highest publication.update_revision that EGS ever had on this host>. It runs es state restore of the installed ES on that copy before it puts it in place, and keeps the folder it replaces. Never put such a folder in place by hand. Then set publication.update_revision in the current egs.json above the trust floor that it prints, and restart EGS before you start ES.",
+				"Restart es.service once after restoring the old binaries. Run systemctl reset-failed es.service first: systemd can refuse a start after too many failed ones.",
+			},
+		}
+	} else if made, _ := filepath.Glob(filepath.Join(filepath.Dir(fixture.StateDir), "backup-root", "es-binary-deployment-*")); len(made) != 0 {
+		t.Fatalf("the summary names no backup, but apply made %v", made)
+	}
+	if !reflect.DeepEqual(backup, want) {
+		t.Fatalf("the summary's backup is\n%q\nwant\n%q", backup, want)
+	}
+}
+
 // esBinaryDeploymentApplyRun is what one apply did: its fixture, its summary
 // path and backup root, its summary (nil when it wrote none), the call log of
 // systemctl and curl in order, and the helper's output and error.
@@ -921,6 +978,7 @@ func runESBinaryDeploymentApplyWith(t *testing.T, o esBinaryDeploymentApplyOptio
 			t.Fatal(readErr)
 		}
 		run.summary = parseESBinaryDeploymentOutput(t, data)
+		requireESBinaryDeploymentBackup(t, run.summary, fixture)
 	}
 	// The wrapper on another machine saves the summary only when apply names
 	// it last on stdout, so apply does that for one it wrote and no other.
@@ -1509,6 +1567,9 @@ func TestRemoteAlphaESBinaryDeploymentStopsOnAConfigTheNewBinariesRefuse(t *test
 					}
 				}
 				payload := parseESBinaryDeploymentOutput(t, report)
+				if mode == "apply" {
+					requireESBinaryDeploymentBackup(t, payload, fixture)
+				}
 				found := false
 				for _, raw := range payload["blockers"].([]any) {
 					blocker := raw.(map[string]any)
