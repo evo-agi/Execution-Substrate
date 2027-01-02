@@ -431,8 +431,10 @@ func TestTheDatabaseFromBeforeTheWriteIsToldFromTheOneAfter(t *testing.T) {
 func TestAReadingThatStopsFindsNothing(t *testing.T) {
 	dir, _, _ := writtenHost(t, databasesToWrite(t), false)
 	file := databaseFile{path: filepath.Join(dir, FileName)}
-	stopped := 0
-	for ask := int64(1); ; ask++ {
+	stopped, toTheEnd := 0, 0
+	// Readings differ in how often they ask, so one that reached its end does not
+	// yet mean that every step had its turn.
+	for ask := int64(1); toTheEnd < 30; ask++ {
 		ctx, cancel := context.WithCancel(context.Background())
 		left := new(atomic.Int64)
 		left.Store(ask)
@@ -441,14 +443,14 @@ func TestAReadingThatStopsFindsNothing(t *testing.T) {
 		if err == nil {
 			t.Fatalf("stopped at question %d, the reading has found what nobody wrote", ask)
 		}
+		if errors.Is(err, ErrUnavailable) {
+			stopped++
+		}
 		if left.Load() > 0 {
+			toTheEnd++
 			if !errors.Is(err, ErrReplaced) || stopped < 20 {
 				t.Fatalf("control: stopped %d times, and a reading to the end: %v", stopped, err)
 			}
-			break
-		}
-		if errors.Is(err, ErrUnavailable) {
-			stopped++
 		}
 	}
 }
