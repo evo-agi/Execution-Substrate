@@ -133,12 +133,12 @@ with another program's long rules in between, and nothing gets through.
 - They also refuse one where that unit or the unit of the lanes is not as
   `apply` leaves it, because another command, such as an `ExecStopPost`, could
   take the rules away. Nobody else may have a file that adds to one of the two,
-  whether systemd has read it yet or not. And systemd has to show for each that
-  it has loaded the files that are there, without a fault and not as masked,
-  with no second name for the unit, and with exactly the commands that `apply`
-  gives it. The unit of the lanes also has to be on for the next start, and
-  active. In the host's own file for `nftables.service` they compare nothing
-  but the commands.
+  also none that adds to every service, whether systemd has read it yet or not.
+  And systemd has to show for each that it has loaded the files that are there,
+  without a fault and not as masked, with no second name for the unit, and with
+  exactly the commands that `apply` gives it. The unit of the lanes also has to
+  be on for the next start, and active. In the host's own file for
+  `nftables.service` they compare nothing but the commands.
 - When the rules of the lanes do not load at a start of `nftables.service`, it
   loads those in `/etc/nftables.conf` alone, so that the host is not without
   them. Then the rules of the lanes are missing until `apply` has run, and

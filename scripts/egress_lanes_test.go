@@ -323,20 +323,21 @@ func TestEgressLanesSeeWhatOthersMakeOfTheUnits(t *testing.T) {
 	said("nothing changed", "")
 
 	// Files of others, whether systemd has read them or not.
-	for path, unit := range map[string]string{
+	for name, unit := range map[string]string{
 		host + ".d/more.conf": host, "service.d/more.conf": host, "before/" + host + ".d/more.conf": host,
 		lanes + ".d/more.conf": lanes, "execution-.service.d/more.conf": lanes, "execution-substrate-.service.d/more.conf": lanes,
 		"execution-substrate-egress-.service.d/more.conf": lanes, "before/" + lanes + ".d/more.conf": lanes, "before/" + lanes: lanes,
 	} {
-		path = filepath.Join(folder, path)
+		path := filepath.Join(folder, name)
 		put(path, "[Service]\nExecStartPost=/bin/true\n")
 		said("with "+path, path+" changes "+unit+"; delete it")
 		gone(path)
 	}
-	for _, path := range []string{host + ".d/more.conf.old", "socket.d/more.conf", "table-.service.d/more.conf", "another.service"} {
-		put(filepath.Join(folder, path), "[Service]\nExecStartPost=/bin/true\n")
-		said("with "+path+", which systemd does not read for the units", "")
-		gone(filepath.Join(folder, path))
+	for _, name := range []string{host + ".d/more.conf.old", "socket.d/more.conf", "table-.service.d/more.conf", "another.service"} {
+		path := filepath.Join(folder, name)
+		put(path, "[Service]\nExecStartPost=/bin/true\n")
+		said("with "+name+", which systemd does not read for the units", "")
+		gone(path)
 	}
 	put(filepath.Join(before, host), egressHostUnit)
 	said("with a newer file of the host's unit", "systemd has FragmentPath=\""+hostUnit+"\" for "+host+" in place of \""+filepath.Join(before, host)+"\"; run systemctl daemon-reload")
