@@ -264,6 +264,25 @@ func TestAnswersOutsideTheClosedForm(t *testing.T) {
 			t.Errorf("%s: the reason quotes the answer: %s", name, reading.Unclear)
 		}
 	}
+	// Each event of the content alone, outside its place.
+	for kind, data := range map[string]string{
+		"content_block_start": `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		"content_block_delta": `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}`,
+		"content_block_stop":  `{"type":"content_block_stop","index":0}`,
+	} {
+		one := event(kind, data)
+		if reading := read(t, startEvent+one+deltaEvent+stopEvent); reading.Unclear != "" {
+			t.Errorf("%s in its place: %+v", kind, reading)
+		}
+		for where, text := range map[string]string{
+			"before the start": one + startEvent + deltaEvent + stopEvent,
+			"after the counts": startEvent + deltaEvent + one + stopEvent,
+		} {
+			if reading := read(t, text); !strings.Contains(reading.Unclear, order) {
+				t.Errorf("%s %s: %+v", kind, where, reading)
+			}
+		}
+	}
 	// The start and every later count that is where it belongs were read.
 	for name, text := range map[string]string{
 		"a comment":        strings.Replace(startEvent+deltaEvent, "\ndata:", "\n: x\ndata:", 1) + higher + stopEvent,
