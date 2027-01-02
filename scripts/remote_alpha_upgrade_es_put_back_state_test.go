@@ -502,7 +502,7 @@ with sqlite3.connect(sys.argv[1]) as db:
 
 // putBackStateDriver runs the tool with one of its parts replaced.
 const putBackStateDriver = `
-import ctypes, errno, importlib.util, os, signal, stat, sys
+import ctypes, errno, importlib.util, os, signal, stat, struct, sys
 tool, how = sys.argv[1:3]
 spec = importlib.util.spec_from_file_location("upgrade", tool)
 up = importlib.util.module_from_spec(spec)
@@ -518,9 +518,10 @@ def watched(source, target):
         for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             os.kill(os.getpid(), signum)
 os.rename = watched
-if how in ("as root", "with an account for ES", "no new keyring", "a kernel that refuses", "no such call"):
+for_es = "with an account for ES"
+if how.startswith(for_es) or how in ("as root", "no new keyring", "a kernel that refuses", "no such call", "the answer 0"):
     ids = os.getuid(), os.getgid()
-    es_ids = {"as root": (65533, 65534), "with an account for ES": (65534, 65534)}.get(how, ids)
+    es_ids = (65533, 65534) if how == "as root" else (65534, 65534) if how.startswith(for_es) else ids
     up.test_mode, up.root_ids, up.user_ids = (lambda: False), (lambda: ids), (lambda name: es_ids if name == "es" else None)
 if how == "as root":
     # The steps that give a folder or a file to ES's user, and the exchange.
@@ -556,11 +557,29 @@ if how == "as root":
         log("rename", os.path.basename(source), os.path.basename(target))
         real(source, target)
     os.chown, os.open, os.close, os.fsync, os.chmod, os.rename = chown, opening, closing, sync, chmod, renaming
+    up.ONLY_ES_USER = "import os, sys; os.execv(sys.argv[3], sys.argv[3:])"
+if how == for_es + ", and setpriv changes nothing":
+    os.chown = lambda *args, **options: None
+if how.startswith(for_es + ", and the kernel only says yes to "):
+    # A filter (seccomp) that answers 0 to one call, without making it.
+    os.setgroups([0, 65534])
+    call = {"x86_64": {"setgroups": 116, "setresuid": 117, "setresgid": 119}, "aarch64": {"setgroups": 159, "setresuid": 147, "setresgid": 149}}[os.uname().machine][how.split()[-1]]
+    program = b"".join(struct.pack("HBBI", *line) for line in ((0x20, 0, 0, 0), (0x15, 0, 1, call), (0x06, 0, 0, 0x00050000), (0x06, 0, 0, 0x7FFF0000)))
+    held = ctypes.create_string_buffer(program)
+    PR_SET_SECCOMP, SECCOMP_MODE_FILTER = 22, 2
+    if ctypes.CDLL(None).prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, struct.pack("HP", 4, ctypes.addressof(held))) != 0:
+        sys.exit("no filter")
+if how == for_es + ", and a capability stays" and "STAYS" not in os.environ:
+    os.environ["STAYS"] = "yes"
+    os.execvp("setpriv", ["setpriv", "--securebits=+no_setuid_fixup", "--inh-caps=+dac_override", "--ambient-caps=+dac_override", *sys.orig_argv])
 if how == "no new keyring":
     up.IN_NEW_SESSION_KEYRING = up.IN_NEW_SESSION_KEYRING.replace("JOIN_SESSION_KEYRING = 1", "JOIN_SESSION_KEYRING = -1")
 if how == "a kernel that refuses":
     # No name may start with a dot (EPERM).
     up.IN_NEW_SESSION_KEYRING = up.IN_NEW_SESSION_KEYRING.replace("KEYRING), None)", "KEYRING), b'.es')")
+if how == "the answer 0":
+    # KEYCTL_SET_REQKEY_KEYRING sets the default again and returns the old one, 0.
+    up.IN_NEW_SESSION_KEYRING = up.IN_NEW_SESSION_KEYRING.replace("JOIN_SESSION_KEYRING = 1", "JOIN_SESSION_KEYRING = 14")
 if how == "no such call":
     # The kernel answers so to each number that it doesn't know.
     up.IN_NEW_SESSION_KEYRING = up.IN_NEW_SESSION_KEYRING.replace(": 250", ": 99999").replace(": 219", ": 99999")
@@ -632,7 +651,7 @@ sys.exit(code)
 func drivePutBackState(t *testing.T, h *putBackStateHost, how string) (string, int) {
 	t.Helper()
 	python := "python3"
-	if how == "with an account for ES" {
+	if strings.HasPrefix(how, "with an account for ES") {
 		python = "/usr/bin/python3" // the one that the wrapper runs, with its SQLite
 	}
 	cmd := exec.Command(python, "-I", "-B", "-c", putBackStateDriver, repoPath(upgradeESPython), how,
@@ -782,8 +801,9 @@ func TestRemoteAlphaUpgradeESPutBackStateExchange(t *testing.T) {
 			t.Fatalf("exit %d: %s", code, out)
 		}
 		const account = "--reuid=65533 --regid=65534 --init-groups -- "
-		want := regexp.MustCompile(`(?s)^` + account + `\S*python\S* -I -c \nimport contextlib, sqlite3, sys\n.*/in-use/es-state\.sqlite3\n` +
-			account + regexp.QuoteMeta(h.path(putBackStateESBinary)) + ` state restore -config \S+ -trust-floor 12\n$`)
+		const check = `\S*python\S* -I -c import os, sys; \S+ sys\.argv\[3:\]\) 65533 65534 `
+		want := regexp.MustCompile(`(?s)^` + account + check + `\S*python\S* -I -c \nimport contextlib, sqlite3, sys\n.*/in-use/es-state\.sqlite3\n` +
+			account + check + regexp.QuoteMeta(h.path(putBackStateESBinary)) + ` state restore -config \S+ -trust-floor 12\n$`)
 		if got := mustRead(t, filepath.Join(h.state, "setpriv")); !want.MatchString(got) {
 			t.Errorf("setpriv got %q, want %q", got, want)
 		}

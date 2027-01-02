@@ -2479,15 +2479,35 @@ ES_USER_ENVIRONMENT = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF
 # A session keyring goes along to every program that a process starts, also
 # past a change of the account, and who has it can use the keys in it. So this
 # joins a new, empty one while it is still root, and then becomes its arguments.
+# A system-call filter around the command can answer for the kernel. What isn't
+# a keyring's number is refused. In general the command can't notice a filter
+# that reports success for a call that was not made. Only whoever starts the
+# command can set one.
 IN_NEW_SESSION_KEYRING = """
 import ctypes, os, sys
 system = os.uname()
 KEYCTL = {("Linux", "x86_64"): 250, ("Linux", "aarch64"): 219}[system.sysname, system.machine]
 JOIN_SESSION_KEYRING = 1
 libc = ctypes.CDLL(None, use_errno=True)
-if libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None) < 0:
-    sys.exit("cannot join a new session keyring: " + os.strerror(ctypes.get_errno()))
+ring = libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None)
+if ring <= 0:
+    sys.exit("cannot join a new session keyring: " + (os.strerror(ctypes.get_errno()) if ring else "the answer is 0, which is no keyring's number"))
 os.execvp(sys.argv[1], sys.argv[1:])
+"""
+
+
+# The last step before a program of ES's user. It looks whether the process has
+# that user's rights and no others, and then becomes its arguments.
+ONLY_ES_USER = """
+import os, pwd, sys
+uid, gid = int(sys.argv[1]), int(sys.argv[2])
+groups = os.getgrouplist(pwd.getpwuid(uid).pw_name, gid)
+with open("/proc/self/status") as status:
+    has = {name: set(values) for name, *values in map(str.split, status)}
+for name, want in ("Uid:", {str(uid)}), ("Gid:", {str(gid)}), ("Groups:", set(map(str, groups))), ("CapPrm:", {"0" * 16}):
+    if has[name] != want:
+        sys.exit(f"not exactly ES's user, but {name} {' '.join(sorted(has[name]))}")
+os.execv(sys.argv[3], sys.argv[3:])
 """
 
 
@@ -2495,7 +2515,8 @@ def run_as_es(uid, gid, step, args, timeout):
     """Run a program as ES's user. What it says can come out of a file that
     this user wrote: show it with !r or as JSON. step names it in a refusal."""
     account = [] if test_mode() else [sys.executable, "-I", "-c", IN_NEW_SESSION_KEYRING, shutil.which("setpriv") or "setpriv",
-                                      f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--"]
+                                      f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--",
+                                      sys.executable, "-I", "-c", ONLY_ES_USER, str(uid), str(gid)]
     try:
         return run([*account, *args], env=ES_USER_ENVIRONMENT, cwd="/", timeout=timeout, errors="backslashreplace")
     except Refusal as exc:

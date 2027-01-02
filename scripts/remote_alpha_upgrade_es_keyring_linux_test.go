@@ -12,10 +12,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// newKeyringHost is a host for put-back-state whose ES only says whether it
-// finds a key of the one who runs the command. That key is in the session
-// keyring of this test, which goes along to every program that a process
-// starts, also past a change of the account.
+// rootsKey is a key of the one who runs the command.
+const rootsKey = "es-upgrade-test"
+
+// newKeyringHost is a newLookingHost for a test that has rootsKey in its
+// session keyring. That goes along to every program that a process starts,
+// also past a change of the account.
 func newKeyringHost(t *testing.T) *putBackStateHost {
 	t.Helper()
 	// The keyring belongs to this thread and to what it starts. The thread is
@@ -28,15 +30,21 @@ func newKeyringHost(t *testing.T) *putBackStateHost {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const key = "es-upgrade-test"
-	if _, err := unix.AddKey("user", key, []byte("x"), ring); err != nil {
+	if _, err := unix.AddKey("user", rootsKey, []byte("x"), ring); err != nil {
 		t.Fatal(err)
 	}
+	return newLookingHost(t)
+}
+
+// newLookingHost is a host for put-back-state whose ES only says which user it
+// is and whether it finds rootsKey.
+func newLookingHost(t *testing.T) *putBackStateHost {
+	t.Helper()
 	look := fmt.Sprintf(`#!/usr/bin/python3 -I
 import ctypes, os
 found = ctypes.CDLL(None).syscall(%d, %d, %d, b"user", b"%s", 0) > 0
 print("as", os.getuid(), "with root's key" if found else "without root's key")
-`, unix.SYS_KEYCTL, unix.KEYCTL_SEARCH, unix.KEY_SPEC_SESSION_KEYRING, key)
+`, unix.SYS_KEYCTL, unix.KEYCTL_SEARCH, unix.KEY_SPEC_SESSION_KEYRING, rootsKey)
 
 	h := &putBackStateHost{upgradeHost: dropProfileHost(t, `{"state": {"dir": "/`+putBackStateDir+`"}}`), copy: filepath.Join(t.TempDir(), "es-state")}
 	h.write(putBackStateEGSConfig, `{"publication": {"update_revision": 12}}`, 0o640)
@@ -89,13 +97,15 @@ func TestRemoteAlphaUpgradeESPutBackStateStartsESsProgramsInANewKeyring(t *testi
 		t.Fatal(err)
 	}
 
-	// Each answer comes from the kernel. "No such call" doesn't show that it has
-	// no keyrings: a system-call filter can say so too.
+	// Each answer comes from the kernel. A system-call filter can give any of
+	// them too, so "no such call" doesn't show that the kernel has no keyrings,
+	// and 0 doesn't show that there is a new one.
 	before := h.snapshot()
 	for how, answer := range map[string]string{
 		"no new keyring":        "Operation not supported",
 		"a kernel that refuses": "Operation not permitted",
 		"no such call":          "Function not implemented",
+		"the answer 0":          "the answer is 0",
 	} {
 		if out, code := drivePutBackState(t, h, how); code != 1 || !strings.Contains(out, "cannot join a new session keyring: "+answer) || !strings.HasSuffix(out, "nothing was changed\n") {
 			t.Errorf("%s: exit %d: %s", how, code, out)
@@ -124,5 +134,50 @@ func TestRemoteAlphaUpgradeESPutBackStateGivesESsUserNoKeyOfRootsAsRoot(t *testi
 	h.requireKeyFound(65534, "setpriv", "--reuid=65534", "--regid=65534", "--init-groups", "--")
 	if out, code := drivePutBackState(t, h, "with an account for ES"); code != 0 || !strings.Contains(out, `"es": "as 65534 without root's key"`) {
 		t.Errorf("exit %d: %s", code, out)
+	}
+}
+
+// The command doesn't believe setpriv: each program of ES's user starts only
+// after a look at the process itself. This setpriv changes nothing.
+func TestRemoteAlphaUpgradeESPutBackStateLooksAtTheAccount(t *testing.T) {
+	h := newLookingHost(t)
+	fake := "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(h.bin, "setpriv"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	before := h.snapshot()
+	h.requireNotESsUser("setpriv changes nothing", fmt.Sprintf("Uid: %d", os.Getuid()))
+	assertRestored(t, before, h.snapshot())
+}
+
+// The same with the real setpriv, while the kernel doesn't do what it says, or
+// leaves something of root's as the one who started the command wants it.
+func TestRemoteAlphaUpgradeESPutBackStateLooksAtTheAccountAsRoot(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("only root can run a program as another account")
+	}
+	h := newLookingHost(t)
+	before := h.snapshot()
+	for how, has := range map[string]string{
+		"the kernel only says yes to setresuid": "Uid: 0",
+		"the kernel only says yes to setresgid": "Gid: 0",
+		"the kernel only says yes to setgroups": "Groups: 0 65534",
+		"a capability stays":                    "CapPrm: 0000000000000002",
+	} {
+		h.requireNotESsUser(how, has)
+		assertRestored(t, before, h.snapshot())
+	}
+	if out, code := drivePutBackState(t, h, "with an account for ES"); code != 0 || !strings.Contains(out, `"es": "as 65534 without root's key"`) {
+		t.Errorf("with nothing in the way: exit %d: %s", code, out)
+	}
+}
+
+// requireNotESsUser fails unless the command refuses because a process that
+// should have only the rights of ES's user has something else.
+func (h *putBackStateHost) requireNotESsUser(how, has string) {
+	h.t.Helper()
+	out, code := drivePutBackState(h.t, h, "with an account for ES, and "+how)
+	if code != 1 || !strings.Contains(out, "not exactly ES's user, but "+has) || !strings.HasSuffix(out, "nothing was changed\n") {
+		h.t.Errorf("%s: exit %d: %s", how, code, out)
 	}
 }

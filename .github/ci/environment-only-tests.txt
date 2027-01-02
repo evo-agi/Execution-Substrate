@@ -289,10 +289,12 @@ skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESNarrowConfigKee
 # as another account needs root, so the test skips itself in the step "Test".
 skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESPutBackStateActsOnNothingESsUserPlantsAsRoot
 
-# Scripts package: what put-back-state runs as ES's user finds no key of root's
+# Scripts package: what put-back-state runs as ES's user finds no key of root's,
+# and has exactly that user's rights
 # (scripts/remote_alpha_upgrade_es_keyring_linux_test.go). Running a program as
-# another account needs root, so the test skips itself in the step "Test".
+# another account needs root, so the tests skip themselves in the step "Test".
 skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESPutBackStateGivesESsUserNoKeyOfRootsAsRoot
+skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESPutBackStateLooksAtTheAccountAsRoot
 
 # Scripts package: the host updates refuse a host where one of Nomad's or the
 # update window's files or folders is not root's alone
