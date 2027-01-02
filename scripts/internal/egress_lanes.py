@@ -470,6 +470,18 @@ def es_account(L: Layout) -> str:
     return unit_state(L, L.es_unit).get("User") or "root"
 
 
+def account_problem(L: Layout, services: tuple[Service, ...]) -> str:
+    name = es_account(L)
+    try:
+        uid = pwd.getpwnam(name).pw_uid
+    except KeyError:
+        uid = int(name) if name.isdigit() else None
+    for s in services:
+        if s.uid == uid:
+            return f"{s.account} is also the account of {L.es_unit}, which the rules would cut off; give the service an account of its own"
+    return ""
+
+
 def ask_text(L: Layout) -> str:
     return f"""# Written by scripts/egress_lanes.sh.
 [Unit]
@@ -683,7 +695,7 @@ def write_file(path: str, text: str, accept=lambda path: None) -> None:
 def shared_problems(L: Layout, services: tuple[Service, ...]) -> list[str]:
     """What is wrong for every lane."""
     found = [
-        docker_problem(L), kernel_problem(L), host_problem(L) or unit_problem(L),
+        docker_problem(L), kernel_problem(L), host_problem(L) or unit_problem(L), account_problem(L, services),
         rules_problem(L, rules_text(L, services)) or together_problem(L, L.with_host),
     ]
     names = {network_name(L, e) for s in services for e in s.endpoints}
@@ -723,7 +735,7 @@ def apply(L: Layout) -> None:
     services = parse(L, read_trusted(L, L.settings))
     endpoints = {network_name(L, e): e for s in services for e in s.endpoints}
     text = rules_text(L, services)
-    if problem := docker_problem(L) or kernel_problem(L) or host_problem(L):
+    if problem := docker_problem(L) or kernel_problem(L) or host_problem(L) or account_problem(L, services):
         raise Failure(problem)
     # The rules come first, and the new ones cover the networks to come. A
     # network that goes loses its runs before it loses its rules.

@@ -88,6 +88,9 @@ through, and may leave the decision to these tables.
   `NoNewPrivileges=yes`: no program that the service starts may become another
   user. Nor may another account become this one, so no line there holds its
   number.
+  It cannot be the account of `es.service` either, which the rules would cut
+  off. The tool does not look for other programs of the account, such as
+  somebody's login: they lose their connections too.
 - `endpoints` are the addresses where the service listens for runs. Each has a
   private network of its own, from `/16` to `/29`, which nothing else on the
   host or around it uses.

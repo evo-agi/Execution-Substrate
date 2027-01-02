@@ -48,7 +48,9 @@ if wrong := places.pop("wrong", None):
 if places.pop("calm", False):
     tool.docker_problem = tool.kernel_problem = tool.host_problem = tool.check = lambda L: ""
     tool.together_problem, tool.networks = lambda L, path: "", lambda L, name=None: []
-    tool.es_account = lambda L: "es-account"
+    tool.unit_problem, tool.rules_problem, tool.network_problem = tool.host_problem, tool.together_problem, lambda L, endpoint: ""
+    es = places.pop("es", "es-account")
+    tool.es_account = lambda L: es
     tool.run = lambda argv, **more: print(*argv)
 L = tool.Layout(**places)
 if sys.argv[3] != "render":
@@ -167,6 +169,36 @@ func TestEgressLanesRefuseWrongSettings(t *testing.T) {
 		stdout, stderr, code := egressLanes(t, nil, strings.Replace(egressLanesSettings, test.old, test.new, 1), "render", "rules.nft")
 		if code != 1 || stdout != "" || !strings.Contains(stderr, test.want) || strings.Count(stderr, "\n") != 1 {
 			t.Errorf("%s: exit %d, %s%s; want %s", test.name, code, stdout, stderr, test.want)
+		}
+	}
+}
+
+// The rules hold every program of the account, so ES would reach nothing, and no
+// lane is ready when somebody gives ES the account later.
+func TestEgressLanesRefuseTheAccountOfES(t *testing.T) {
+	t.Parallel()
+	folder, err := filepath.EvalSymlinks(t.TempDir()) // on macOS, /var is a link
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := func(name string) string { return filepath.Join(folder, name) }
+	writeFile(t, at("settings.json"), []byte(egressLanesSettings), 0o600)
+	writeFile(t, at("resolv.conf"), nil, 0o600)
+	for es, service := range map[string]string{"daemon": "daemon", "1": "daemon", "300000": "second-service", "second-service": "second-service", "2": "", "root": "", "no-such-account": ""} {
+		rules := at("rules-" + es)
+		places := map[string]any{"calm": true, "es": es, "uid": os.Getuid(), "lock": at("lock"), "settings": at("settings.json"), "resolvers": at("resolv.conf"),
+			"rules": rules, "with_host": at("with-host.nft"), "unit_dir": folder, "tool": at("libexec/egress_lanes.py")}
+		problem := ""
+		if service != "" {
+			problem = service + " is also the account of es.service, which the rules would cut off; give the service an account of its own"
+		}
+		_, stderr, code := egressLanes(t, places, "", "apply")
+		if _, err := os.Stat(rules); problem != "" && (code != 1 || stderr != "egress_lanes: "+problem+"\n" || !os.IsNotExist(err)) || problem == "" && (code != 0 || err != nil) {
+			t.Errorf("apply, when ES runs as %s: exit %d, %s; the rules: %v", es, code, stderr, err)
+		}
+		stdout, stderr, _ := egressLanes(t, places, "", "check", "--json")
+		if want := fmt.Sprintf(`"ready": %t, "problem": "%s"}`, problem == "", problem); strings.Count(stdout, want) != 3 {
+			t.Errorf("check, when ES runs as %s: %s%s, want %s for each of the three", es, stdout, stderr, want)
 		}
 	}
 }

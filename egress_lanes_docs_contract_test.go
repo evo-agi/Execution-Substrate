@@ -397,7 +397,7 @@ var egressLanesOnAHostText = []string{
 	"## 2. Settings",
 	"`/etc/execution-substrate/egress-lanes.json` belongs to root:",
 	"```json { \"schema\": {\"name\": \"execution-substrate.egress-lanes\", \"version\": \"v1\"}, \"services\": [ { \"account\": \"mags\", \"endpoints\": [{\"address\": \"10.231.0.1\", \"port\": 8080, \"subnet\": \"10.231.0.0/24\"}], \"local_ports\": [8200, 8445] } ] } ```",
-	"- `account` is the user that the service runs as. It has to exist, cannot be root, and runs nothing else, because the rules know the service by it. For the same reason it has no line in `/etc/subuid`, and the unit of the service sets `NoNewPrivileges=yes`: no program that the service starts may become another user. Nor may another account become this one, so no line there holds its number.",
+	"- `account` is the user that the service runs as. It has to exist, cannot be root, and runs nothing else, because the rules know the service by it. For the same reason it has no line in `/etc/subuid`, and the unit of the service sets `NoNewPrivileges=yes`: no program that the service starts may become another user. Nor may another account become this one, so no line there holds its number. It cannot be the account of `es.service` either, which the rules would cut off. The tool does not look for other programs of the account, such as somebody's login: they lose their connections too.",
 	"- `endpoints` are the addresses where the service listens for runs. Each has a private network of its own, from `/16` to `/29`, which nothing else on the host or around it uses.",
 	"- `local_ports` are the ports at `127.0.0.1` that the service may reach, such as the one of ES where it asks about a run and the one of its secret store.",
 	"## 3. Commands",
