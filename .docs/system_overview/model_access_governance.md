@@ -390,8 +390,8 @@ comes from an address outside the scope's own network.
 ## 6. Spending
 
 - **Reserve.** Before a request goes out, MAGS reserves the most it can cost.
-  For the input it takes one token for each byte of the body, plus what the
-  body can gain when the vendor rewrites it, plus what the vendor adds on its
+  For the input it takes one token for each byte of the body, plus what the next
+  point counts for the vendor's rewriting, plus what the vendor adds on its
   own, but no more than the model's context limit, at the highest input price
   this request can trigger. For the output it takes the request's own output
   limit, or the most the model can write when the request has none, at the
@@ -399,11 +399,14 @@ comes from an address outside the scope's own network.
 - **What the vendor rewrites and adds.** The vendor may bring text into the
   Unicode form NFKC, which makes some characters longer, and may write the
   free parts, and the names and descriptions of tools, as JSON in a form of
-  its own. MAGS counts the bytes that this can add, with the longest escaped
-  form for every character that a common JSON writer escapes. For a request
-  with tools the price table holds the tokens that the vendor adds. For the
-  text that the vendor adds while a model thinks, whose length it does not
-  publish, MAGS takes 4,096 tokens.
+  its own. MAGS counts the bytes that this can add without indentation: the
+  longest escaped form for every character that a common JSON writer escapes,
+  all digits of a number with an exponent, and two blanks for every name and
+  every value. Whether the vendor indents is not known (section 10). If it
+  does, a charge can be above its reservation, and then the budget ends ("Stop
+  on surprise"). For a request with tools the price table holds the tokens that
+  the vendor adds. For the text that the vendor adds while a model thinks,
+  whose length it does not publish, MAGS takes 4,096 tokens.
 - **Compare.** What the run has spent, what is reserved, and the new
   reservation together must not exceed the cap. Otherwise the request is
   refused and nothing is sent. Comparing and reserving are one step, so two
@@ -579,6 +582,7 @@ These are settled by the change that needs them:
   the measurement used short runs (section 5), whether the vendor's answers
   keep to the closed form there, which is made from its documentation and its
   client libraries, and whether the vendor's counts stay under the
-  reservations of section 6, above all for thinking that the agent sends back;
+  reservations of section 6, above all for thinking that the agent sends back,
+  and for nested parts such as the schema of a tool, if the vendor indents them;
 - which failed requests the vendor does not bill (section 6, "Release");
 - whether ES copies a summary of the ledger into its evidence of the run.
