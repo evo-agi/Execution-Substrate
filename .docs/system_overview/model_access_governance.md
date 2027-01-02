@@ -412,8 +412,8 @@ comes from an address outside the scope's own network.
   out. When it cannot be written, the request is refused.
 - **Settle.** When the answer is complete and has the closed form of section 5,
   the vendor's own token counts replace the reservation, before the run sees
-  the end of the answer. In every other case the request costs the full
-  reservation, also when the answer breaks off, or the run hangs up or is not
+  the end of the answer. Any other request that went out costs the full
+  reservation, also when its answer breaks off, or the run hangs up or is not
   active any more. If the counts that MAGS has read by then cost more than the
   reservation, that cost is charged instead.
 - **Release.** A reservation is released only when MAGS sent nothing, or for
