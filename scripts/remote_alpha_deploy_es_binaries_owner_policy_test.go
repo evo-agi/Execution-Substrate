@@ -508,7 +508,7 @@ func TestRemoteAlphaESBinaryDeploymentAppliesOnceTheOwnerPolicyIsInstalled(t *te
 		}
 		return nil
 	})
-	if running.err == nil || running.summary["overall_classification"] != "blocker" || !strings.Contains(fmt.Sprint(running.summary["blockers"]), "run the check again, and if it says the same, stop es.service only once the new es policy show says that this ES takes the policy") ||
+	if running.err == nil || running.summary["overall_classification"] != "blocker" || !strings.Contains(fmt.Sprint(running.summary["blockers"]), "otherwise stop es.service only once the new es policy show says that this ES takes the policy, and check once more") ||
 		readIfExists(running.fixture.MutationLogPath) != "<missing>" || readIfExists(running.fixture.LiveESBinaryPath) != "old es live binary\n" {
 		t.Fatalf("apply beside a running ES without the database: %v\n%s", running.err, running.output)
 	}
