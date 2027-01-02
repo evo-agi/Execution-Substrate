@@ -559,9 +559,7 @@ class Vault:
         # Every user of the host can cancel this, without a login.
         disturbed = Failure("another program on this host disturbed Vault while it made a root token. "
                             "This says nothing about the unseal key: run this again")
-        if self.request("DELETE", "sys/generate-root/attempt")[0] == 403:
-            raise Failure("Vault makes no root token, because it was started with another configuration. "
-                          f"Stop it with systemctl stop {self.L.unit}, then run this script's action configure")
+        self.request("DELETE", "sys/generate-root/attempt")
         status, attempt = self.request("PUT", "sys/generate-root/attempt", {})
         if status == 400:
             raise disturbed
@@ -898,6 +896,22 @@ def require_own_data(unit: Unit, data: str) -> None:
     problem = foreign_data_problem(unit, data)
     if problem:
         raise Failure(problem)
+
+
+def configuration_problem(L: Layout, unit: Unit, data: str) -> str:
+    """Which of the two files with the settings of Vault is not as this script
+    writes it, or ''."""
+    for path, text, mode, gid in ((L.config, config_text(L, data), 0o640, unit.account.pw_gid), (L.dropin, dropin_text(L, unit), 0o644, os.getegid())):
+        problem = f"{path} is missing or was changed" if read_file(path) != text else rights_problem(L, path, mode, gid)
+        if problem:
+            return problem
+    return ""
+
+
+def started_before_configuration(L: Layout, unit: Unit) -> bool:
+    """Whether Vault was started before one of these two files was changed last.
+    Then it can have other settings than the files have now."""
+    return any(last_change(path) >= unit.started for path in (L.config, L.dropin) if os.path.lexists(path))
 
 
 def ensure_host_files(L: Layout, unit: Unit, data: str) -> None:
@@ -1554,8 +1568,7 @@ def check(L: Layout, accounts: dict[str, pwd.struct_passwd]) -> bool:
     everybody = {"vault": unit.account, **accounts}
     report("Vault runs as this script set it up", start_problem(L, unit))
     report("Vault's configuration is as this script writes it", for_configure(
-        "it was changed" if read_file(L.config) != config_text(L, data)
-        else rights_problem(L, L.config, 0o640, unit.account.pw_gid) or public_files_problem(L, L.dropin)))
+        configuration_problem(L, unit, data)))
     report("Vault's data is for its user only", foreign_data_problem(unit, data) or for_configure(data_problem(L, unit, data)))
     report("Vault's certificate", for_configure(
         certificate_problem(L, server_files(L), f"IP:{SERVER_NAME}")
@@ -1632,8 +1645,10 @@ def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Termi
     require_own_data(unit, data)
     require_separate_accounts(L, unit, accounts)
     # Whoever can read Vault's private key can take its place and be given the
-    # unseal key, so such a key is replaced before the question.
-    if not (vault.is_the_units_own() and vault.answers()) or rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid):
+    # unseal key, so such a key is replaced before the question. And whoever can
+    # change Vault's settings can have it let them in once it is open.
+    if (not (vault.is_the_units_own() and vault.answers()) or rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid)
+            or configuration_problem(L, unit, data) or started_before_configuration(L, unit)):
         ensure_host_files(L, unit, data)
         restart_vault(L, vault)
     if key:
@@ -1765,9 +1780,14 @@ def unseal(L: Layout, terminal: Terminal) -> None:
         raise Failure(f"{problem}: run this script's action configure")
     if unit.command != wanted_command(L, unit):
         raise Failure(f"{L.unit} starts a Vault with another configuration: run this script's action configure")
+    problem = configuration_problem(L, unit, data)
+    if problem:
+        raise Failure(f"{problem}: run this script's action configure")
     if not (vault.is_the_units_own() and vault.answers()):
         restart_vault(L, vault)
     if vault.call("GET", "sys/seal-status")["sealed"]:
+        if started_before_configuration(L, read_unit(L)):
+            restart_vault(L, vault)
         for attempt in range(3):
             try:
                 vault.unseal(terminal.ask_unseal_key())

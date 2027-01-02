@@ -48,6 +48,7 @@ import (
 	"execution-substrate/internal/secretstore"
 	"execution-substrate/internal/secretstore/storeconfig"
 	"execution-substrate/internal/testports"
+	"execution-substrate/internal/testutil"
 )
 
 // vaultHost is a host as the tool sees it, in a folder of its own.
@@ -133,9 +134,7 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(h.path(to), data, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		testutil.WriteExecutable(t, h.path(to), data, 0o755)
 	}
 	h.tool = h.path("tool")
 	h.write(t, "systemd/journal", nil)
@@ -1229,7 +1228,7 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 		}), "egs's settings: " + h.path("etc/secret-store/egs.json") + " is missing or damaged: run configure",
 			h.path("etc/secret-store/egs.json") + " is missing or damaged, so nothing shows that Vault still has the same keys. Compare the public keys"},
 		{"another configuration", file(func(t *testing.T) { h.replace(t, "etc/vault/vault.hcl", "ui = false", "ui = true") }),
-			"Vault's configuration is as this script writes it: it was changed: run configure", ""},
+			"Vault's configuration is as this script writes it: " + h.path("etc/vault/vault.hcl") + " is missing or was changed: run configure", ""},
 		{"another drop-in", file(func(t *testing.T) {
 			h.replace(t, dropin, "MemorySwapMax=0", "MemorySwapMax=infinity")
 		}), "Vault runs as this script set it up: vault.service has other settings: run configure", ""},
@@ -1253,9 +1252,7 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 		{"started with a configuration that is gone", file(func(t *testing.T) {
 			config := h.read(t, "etc/vault/vault.hcl")
 			h.replace(t, "etc/vault/vault.hcl", `tls_min_version = "tls13"`, `tls_min_version = "tls12"`)
-			h.systemctl(t, "stop")
-			h.systemctl(t, "start")
-			h.run(t, "unseal", [2]string{"paste): ", h.key + "\n"}).requireOpen(t)
+			h.startAgain(t)
 			h.write(t, "etc/vault/vault.hcl", config)
 		}), "Vault runs as this script set it up: it was started before " + h.path("etc/vault/vault.hcl") + " was changed: run configure", ""},
 		{"a file put back with its old time", file(func(t *testing.T) {
@@ -1324,10 +1321,6 @@ func TestVaultSetupFindsAndRepairs(t *testing.T) {
 		h.replace(t, "etc/vault/vault.hcl", `enable_unauthenticated_access = ["generate-root"]`, "")
 		h.systemctl(t, "stop")
 		h.systemctl(t, "start")
-		h.run(t, "unseal", [2]string{"paste): ", h.key + "\n"}).requireOpen(t)
-		h.run(t, "check").requireFailure(t, "Vault's configuration is as this script writes it: it was changed: run configure")
-		h.configure(t).requireFailure(t, "vault setup: Vault makes no root token, because it was started with another configuration. Stop it with systemctl stop vault.service, then run")
-		h.systemctl(t, "stop")
 		h.configure(t).requireGood(t)
 	})
 	if os.Geteuid() == 0 {
@@ -1691,8 +1684,9 @@ func TestVaultSetupNamesWhatIsNotItsOwn(t *testing.T) {
 	}
 
 	// When Vault itself is gone, the root token can't be revoked. The reason
-	// for that comes before the advice.
-	h.write(t, "etc/vault/vault.hcl", h.read(t, "etc/vault/vault.hcl"))
+	// for that comes before the advice. Vault's certificate is looked at, and
+	// Vault restarted for a new one, when there is a root token already.
+	h.remove(t, "etc/vault/server.pem")
 	h.write(t, "systemd/nostart", nil)
 	run = h.configure(t)
 	run.requireFailure(t, "vault setup: the root token of this run could not be revoked: run this script's action configure")
@@ -2299,6 +2293,97 @@ func TestVaultSetupStopsWhileItWaits(t *testing.T) {
 	if len(h.read(t, "systemd/waiting")) == 0 {
 		t.Error("the stand-in for systemctl did not run")
 	}
+}
+
+// Somebody who could change Vault's settings once can have given Vault another
+// door, which opens with it. So nobody is asked for the unseal key before Vault
+// runs with the settings of this script.
+func TestVaultSetupAsksForNoKeyWhileVaultHasOtherSettings(t *testing.T) {
+	t.Parallel()
+	h := newVaultHost(t)
+	h.init(t)
+	const config = "etc/vault/vault.hcl"
+	door := fmt.Sprintf("127.0.0.1:%d", testports.Reserve(t, testports.Scripts))
+	own := map[string][]byte{config: h.read(t, config), dropin: h.read(t, dropin)}
+	requireDoor := func(t *testing.T, open bool, when string) {
+		t.Helper()
+		connection, err := net.DialTimeout("tcp", door, time.Second)
+		if err == nil {
+			connection.Close()
+		}
+		if (err == nil) != open {
+			t.Errorf("%s the other door is open: %t, want %t", when, err == nil, open)
+		}
+	}
+	// At the question the operator goes away.
+	atTheQuestion := func(t *testing.T, action string) {
+		t.Helper()
+		h.run(t, action, [2]string{"paste): ", "\x03"}).requireFailure(t, "vault setup: stopped by SIGINT")
+		for name, text := range own {
+			if !bytes.Equal(h.read(t, name), text) {
+				t.Errorf("%s asked for the key while %s was not the script's", action, name)
+			}
+		}
+		requireDoor(t, false, "when "+action+" asks,")
+	}
+	addDoor := func(t *testing.T) {
+		h.write(t, config, append(own[config][:len(own[config]):len(own[config])], "listener \"tcp\" {\n  address = \""+door+"\"\n  tls_disable = true\n}\n"...))
+	}
+	for name, test := range map[string]struct {
+		change func(t *testing.T)
+		found  string
+		door   bool
+	}{
+		"another listener":                       {addDoor, h.path(config) + " is missing or was changed", true},
+		"a configuration that others can change": {func(t *testing.T) { openToOthers(t, h.path(config)) }, h.path(config) + " ", false},
+		"another line in the drop-in": {func(t *testing.T) {
+			h.write(t, dropin, append(own[dropin][:len(own[dropin]):len(own[dropin])], "# one more\n"...))
+		},
+			h.path(dropin) + " is missing or was changed", false},
+		"a drop-in that others can change": {func(t *testing.T) { openToOthers(t, h.path(dropin)) }, h.path(dropin) + " ", false},
+	} {
+		if !t.Run(name, func(t *testing.T) {
+			test.change(t)
+			for _, action := range []string{"daemon-reload", "stop", "start"} {
+				h.systemctl(t, action)
+			}
+			requireDoor(t, test.door, "before,")
+			h.run(t, "check").requireFailure(t, "Vault's configuration is as this script writes it: "+test.found)
+			run := h.run(t, "unseal")
+			run.requireFailure(t, "vault setup: "+test.found)
+			if !strings.Contains(run.output, ": run this script's action configure") {
+				t.Errorf("unseal does not name the next step:\n%s", run.output)
+			}
+			atTheQuestion(t, "configure")
+			h.run(t, "unseal", [2]string{"paste): ", h.key + "\n"}).requireOpen(t)
+			h.run(t, "check").requireGood(t)
+		}) {
+			return // The host is not as the next case expects it.
+		}
+	}
+	// The files are right again, and Vault still has the other door.
+	for _, action := range []string{"unseal", "configure"} {
+		if !t.Run(action+" after the configuration was put back", func(t *testing.T) {
+			addDoor(t)
+			if action == "configure" {
+				h.startAgain(t) // and opens it
+			} else {
+				h.systemctl(t, "stop")
+				h.systemctl(t, "start")
+			}
+			h.write(t, config, own[config])
+			requireDoor(t, true, "before,")
+			atTheQuestion(t, action)
+			h.configure(t).requireGood(t)
+		}) {
+			return
+		}
+	}
+	// An open Vault stays open until configure has the key, when nothing is
+	// wrong with its settings.
+	atTheQuestion(t, "configure")
+	h.run(t, "unseal").requireOpen(t)
+	h.run(t, "check").requireGood(t)
 }
 
 func TestVaultSetupGivesTheKeyToNoOtherProgram(t *testing.T) {

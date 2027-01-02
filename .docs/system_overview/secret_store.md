@@ -301,6 +301,13 @@ operator are in the runbook
   is the unit's, started as the script says. If not, it restarts the unit,
   whose start fails while another program has Vault's port. It looks again
   before it sends the key.
+- **Only a Vault with the script's own settings gets the unseal key.** With
+  others, Vault could let somebody else in once it is open. So while Vault's
+  configuration or the script's drop-in says anything else than the script
+  writes, or has other rights, `unseal` refuses, and `configure` writes both
+  again and restarts Vault before it asks for the key. Both actions also restart
+  a Vault before they ask that was started before one of these files was changed
+  last. An open Vault is then sealed until `configure` has the key.
 - **Only this host.** Vault listens at `127.0.0.1`, and a role takes a login
   only from there.
 - **Every request is logged.** Vault writes its audit log to the journal of

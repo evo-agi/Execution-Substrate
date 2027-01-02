@@ -197,6 +197,7 @@ var secretStoreRules = []string{
 	"- **Only root changes the script's files.** `check` names one that somebody else can change, or that has an access control list, and `configure` gives it back its rights. A private key that somebody else could read is replaced.",
 	"- **Only the unit's own Vault gets the unseal key.**",
 	"the script looks whether the program that listens there is the unit's, started as the script says.",
+	"- **Only a Vault with the script's own settings gets the unseal key.** With others, Vault could let somebody else in once it is open. So while Vault's configuration or the script's drop-in says anything else than the script writes, or has other rights, `unseal` refuses, and `configure` writes both again and restarts Vault before it asks for the key. Both actions also restart a Vault before they ask that was started before one of these files was changed last. An open Vault is then sealed until `configure` has the key.",
 	"- **Only this host.** Vault listens at `127.0.0.1`, and a role takes a login only from there.",
 	"- **Every request is logged.** Vault writes its audit log to the journal of `vault.service`, with tokens, secrets and signatures as keyed hashes. When a setting of Vault makes the log show some of them as plain text, `configure` takes it back and says so. The unseal key is in no such log.",
 	"- **The journal does not keep the audit log for ever.** It drops its oldest lines when it is full, and every user of the host can fill it.",
