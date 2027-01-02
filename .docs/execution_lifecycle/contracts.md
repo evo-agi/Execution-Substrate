@@ -1100,6 +1100,8 @@ request and before ES stores the admit:
 - The message names the lane or the add-on. Why it is not ready is in ES's log. The
   entry has the stage `execution`, and its code says which of the two it was.
 - `:prepare` asks neither question, because it starts nothing.
+- When the caller leaves, sends more or the time runs out while ES asks, the
+  submit ends as it does while ES resolves the run (section 6).
 - The questions say how things stand before the start. ES does not ask again
   while the run goes on.
 
