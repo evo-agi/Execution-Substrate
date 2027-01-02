@@ -31,7 +31,12 @@ func TestGoToolchainBaselineDocStatesTheBuildsWithoutCgoAndTheMacOSListCheck(t *
 		"So a wrong line fails within minutes and without a macOS runner.",
 		"The step builds and runs no test: whether a listed test still fails, or still skips itself, shows only on macOS.",
 	)
+	assertContainsAll(t, "Go baseline egress lane for es/app", continuousIntegration,
+		"The shard that runs `es/app` first runs `.github/ci/egress_lane_for_tests.sh`. It gives the runner one egress lane with `sudo scripts/egress_lanes.sh apply`, the command of a real host, an `es.service` that names the account of the job, and a service at the endpoint with an account of its own.",
+		"Elsewhere it skips itself when the host has no lane for the account that runs it.",
+	)
 	assertContainsAll(t, "Go CI workflow builds without cgo and checks the macOS list", mustRead(t, ".github/workflows/go.yml"),
+		"        if: matrix.shard == 'app-gate'\n        run: .github/ci/egress_lane_for_tests.sh\n",
 		"        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...\n",
 		"        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...\n",
 		"      - name: Only net, os/user and runtime/cgo use cgo\n        run: |\n          set -euo pipefail\n          for arch in amd64 arm64; do\n            for cgo in 1 0; do\n",

@@ -5,7 +5,6 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -62,41 +61,43 @@ func hostLane(t *testing.T) (endpoint string, network string) {
 	return host.Endpoints[0].Address, host.Endpoints[0].Network
 }
 
-// laneTestAddon plays the service at the endpoint of a lane: one address for
-// runs, and one where ES asks whether it is ready.
+// laneTestAddon says to ES whether the service at the endpoint is ready. That
+// service has an account of its own, because the rules of a lane confine it.
 type laneTestAddon struct {
-	notReady   atomic.Bool
-	questions  atomic.Int32
-	identities chan string
-	health     *http.Server
-	healthURL  string
+	notReady  atomic.Bool
+	questions atomic.Int32
+	health    *http.Server
+	healthURL string
 }
 
-func startLaneTestAddon(t *testing.T, endpoint string) *laneTestAddon {
+func startLaneTestAddon(t *testing.T) *laneTestAddon {
 	t.Helper()
-	addon := &laneTestAddon{identities: make(chan string, 8)}
-	serve := func(address string, server *http.Server, secure bool) string {
-		listener, err := net.Listen("tcp4", address)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = server.Close() })
-		if secure {
-			listener = tls.NewListener(listener, server.TLSConfig)
-		}
-		go func() { _ = server.Serve(listener) }()
-		return listener.Addr().String()
-	}
-	serve(endpoint, &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		addon.identities <- r.Header.Get("X-Identity")
-		_, _ = io.WriteString(w, "the service at the endpoint")
-	})}, false)
+	addon := &laneTestAddon{}
 	addon.health = &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		addon.questions.Add(1)
 		_, _ = fmt.Fprintf(w, `{"status":"healthy","ready":%t}`, !addon.notReady.Load())
 	}), TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13}}
-	addon.healthURL = "https://" + serve("127.0.0.1:0", addon.health, true) + "/health"
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = addon.health.Close() })
+	go func() { _ = addon.health.Serve(tls.NewListener(listener, addon.health.TLSConfig)) }()
+	addon.healthURL = "https://" + listener.Addr().String() + "/health"
 	return addon
+}
+
+// identityAt asks the service at the endpoint which identity was shown to it
+// last. It tells that on 127.0.0.1, at the same port.
+func identityAt(t *testing.T, endpoint string) string {
+	t.Helper()
+	_, port, _ := net.SplitHostPort(endpoint)
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	response, err := client.Get("http://127.0.0.1:" + port + "/")
+	if err != nil {
+		t.Fatalf("the service at the endpoint of the lane does not run: %v", err)
+	}
+	return string(mustReadBody(t, response.Body))
 }
 
 // An agent run that ES starts on an egress lane reaches the one address of its
@@ -108,7 +109,7 @@ func TestAnAgentRunOnRealNomadReachesOnlyItsLane(t *testing.T) {
 	endpoint, network := hostLane(t)
 	requireRuntimeIdentityCapabilities(t)
 	const addonPath = "service/example"
-	addon := startLaneTestAddon(t, endpoint)
+	addon, earlier := startLaneTestAddon(t), identityAt(t, endpoint)
 	kind, name, scope := "addon", "example", "coding"
 	variable := func(kind, name, value string) esconfig.LaneVariableConfig {
 		return esconfig.LaneVariableConfig{Type: &kind, Name: &name, Value: &value}
@@ -208,12 +209,13 @@ func TestAnAgentRunOnRealNomadReachesOnlyItsLane(t *testing.T) {
 	}
 
 	// The service asks ES about the identity while the run goes on.
-	var identity string
-	select {
-	case identity = <-addon.identities:
-	case <-time.After(60 * time.Second):
-		allocation := stack.nomad.waitForTerminalExecutionAllocation(t, submitted.RunID)
-		t.Fatalf("the run did not reach its endpoint: %s", stack.nomad.allocStderrLogs(t, allocation.ID))
+	identity := earlier
+	for until := time.Now().Add(60 * time.Second); identity == earlier; identity = identityAt(t, endpoint) {
+		if time.Now().After(until) {
+			allocation := stack.nomad.waitForTerminalExecutionAllocation(t, submitted.RunID)
+			t.Fatalf("the run did not reach its endpoint: %s", stack.nomad.allocStderrLogs(t, allocation.ID))
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	lookup := func() string {
 		t.Helper()

@@ -159,6 +159,13 @@ the Docker driver, and the supported-local setup test that runs Vault and
 SPIRE, run on that runner. The job sets `AWS_EC2_METADATA_DISABLED=true`: the
 runner's EC2 metadata endpoint does not answer, and Nomad's AWS fingerprinter
 would otherwise fail the client of a test agent.
+The shard that runs `es/app` first runs `.github/ci/egress_lane_for_tests.sh`.
+It gives the runner one egress lane with `sudo scripts/egress_lanes.sh apply`,
+the command of a real host, an `es.service` that names the account of the job,
+and a service at the endpoint with an account of its own. So the `es/app` test
+of an agent run on an egress lane runs there with the real network and the
+real rules. Elsewhere it skips itself when the host has no lane for the account
+that runs it.
 
 The tests run in shards, so that the workflow takes about as long as its
 slowest shard and not as long as all of them together. The work of the test
