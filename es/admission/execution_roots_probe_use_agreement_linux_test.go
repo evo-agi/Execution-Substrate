@@ -179,6 +179,22 @@ func TestExecutionRootProbeAgreesWithRetentionWhenRenameRejectsNoReplace(t *test
 	}
 }
 
+// TestTheStandInForAFinishedRunKeepsItsResult shows that the stand-in lacks
+// nothing that retention asks for. Without that, retention would refuse on every
+// file system, and the tests that use it would pass for no reason.
+func TestTheStandInForAFinishedRunKeepsItsResult(t *testing.T) {
+	staging := filepath.Join(physicalTestTempDir(t), "staging")
+	results := filepath.Join(physicalTestTempDir(t), "results")
+	for _, root := range []string{staging, results} {
+		if err := os.Mkdir(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := retainTestResultLikeTerminalRun(t, staging, results); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestExecutionRootProbeHandsNoDirectoryToAnotherUser pins the condition
 // behind RT-3 in a form that needs no race. A root process on roots that
 // belong to another user is refused at startup on every ordinary file system,
@@ -329,9 +345,9 @@ func stageTestRunLikeSubmit(staging string, results string, owner executionPlatf
 	return nil
 }
 
-// retainTestResultLikeTerminalRun stands in for a finished workload: it puts
-// two result files where a run leaves them and runs the real retention and
-// read path.
+// retainTestResultLikeTerminalRun stands in for a finished workload and its
+// supervisor: it puts two result files and the hand-back marker where a run
+// leaves them and runs the real retention and read path.
 func retainTestResultLikeTerminalRun(t *testing.T, staging string, results string) error {
 	t.Helper()
 	locator := newExecutionLocatorFromRunID("run-fedcba9876543210")
@@ -354,6 +370,10 @@ func retainTestResultLikeTerminalRun(t *testing.T, staging string, results strin
 			t.Fatalf("workload stand-in: %v", err)
 		}
 	}
+	if err := os.MkdirAll(layout.platformStageDir, 0o755); err != nil {
+		t.Fatalf("supervisor stand-in: %v", err)
+	}
+	writeOwnershipNormalizationMarker(t, layout.platformStageDir, validOwnershipNormalizationMarker(locator.RunID), stableStageFileMode)
 	retained, err := service.retainTerminalResult(locator, testRunSubmitter)
 	if err != nil {
 		return fmt.Errorf("retain terminal result: %w", err)
