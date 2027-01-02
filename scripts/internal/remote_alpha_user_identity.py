@@ -1160,12 +1160,18 @@ def restart_and_confirm(r: Runner, unit: str) -> str:
 
 
 def require_box_dir(L: Layout, path: str) -> None:
+    """path must be a folder that only the box owner can change. It is judged by
+    its name and then from inside, by its entry ".", as its user finds it."""
     st = lstat_or_none(path)
     if st is None:
         raise Refusal(f"{path} does not exist")
     if not stat.S_ISDIR(st.st_mode):
         raise Refusal(f"{path} is not a directory")
-    if st.st_uid != L.box_owner_uid or st.st_mode & 0o022:
+    try:
+        inside = os.stat(os.path.join(path, "."))
+    except OSError as exc:
+        raise Refusal(f"{path} cannot be entered: {exc.strerror}") from None
+    if any(look.st_uid != L.box_owner_uid or look.st_mode & 0o022 for look in (st, inside)):
         raise Refusal(f"{path} must be owned by UID {L.box_owner_uid} and not writable by group or others")
 
 

@@ -33,7 +33,7 @@ import (
 const upgradeProbePrelude = `
 import importlib.util, json, os, sys
 spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
-m = importlib.util.module_from_spec(spec)
+m = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 `
 

@@ -518,6 +518,20 @@ def render_json(doc):
     return (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
+def is_own_folder(path, uid, mode=None):
+    """Whether path is a folder, not a link, that belongs to uid, with exactly
+    this mode when one is given. It is judged by its name and then from inside,
+    by its entry ".", as its user finds it."""
+    st = inside = os.lstat(path)
+    if stat.S_ISDIR(st.st_mode):
+        try:
+            inside = os.stat(os.path.join(path, "."))
+        except OSError as exc:
+            raise Refusal(f"{path} cannot be entered: {exc.strerror}") from None
+    return all(stat.S_ISDIR(look.st_mode) and look.st_uid == uid and mode in (None, stat.S_IMODE(look.st_mode))
+               for look in (st, inside))
+
+
 def folder_chain_problems(path):
     """Why someone other than root could replace a folder from the host
     root down to path, or anything in it: each must be a folder, not a
@@ -1644,10 +1658,9 @@ def backup_root_ready():
         os.mkdir(root, 0o700)
     except FileExistsError:
         pass
-    st = os.lstat(root)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != root_uid():
+    if not is_own_folder(root, root_uid()):
         raise Refusal(f"{BACKUP_ROOT} must be a folder root owns")
-    os.chmod(root, 0o700)
+    os.chmod(os.path.join(root, "."), 0o700)
     return root
 
 
@@ -1722,10 +1735,10 @@ def read_backup(backup_dir):
     anything is restored: (entries with their copies, index record and copy
     or None)."""
     try:
-        st = os.lstat(backup_dir)
+        good = is_own_folder(backup_dir, root_uid(), 0o700)
     except OSError as exc:
         raise Refusal(f"cannot read {backup_dir}: {exc.strerror}") from None
-    if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o700 or st.st_uid != root_uid():
+    if not good:
         raise Refusal("the backup folder must be a 0700 folder root owns")
     data, _ = read_regular_file(os.path.join(backup_dir, BACKUP_MANIFEST))
     manifest = parse_strict(data, "the backup manifest")
@@ -2285,14 +2298,12 @@ def cmd_rollback(args):
     take_user_identity_lock()
 
     def lock_root():
-        st = os.lstat(root)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != root_uid():
+        if not is_own_folder(root, root_uid()):
             raise Refusal(f"{BACKUP_ROOT} must be a folder root owns")
         take_lock(root)
 
     if name.startswith(INCOMPLETE_PREFIX):
-        st = os.lstat(backup_dir)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != root_uid():
+        if not is_own_folder(backup_dir, root_uid()):
             raise Refusal(f"{backup_dir} is not a folder root owns")
         lock_root()
         shutil.rmtree(backup_dir)

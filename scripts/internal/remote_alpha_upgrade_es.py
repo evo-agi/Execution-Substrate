@@ -541,9 +541,22 @@ def backup_files(backup_dir, paths):
     return manifest
 
 
+def is_own_folder(path, uid, mode=None):
+    """Whether path is a folder, not a link, that belongs to uid, with exactly
+    this mode when one is given. It is judged by its name and then from inside,
+    by its entry ".", as its user finds it."""
+    st = inside = os.lstat(path)
+    if stat.S_ISDIR(st.st_mode):
+        try:
+            inside = os.stat(os.path.join(path, "."))
+        except OSError as exc:
+            raise Refusal(f"{path} cannot be entered: {exc.strerror}") from None
+    return all(stat.S_ISDIR(look.st_mode) and look.st_uid == uid and mode in (None, stat.S_IMODE(look.st_mode))
+               for look in (st, inside))
+
+
 def load_backup(backup_dir):
-    st = os.lstat(backup_dir)
-    if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o700 or st.st_uid != os.geteuid():
+    if not is_own_folder(backup_dir, os.geteuid(), 0o700):
         raise Refusal("the backup directory must be a 0700 directory owned by the user running the restore")
     data, _ = read_regular_file(os.path.join(backup_dir, BACKUP_MANIFEST))
     manifest = json.loads(data)
@@ -1731,10 +1744,9 @@ def backup_root_ready():
         os.mkdir(root, 0o700)
     except FileExistsError:
         pass
-    st = os.lstat(root)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != root_ids()[0]:
+    if not is_own_folder(root, root_ids()[0]):
         raise Refusal(f"{BACKUP_ROOT} must be a directory root owns")
-    os.chmod(root, 0o700)
+    os.chmod(os.path.join(root, "."), 0o700)
     return root
 
 

@@ -205,6 +205,10 @@ class Failed(Exception):
     """Something was changed; the message says what state it left."""
 
 
+class Shut(Failed):
+    """A folder that has to be looked into cannot be entered."""
+
+
 HOST_ROOT = "/"
 # The services this run has stopped or restarted. A run that fails says of each
 # how it is now.
@@ -366,6 +370,12 @@ def names_in(folder):
         return sorted(os.listdir(host(folder)))
     except (FileNotFoundError, NotADirectoryError):
         return []  # a Nomad that runs can remove a folder at any time
+    except OSError:
+        # The one to repair is the first on the way that cannot be entered.
+        for path in (*above(folder), folder):
+            if (problem := entry_problem(path, "folder") or "").endswith(SHUT):
+                raise Shut(problem) from None
+        raise
 
 
 def mount_points():
@@ -402,20 +412,41 @@ def above(path):
 
 # The layout.
 
+SHUT = "cannot be entered; repair or end what mounts a file system there"
+
+
+def gone(path):
+    """Whether nothing is at a path. No other error says that."""
+    try:
+        os.lstat(host(path))
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        pass
+    return False
+
+
 def entry_problem(path, *kinds, mounts=()):
     """What is wrong with a path that the setup makes as one of these kinds,
     file or folder, for root alone, or None. Nothing there is right too: a
     service that misses it does not run, and a rollback makes it again. A
     folder is judged by its name first, so that nobody else can put something
     else there, and then from inside, by its entry ".", as its user finds it."""
-    name = shown(path)
+    name, st = shown(path), None
     try:
         st = inside = os.lstat(host(path))
         if stat.S_ISDIR(st.st_mode):
-            try:
-                inside = os.stat(os.path.join(host(path), "."))
-            except FileNotFoundError:  # The folder is there, so this is not "nothing there".
-                return f"{name} cannot be entered; repair or end what mounts a file system there"
+            inside = os.stat(os.path.join(host(path), "."))
+    except OSError as exc:
+        # A folder that went away since its first look, as a running Nomad removes some, is "nothing there".
+        if gone(path) if st else isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+            return None
+        if "folder" not in kinds:
+            if st:  # a folder in a file's place is wrong, whether it can be entered or not
+                return f"{name} is a folder; put the {' or '.join(kinds)} itself there"
+            raise  # nobody enters a file: the system's error says what is wrong with it
+        return f"{name} {SHUT}"
+    try:
         kind = "folder" if stat.S_ISDIR(st.st_mode) else "file" if stat.S_ISREG(st.st_mode) else "link" if stat.S_ISLNK(st.st_mode) else "special file"
         if kind not in kinds:
             return f"{name} is a {kind}; put the {' or '.join(kinds)} itself there"
@@ -435,8 +466,14 @@ def entry_problem(path, *kinds, mounts=()):
 
 
 def root_wrote(path):
-    """Whether only root can have written a file, or put it there."""
-    return not any(entry_problem(folder, "folder") for folder in above(path)) and not entry_problem(path, "file")
+    """Whether only root can have written a file, or put it there. A folder on
+    the way that cannot be entered does not say, so that is no answer."""
+    for folder in above(path):
+        if problem := entry_problem(folder, "folder"):
+            if problem.endswith(SHUT):
+                raise Shut(problem)
+            return False
+    return not entry_problem(path, "file")
 
 
 def unit_folders():
@@ -504,7 +541,14 @@ def layout_problems():
     """Each thing in which this host differs from the layout that the setup
     makes: real files and folders, for root alone, that root can replace, and
     none that neither the setup nor Nomad makes. The rest of this file relies
-    on it."""
+    on it. As long as a folder cannot be entered, others may be left out."""
+    try:
+        yield from differences()
+    except Shut as exc:
+        yield str(exc)
+
+
+def differences():
     systemds = unit_folders()
     yield from unit_problems(systemds)
     files = (*NOMAD_FILES, *window_files(), WINDOW_RECORD, UNFINISHED)
@@ -513,6 +557,8 @@ def layout_problems():
     for folder in folders:
         if problem := entry_problem(folder, "folder"):
             yield problem
+            if problem.endswith(SHUT):
+                return
     # What is read, copied, replaced or run.
     entries = [*files]
     for folder in (NETWORK_PLUGINS, LIBEXEC):
