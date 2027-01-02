@@ -42,7 +42,6 @@ import contextlib
 import ctypes
 import dataclasses
 import datetime
-import errno
 import fcntl
 import functools
 import grp
@@ -1100,14 +1099,37 @@ def join_new_session_keyring() -> None:
     """Give this process a new, empty session keyring. Call it while still root,
     before a change of the account: a session keyring goes along to every
     program that a process starts, also past such a change, and who has it can
-    use the keys in it. Where the kernel has no keyrings (ENOSYS), there is none
-    that could go along."""
+    use the keys in it. What isn't a keyring's number is refused. In general
+    the tool can't notice a system-call filter that reports success for a call
+    that was not made. Only whoever starts the tool can set one."""
     system = os.uname()
     KEYCTL = {("Linux", "x86_64"): 250, ("Linux", "aarch64"): 219}[system.sysname, system.machine]
     JOIN_SESSION_KEYRING = 1
     libc = ctypes.CDLL(None, use_errno=True)
-    if libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None) < 0 and ctypes.get_errno() != errno.ENOSYS:
-        raise Failure(f"cannot join a new session keyring: {os.strerror(ctypes.get_errno())}")
+    ring = libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None)
+    if ring <= 0:
+        raise Failure("cannot join a new session keyring: " + (os.strerror(ctypes.get_errno()) if ring else "the answer is 0, which is no keyring's number"))
+
+
+def drop_inheritable_capabilities() -> None:
+    """A change of the account takes root's other capabilities away, and leaves
+    the inheritable ones."""
+    libc, LINUX_CAPABILITY_VERSION_3 = ctypes.CDLL(None), 0x20080522
+    header, sets = (ctypes.c_uint32 * 2)(LINUX_CAPABILITY_VERSION_3), (ctypes.c_uint32 * 6)()
+    libc.capget(header, sets)
+    sets[2] = sets[5] = 0
+    libc.capset(header, sets)
+
+
+def require_only_this_account(uid: int, gid: int, groups: list[int]) -> None:
+    """See that this process has the rights of the account and no others. Call
+    it right after a change of the account."""
+    want = {"Uid:": {str(uid)}, "Gid:": {str(gid)}, "Groups:": set(map(str, groups)),
+            **dict.fromkeys(("CapInh:", "CapPrm:", "CapEff:", "CapAmb:"), {"0" * 16})}
+    with open("/proc/self/status") as status:
+        has = {name: set(values) for name, *values in map(str.split, status) if name in want}
+    if has != want:
+        raise Failure(f"not exactly the account {uid}, but " + ", ".join(" ".join([name, *sorted(has[name])]) for name in want if has[name] != want[name]))
 
 
 def as_account(account: pwd.struct_passwd, task):
@@ -1120,9 +1142,11 @@ def as_account(account: pwd.struct_passwd, task):
             try:
                 if os.geteuid() == 0:
                     join_new_session_keyring()
+                    drop_inheritable_capabilities()
                     os.initgroups(account.pw_name, account.pw_gid)
                     os.setgid(account.pw_gid)
                     os.setuid(account.pw_uid)
+                    require_only_this_account(account.pw_uid, account.pw_gid, os.getgrouplist(account.pw_name, account.pw_gid))
                 # The other user must not find the unseal key in the copy of
                 # the memory. A change of the user can undo this setting.
                 keep_memory_private()

@@ -15,7 +15,8 @@ import (
 // keyring. A session keyring goes along to every program that a process starts,
 // also past a change of the account, and who has it can use the keys in it. So
 // each script joins a new one while it is still root, and changes the account
-// after that.
+// after that. The last step is a look whether the process has exactly the rights
+// of that account.
 //
 // The check is on the text. accountChangeShape finds every place in a file
 // under scripts/, other than a Go test file, that names a way to change the
@@ -27,36 +28,51 @@ import (
 // none of its keyrings, so their own ways to name an account are not looked for.
 
 // accountChangesAfterTheStep lists, by file, the exact text from the step to
-// the change of the account. The file must have each text exactly once.
+// the look at the account. The file must have each text exactly once.
 var accountChangesAfterTheStep = map[string][]string{
 	"scripts/internal/remote_alpha_spire_agent.py": {
 		`            sys.executable, "-I", "-B", "-S", "-c", IN_NEW_SESSION_KEYRING,
             self.L.setpriv_bin,
+            f"--reuid={self.L.spire_user}",
+            f"--regid={self.L.spire_group}",
+            "--init-groups",
+            "--inh-caps=-all",
+            "--reset-env",
+            "--",
+            sys.executable, "-I", "-B", "-S", "-c", ONLY_THIS_ACCOUNT, str(uid), str(gid),
+        ] + argv
 `,
 	},
 	"scripts/internal/remote_alpha_upgrade_service.py": {
 		`        sys.executable, "-I", "-c", IN_NEW_SESSION_KEYRING, program("SETPRIV", SETPRIV),
+        f"--reuid={account[0]}", f"--regid={account[1]}", "--clear-groups", "--inh-caps=-all", "--",
+        sys.executable, "-I", "-c", ONLY_THIS_ACCOUNT, str(account[0]), str(account[1])]
 `,
 	},
 	"scripts/internal/vault_setup.py": {
 		`                    join_new_session_keyring()
+                    drop_inheritable_capabilities()
                     os.initgroups(account.pw_name, account.pw_gid)
                     os.setgid(account.pw_gid)
                     os.setuid(account.pw_uid)
+                    require_only_this_account(account.pw_uid, account.pw_gid, os.getgrouplist(account.pw_name, account.pw_gid))
 `,
 	},
 	"scripts/remote_alpha_runtime_identity_helper_summary.sh": {
 		`        try:
             join_new_session_keyring()
-        except Exception:
-            os._exit(12)
-        try:
+            drop_inheritable_capabilities()
             os.setgroups([])
             os.setgid(gid)
             os.setuid(uid)
+            require_only_this_account(uid, gid, [])
+        except Exception:
+            os._exit(12)
 `,
 		// run_command does before in the new process, ahead of sudo.
-		`        proc = run_command(["sudo", "-u", "ds", "-H", "sh", "-lc", "sudo -n true >/dev/null 2>&1"], timeout=5, before=join_new_session_keyring)
+		`        proc = run_command(["sudo", "-u", "ds", "-H", sys.executable, "-I", "-c", ONLY_THIS_ACCOUNT, str(record.pw_uid), str(record.pw_gid),
+                            "/bin/sh", "-lc", "sudo -n true >/dev/null 2>&1 || exit 3"], timeout=5,
+                           before=lambda: (join_new_session_keyring(), drop_inheritable_capabilities()))
 `,
 	},
 	"scripts/internal/remote_alpha_harden_ags_service.sh":    {sudoAfterTheStep},
@@ -79,10 +95,18 @@ if os.geteuid() != 0:
     raise SystemExit(0)
 
 record = pwd.getpwnam(target_user)
+uid, gid, groups = record.pw_uid, record.pw_gid, []
 try:
-    os.setgroups([])
-    os.setgid(record.pw_gid)
-    os.setuid(record.pw_uid)
+    os.setgroups(groups)
+    os.setgid(gid)
+    os.setuid(uid)
+    # As in remote_alpha_only_this_account.
+    want = {"Uid:": {str(uid)}, "Gid:": {str(gid)}, "Groups:": set(map(str, groups)),
+            **dict.fromkeys(("CapInh:", "CapPrm:", "CapEff:", "CapAmb:"), {"0" * 16})}
+    with open("/proc/self/status") as status:
+        has = {name: set(values) for name, *values in map(str.split, status) if name in want}
+    if has != want:
+        raise OSError(f"not exactly the account {uid}, but " + ", ".join(" ".join([name, *sorted(has[name])]) for name in want if has[name] != want[name]))
 `,
 		`  remote_alpha_in_new_session_keyring python3 -I - "${socket_path}" "${target_uid}" "${target_gid}" <<'PY' || printf 'unknown'
 import os
@@ -90,29 +114,40 @@ import socket
 import sys
 
 socket_path = sys.argv[1]
-target_uid = int(sys.argv[2])
-target_gid = int(sys.argv[3])
+uid, gid, groups = int(sys.argv[2]), int(sys.argv[3]), []
 
 if os.geteuid() != 0:
     print("unknown")
     raise SystemExit(0)
 
 try:
-    os.setgroups([])
-    os.setgid(target_gid)
-    os.setuid(target_uid)
+    os.setgroups(groups)
+    os.setgid(gid)
+    os.setuid(uid)
+    # As in remote_alpha_only_this_account.
+    want = {"Uid:": {str(uid)}, "Gid:": {str(gid)}, "Groups:": set(map(str, groups)),
+            **dict.fromkeys(("CapInh:", "CapPrm:", "CapEff:", "CapAmb:"), {"0" * 16})}
+    with open("/proc/self/status") as status:
+        has = {name: set(values) for name, *values in map(str.split, status) if name in want}
+    if has != want:
+        raise OSError(f"not exactly the account {uid}, but " + ", ".join(" ".join([name, *sorted(has[name])]) for name in want if has[name] != want[name]))
 `,
 	},
 }
 
-const sudoAfterTheStep = `  remote_alpha_in_new_session_keyring sh -c '
-    if sudo -u ds -H sh -lc "sudo -n true >/dev/null 2>&1"; then
+const sudoAfterTheStep = `  remote_alpha_in_new_session_keyring sudo -u ds -H python3 -I -c "$(remote_alpha_only_this_account)" "${uid}" "${gid}" \
+    /bin/sh -lc 'sudo -n true >/dev/null 2>&1 || exit 3' >/dev/null || answer=$?
 `
 
 // accountChangeMentions lists, by file, exact lines (without leading and
 // trailing space) that name a way to change the account but start nothing. The
 // file must have each line exactly as often as it is listed.
 var accountChangeMentions = map[string][]string{
+	"scripts/internal/remote_alpha_harden_ags_service.sh":        {dropsInheritableCapabilities},
+	"scripts/internal/remote_alpha_harden_ars_service.sh":        {dropsInheritableCapabilities},
+	"scripts/internal/remote_alpha_harden_egs_service.sh":        {dropsInheritableCapabilities},
+	"scripts/internal/remote_alpha_prepare_es_config_tls.sh":     {dropsInheritableCapabilities},
+	"scripts/internal/remote_alpha_vault_workload_auth_check.sh": {dropsInheritableCapabilities},
 	// The capabilities that a container may keep.
 	"scripts/70_linux_setup.sh": {
 		`allow_caps       = ["chown", "dac_override", "fowner", "kill", "setgid", "setuid", "setpcap"]`,
@@ -133,9 +168,13 @@ var accountChangeMentions = map[string][]string{
 	"scripts/internal/remote_alpha_upgrade_service.py": {
 		// The path of the program, and its own errors.
 		`SETPRIV = "/usr/bin/setpriv"`,
-		`if as_account and proc.returncode != 0 and err.startswith((b"cannot join a new session keyring: ", b"setpriv: ")):`,
+		`if as_account and proc.returncode != 0 and err.startswith((b"cannot join a new session keyring: ", b"setpriv: ", b"not exactly the account ", b"Traceback ")):`,
 	},
 }
+
+// dropsInheritableCapabilities is how the step of the shell scripts ends. It
+// starts the command as the same account.
+const dropsInheritableCapabilities = `python3 -I -c "${step}" setpriv --inh-caps=-all -- "$@"`
 
 // accountChangeShape matches the ways to change the account that the check
 // knows. What stands between two words can be a space, a line that goes on, or
@@ -168,6 +207,9 @@ var accountChangeShape = func() *regexp.Regexp {
 // keyring, and then starts, or is followed by, the change of the account.
 var sessionKeyringSteps = regexp.MustCompile(`\b(?:IN_NEW_SESSION_KEYRING|join_new_session_keyring|remote_alpha_in_new_session_keyring)\b`)
 
+// looksAtTheAccount are the names of the look, and how its text starts.
+var looksAtTheAccount = regexp.MustCompile(`\bONLY_THIS_ACCOUNT\b|\brequire_only_this_account\(|\$\(remote_alpha_only_this_account\)|\bwith open\("/proc/self/status"\)`)
+
 // accountChangeProblems says what is wrong in the text of a file, and how many
 // places in it change the account after the step.
 func accountChangeProblems(text string, blocks, mentions []string) (problems []string, changes int) {
@@ -175,6 +217,9 @@ func accountChangeProblems(text string, blocks, mentions []string) (problems []s
 	for _, block := range blocks {
 		if !sessionKeyringSteps.MatchString(block) {
 			problems = append(problems, fmt.Sprintf("this listed text has no step that joins a new session keyring:\n%s", block))
+		}
+		if !looksAtTheAccount.MatchString(block) {
+			problems = append(problems, fmt.Sprintf("this listed text has no look at the account after the change:\n%s", block))
 		}
 		if count := strings.Count(text, block); count != 1 {
 			problems = append(problems, fmt.Sprintf("the file has this listed text %d times, want once:\n%s", count, block))
@@ -265,7 +310,7 @@ func TestScriptsChangeTheAccountOnlyAfterANewSessionKeyring(t *testing.T) {
 	for path, text := range files {
 		problems, _ := accountChangeProblems(text, accountChangesAfterTheStep[path], accountChangeMentions[path])
 		for _, problem := range problems {
-			t.Errorf("%s: %s\nA program of another account starts in a new session keyring: join one first, list the place in accountChangesAfterTheStep, and add the script to accountChanges. A line that starts nothing goes into accountChangeMentions with the reason.", path, problem)
+			t.Errorf("%s: %s\nA program of another account starts in a new session keyring, after a look at the account: join one first, look last, list the place in accountChangesAfterTheStep, and add the script to accountChanges. A line that starts nothing goes into accountChangeMentions with the reason.", path, problem)
 		}
 	}
 	for _, listed := range []map[string][]string{accountChangesAfterTheStep, accountChangeMentions} {
@@ -277,22 +322,24 @@ func TestScriptsChangeTheAccountOnlyAfterANewSessionKeyring(t *testing.T) {
 	}
 }
 
-// Without the step in any one of the listed places, the check fails. So it does
-// for a place that no list knows, in an old file and in a new one.
+// Without the step or the look in any one of the listed places, the check fails.
+// So it does for a place that no list knows, in an old file and in a new one.
 func TestAccountChangeCheckNeedsTheStepInEachPlace(t *testing.T) {
 	files := scriptsForAccountChanges(t)
 	for path, blocks := range accountChangesAfterTheStep {
 		for i, block := range blocks {
-			without := sessionKeyringSteps.ReplaceAllString(block, "nothing")
-			text := strings.Replace(files[path], block, without, 1)
-			if problems, _ := accountChangeProblems(text, blocks, accountChangeMentions[path]); len(problems) < 2 {
-				t.Errorf("%s without the step in place %d: the check says %q, want the listed text and the change of the account", path, i+1, problems)
-			}
-			// Nor does it help to list the place without the step.
-			listed := slices.Clone(blocks)
-			listed[i] = without
-			if problems, _ := accountChangeProblems(text, listed, accountChangeMentions[path]); len(problems) != 1 {
-				t.Errorf("%s with place %d listed without the step: the check says %q, want one problem", path, i+1, problems)
+			for name, step := range map[string]*regexp.Regexp{"step": sessionKeyringSteps, "look": looksAtTheAccount} {
+				without := step.ReplaceAllString(block, "nothing")
+				text := strings.Replace(files[path], block, without, 1)
+				if problems, _ := accountChangeProblems(text, blocks, accountChangeMentions[path]); len(problems) < 2 {
+					t.Errorf("%s without the %s in place %d: the check says %q, want the listed text and the change of the account", path, name, i+1, problems)
+				}
+				// Nor does it help to list the place without it.
+				listed := slices.Clone(blocks)
+				listed[i] = without
+				if problems, _ := accountChangeProblems(text, listed, accountChangeMentions[path]); len(problems) != 1 {
+					t.Errorf("%s with place %d listed without the %s: the check says %q, want one problem", path, i+1, name, problems)
+				}
 			}
 		}
 		if problems, changes := accountChangeProblems(files[path], blocks, accountChangeMentions[path]); len(problems) != 0 || changes != len(blocks) {
@@ -414,52 +461,96 @@ func TestAccountChangeCheckFindsEachForm(t *testing.T) {
 // remote_alpha_in_new_session_keyring. Each script has a copy of its own, so
 // that none of them loads code from another file for it.
 const inNewSessionKeyring = `
-import ctypes, errno, os, sys
+import ctypes, os, sys
 system = os.uname()
 KEYCTL = {("Linux", "x86_64"): 250, ("Linux", "aarch64"): 219}[system.sysname, system.machine]
 JOIN_SESSION_KEYRING = 1
 libc = ctypes.CDLL(None, use_errno=True)
-if libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None) < 0 and ctypes.get_errno() != errno.ENOSYS:
-    sys.exit("cannot join a new session keyring: " + os.strerror(ctypes.get_errno()))
+ring = libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None)
+if ring <= 0:
+    sys.exit("cannot join a new session keyring: " + (os.strerror(ctypes.get_errno()) if ring else "the answer is 0, which is no keyring's number"))
 os.execvp(sys.argv[1], sys.argv[1:])
 `
 
-// joinNewSessionKeyring is what the step does first. A script that changes the
-// account of a process of its own has only this, in join_new_session_keyring.
-const joinNewSessionKeyring = `system = os.uname()
-KEYCTL = {("Linux", "x86_64"): 250, ("Linux", "aarch64"): 219}[system.sysname, system.machine]
-JOIN_SESSION_KEYRING = 1
-libc = ctypes.CDLL(None, use_errno=True)
-if libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None) < 0 and ctypes.get_errno() != errno.ENOSYS:
+// onlyThisAccount is the look for a program that the script starts: the Python
+// tools have it as ONLY_THIS_ACCOUNT, the shell scripts in
+// remote_alpha_only_this_account.
+const onlyThisAccount = `
+import os, pwd, sys
+uid, gid = int(sys.argv[1]), int(sys.argv[2])
+groups = os.getgrouplist(pwd.getpwuid(uid).pw_name, gid)
+want = {"Uid:": {str(uid)}, "Gid:": {str(gid)}, "Groups:": set(map(str, groups)),
+        **dict.fromkeys(("CapInh:", "CapPrm:", "CapEff:", "CapAmb:"), {"0" * 16})}
+with open("/proc/self/status") as status:
+    has = {name: set(values) for name, *values in map(str.split, status) if name in want}
+if has != want:
+    sys.exit(f"not exactly the account {uid}, but " + ", ".join(" ".join([name, *sorted(has[name])]) for name in want if has[name] != want[name]))
+os.execv(sys.argv[3], sys.argv[3:])
 `
 
-// inNewSessionKeyringElsewhere is for a test that loads the SPIRE agent helper
-// as mod. Only Linux has session keyrings: on another system the step is a
-// program that only becomes its arguments, without the variable that macOS
-// gives to every Python.
-const inNewSessionKeyringElsewhere = `if sys.platform != "linux":
+// withNoGroups makes the look for an account that gets no groups there.
+var withNoGroups = strings.NewReplacer("import os, pwd, sys", "import os, sys", "groups = os.getgrouplist(pwd.getpwuid(uid).pw_name, gid)", "groups = []")
+
+// inNewSessionKeyringElsewhere is for a test that loads a script as mod and
+// runs it to its end. Only Linux has session keyrings, and the closed room in
+// which a change is tried before its review answers "no such call". There the
+// step is a program that only becomes its arguments, without the variable that
+// macOS gives to every Python.
+const inNewSessionKeyringElsewhere = `def no_keyrings():
+    if sys.platform != "linux":
+        return True
+    import ctypes, errno
+    number, get_id, of_this_session = {"x86_64": 250, "aarch64": 219}[os.uname().machine], 0, -3
+    libc = ctypes.CDLL(None, use_errno=True)
+    return libc.syscall(*map(ctypes.c_long, (number, get_id, of_this_session, 0))) < 0 and ctypes.get_errno() == errno.ENOSYS
+if no_keyrings():
     mod.IN_NEW_SESSION_KEYRING = "import os, sys; os.environ.pop('__CF_USER_TEXT_ENCODING', None); os.execvp(sys.argv[1], sys.argv[1:])"
 `
 
-// Every script that changes the account has the same step, and no other file
-// has one.
+// withoutALookAtTheAccount is for such a test whose setpriv changes no account.
+const withoutALookAtTheAccount = `mod.ONLY_THIS_ACCOUNT = "import os, sys; os.execv(sys.argv[3], sys.argv[3:])"
+`
+
+// Every script that changes the account has the same step and the same look, and
+// no other file has one.
 func TestSessionKeyringStepIsTheSameEverywhere(t *testing.T) {
-	const (
-		python = "IN_NEW_SESSION_KEYRING = \"\"\"" + inNewSessionKeyring + "\"\"\"\n"
-		shell  = "remote_alpha_in_new_session_keyring() {\n  python3 -I -c '" + inNewSessionKeyring + "' \"$@\"\n}\n"
-	)
-	function := "    " + strings.ReplaceAll(strings.TrimSuffix(joinNewSessionKeyring, "\n"), "\n", "\n    ") + "\n        raise "
-	if !strings.Contains(inNewSessionKeyring, joinNewSessionKeyring) {
-		t.Error("joinNewSessionKeyring is not how the step starts")
+	// What the step and the look do before they become their arguments. A script
+	// that changes the account of a process of its own has only this.
+	between := func(text, start, end string) string {
+		return text[strings.Index(text, start):strings.Index(text, end)]
+	}
+	join, look := between(inNewSessionKeyring, "system = ", "os.execvp("), between(onlyThisAccount, "want = {", "os.execv(")
+	inFunction := func(text, failure string) string {
+		text = strings.Replace(strings.TrimSuffix(text, "\n"), "sys.exit(", "raise "+failure+"(", 1)
+		return strings.ReplaceAll("\n"+text, "\n", "\n    ") + "\n"
+	}
+	steps := []string{
+		"IN_NEW_SESSION_KEYRING = \"\"\"" + inNewSessionKeyring + "\"\"\"\n",
+		"remote_alpha_in_new_session_keyring() {\n  local step=\"\"\n  IFS= read -r -d '' step <<'PY' || true" + inNewSessionKeyring + "PY\n  python3 -I -c \"${step}\" setpriv --inh-caps=-all -- \"$@\"\n}\n",
+		inFunction(join, "OSError"), inFunction(join, "Failure"),
+	}
+	looks := []string{
+		"ONLY_THIS_ACCOUNT = \"\"\"" + onlyThisAccount + "\"\"\"\n",
+		"ONLY_THIS_ACCOUNT = \"\"\"" + withNoGroups.Replace(onlyThisAccount) + "\"\"\"\n",
+		"remote_alpha_only_this_account() {\n  cat <<'PY'" + onlyThisAccount + "PY\n}\n",
+		inFunction(look, "OSError"), inFunction(look, "Failure"),
+	}
+	copies := func(text string, forms []string) (count int) {
+		for _, form := range forms {
+			count += strings.Count(text, form)
+		}
+		return count
 	}
 	for path, text := range scriptsForAccountChanges(t) {
-		copies := strings.Count(text, python) + strings.Count(text, shell) + strings.Count(text, function)
 		want := 0
 		if len(accountChangesAfterTheStep[path]) != 0 {
 			want = 1
 		}
-		if copies != want || strings.Count(text, "keyctl") != 0 || strings.Count(text, "KEYCTL = ") != want {
-			t.Errorf("%s has the step %d time(s) word for word, and the line KEYCTL = %d time(s), want %d", path, copies, strings.Count(text, "KEYCTL = "), want)
+		if got := copies(text, steps); got != want || strings.Count(text, "keyctl") != 0 || strings.Count(text, "KEYCTL = ") != want {
+			t.Errorf("%s has the step %d time(s) word for word, and the line KEYCTL = %d time(s), want %d", path, got, strings.Count(text, "KEYCTL = "), want)
+		}
+		if got, all := copies(text, looks), strings.Count(text, "/proc/self/status"); got != all || min(got, 1) != want {
+			t.Errorf("%s has the look %d time(s) word for word, and names /proc/self/status %d time(s)", path, got, all)
 		}
 	}
 }
@@ -471,11 +562,15 @@ func TestOtherAccountsInTheScriptsDocs(t *testing.T) {
 		"What a script under `scripts/` starts as another account, a program or a process of its own, starts in a new, empty session keyring.",
 		"A session keyring goes along to every program that a process starts, also past a change of the account, and who has it can use the keys in it.",
 		"So the script joins a new one while it is still root, and changes the account after that.",
-		"Where the kernel or a unit refuses a new one, nothing runs as the other account: a tool stops with `cannot join a new session keyring` and the reason, and a check that only looks answers `unknown`.",
-		"Only a kernel without keyrings (`ENOSYS`) is an exception: it has none that could go along, so the script goes on.",
+		"It also drops the inheritable capabilities, which a change of the account leaves.",
+		"The process then looks in `/proc/self/status` whether it has exactly that account's user, group and groups, and no capability, before it does anything else.",
+		"Where the kernel or a unit refuses a new keyring, or the look finds something else, nothing runs as the other account: a tool stops with `cannot join a new session keyring` or `not exactly the account` and the reason, and a check that only looks answers `unknown`.",
+		"That holds for every failure, also when the kernel says that it has no such call (`ENOSYS`): a system-call filter can say so too.",
+		"An answer that is no keyring's number is a failure as well.",
+		"In general a script can't notice a filter that reports success for a call that was not made. Only whoever starts the script can set one.",
 		"`TestScriptsChangeTheAccountOnlyAfterANewSessionKeyring` fails on every line under `scripts/` that names a way to change the account, such as `setpriv`, `runuser`, `sudo -u`, `os.setuid` or the `user=` of Python's `subprocess`, and that is not in its list of places.",
-		"It lists the exact text from the step to the change of the account, and each line that only names one of them, with the reason.",
-		"Other tests run each place with a key in the keyring of the one who starts the script.",
+		"It lists the exact text from the step to the look at the account, and each line that only names one of them, with the reason.",
+		"Other tests run each place with a key in the keyring of the one who starts the script, and with an account that is not exactly the right one.",
 		"A program that systemd or Docker starts is not the script's child and gets no keyring from it, so the test does not look for those.",
 		"It reads the text only: a name that is put together while the script runs, it does not see.",
 	)

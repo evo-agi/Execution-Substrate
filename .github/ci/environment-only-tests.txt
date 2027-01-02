@@ -290,11 +290,13 @@ skips-itself execution-substrate/scripts TestHostUpdatesRefusesAnotherOwnerAsRoo
 skips-itself execution-substrate/scripts TestHostUpdatesRefusesAnImmutableFileAsRoot
 
 # Scripts package: what a script starts as another account has a new, empty
-# session keyring (scripts/session_keyring_linux_test.go). A real change of
-# the account needs root, so the test skips itself in the step "Test".
-# TestScriptsStartAnotherAccountInANewSessionKeyring runs the same code there
+# session keyring and no right of root's (scripts/session_keyring_linux_test.go).
+# A real change of the account needs root, so the tests skip themselves in the
+# step "Test". TestScriptsStartAnotherAccountInANewSessionKeyring and
+# TestScriptsStartNothingThatIsNotExactlyTheOtherAccount run the same code there
 # with a stand-in for that change.
 skips-itself execution-substrate/scripts TestScriptsGiveAnotherAccountNoKeyOfRootsAsRoot
+skips-itself execution-substrate/scripts TestScriptsStartNothingWithARightOfRootsAsRoot
 
 # Scripts package: the service upgrade runs the payload's config checker as the
 # service's account with no other groups, never as root

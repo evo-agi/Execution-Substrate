@@ -547,16 +547,37 @@ def require_spire_view(what: str) -> None:
 # A session keyring goes along to every program that a process starts, also
 # past a change of the account, and who has it can use the keys in it. So this
 # joins a new, empty one while it is still root, and then becomes its arguments.
-# Where the kernel has no keyrings (ENOSYS), there is none that could go along.
+# A system-call filter around the tool can answer for the kernel. What isn't
+# a keyring's number is refused. In general the tool can't notice a filter
+# that reports success for a call that was not made. Only whoever starts the
+# tool can set one.
 IN_NEW_SESSION_KEYRING = """
-import ctypes, errno, os, sys
+import ctypes, os, sys
 system = os.uname()
 KEYCTL = {("Linux", "x86_64"): 250, ("Linux", "aarch64"): 219}[system.sysname, system.machine]
 JOIN_SESSION_KEYRING = 1
 libc = ctypes.CDLL(None, use_errno=True)
-if libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None) < 0 and ctypes.get_errno() != errno.ENOSYS:
-    sys.exit("cannot join a new session keyring: " + os.strerror(ctypes.get_errno()))
+ring = libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None)
+if ring <= 0:
+    sys.exit("cannot join a new session keyring: " + (os.strerror(ctypes.get_errno()) if ring else "the answer is 0, which is no keyring's number"))
 os.execvp(sys.argv[1], sys.argv[1:])
+"""
+
+
+# The last step before a program of another account. It looks whether the
+# process has that account's rights and no others, and then becomes its
+# arguments.
+ONLY_THIS_ACCOUNT = """
+import os, pwd, sys
+uid, gid = int(sys.argv[1]), int(sys.argv[2])
+groups = os.getgrouplist(pwd.getpwuid(uid).pw_name, gid)
+want = {"Uid:": {str(uid)}, "Gid:": {str(gid)}, "Groups:": set(map(str, groups)),
+        **dict.fromkeys(("CapInh:", "CapPrm:", "CapEff:", "CapAmb:"), {"0" * 16})}
+with open("/proc/self/status") as status:
+    has = {name: set(values) for name, *values in map(str.split, status) if name in want}
+if has != want:
+    sys.exit(f"not exactly the account {uid}, but " + ", ".join(" ".join([name, *sorted(has[name])]) for name in want if has[name] != want[name]))
+os.execv(sys.argv[3], sys.argv[3:])
 """
 
 
@@ -572,6 +593,10 @@ class Runner:
         if _IN_SPIRE_VIEW:
             # The SPIRE data check already runs as the SPIRE account.
             return list(argv)
+        try:
+            uid, gid = resolve_ids(self.L.spire_user, self.L.spire_group)
+        except KeyError as exc:
+            raise CommandError(f"cannot run {argv[0]} as {self.L.spire_user}: {exc.args[0]}") from None
         # -S as in python_argv: no site directory, so no .pth file runs as root.
         return [
             sys.executable, "-I", "-B", "-S", "-c", IN_NEW_SESSION_KEYRING,
@@ -579,8 +604,10 @@ class Runner:
             f"--reuid={self.L.spire_user}",
             f"--regid={self.L.spire_group}",
             "--init-groups",
+            "--inh-caps=-all",
             "--reset-env",
             "--",
+            sys.executable, "-I", "-B", "-S", "-c", ONLY_THIS_ACCOUNT, str(uid), str(gid),
         ] + argv
 
     def run(self, argv: list[str], *, spire: bool = False, stdin: bytes | None = None,

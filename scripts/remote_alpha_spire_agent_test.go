@@ -77,7 +77,7 @@ spec = importlib.util.spec_from_file_location("ra_spire_agent", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = mod
 spec.loader.exec_module(mod)
-` + inNewSessionKeyringElsewhere + `if sys.argv[2] == "--dump-layout":
+` + inNewSessionKeyringElsewhere + withoutALookAtTheAccount + `if sys.argv[2] == "--dump-layout":
     print(json.dumps(dataclasses.asdict(mod.Layout()), sort_keys=True))
     sys.exit(0)
 if sys.argv[2] == "--group-members":

@@ -39,7 +39,7 @@ spec = importlib.util.spec_from_file_location("ra_spire_agent_guard", sys.argv[1
 mod = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = mod
 spec.loader.exec_module(mod)
-` + inNewSessionKeyringElsewhere + `case, root = sys.argv[2], sys.argv[3]
+` + inNewSessionKeyringElsewhere + withoutALookAtTheAccount + `case, root = sys.argv[2], sys.argv[3]
 cfg = json.load(open(os.path.join(root, "layout.json")))
 L = mod.Layout(**{k: tuple(v) if isinstance(v, list) else v for k, v in cfg.items()})
 rep = mod.Report(case, True)

@@ -10523,22 +10523,30 @@ What a script under `scripts/` starts as another account, a program or a
 process of its own, starts in a new, empty session keyring. A session keyring
 goes along to every program that a process starts, also past a change of the
 account, and who has it can use the keys in it. So the script joins a new one
-while it is still root, and changes the account after that. Where the kernel
-or a unit refuses a new one, nothing runs as the other account: a tool stops
-with `cannot join a new session keyring` and the reason, and a check that only
-looks answers `unknown`. Only a kernel without keyrings (`ENOSYS`) is an
-exception: it has none that could go along, so the script goes on.
+while it is still root, and changes the account after that. It also drops the
+inheritable capabilities, which a change of the account leaves. The process
+then looks in `/proc/self/status` whether it has exactly that account's user,
+group and groups, and no capability, before it does anything else.
+
+Where the kernel or a unit refuses a new keyring, or the look finds something
+else, nothing runs as the other account: a tool stops with `cannot join a new
+session keyring` or `not exactly the account` and the reason, and a check that
+only looks answers `unknown`. That holds for every failure, also when the
+kernel says that it has no such call (`ENOSYS`): a system-call filter can say
+so too. An answer that is no keyring's number is a failure as well. In general
+a script can't notice a filter that reports success for a call that was not
+made. Only whoever starts the script can set one.
 
 `TestScriptsChangeTheAccountOnlyAfterANewSessionKeyring` fails on every line
 under `scripts/` that names a way to change the account, such as `setpriv`,
 `runuser`, `sudo -u`, `os.setuid` or the `user=` of Python's `subprocess`, and
 that is not in its list of places. It lists the exact text from the step to
-the change of the account, and each line that only names one of them, with the
+the look at the account, and each line that only names one of them, with the
 reason. Other tests run each place with a key in the keyring of the one who
-starts the script. A program that systemd or Docker starts is not the script's
-child and gets no keyring from it, so the test does not look for those. It
-reads the text only: a name that is put together while the script runs, it
-does not see.
+starts the script, and with an account that is not exactly the right one. A
+program that systemd or Docker starts is not the script's child and gets no
+keyring from it, so the test does not look for those. It reads the text only:
+a name that is put together while the script runs, it does not see.
 
 ## Non-Goals
 

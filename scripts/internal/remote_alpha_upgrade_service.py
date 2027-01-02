@@ -798,16 +798,37 @@ def read_output(proc, name, timeout):
 # A session keyring goes along to every program that a process starts, also
 # past a change of the account, and who has it can use the keys in it. So this
 # joins a new, empty one while it is still root, and then becomes its arguments.
-# Where the kernel has no keyrings (ENOSYS), there is none that could go along.
+# A system-call filter around the tool can answer for the kernel. What isn't
+# a keyring's number is refused. In general the tool can't notice a filter
+# that reports success for a call that was not made. Only whoever starts the
+# tool can set one.
 IN_NEW_SESSION_KEYRING = """
-import ctypes, errno, os, sys
+import ctypes, os, sys
 system = os.uname()
 KEYCTL = {("Linux", "x86_64"): 250, ("Linux", "aarch64"): 219}[system.sysname, system.machine]
 JOIN_SESSION_KEYRING = 1
 libc = ctypes.CDLL(None, use_errno=True)
-if libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None) < 0 and ctypes.get_errno() != errno.ENOSYS:
-    sys.exit("cannot join a new session keyring: " + os.strerror(ctypes.get_errno()))
+ring = libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None)
+if ring <= 0:
+    sys.exit("cannot join a new session keyring: " + (os.strerror(ctypes.get_errno()) if ring else "the answer is 0, which is no keyring's number"))
 os.execvp(sys.argv[1], sys.argv[1:])
+"""
+
+
+# The last step before a program of another account. It looks whether the
+# process has that account's rights and no others, and then becomes its
+# arguments.
+ONLY_THIS_ACCOUNT = """
+import os, sys
+uid, gid = int(sys.argv[1]), int(sys.argv[2])
+groups = []
+want = {"Uid:": {str(uid)}, "Gid:": {str(gid)}, "Groups:": set(map(str, groups)),
+        **dict.fromkeys(("CapInh:", "CapPrm:", "CapEff:", "CapAmb:"), {"0" * 16})}
+with open("/proc/self/status") as status:
+    has = {name: set(values) for name, *values in map(str.split, status) if name in want}
+if has != want:
+    sys.exit(f"not exactly the account {uid}, but " + ", ".join(" ".join([name, *sorted(has[name])]) for name in want if has[name] != want[name]))
+os.execv(sys.argv[3], sys.argv[3:])
 """
 
 
@@ -818,7 +839,8 @@ def run(args, timeout=60, env=None, cwd=None, account=None, umask=-1):
     and in a new, empty session keyring. umask: the child's, when not -1."""
     as_account = [] if account is None else [
         sys.executable, "-I", "-c", IN_NEW_SESSION_KEYRING, program("SETPRIV", SETPRIV),
-        f"--reuid={account[0]}", f"--regid={account[1]}", "--clear-groups", "--"]
+        f"--reuid={account[0]}", f"--regid={account[1]}", "--clear-groups", "--inh-caps=-all", "--",
+        sys.executable, "-I", "-c", ONLY_THIS_ACCOUNT, str(account[0]), str(account[1])]
     try:
         proc = subprocess.Popen([*as_account, *args], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(env or CHILD_ENV),
@@ -834,8 +856,8 @@ def run(args, timeout=60, env=None, cwd=None, account=None, umask=-1):
     except BaseException:
         kill_group(proc)
         raise
-    if as_account and proc.returncode != 0 and err.startswith((b"cannot join a new session keyring: ", b"setpriv: ")):
-        raise Refusal(f"cannot run {args[0]}: {err.decode(errors='replace').strip()[:300]}")
+    if as_account and proc.returncode != 0 and err.startswith((b"cannot join a new session keyring: ", b"setpriv: ", b"not exactly the account ", b"Traceback ")):
+        raise Refusal(f"cannot run {args[0]}: {err.decode(errors='replace').strip().splitlines()[-1][:300]}")
     return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 
