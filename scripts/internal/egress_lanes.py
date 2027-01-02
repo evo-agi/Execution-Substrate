@@ -587,10 +587,10 @@ def unit_problem(L: Layout) -> str:
     # systemd calls a unit enabled, too, whose link is gone since it looked, or
     # that only another target wants.
     wanted = f"{L.unit_dir}/sysinit.target.wants/{L.unit}"
-    found = first_of(L, f"sysinit.target.wants/{L.unit}")
-    if not found:
+    if not os.path.lexists(wanted):
         return f"{wanted} is missing, so the next start of the host does not load the rules; run apply"
-    if found != wanted or os.path.realpath(found) != os.path.realpath(f"{L.unit_dir}/{L.unit}"):
+    found = first_of(L, f"sysinit.target.wants/{L.unit}")
+    if os.path.realpath(found) != os.path.realpath(f"{L.unit_dir}/{L.unit}"):
         return f"{found} keeps the next start of the host from loading the rules; delete it and run apply"
     lanes, addition, host = f"{L.unit_dir}/{L.unit}", f"{L.unit_dir}/{L.dropin}", files_of_unit(L, HOST_UNIT)[0]
     return (

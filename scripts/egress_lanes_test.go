@@ -377,6 +377,13 @@ func TestEgressLanesSeeWhatOthersMakeOfTheUnits(t *testing.T) {
 	said("without the link of sysinit.target", missing)
 	link("../"+lanes, filepath.Join(folder, "rescue.target.wants", lanes))
 	said("with a link of another target", missing)
+	until := filepath.Join(before, "sysinit.target.wants", lanes)
+	link(filepath.Join(folder, lanes), until)
+	said("with a link that may be gone by then", missing)
+	link("../"+lanes, wanted)
+	said("with two links", "")
+	gone(until)
+	gone(wanted)
 	for path, to := range map[string]string{wanted: "../another.service", filepath.Join(before, "sysinit.target.wants", lanes): "/dev/null"} {
 		if path != wanted {
 			link("../"+lanes, wanted)
@@ -1439,12 +1446,14 @@ fcntl.ioctl(socket.socket(), 0x8916, struct.pack("16sH2s4s8x", b"eth0", socket.A
 		t.Errorf("without the rule for what is forwarded to a lane, the run got this: %s", logged)
 	}
 
-	// Nor does a connection of another program open something for the service.
+	// Nor does a connection of another program open something for the service, and
+	// one that another machine opened to it gets no answer.
 	answers := regexp.MustCompile(`(?m)^\t\toifname "lo" .* ct state established accept\n`)
 	for i, test := range []struct{ rule, want string }{
-		{"", "cut cut cut"},
-		{"\t\tct state established accept\n", "neighbour neighbour host"},
-		{"\t\toifname \"lo\" ct direction reply ct state established accept\n", "cut cut host"},
+		{"", "cut cut cut cut"},
+		{"\t\tct state established accept\n", "neighbour neighbour host service"},
+		{"\t\toifname \"lo\" ct direction reply ct state established accept\n", "cut cut host cut"},
+		{"\t\tmeta l4proto tcp ct direction reply ct state established accept\n", "cut cut cut service"},
 	} {
 		rules := whole
 		if test.rule != "" {
@@ -1567,7 +1576,8 @@ except OSError: print("cut")
 // borrows says what the service gets when it sends packets between the same
 // addresses and ports as another program did just before: where a program of the
 // host asked a neighbour, where a neighbour asked one of the host, and where one
-// of the host asked another. Each round has ports of its own.
+// of the host asked another. Its last word is what a neighbour gets that opens a
+// connection to the service. Each round has ports of its own.
 func (l *egressLab) borrows(round int) string {
 	l.t.Helper()
 	port := func(i int) string { return fmt.Sprint(10000 + os.Getpid()%900*10 + 3*round + i) }
@@ -1606,7 +1616,8 @@ func (l *egressLab) borrows(round int) string {
 		got += " " + from(l.service, port(2), test.address, port(1))
 		stop()
 	}
-	return got
+	defer l.serve(l.service, nil, host, port(0), "service")()
+	return got + " " + l.ask(l.machine, "tcp", host, port(0))
 }
 
 // talk starts a program in a run or as an account of the host, and waits for its
