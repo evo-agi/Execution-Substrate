@@ -207,7 +207,8 @@ func (API) OnList(r *http.Request) (string, error) {
 
 // Check implements modelapi.API.
 func (API) Check(r *http.Request, content []byte) (modelapi.Request, error) {
-	facts, err := closedlist.Check(content, body)
+	// A text that fills the longest input cannot cost more by getting longer.
+	facts, err := closedlist.Check(content, body, mostContextTokens())
 	if err != nil {
 		return modelapi.Request{}, err
 	}

@@ -246,7 +246,8 @@ func (u *Use) End() {
 //
 // What nobody watched since Begin can have ended. So Follow first asks again when
 // the last answer is too old by now, or when Begin was a pause ago, and waits
-// for the answer.
+// for the answer. When such a question is open already, it waits for the answer
+// of that one, however long ago the question began.
 func (u *Use) Follow() {
 	r, e := u.runs, u.entry
 	r.mu.Lock()

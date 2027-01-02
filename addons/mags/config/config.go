@@ -16,6 +16,7 @@ import (
 	"execution-substrate/internal/pathtrust"
 	"execution-substrate/internal/secretstore"
 	"execution-substrate/internal/secretstore/storeconfig"
+	"execution-substrate/internal/timeoutlimit"
 )
 
 // Config is the configuration of MAGS. No setting changes where a vendor is or
@@ -139,8 +140,8 @@ func (c Config) Validate() error {
 		{"http.write_timeout_seconds", c.HTTP.WriteTimeoutSeconds},
 		{"http.shutdown_timeout_seconds", c.HTTP.ShutdownTimeoutSeconds},
 	} {
-		if timeout.seconds <= 0 {
-			return fmt.Errorf("%s must be greater than 0", timeout.name)
+		if err := timeoutlimit.Check(timeout.name, timeout.seconds); err != nil {
+			return err
 		}
 	}
 	if err := c.RunLookup.validate(); err != nil {

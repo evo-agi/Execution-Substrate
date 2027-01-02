@@ -1,7 +1,14 @@
 package closedlist
 
 import (
+	"fmt"
+	"math/rand/v2"
+	"runtime"
+	"slices"
+	"time"
+
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -46,7 +53,7 @@ func TestWhatTheListHoldsPasses(t *testing.T) {
 		`{"name":"n","free":{"a":{"a":[1,-2.5e3,null,true,"s",{"a":1},{"a":1}]},"b":{}}}`,
 		`{"name":"n","free":null}`,
 	} {
-		if _, err := Check([]byte(document), testShape); err != nil {
+		if _, err := Check([]byte(document), testShape, math.MaxInt64); err != nil {
 			t.Errorf("%s: %v", document, err)
 		}
 	}
@@ -114,7 +121,7 @@ func TestWhatTheListDoesNotHoldIsRefused(t *testing.T) {
 		`{"name":"n","free":[{"a":{"b":1,"b":2}}]}`:                            `the body.free has a field twice: "b"`,
 		`{"name":"n","parts":[{"type":"two","y":"","z":{"a":{"b":1,"b":1}}}]}`: `the body.parts[].z has a field twice: "b"`,
 	} {
-		_, err := Check([]byte(document), testShape)
+		_, err := Check([]byte(document), testShape, math.MaxInt64)
 		if err == nil {
 			t.Errorf("%s: accepted", document)
 		} else if !strings.Contains(err.Error(), want) {
@@ -135,7 +142,7 @@ func TestHalfOfAUnicodePairIsRefused(t *testing.T) {
 		high + low: false, high + low + high + low: false, `\\ud83d`: false, `\ud7ff\ue000\uffff`: false, `\"\\\/\b\f\n\r\t`: false, "": false,
 	} {
 		for _, document := range []string{`{"name":"` + text + `"}`, `{"name":"","free":{"` + text + `":0}}`, `{"name":"","free":["a\u0041b` + text + `c",1]}`} {
-			if _, err := Check([]byte(document), testShape); (err != nil) != half {
+			if _, err := Check([]byte(document), testShape, math.MaxInt64); (err != nil) != half {
 				t.Errorf("%s: %v", document, err)
 			} else if half && err.Error() != `the body has half of a Unicode pair, such as \ud800` {
 				t.Errorf("%s: %v", document, err)
@@ -154,7 +161,7 @@ func TestARefusalShowsNoValueAndNoLongName(t *testing.T) {
 		`{"name":"n","parts":[{"type":"PRIVATE"}]}`,
 		`{"name":"n","limit":"PRIVATE"}`,
 	} {
-		_, err := Check([]byte(document), testShape)
+		_, err := Check([]byte(document), testShape, math.MaxInt64)
 		if err == nil || strings.Contains(err.Error(), "PRIVATE") || len(err.Error()) > 200 || strings.ContainsRune(err.Error(), '\ufffd') {
 			t.Errorf("%.40s: %v", document, err)
 		}
@@ -169,7 +176,7 @@ func TestALongNameIsCut(t *testing.T) {
 		strings.Repeat("a", 65):       strings.Repeat("a", 64) + "...",
 		strings.Repeat("a", 63) + "é": strings.Repeat("a", 63) + "...",
 	} {
-		_, err := Check([]byte(`{"name":"n","`+name+`":1}`), testShape)
+		_, err := Check([]byte(`{"name":"n","`+name+`":1}`), testShape, math.MaxInt64)
 		if want := `the body has a field that is not on the closed list: "` + shown + `"`; err == nil || err.Error() != want {
 			t.Errorf("%v, want %s", err, want)
 		}
@@ -184,15 +191,15 @@ func TestNestingIsLimited(t *testing.T) {
 	}
 	for _, part := range []struct{ open, end string }{{"[", "]"}, {`{"a":`, "}"}} {
 		// The document itself is the first level.
-		if _, err := Check(nested(maxDepth-1, part.open, part.end), testShape); err != nil {
+		if _, err := Check(nested(maxDepth-1, part.open, part.end), testShape, math.MaxInt64); err != nil {
 			t.Errorf("%d levels of %s: %v", maxDepth, part.open, err)
 		}
-		if _, err := Check(nested(maxDepth, part.open, part.end), testShape); err == nil || !strings.Contains(err.Error(), "deeper than 200") {
+		if _, err := Check(nested(maxDepth, part.open, part.end), testShape, math.MaxInt64); err == nil || !strings.Contains(err.Error(), "deeper than 200") {
 			t.Errorf("%d levels of %s: %v", maxDepth+1, part.open, err)
 		}
 	}
 	// Siblings are not deeper.
-	if _, err := Check([]byte(`{"name":"n","free":[`+strings.Repeat("[],{},", 1_000)+`1]}`), testShape); err != nil {
+	if _, err := Check([]byte(`{"name":"n","free":[`+strings.Repeat("[],{},", 1_000)+`1]}`), testShape, math.MaxInt64); err != nil {
 		t.Error(err)
 	}
 }
@@ -200,14 +207,14 @@ func TestNestingIsLimited(t *testing.T) {
 func TestTheFactsOfADocument(t *testing.T) {
 	t.Parallel()
 
-	facts, err := Check([]byte(`{"text":"t","name":"n\u0061","limit":42,"inner":{"x":"v"}}`), testShape)
+	facts, err := Check([]byte(`{"text":"t","name":"n\u0061","limit":42,"inner":{"x":"v"}}`), testShape, math.MaxInt64)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if facts.Texts["name"] != "na" || facts.Counts["limit"] != 42 || strings.Join(facts.Fields, " ") != "inner limit name text" {
 		t.Fatalf("facts = %+v", facts)
 	}
-	facts, err = Check([]byte(`{"name":"n"}`), testShape)
+	facts, err = Check([]byte(`{"name":"n"}`), testShape, math.MaxInt64)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +269,7 @@ func TestNoCharacterCanBeWrittenLongerThanItCounts(t *testing.T) {
 			value = string(written)
 		}
 		for _, field := range []string{"json", "free"} {
-			facts, err := Check([]byte(`{"name":"n","`+field+`":`+value+`}`), testShape)
+			facts, err := Check([]byte(`{"name":"n","`+field+`":`+value+`}`), testShape, math.MaxInt64)
 			if err != nil {
 				t.Fatalf("U+%04X: %v", character, err)
 			}
@@ -320,13 +327,115 @@ func TestTextBytesCoverWhatAVendorCanAdd(t *testing.T) {
 		{`{"name":"n","free":1E15}`, 2 + 24},
 		{`{"name":"n","free":1.5}`, 2},
 	} {
-		facts, err := Check([]byte(test.document), testShape)
+		facts, err := Check([]byte(test.document), testShape, math.MaxInt64)
 		if err != nil {
 			t.Errorf("%s: %v", test.document, err)
 			continue
 		}
 		if got := facts.TextBytes - int64(len(test.document)); got != test.more {
 			t.Errorf("%s: %d bytes more, want %d", test.document, got, test.more)
+		}
+	}
+}
+
+// growth counts what a vendor could add in the plain way: with the whole text in
+// NFKC.
+func growth(text string, asJSON bool) int64 {
+	normalized := norm.NFKC.String(text)
+	more := int64(max(len(normalized)-len(text), 0))
+	if !asJSON {
+		return more
+	}
+	escaped := func(text string) (growth int64) {
+		for _, character := range text {
+			if character < ' ' || character >= utf8.RuneSelf || strings.ContainsRune("\"\\&'+/<=>`\u007f", character) {
+				growth += int64(6*utf16.RuneLen(character) - utf8.RuneLen(character))
+			}
+		}
+		return growth
+	}
+	return more + 2 + max(escaped(text), escaped(normalized))
+}
+
+// The count stops at the size that is enough, and is exact below it.
+func TestTheSizeThatIsEnough(t *testing.T) {
+	t.Parallel()
+
+	random := rand.New(rand.NewPCG(4, 4))
+	letters := []string{"a", "e", "é", "\u0301", "\u0323", "\u1161", "\u11a8", "\u1100", "가", "\ufdfa", "\u2126", "漢", "\u3099", "か", "🙂", "\U0001d400", "&", " ", "\u0344", "\u00bd"}
+	stopped := 0
+	for range 3_000 {
+		var text strings.Builder
+		for range random.IntN(60) {
+			text.WriteString(strings.Repeat(letters[random.IntN(len(letters))], 1+random.IntN(1+random.IntN(40))))
+		}
+		for _, field := range []string{"text", "json", "free"} {
+			document := `{"name":"n","` + field + `":"` + text.String() + `"}`
+			exact := int64(len(document)) + growth(text.String(), field != "text")
+			facts, err := Check([]byte(document), testShape, math.MaxInt64)
+			if err != nil || facts.TextBytes != exact {
+				t.Fatalf("%q counts %d and not %d, %v", document, facts.TextBytes, exact, err)
+			}
+			enough := random.Int64N(2 * exact)
+			facts, err = Check([]byte(document), testShape, enough)
+			if err != nil || facts.TextBytes > exact || facts.TextBytes < min(exact, enough) {
+				t.Fatalf("%q counts %d, with %d as enough and %d as the exact size, %v", document, facts.TextBytes, enough, exact, err)
+			}
+			// One more character can go over it, with the marks on it.
+			if facts.TextBytes > max(enough, int64(len(document)))+1_000 {
+				t.Fatalf("%q counts %d, although %d is enough", document, facts.TextBytes, enough)
+			}
+			if facts.TextBytes < exact {
+				stopped++
+			}
+		}
+	}
+	if stopped < 1_000 {
+		t.Errorf("only %d counts stopped early", stopped)
+	}
+}
+
+// A run has paid nothing for the check of its body. So a text that NFKC makes
+// eleven times longer takes no more memory than any other. Many small parts take
+// more in all, and most of it is free again at once.
+func TestWhatACheckTakes(t *testing.T) {
+	const size = 8 << 20
+	fill := func(start, piece, end string) []byte {
+		return []byte(start + strings.Repeat(piece, (size-len(start)-len(end))/len(piece)) + end)
+	}
+	var names strings.Builder
+	for i := 0; names.Len() < size-100; i++ {
+		fmt.Fprintf(&names, `"%d":0,`, i)
+	}
+	for name, document := range map[string][]byte{
+		"letters":                     fill(`{"name":"n","text":"`, "a", `"}`),
+		"a text that grows":           fill(`{"name":"n","text":"`, "\ufdfa", `"}`),
+		"a free text that grows":      fill(`{"name":"n","free":"`, "\ufdfa", `"}`),
+		"many texts that grow":        fill(`{"name":"n","free":[`, `"`+strings.Repeat("\ufdfa", 1000)+`",`, `0]}`),
+		"marks":                       fill(`{"name":"n","free":"`, "a\u0323\u0301", `"}`),
+		"escapes":                     fill(`{"name":"n","free":"`, `\u0001`, `"}`),
+		"short values":                fill(`{"name":"n","free":[`, `0,`, `0]}`),
+		"empty objects":               fill(`{"name":"n","free":[`, `{},`, `0]}`),
+		"names":                       []byte(`{"name":"n","free":{` + names.String() + `"x":0}}`),
+		"a text of a million letters": []byte(`{"name":"n","free":"` + strings.Repeat("\ufdfa", 330_000) + `"}`),
+	} {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		start := time.Now()
+		facts, err := Check(document, testShape, 1_000_000)
+		took := time.Since(start)
+		runtime.ReadMemStats(&after)
+		if err != nil || facts.TextBytes < 1_000_000 {
+			t.Errorf("%s: %d, %v", name, facts.TextBytes, err)
+		}
+		allocated := after.TotalAlloc - before.TotalAlloc
+		t.Logf("%s: %d MiB in %v", name, allocated>>20, took)
+		most := uint64(6 * size)
+		if slices.Contains([]string{"short values", "empty objects", "names"}, name) {
+			most = 80 * size
+		}
+		if allocated > most {
+			t.Errorf("the check of %s takes %d MiB", name, allocated>>20)
 		}
 	}
 }

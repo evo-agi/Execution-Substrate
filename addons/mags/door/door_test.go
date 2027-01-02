@@ -47,9 +47,10 @@ const (
 	// output at 10.
 	reserved = "0.020510000"
 
-	startEvent = `data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","usage":{"input_tokens":100,"output_tokens":1}}}` + "\n\n"
-	deltaEvent = `data: {"type":"message_delta","usage":{"output_tokens":20}}` + "\n\n"
-	stopEvent  = `data: {"type":"message_stop"}` + "\n\n"
+	startEvent = "event: message_start\n" + `data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","usage":{"input_tokens":100,"output_tokens":1}}}` + "\n\n"
+	deltaEvent = "event: message_delta\n" + `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}` + "\n\n"
+	errorEvent = "event: error\n" + `data: {"type":"error"}` + "\n\n"
+	stopEvent  = "event: message_stop\n" + `data: {"type":"message_stop"}` + "\n\n"
 	// charged is the cost of those counts: 100 at 2 and 20 at 10.
 	charged = "0.000400000"
 )
@@ -461,14 +462,14 @@ func TestARequestGoesThrough(t *testing.T) {
 	}
 }
 
-// The door sends each piece on before the vendor sends the next, and the money
-// is back before the run sees the end of the answer.
+// The door sends each piece on before the vendor sends the next. Only the end
+// of the answer waits until nothing can follow it and the money is back.
 func TestAnAnswerPassesInPiecesAndSettlesBeforeItsEnd(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
 	next := make(chan struct{})
-	pieces := []string{startEvent, ":", " ping\n\n", deltaEvent + stopEvent}
+	pieces := []string{startEvent, "event: ping\n", `data: {"type":"ping"}` + "\n\n", deltaEvent, stopEvent}
 	f.answerWith(func(w http.ResponseWriter, r *http.Request) {
 		for _, piece := range pieces {
 			_, _ = io.WriteString(w, piece)
@@ -479,29 +480,76 @@ func TestAnAnswerPassesInPiecesAndSettlesBeforeItsEnd(t *testing.T) {
 			}
 		}
 	})
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	answer, err := http.DefaultTransport.RoundTrip(f.request(strings.NewReader(smallBody)).WithContext(ctx))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer answer.Body.Close()
-	for i, piece := range pieces {
-		got := make([]byte, len(piece))
-		if _, err := io.ReadFull(answer.Body, got); err != nil || string(got) != piece {
-			t.Fatalf("piece %d: %q, %v", i, got, err)
+	arrived := make(chan string)
+	go func() {
+		defer close(arrived)
+		for _, piece := range pieces {
+			got := make([]byte, len(piece))
+			n, _ := io.ReadFull(answer.Body, got)
+			arrived <- string(got[:n])
 		}
-		if records := f.ledger(); (len(records) == 2) != (i == len(pieces)-1) {
+	}()
+	last := len(pieces) - 1
+	for i, piece := range pieces {
+		if i == last {
+			select {
+			case got := <-arrived:
+				t.Fatalf("the run saw %q before the answer was over", got)
+			case <-time.After(300 * time.Millisecond):
+			}
+			if records := f.ledger(); len(records) != 1 {
+				t.Fatalf("the cost is settled before the answer is over: %+v", records)
+			}
+			f.settleSlowly()
+			next <- struct{}{}
+		}
+		if got := <-arrived; got != piece {
+			t.Fatalf("piece %d: %q, %v", i, got, ctx.Err())
+		}
+		if records := f.ledger(); (len(records) == 2) != (i == last) {
 			t.Fatalf("after piece %d the ledger has %d lines", i, len(records))
 		}
-		f.settleSlowly()
-		next <- struct{}{}
+		if i < last {
+			next <- struct{}{}
+		}
 	}
 	if rest, err := io.ReadAll(answer.Body); err != nil || len(rest) != 0 {
 		t.Fatalf("rest %q, %v", rest, err)
 	}
 	if got := f.ledger()[1]; got.ChargedUSD != charged {
 		t.Fatalf("charged %+v", got)
+	}
+}
+
+// What the vendor still sends after the end of an answer can hold a higher
+// count. The run gets all of it, and the cost is not certain.
+func TestAnAnswerThatGoesOnAfterItsEnd(t *testing.T) {
+	t.Parallel()
+
+	for name, more := range map[string]string{"a line feed": "\n", "a higher count": strings.Replace(deltaEvent, "20", "200", 1), "a whole answer": startEvent + deltaEvent + stopEvent} {
+		f := newFixture(t)
+		f.answerWith(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, startEvent+deltaEvent+stopEvent)
+			// The last piece can be one byte, which no other follows.
+			for range 2 {
+				_ = http.NewResponseController(w).Flush()
+				time.Sleep(50 * time.Millisecond)
+				_, _ = io.WriteString(w, more)
+			}
+		})
+		if status, _, body, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 || body != startEvent+deltaEvent+stopEvent+strings.Repeat(more, 2) {
+			t.Errorf("%s: %d %q, %v", name, status, body, err)
+		}
+		if got := f.last(1); got.ChargedUSD != reserved || got.Tokens != nil || got.EndsBudget != "" {
+			t.Errorf("%s: ledger line %+v", name, got)
+		}
 	}
 }
 
@@ -980,8 +1028,8 @@ func TestARunIsCutOffBeforeItsReservation(t *testing.T) {
 		t.Parallel()
 
 		f := newFixture(t)
-		for range cap(f.doors.checks) {
-			f.doors.checks <- struct{}{}
+		for range cap(f.doors.checks.all) {
+			f.doors.checks.all <- struct{}{}
 		}
 		time.AfterFunc(1500*time.Millisecond, func() { stop(f) })
 		answer, err := http.DefaultTransport.RoundTrip(f.request(strings.NewReader(smallBody)))
@@ -1002,8 +1050,10 @@ func TestACheckThatPanicsKeepsNoPlace(t *testing.T) {
 			t.Fatal("no panic")
 		}
 	}
-	if got := len(f.doors.checks); got != 0 {
-		t.Errorf("%d places are taken", got)
+	f.doors.checks.mu.Lock()
+	defer f.doors.checks.mu.Unlock()
+	if got, runs := len(f.doors.checks.all), len(f.doors.checks.runs); got != 0 || runs != 0 {
+		t.Errorf("%d places are taken, by %d runs", got, runs)
 	}
 }
 
@@ -1184,13 +1234,18 @@ func TestAnswersThatAreChargedInFull(t *testing.T) {
 			http.Redirect(w, r, "https://example.com/", 307)
 		}, 307, "", false, "", ""},
 		{"an end without counts", streams(startEvent), 200, startEvent, false, "", ""},
-		{"an error in the stream", streams(startEvent + "data: {\"type\":\"error\"}\n\n"), 200, startEvent + "data: {\"type\":\"error\"}\n\n", false, "", ""},
+		{"an error in the stream", streams(startEvent + errorEvent), 200, startEvent + errorEvent, false, "", ""},
 		{"no stream", streams(`{"usage":{"input_tokens":1,"output_tokens":1}}`), 200, `{"usage":{"input_tokens":1,"output_tokens":1}}`, false, "", ""},
 		{"a broken answer", func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = io.WriteString(w, startEvent)
 			_ = http.NewResponseController(w).Flush()
 			panic(http.ErrAbortHandler)
 		}, 200, startEvent, true, "", ""},
+		{"a break after the end", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, startEvent+deltaEvent+stopEvent)
+			_ = http.NewResponseController(w).Flush()
+			panic(http.ErrAbortHandler)
+		}, 200, startEvent + deltaEvent + stopEvent, true, "", ""},
 		{"a broken answer of another model", func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = io.WriteString(w, strings.Replace(startEvent, model, "claude-opus-5-6", 1))
 			_ = http.NewResponseController(w).Flush()
@@ -1233,7 +1288,7 @@ func TestAnswersThatAreChargedInFull(t *testing.T) {
 				t.Errorf("ledger line %+v", got)
 			}
 			// Counts that are not the last ones do not explain a charge.
-			if complete := test.status == 200 && strings.HasSuffix(test.body, stopEvent); complete != (got.Tokens != nil) {
+			if complete := !test.broken && test.status == 200 && strings.HasSuffix(test.body, stopEvent); complete != (got.Tokens != nil) {
 				t.Errorf("tokens %+v in the ledger", got.Tokens)
 			}
 			vendorModel := ""
@@ -1294,8 +1349,8 @@ func TestCountsAboveTheReservationStandWithoutTheEnd(t *testing.T) {
 	}{
 		{"the vendor breaks off", breaksOff(costly), "2.000010000", "charge above reservation"},
 		{"the vendor ends too early", streams(costly), "2.000010000", "charge above reservation"},
-		{"an error in the stream", streams(costly + "data: {\"type\":\"error\"}\n\n"), "2.000010000", "charge above reservation"},
-		{"an event that MAGS cannot read", streams(costly + "data: x\n\n" + deltaEvent + stopEvent), "2.000010000", "charge above reservation"},
+		{"an error in the stream", streams(costly + errorEvent), "2.000010000", "charge above reservation"},
+		{"an event that MAGS cannot read", streams(costly + "data: x\n\n" + deltaEvent + stopEvent), "2.000200000", "charge above reservation"},
 		{"a count that MAGS cannot read", streams(strings.Replace(costly, `"usage":{`, `"usage":{"new_tokens":1,`, 1) + deltaEvent + stopEvent), "2.000200000", "charge above reservation"},
 		{"a price that MAGS does not know", breaksOff(strings.Replace(costly, `"usage":{`, `"usage":{"service_tier":"priority",`, 1)), "2.000010000", "unknown price: service_tier"},
 		{"the run hangs up", func(w http.ResponseWriter, r *http.Request) {
@@ -1452,7 +1507,7 @@ func (f *fixture) waitsForTheDisk() {
 
 // Nobody hears of the end of a run while the store waits for the disk. So
 // nothing goes to the vendor before the platform has said anew that the run is
-// active.
+// active. No other question about the run is open here.
 func TestARunThatEndsWhileTheDiskIsSlow(t *testing.T) {
 	t.Parallel()
 
@@ -1634,8 +1689,8 @@ func TestARequestThatWaitsTooLongForItsCheck(t *testing.T) {
 	f := newFixture(t)
 	// The second request has to come through in this time, on a busy machine too.
 	f.doors.limits.request = 3 * time.Second
-	for range cap(f.doors.checks) {
-		f.doors.checks <- struct{}{}
+	for range cap(f.doors.checks.all) {
+		f.doors.checks.all <- struct{}{}
 	}
 	status, header, body, err := f.do(f.request(strings.NewReader(smallBody)))
 	if err != nil || status != 408 || header.Get("Content-Type") != "text/plain; charset=utf-8" || body != "the request took too long\n" {
@@ -1644,7 +1699,7 @@ func TestARequestThatWaitsTooLongForItsCheck(t *testing.T) {
 	if got := f.last(1); got.Event != "refused" || got.Status != 408 || got.Refusal != "" || got.RequestBytes != int64(len(smallBody)) {
 		t.Errorf("ledger line %+v", got)
 	}
-	<-f.doors.checks
+	<-f.doors.checks.all
 	if status, _, _, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
 		t.Errorf("with a place for its check: %d, %v", status, err)
 	}
@@ -1752,8 +1807,8 @@ func TestDefaultLimits(t *testing.T) {
 	t.Parallel()
 
 	doors := New(Parts{})
-	if doors.limits != (limits{body: time.Minute, request: time.Hour, write: 5 * time.Minute}) || maxBodyBytes != 8<<20 || cap(doors.checks) != 4 {
-		t.Errorf("%+v, %d bytes, %d checks", doors.limits, maxBodyBytes, cap(doors.checks))
+	if doors.limits != (limits{body: time.Minute, request: time.Hour, write: 5 * time.Minute}) || maxBodyBytes != 8<<20 || cap(doors.checks.all) != 4 {
+		t.Errorf("%+v, %d bytes, %d checks", doors.limits, maxBodyBytes, cap(doors.checks.all))
 	}
 	server := NewServer(doors.Door(Scope{}))
 	if server.ReadHeaderTimeout != 10*time.Second || server.IdleTimeout != 2*time.Minute || server.MaxHeaderBytes+4096 != 32<<10 || server.ReadTimeout != 0 || server.WriteTimeout != 0 {

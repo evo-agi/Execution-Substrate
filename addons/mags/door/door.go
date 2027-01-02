@@ -5,6 +5,7 @@
 package door
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -33,7 +34,8 @@ const (
 	// maxBodyBytes is the longest body of a request.
 	maxBodyBytes = 8 << 20
 	// maxChecks is how many bodies MAGS checks at the same time, over all
-	// runs. A check needs many times the memory of the body.
+	// runs, and never two of one run. A check needs many times the memory of
+	// the body, and the run has paid nothing for it.
 	maxChecks = 4
 )
 
@@ -74,7 +76,7 @@ type Parts struct {
 type Doors struct {
 	Parts
 	limits limits
-	checks chan struct{}
+	checks *checks
 	// open is the context of every request until Close.
 	open  context.Context
 	close context.CancelFunc
@@ -85,7 +87,7 @@ type Doors struct {
 // New returns the doors, without any scope yet.
 func New(parts Parts) *Doors {
 	open, cancel := context.WithCancel(context.Background())
-	return &Doors{Parts: parts, limits: defaultLimits, checks: make(chan struct{}, maxChecks), open: open, close: cancel}
+	return &Doors{Parts: parts, limits: defaultLimits, checks: newChecks(maxChecks), open: open, close: cancel}
 }
 
 // Close cuts off the requests in progress, waits for them to settle and lets no
@@ -301,7 +303,7 @@ func (d *Door) ServeHTTP(plain http.ResponseWriter, r *http.Request) {
 		limitBody() // All this has taken a part of the time.
 		// A run that may not go on must not keep MAGS waiting for its body.
 		stop := context.AfterFunc(use.Context(), func() { _ = control.SetReadDeadline(past) })
-		order, no = d.prepare(ctx, plain, r, access, &asked)
+		order, no = d.prepare(ctx, plain, r, run.RunID, access, &asked)
 		stop()
 		if cut := use.Err(); cut != nil {
 			no = d.refusedRun(cut)
@@ -354,7 +356,7 @@ type order struct {
 
 // prepare takes the steps from the request's target to the vendor key. It fills
 // asked with what the ledger may hold about the request.
-func (d *Door) prepare(ctx context.Context, w http.ResponseWriter, r *http.Request, access Access, asked *spend.Asked) (order, *refusal) {
+func (d *Door) prepare(ctx context.Context, w http.ResponseWriter, r *http.Request, runID string, access Access, asked *spend.Asked) (order, *refusal) {
 	path, err := access.API.OnList(r)
 	if err != nil {
 		return order{}, refuse(http.StatusBadRequest, requestNotSupported, "%v", err)
@@ -374,7 +376,7 @@ func (d *Door) prepare(ctx context.Context, w http.ResponseWriter, r *http.Reque
 	// From here on the server waits for the end of the connection, without a
 	// deadline, and then ends the context of the request.
 
-	checked, no := d.check(ctx, r, access.API, body)
+	checked, no := d.check(ctx, r, runID, access.API, body)
 	if no != nil {
 		return order{}, no
 	}
@@ -411,15 +413,14 @@ func (d *Door) prepare(ctx context.Context, w http.ResponseWriter, r *http.Reque
 	}, nil
 }
 
-// check holds a request to the closed list as soon as one of the maxChecks
-// places is free.
-func (d *Door) check(ctx context.Context, r *http.Request, api modelapi.API, body []byte) (modelapi.Request, *refusal) {
-	select {
-	case d.checks <- struct{}{}:
-	case <-ctx.Done():
+// check holds a request to the closed list as soon as there is a place for a
+// check of its run.
+func (d *Door) check(ctx context.Context, r *http.Request, runID string, api modelapi.API, body []byte) (modelapi.Request, *refusal) {
+	end, ok := d.checks.begin(ctx, runID)
+	if !ok {
 		return modelapi.Request{}, tookTooLong()
 	}
-	defer func() { <-d.checks }()
+	defer end()
 	checked, err := api.Check(r, body)
 	if err != nil {
 		return modelapi.Request{}, refuse(http.StatusBadRequest, requestNotSupported, "%v; send only what the closed list holds", err)
@@ -433,6 +434,7 @@ func (d *Door) check(ctx context.Context, r *http.Request, api modelapi.API, bod
 func (d *Door) pass(ctx context.Context, w answerWriter, use *activeruns.Use, request *spend.Request, order order) {
 	outcome := spend.Outcome{Charge: order.reservation}
 	var meter modelapi.Meter // of an answer that can say what it costs
+	whole := false           // the vendor ended its answer, and it did not break off
 	settled := false
 	settle := func() {
 		if settled {
@@ -440,7 +442,7 @@ func (d *Door) pass(ctx context.Context, w answerWriter, use *activeruns.Use, re
 		}
 		settled = true
 		if meter != nil {
-			price(&outcome, order, meter.Reading(), use.Run.RunID)
+			price(&outcome, order, meter.Reading(), whole, use.Run.RunID)
 		}
 		request.End(outcome)
 	}
@@ -483,25 +485,34 @@ func (d *Door) pass(ctx context.Context, w answerWriter, use *activeruns.Use, re
 		meter = order.api.NewMeter(order.model)
 	}
 	piece := make([]byte, 32<<10)
+	var held []byte // what the run has not seen yet
 	for {
 		n, err := answer.Body.Read(piece)
 		outcome.Bytes += int64(n)
+		held = append(held, piece[:n]...)
 		if meter != nil {
 			_, _ = meter.Write(piece[:n])
 		}
-		// The cost is settled before the run sees the end of the answer, so
-		// the money is back when it asks again.
-		if err != nil || meter != nil && meter.Complete() {
+		switch {
+		case err != nil:
+			// The cost is settled before the run sees the end of the answer,
+			// so the money is back when it asks again.
+			whole = err == io.EOF
 			settle()
+		case meter != nil && meter.AtEnd():
+			// More can follow, and then the counts do not stand. A byte more
+			// ends this wait.
+			continue
 		}
-		if n > 0 {
-			_, writeErr := w.Write(piece[:n])
+		if len(held) > 0 {
+			_, writeErr := w.Write(held)
 			if writeErr == nil {
 				writeErr = w.control.Flush()
 			}
 			if writeErr != nil {
 				err = writeErr
 			}
+			held = held[:0]
 		}
 		if err == io.EOF {
 			return
@@ -516,8 +527,13 @@ func (d *Door) pass(ctx context.Context, w answerWriter, use *activeruns.Use, re
 }
 
 // price puts what an answer says about its cost into the outcome, which holds
-// the full reservation as the charge.
-func price(outcome *spend.Outcome, order order, reading modelapi.Reading, runID string) {
+// the full reservation as the charge. whole says that the vendor ended the
+// answer there.
+func price(outcome *spend.Outcome, order order, reading modelapi.Reading, whole bool, runID string) {
+	if !whole {
+		reading.Complete = false
+		reading.Unclear = cmp.Or(reading.Unclear, "the answer broke off")
+	}
 	outcome.VendorModel = reading.VendorModel
 	cost := order.price.Charge(reading.Tokens)
 	// The counts of an answer that broke off are not its last ones. They go

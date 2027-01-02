@@ -47,7 +47,7 @@ func TestTheLimitsOnTheContractPage(t *testing.T) {
 		"| Time for the run to take the next piece of an answer | 5 minutes |",
 		"| One request from start to end | 1 hour, or until ES says that the run is not active, or until its `expires_at` |",
 		"| Idle connection | 2 minutes |",
-		"| Bodies that MAGS checks at the same time, over all runs | 4. More wait |",
+		"| Bodies that MAGS checks at the same time | 4 over all runs, and 1 for one run. More wait |",
 		"| Connections at the same time for one scope | 64, of which one address has at most 16 |",
 		"| Identities of one run that MAGS works for at the same time | 2 for each address that shows them |",
 	)
