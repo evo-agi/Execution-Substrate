@@ -217,8 +217,8 @@ Workstream F slice F1 land.
   (default, read-only), `--apply`, `--confirm`, `--status`, `--probe`,
   `--rollback`, `--render`.
 - It owns only the nftables tables `inet es_host_firewall` and
-  `bridge es_host_firewall`, its files under
-  `/etc/execution-substrate/host-firewall`, the unit
+  `bridge es_host_firewall` (and a copy of them while an undo runs), its
+  files under `/etc/execution-substrate/host-firewall`, the unit
   `es-host-firewall.service`, the sshd drop-in
   `/etc/ssh/sshd_config.d/00-execution-substrate-host-access.conf` and a
   transient rollback timer. It never touches Docker's, ufw's or other rules,

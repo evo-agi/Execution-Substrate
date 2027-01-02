@@ -8291,15 +8291,23 @@ Scripts:
 
 What it owns, and nothing else:
 
-- nftables tables `inet es_host_firewall` and `bridge es_host_firewall`,
-  replaced atomically in one transaction; Docker's, ufw's and every other
-  table stay as they are
+- nftables tables `inet es_host_firewall` and `bridge es_host_firewall`.
+  A load gives them new rules in one transaction and keeps their chains, so
+  each packet meets the rules from before or the new ones. The undo step of
+  `--apply` makes them anew instead, and until it is done a copy of the old
+  rules in tables named `es_host_firewall_copy` refuses what they refuse.
+  Docker's, ufw's and every other table stay as they are
 - files it installs under `/etc/execution-substrate/host-firewall`
   (`es-host-firewall.nft` and its listing); it reads the settings file there
   and never writes it
 - unit `/etc/systemd/system/es-host-firewall.service`, which loads the
   installed ruleset at boot and then fails unless both tables exist (`nft -f`
-  succeeds on an empty file and loads nothing)
+  succeeds on an empty file and loads nothing). A restart of
+  `nftables.service`, and so an update of its package while it runs, empties
+  the tables of every program. So does a reload of it when its file begins
+  with `flush ruleset`, as Ubuntu's does. While this unit is active, systemd
+  passes both on to it, and it loads its ruleset again when that has ended;
+  the known limits below name the cases where it does not
 - sshd drop-in `/etc/ssh/sshd_config.d/00-execution-substrate-host-access.conf`
 - a transient `es-host-firewall-rollback` timer and the records of an apply
   that awaits `--confirm`, under `/var/lib/es-host-firewall`. They are on
@@ -8356,7 +8364,13 @@ Rules (`execution-substrate.remote-alpha.host-firewall.v1`, golden file
   would not do this. It is the only address rewrite in the ruleset; no other
   traffic and no Docker rule changes
 - named counters for every drop and for the kept-source connections
-  (`host_to_vault_source_kept`); `--status` prints them
+  (`host_to_vault_source_kept`); `--status` prints them. They go on counting
+  when the rules are loaded again, and start from 0 when the tables are made
+  anew: after an undo, a restart of `nftables.service` or a boot
+- a rule that drops, or that leads to another chain, has no list (`{ ... }`).
+  The kernel looks up a list in a step of its own and can find it empty while
+  rules with it come in. Rules that accept may have lists: a packet that
+  misses one is at worst dropped, as if it was lost on the way
 
 Settings:
 
@@ -8412,8 +8426,8 @@ Modes:
   source address Vault sees for the box's own connections), inbound SSH
   peers, listening sockets and what the firewall does to each, the ruleset,
   the drop-in, and every check `--apply` makes
-- `--apply`: the checks (the kernel accepts the ruleset with `nft -c`,
-  current SSH peers stay allowed, the Vault address is on a container
+- `--apply`: the checks (the kernel accepts the ruleset with `nft -c`, every
+  chain, set and counter of the loaded tables is one of the ruleset, current SSH peers stay allowed, the Vault address is on a container
   interface, every bridge is a container interface, no
   container interface has a global or unique-local IPv6 address, every
   newly blocked listener is accepted, the sshd checks, no earlier apply
@@ -8432,14 +8446,23 @@ Modes:
   `REMOTE_ALPHA_HOST_FIREWALL_CONFIRM_WITHOUT_NEW_SSH=1` skips the
   new-connection check
 - `--status`: read-only; whether both tables are loaded at all (an empty
-  installed ruleset or listing counts as not installed), whether the
-  installed ruleset is loaded and unchanged, whether the drop-in matches the settings and `sshd -T` agrees,
-  the unit, a pending rollback, whether every bridge is still a container
-  interface and no container interface has a global or unique-local IPv6
+  installed ruleset or listing counts as not installed), whether they are as
+  the last `--confirm` left them, whether nft accepts the installed ruleset,
+  whether every chain, set and
+  counter of the loaded tables is one of it, whether the drop-in matches the
+  settings and `sshd -T` agrees, whether the unit is enabled for every boot
+  and active, whether it follows `nftables.service`, a pending rollback,
+  whether every bridge is
+  still a container interface and no container interface has a global or unique-local IPv6
   address (so a bridge or an IPv6 network added after `--apply` shows up
   here, not only at the next `--apply`), the source Vault sees for the box
-  and the counters. Exit 0 only when both tables are loaded, the installed
-  ruleset is not empty and is unchanged, and both host checks pass
+  and the counters. Exit 0 only when both tables are loaded and as the last
+  `--confirm` left them, nothing else is in them, nft accepts the installed
+  ruleset, the drop-in and `sshd -T` are as the settings say, the unit is
+  enabled for every boot and active and follows `nftables.service`, no apply is
+  pending, and both host checks pass. Two results do not count: the source
+  Vault sees, and whether the current settings render the installed ruleset.
+  What it does not look at stands in the known limits
 - `--probe`: two short-lived containers from `PROBE_IMAGE` (never pulled);
   Vault, DNS and the internet must work, and the box's LAN services (at
   `PROBE_LAN_ADDRESS`, default `auto`: the source address of the default
@@ -8458,14 +8481,57 @@ console with `sudo bash scripts/remote_alpha_host_firewall.sh --rollback`,
 or by changing `SSH_SOURCES` and running `--apply` and then `--confirm` with
 `REMOTE_ALPHA_HOST_FIREWALL_CONFIRM_WITHOUT_NEW_SSH=1`.
 
-Host facts (`--plan`): interfaces, the default route, nftables.service,
-ufw, iptables, whether `br_netfilter` is active (read from
+Host facts (`--plan`): interfaces, the default route, whether the unit is set
+up to load the rules again after a restart of `nftables.service`, ufw,
+iptables, whether `br_netfilter` is active (read from
 `/proc/sys/net/bridge/bridge-nf-call-iptables`, which exists whether it is
 a module or built in), every bridge and whether it is a container
 interface, the tables, the unit, the rollback timer and the source check.
 
 Known limits:
 
+- rules that an earlier version installed have lists in more places. A start
+  of the unit before `--confirm` loads them, and a packet can miss one then
+- a load takes nothing out of the tables but rules. A chain, a set or a
+  counter that somebody added stays, and a chain that stands at another
+  type, hook or priority makes the load fail. `--status` names both kinds
+  and `--apply` refuses over them. `--rollback` and then `--apply` takes them
+  away; in between the box has no such rules
+- from the moment when `nftables.service` empties all tables until it has
+  ended its restart or reload and this unit has loaded them again, the rules
+  are missing. That is well under a second, and longer when its file names
+  hosts that have to be looked up. A connection to the box that opens in that
+  time goes on afterwards, until one side ends it. So does one into a
+  container from a public address. What one from a private address sends still
+  arrives there, but no answer gets back to it
+- the rules stay away after a restart of `nftables.service` while this unit is
+  not active (somebody stopped it, or its last start failed), while it is one
+  that an earlier version installed, while the installed ruleset is missing,
+  empty or one that nft refuses, and before the first `--confirm`. They
+  also stay away after a stop of that service, and after a start of it while
+  it does not run when its file begins with `flush ruleset`. `--status` names
+  each of these and the next step, and does not exit with 0
+- they can stay away, too, when `nftables.service` is reloaded while this unit
+  is still loading them, for example right after a restart or another reload:
+  systemd may then not pass the reload on. Then the tables are missing until
+  `systemctl restart es-host-firewall.service`. `--status` says so afterwards,
+  not before. Leave a few seconds between two such commands and run
+  `--status` after them
+- the undo timer can run out at the very moment of `--confirm`. When the box is
+  slow just then, the undo step goes on beside it, and `--confirm` can say
+  `RESULT: confirmed` although the tables or the sshd drop-in are gone, or
+  although a copy of the earlier rules is left, which goes on refusing what
+  they refuse. So confirm well before the time that `--apply` names, and run
+  `--status` afterwards: it does not exit with 0 in any of these cases
+- `--status` and `--plan` judge the next start of this unit by what systemd has
+  loaded of it and by whether nft accepts the installed file now on a host
+  without tables (they ask in a network namespace of its own). They do not see
+  a change to the unit, in its file or beside it, that changes what it runs or
+  when, or a unit file that systemd has not read yet. Nor do they compare the rules in the file with
+  the loaded ones: one that somebody edited into other rules that nft accepts
+  shows only as "current settings: do not render the installed ruleset", which
+  a change of the settings and a newer version of this script cause too, and
+  the next start loads it
 - listener classification treats a UDP socket on a port in the ephemeral
   range as a client socket that only gets replies; a real UDP service on
   such a port is blocked like any other unlisted listener, and the
@@ -8499,12 +8565,15 @@ Validation:
 
 - rendering against the golden ruleset and invariants (including that the
   identity snat is the only address rewrite), settings and settings file
-  refusals, listener classification, SSH peer and bridge checks, the source
-  check against a local listener, and the apply/confirm/rollback order with
-  fakes
+  refusals, listener classification, SSH peer and bridge checks, chains that
+  the ruleset lacks, the source check against a local listener, and the
+  apply/confirm/rollback order with fakes
 - real-kernel tests in network namespaces load the rendered ruleset and
   check real traffic (LAN, containers, Vault, DNS, a Docker-style published
   port that must stay closed, IPv4 and, where the kernel has it, IPv6); one
+  loads the rules again and again while the LAN and a container send what the
+  firewall refuses, of which nothing may arrive, also with another program's
+  chains at the same place and when the undo step brings lists back; one
   turns `br_netfilter` off in the lab and sends forged-source IPv4, raw
   IPv6, VLAN-tagged and ARP frames between two containers, which must not
   arrive; they run `--apply`, `--confirm`,
@@ -8512,6 +8581,12 @@ Validation:
   the LAN interface created before `docker0`, the source check reports
   `REWRITTEN` to the LAN address without the firewall and `kept` with it;
   they need root and skip themselves without it
+- a test on the machine's own systemd restarts and reloads a service in the
+  place of `nftables.service` and checks that the unit loads after it each
+  time, that it does not while it is stopped, has failed, is one of an
+  earlier version or has a ruleset that nft refuses, and that the tool tells
+  these states apart; it needs root and
+  a running systemd
 - a real-sshd test checks the drop-in with `sshd -t` and `sshd -T`; it needs
   root, `sshd` and `ssh-keygen`
 - `--probe` on the box itself

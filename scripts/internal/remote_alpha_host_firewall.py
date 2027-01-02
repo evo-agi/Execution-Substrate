@@ -289,28 +289,17 @@ def render(settings):
     lines = []
     add = lines.append
     ports = nft_set(settings["service_ports"])
-    exact_ifnames = [name for name in settings["container_interfaces"] if not name.endswith("*")]
-    wildcard_ifnames = [name for name in settings["container_interfaces"] if name.endswith("*")]
 
-    def iif_matches():
-        matches = []
-        if exact_ifnames:
-            matches.append("iifname " + nft_set(f'"{name}"' for name in exact_ifnames))
-        matches.extend(f'iifname "{name}"' for name in wildcard_ifnames)
-        return matches
-
-    def oif_matches():
-        matches = []
-        if exact_ifnames:
-            matches.append("oifname " + nft_set(f'"{name}"' for name in exact_ifnames))
-        matches.extend(f'oifname "{name}"' for name in wildcard_ifnames)
-        return matches
+    def for_containers(direction):
+        """One rule for each interface, never a list: the ruleset says why."""
+        return [f'{direction} "{name}"' for name in settings["container_interfaces"]]
 
     add("#!/usr/sbin/nft -f")
     add("# Managed by Execution-Substrate scripts/remote_alpha_host_firewall.sh.")
     add(f"# Schema: {SCHEMA}")
     add("# Do not edit by hand. Change the settings and run the script again;")
-    add("# --status reports any difference between this file and the kernel.")
+    add("# --status compares the loaded tables with what the last --confirm left,")
+    add("# not with this file.")
     add("#")
     add("# Settings:")
     add(f"#   ssh_port = {settings['ssh_port']}")
@@ -325,13 +314,17 @@ def render(settings):
         + f" (from {settings['dns_source']})"
     )
     add("")
-    add("# Replace both tables in one transaction. The empty declarations make the")
-    add("# deletes succeed when a table does not exist yet. Nothing outside these")
-    add("# two tables is touched: Docker's and any other rules stay as they are.")
+    add("# Both tables get their rules in one transaction and keep their chains, so")
+    add("# each packet meets the rules from before or these. If the chains were made")
+    add("# anew, a packet could pass the new one before it has rules and then the old")
+    add("# one when its rules are gone. The kernel looks up a list ({ ... }) in a step")
+    add("# of its own and can find it empty during the change: so a rule that drops or")
+    add("# leads to another chain has no list. Nothing outside these two tables is")
+    add("# touched: Docker's and any other rules stay as they are.")
     add(f"table inet {TABLE}")
-    add(f"delete table inet {TABLE}")
+    add(f"flush table inet {TABLE}")
     add(f"table bridge {TABLE}")
-    add(f"delete table bridge {TABLE}")
+    add(f"flush table bridge {TABLE}")
     add("")
     add(f"table inet {TABLE} {{")
     for name in COUNTERS_INET:
@@ -346,7 +339,7 @@ def render(settings):
     add('\t\tiifname "lo" accept')
     add('\t\tct state invalid counter name "invalid_in" drop')
     add("\t\tct state { established, related } accept")
-    for match in iif_matches():
+    for match in for_containers("iifname"):
         add(f"\t\t{match} goto container_to_host")
     add("\t\tgoto lan_to_host")
     add("\t}")
@@ -394,9 +387,9 @@ def render(settings):
     add("\t# DNAT) included. Other forwarded traffic is left to Docker.")
     add("\tchain forward {")
     add("\t\ttype filter hook forward priority filter - 10; policy accept;")
-    for match in iif_matches():
+    for match in for_containers("iifname"):
         add(f"\t\t{match} goto container_egress")
-    for match in oif_matches():
+    for match in for_containers("oifname"):
         add(f'\t\t{match} ct state new counter name "into_container" drop')
     add("\t}")
     add("")
@@ -408,8 +401,9 @@ def render(settings):
         if servers:
             add(f"\t\t{family} daddr {nft_set(servers)} udp dport 53 accept")
             add(f"\t\t{family} daddr {nft_set(servers)} tcp dport 53 accept")
-    add(f'\t\tip daddr {nft_set(BLOCKED_V4)} counter name "container_to_private" drop')
-    add(f'\t\tip6 daddr {nft_set(BLOCKED_V6)} counter name "container_to_private" drop')
+    for family, networks in (("ip", BLOCKED_V4), ("ip6", BLOCKED_V6)):
+        for network in networks:
+            add(f'\t\t{family} daddr {network} counter name "container_to_private" drop')
     add("\t}")
     add("")
     add("\t# The box's own connections to Vault keep the bridge address as their")
@@ -473,6 +467,13 @@ def render_unit(ruleset_path, nft_path):
             "Wants=network-pre.target",
             "Before=network-pre.target docker.service nomad.service shutdown.target",
             "After=nftables.service",
+            "# A restart of that service empties the tables of every program, and so does a",
+            "# reload when its file begins with flush ruleset. While this unit is active,",
+            "# systemd passes both on to it, and it loads its own again. A reload that comes",
+            "# while it still loads may not be passed on.",
+            "PartOf=nftables.service",
+            "ReloadPropagatedFrom=nftables.service",
+            "StartLimitIntervalSec=0",
             "Conflicts=shutdown.target",
             f"RequiresMountsFor={os.path.dirname(ruleset_path)}",
             "",
@@ -491,6 +492,42 @@ def render_unit(ruleset_path, nft_path):
             "",
         ]
     )
+
+
+def objects(text):
+    """Each chain, set, counter and whatever else has a name in the firewall's
+    tables in text that nft prints or reads; for a chain, with the place where
+    it stands in the way of packets."""
+    found = {}
+    table = name = None
+    for line in text.splitlines():
+        if match := re.fullmatch(rf"table ((?:inet|bridge) {TABLE}(?:_copy)?) {{", line):
+            table = match.group(1)
+        elif match := re.fullmatch(r"\t([a-z].*) {", line):
+            name = f"table {table}, {match.group(1)}"
+            found[name] = " (no place of its own)" if match.group(1).startswith("chain ") else ""
+        elif match := re.match(r"\t\t(type [^;]+ hook [^;]+);", line):
+            found[name] = f" ({match.group(1)})"
+    return found
+
+
+def cmd_objects(args):
+    """Compare the loaded tables (``nft -s list table`` output on stdin) with the
+    ruleset in a file. Loading it gives the chains new rules and takes nothing
+    away: what the ruleset lacks would stay until the tables are made anew, and
+    a chain with another place refuses the load. Exit 12 and name them when
+    there are any."""
+    if len(args) != 1:
+        raise SettingsError("objects needs RULESET_PATH")
+    with open(args[0], encoding="utf-8") as handle:
+        wanted = objects(handle.read())
+    others = [
+        f"  {name}{place}"
+        for name, place in objects(sys.stdin.read()).items()
+        if wanted.get(name) != place
+    ]
+    print("\n".join(others), end="\n" if others else "")
+    return 12 if others else 0
 
 
 def cmd_render(_args):
@@ -1132,6 +1169,7 @@ COMMANDS = {
     "container-ipv6": cmd_container_ipv6,
     "probe-plan": cmd_probe_plan,
     "render": cmd_render,
+    "objects": cmd_objects,
     "render-unit": cmd_render_unit,
     "render-sshd": cmd_render_sshd,
     "sshd-expectations": cmd_sshd_expectations,

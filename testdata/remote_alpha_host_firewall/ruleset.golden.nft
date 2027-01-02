@@ -2,7 +2,8 @@
 # Managed by Execution-Substrate scripts/remote_alpha_host_firewall.sh.
 # Schema: execution-substrate.remote-alpha.host-firewall.v1
 # Do not edit by hand. Change the settings and run the script again;
-# --status reports any difference between this file and the kernel.
+# --status compares the loaded tables with what the last --confirm left,
+# not with this file.
 #
 # Settings:
 #   ssh_port = 22
@@ -13,13 +14,17 @@
 #   container_interfaces = docker0 br-* nomad
 #   container_dns_servers = 10.0.0.1 (from REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_DNS_SERVERS)
 
-# Replace both tables in one transaction. The empty declarations make the
-# deletes succeed when a table does not exist yet. Nothing outside these
-# two tables is touched: Docker's and any other rules stay as they are.
+# Both tables get their rules in one transaction and keep their chains, so
+# each packet meets the rules from before or these. If the chains were made
+# anew, a packet could pass the new one before it has rules and then the old
+# one when its rules are gone. The kernel looks up a list ({ ... }) in a step
+# of its own and can find it empty during the change: so a rule that drops or
+# leads to another chain has no list. Nothing outside these two tables is
+# touched: Docker's and any other rules stay as they are.
 table inet es_host_firewall
-delete table inet es_host_firewall
+flush table inet es_host_firewall
 table bridge es_host_firewall
-delete table bridge es_host_firewall
+flush table bridge es_host_firewall
 
 table inet es_host_firewall {
 	counter container_to_private {
@@ -48,8 +53,9 @@ table inet es_host_firewall {
 		iifname "lo" accept
 		ct state invalid counter name "invalid_in" drop
 		ct state { established, related } accept
-		iifname { "docker0", "nomad" } goto container_to_host
+		iifname "docker0" goto container_to_host
 		iifname "br-*" goto container_to_host
+		iifname "nomad" goto container_to_host
 		goto lan_to_host
 	}
 
@@ -79,10 +85,12 @@ table inet es_host_firewall {
 	# DNAT) included. Other forwarded traffic is left to Docker.
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
-		iifname { "docker0", "nomad" } goto container_egress
+		iifname "docker0" goto container_egress
 		iifname "br-*" goto container_egress
-		oifname { "docker0", "nomad" } ct state new counter name "into_container" drop
+		iifname "nomad" goto container_egress
+		oifname "docker0" ct state new counter name "into_container" drop
 		oifname "br-*" ct state new counter name "into_container" drop
+		oifname "nomad" ct state new counter name "into_container" drop
 	}
 
 	# Containers reach the internet, the listed resolvers on port 53, and
@@ -90,8 +98,22 @@ table inet es_host_firewall {
 	chain container_egress {
 		ip daddr { 10.0.0.1 } udp dport 53 accept
 		ip daddr { 10.0.0.1 } tcp dport 53 accept
-		ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 } counter name "container_to_private" drop
-		ip6 daddr { ::1/128, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8 } counter name "container_to_private" drop
+		ip daddr 0.0.0.0/8 counter name "container_to_private" drop
+		ip daddr 10.0.0.0/8 counter name "container_to_private" drop
+		ip daddr 100.64.0.0/10 counter name "container_to_private" drop
+		ip daddr 127.0.0.0/8 counter name "container_to_private" drop
+		ip daddr 169.254.0.0/16 counter name "container_to_private" drop
+		ip daddr 172.16.0.0/12 counter name "container_to_private" drop
+		ip daddr 192.0.0.0/24 counter name "container_to_private" drop
+		ip daddr 192.168.0.0/16 counter name "container_to_private" drop
+		ip daddr 198.18.0.0/15 counter name "container_to_private" drop
+		ip daddr 224.0.0.0/4 counter name "container_to_private" drop
+		ip daddr 240.0.0.0/4 counter name "container_to_private" drop
+		ip6 daddr ::1/128 counter name "container_to_private" drop
+		ip6 daddr ::ffff:0:0/96 counter name "container_to_private" drop
+		ip6 daddr fc00::/7 counter name "container_to_private" drop
+		ip6 daddr fe80::/10 counter name "container_to_private" drop
+		ip6 daddr ff00::/8 counter name "container_to_private" drop
 	}
 
 	# The box's own connections to Vault keep the bridge address as their

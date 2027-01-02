@@ -110,7 +110,6 @@ remote_alpha_host_firewall_defaults() {
   : "${REMOTE_ALPHA_HOST_FIREWALL_DOCKER_DAEMON_JSON:=/etc/docker/daemon.json}"
   : "${REMOTE_ALPHA_HOST_FIREWALL_RESOLV_CONF:=/etc/resolv.conf}"
   : "${REMOTE_ALPHA_HOST_FIREWALL_SYSTEMD_RESOLV_CONF:=/run/systemd/resolve/resolv.conf}"
-  : "${REMOTE_ALPHA_HOST_FIREWALL_NFTABLES_CONF:=/etc/nftables.conf}"
   : "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_CONFIG:=/etc/ssh/sshd_config}"
   : "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_DROP_IN:=/etc/ssh/sshd_config.d/00-execution-substrate-host-access.conf}"
   : "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_SERVICE:=ssh.service}"
@@ -214,8 +213,12 @@ remote_alpha_host_firewall_load_settings_file() {
 }
 
 remote_alpha_host_firewall_table="es_host_firewall"
+# Where rollback.sh keeps the old rules while the tables above get them back.
+remote_alpha_host_firewall_copy_table="es_host_firewall_copy"
 remote_alpha_host_firewall_unit="es-host-firewall.service"
 remote_alpha_host_firewall_rollback_unit="es-host-firewall-rollback"
+# Ubuntu's unit that loads /etc/nftables.conf.
+remote_alpha_host_firewall_nftables_service="nftables.service"
 
 remote_alpha_host_firewall_usage() {
   cat <<'EOF'
@@ -249,14 +252,21 @@ Modes:
               unit so the rules load at every boot, keep the sshd drop-in,
               then cancel the rollback timer.
   --status    Read-only: report whether both tables are loaded at all,
-              whether the installed rules are loaded and unchanged (an
-              empty installed file counts as not installed), whether the
-              sshd drop-in matches the settings and sshd -T agrees, the unit
-              state, a pending rollback, whether every bridge is still a
-              container interface and no container interface has IPv6, the
-              source Vault sees for the box and the counters. Exit 0 only
-              when both tables are loaded, the installed rules are not empty
-              and unchanged, and both host checks pass.
+              whether they are as the last --confirm left them (an empty
+              installed file counts as not installed), whether nft accepts
+              the installed rules, whether the tables have a chain, set or
+              counter that the rules lack, whether the sshd drop-in matches
+              the settings and sshd -T agrees, whether the unit is enabled
+              for every boot and active, whether it follows
+              nftables.service, a pending rollback, whether every bridge is
+              still a container interface and no container interface has
+              IPv6, the source Vault sees for the box and the counters. Exit
+              0 only when both tables are loaded and as the last --confirm
+              left them, nothing else is in them, nft accepts the installed
+              rules, the drop-in and sshd -T are as the settings say, the
+              unit is enabled for every boot and active and follows
+              nftables.service, no apply is pending, and both host checks
+              pass. The page names what it does not look at.
   --probe     Start two short-lived containers from PROBE_IMAGE and check
               from inside one of them that Vault, DNS and the internet work
               and that the box's LAN services (at PROBE_LAN_ADDRESS, by
@@ -280,9 +290,10 @@ Settings:
   to SERVICE_CALLERS in the file, then run --plan, --apply and --confirm.
 
 Scope:
-  Changes only the nftables tables inet and bridge es_host_firewall, the
-  files it installs under /etc/execution-substrate/host-firewall (it reads
-  the settings file there and never writes it), the unit
+  Changes only the nftables tables inet and bridge es_host_firewall (and
+  es_host_firewall_copy while an --apply is undone), the files it installs
+  under /etc/execution-substrate/host-firewall (it reads the settings file
+  there and never writes it), the unit
   /etc/systemd/system/es-host-firewall.service, the sshd drop-in
   /etc/ssh/sshd_config.d/00-execution-substrate-host-access.conf (password
   login only from SSH_PASSWORD_SOURCES, no keyboard-interactive login, no X11
@@ -371,14 +382,126 @@ remote_alpha_host_firewall_listing_path() {
   printf '%s/es-host-firewall.listing\n' "${REMOTE_ALPHA_HOST_FIREWALL_STATE_DIR}"
 }
 
-# Prints the kernel's stateless listing of both tables (empty when absent).
+# Prints the kernel's stateless listing of both tables (empty when absent), or
+# of the two with another name.
 remote_alpha_host_firewall_live_listing() {
-  local family
+  local table=${1:-${remote_alpha_host_firewall_table}} family
   for family in inet bridge; do
-    if nft list table "${family}" "${remote_alpha_host_firewall_table}" >/dev/null 2>&1; then
-      nft -s list table "${family}" "${remote_alpha_host_firewall_table}"
+    if nft list table "${family}" "${table}" >/dev/null 2>&1; then
+      nft -s list table "${family}" "${table}"
     fi
   done
+}
+
+# Prints what makes nft remove both tables named TABLE. An absent one is made
+# first, because nft refuses to delete what is not there.
+remote_alpha_host_firewall_removal() {
+  printf 'table inet %s\ndelete table inet %s\ntable bridge %s\ndelete table bridge %s\n' "$1" "$1" "$1" "$1"
+}
+
+# Whether the loaded tables have only what RULESET names, each chain in its
+# place. What an interrupted rollback.sh left of its copy counts as loaded too.
+remote_alpha_host_firewall_objects_check() {
+  local ruleset=$1 others
+  if others=$({
+    remote_alpha_host_firewall_live_listing
+    remote_alpha_host_firewall_live_listing "${remote_alpha_host_firewall_copy_table}"
+  } | remote_alpha_host_firewall_py objects "${ruleset}"); then
+    printf 'every loaded chain, set and counter is one of the ruleset: pass\n'
+    return 0
+  fi
+  printf 'every loaded chain, set and counter is one of the ruleset: FAIL (--apply cannot take these away; run --rollback, then --apply)\n%s\n' "${others}"
+  return 1
+}
+
+# One property of the unit as systemd has it loaded.
+remote_alpha_host_firewall_unit_property() {
+  systemctl show -p "$1" --value "${remote_alpha_host_firewall_unit}" 2>/dev/null
+}
+
+# Whether nft accepts a ruleset on a host without tables, as the unit finds it
+# after a boot: nft is asked in a network namespace of its own.
+remote_alpha_host_firewall_loads_alone() {
+  unshare --net nft -c -f "$1" >/dev/null 2>&1
+}
+
+# Prints what keeps the unit from loading the installed rules at its next start
+# and returns 1. What it does not see stands on the page, under known limits.
+remote_alpha_host_firewall_unit_start_check() {
+  local unit=${remote_alpha_host_firewall_unit} state ruleset_path
+  state=$(remote_alpha_host_firewall_unit_property LoadState)
+  ruleset_path=$(remote_alpha_host_firewall_ruleset_path)
+  if [[ "${state}" == "not-found" ]]; then
+    printf '%s is not installed\n' "${unit}"
+  elif [[ "${state}" != "loaded" ]]; then
+    printf 'systemd calls %s "%s"\n' "${unit}" "${state}"
+  elif [[ ! -s "${ruleset_path}" ]]; then
+    printf '%s is missing or empty\n' "${ruleset_path}"
+  elif ! remote_alpha_host_firewall_loads_alone "${ruleset_path}"; then
+    printf 'nft refuses %s\n' "${ruleset_path}"
+  else
+    return 0
+  fi
+  return 1
+}
+
+# Whether an --apply waits for --confirm and its tables are still as it loaded
+# them. --confirm takes no others.
+remote_alpha_host_firewall_applied_waits() {
+  remote_alpha_host_firewall_rollback_pending \
+    && remote_alpha_host_firewall_live_listing | cmp -s - "${REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR}/applied.listing"
+}
+
+# What to run to put the rules and the unit in place.
+remote_alpha_host_firewall_install_step() {
+  if remote_alpha_host_firewall_applied_waits; then
+    printf -- '--confirm\n'
+  elif remote_alpha_host_firewall_rollback_pending; then
+    printf -- '--confirm, which puts back what was there before --apply, then --plan, --apply and --confirm\n'
+  elif remote_alpha_host_firewall_unconfirmed_leftover; then
+    printf -- '--rollback, --plan, --apply and --confirm\n'
+  else
+    printf -- '--plan, --apply and --confirm\n'
+  fi
+}
+
+# What to run to have the unit load the installed rules. While an --apply waits
+# with its tables loaded, a start would put the earlier ones in their place.
+remote_alpha_host_firewall_start_step() {
+  if ! remote_alpha_host_firewall_unit_start_check >/dev/null; then
+    remote_alpha_host_firewall_install_step
+  elif remote_alpha_host_firewall_applied_waits; then
+    printf -- '--confirm\n'
+  else
+    printf 'systemctl restart %s\n' "${remote_alpha_host_firewall_unit}"
+  fi
+}
+
+# Prints what a restart of nftables.service does, which an update of its package
+# causes when it runs, and whether this firewall is set up to load its rules
+# again. Returns 0 only when it is: systemd passes a restart or a reload on to a
+# unit that is active and names that service in these properties, and to no other.
+remote_alpha_host_firewall_nftables_service_effect() {
+  local unit=${remote_alpha_host_firewall_unit} service=${remote_alpha_host_firewall_nftables_service} why="" step property
+  if why=$(remote_alpha_host_firewall_unit_start_check); then
+    for property in PartOf ReloadPropagatedFrom; do
+      if [[ " $(remote_alpha_host_firewall_unit_property "${property}") " != *" ${service} "* ]]; then
+        why="${unit} does not follow that service, like the unit of an earlier version"
+      fi
+    done
+  fi
+  step=$(remote_alpha_host_firewall_install_step)
+  if [[ -z "${why}" && "$(remote_alpha_host_firewall_unit_property ActiveState)" != "active" ]]; then
+    why="${unit} is not active"
+    step=$(remote_alpha_host_firewall_start_step)
+  fi
+  printf 'its restart empties the tables of every program, and so does its reload when its file begins with "flush ruleset"; '
+  if [[ -n "${why}" ]]; then
+    printf 'do not count on this firewall to come back, because %s: run %s\n' "${why}" "${step}"
+    return 1
+  fi
+  printf '%s is set up to load its installed ruleset again: it follows that service and is active, and nft accepts %s. Docker loads its rules only when it is restarted\n' \
+    "${unit}" "$(remote_alpha_host_firewall_ruleset_path)"
 }
 
 # A rollback is pending while its transient timer waits to fire. An elapsed
@@ -409,16 +532,7 @@ remote_alpha_host_firewall_print_host_facts() {
   printf 'interfaces with IPv4 addresses:\n'
   ip -o -4 addr show 2>/dev/null | remote_alpha_host_firewall_py bridge-check || true
   printf 'default IPv4 route: %s\n' "$(ip -4 route show default 2>/dev/null | head -n 1)"
-  if systemctl is-enabled --quiet nftables.service 2>/dev/null; then
-    printf 'nftables.service: enabled'
-    if grep -Eq '^[[:space:]]*flush[[:space:]]+ruleset' "${REMOTE_ALPHA_HOST_FIREWALL_NFTABLES_CONF}" 2>/dev/null; then
-      printf ' and %s flushes the whole ruleset: restarting nftables.service would also drop these rules and Docker'"'"'s; --status reports it\n' "${REMOTE_ALPHA_HOST_FIREWALL_NFTABLES_CONF}"
-    else
-      printf '\n'
-    fi
-  else
-    printf 'nftables.service: not enabled\n'
-  fi
+  printf 'nftables.service: %s\n' "$(remote_alpha_host_firewall_nftables_service_effect)"
   if command -v ufw >/dev/null 2>&1; then
     printf 'ufw: %s\n' "$(ufw status 2>/dev/null | head -n 1)"
   else
@@ -443,7 +557,8 @@ remote_alpha_host_firewall_print_host_facts() {
     printf 'table inet %s: not loaded\n' "${remote_alpha_host_firewall_table}"
   fi
   if [[ -f "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}" ]]; then
-    printf 'unit %s: installed, %s\n' "${remote_alpha_host_firewall_unit}" "$(systemctl is-enabled "${remote_alpha_host_firewall_unit}" 2>/dev/null || true)"
+    printf 'unit %s: installed, %s, %s\n' "${remote_alpha_host_firewall_unit}" "$(systemctl is-enabled "${remote_alpha_host_firewall_unit}" 2>/dev/null || true)" \
+      "$(remote_alpha_host_firewall_unit_property ActiveState)"
   else
     printf 'unit %s: not installed\n' "${remote_alpha_host_firewall_unit}"
   fi
@@ -572,6 +687,10 @@ remote_alpha_host_firewall_checks() {
   fi
   rm -f "${candidate}.nft-check"
 
+  if ! remote_alpha_host_firewall_objects_check "${candidate}"; then
+    failed=1
+  fi
+
   if ip -o -4 addr show 2>/dev/null | remote_alpha_host_firewall_py bridge-check >/dev/null; then
     printf 'the Vault address is on a container interface: pass\n'
   else
@@ -632,7 +751,7 @@ remote_alpha_host_firewall_checks() {
 remote_alpha_host_firewall_plan() {
   local work candidate status=0
   remote_alpha_host_firewall_require_root || return 1
-  remote_alpha_host_firewall_require_commands nft ip ss systemctl python3 sha256sum sshd || return 1
+  remote_alpha_host_firewall_require_commands nft ip ss systemctl python3 sha256sum sshd unshare || return 1
   work=$(mktemp -d)
   candidate="${work}/candidate.nft"
 
@@ -675,7 +794,10 @@ remote_alpha_host_firewall_write_rollback_script() {
   {
     printf '#!/bin/sh\n'
     printf '# Restores the state from before es-host-firewall --apply.\n'
+    printf '# A copy of the old rules refuses what they refuse while the tables are made anew.\n'
+    printf "'%s' -f '%s'\n" "${nft_path}" "${run_dir}/rollback-copy.nft"
     printf "'%s' -f '%s'\n" "${nft_path}" "${run_dir}/rollback.nft"
+    printf "'%s' -f '%s'\n" "${nft_path}" "${run_dir}/rollback-copy-off.nft"
     if [[ -f "${run_dir}/sshd-previous.conf" ]]; then
       printf "'%s' -p '%s' '%s'\n" "${cp_path}" "${run_dir}/sshd-previous.conf" "${drop_in}"
     else
@@ -690,7 +812,7 @@ remote_alpha_host_firewall_write_rollback_script() {
 remote_alpha_host_firewall_apply() {
   local run_dir candidate rollback applied peers at work sshd_candidate
   remote_alpha_host_firewall_require_root || return 1
-  remote_alpha_host_firewall_require_commands nft ip ss systemctl systemd-run python3 sha256sum install sshd sync || return 1
+  remote_alpha_host_firewall_require_commands nft ip ss systemctl systemd-run python3 sha256sum install sshd sync unshare || return 1
   run_dir="${REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR}"
   candidate="${run_dir}/candidate.nft"
   sshd_candidate="${run_dir}/candidate-sshd.conf"
@@ -709,21 +831,26 @@ remote_alpha_host_firewall_apply() {
   fi
   # Only now, with no apply pending, replace the records of an earlier one.
   install -d -m 0700 -o root -g root "${run_dir}"
-  rm -f "${candidate}" "${sshd_candidate}" "${rollback}" "${applied}" "${peers}" \
-    "${run_dir}/rollback.sh" "${run_dir}/sshd-previous.conf" "$(remote_alpha_host_firewall_unconfirmed_marker)"
+  rm -f "${candidate}" "${sshd_candidate}" "${rollback}" "${run_dir}/rollback-copy.nft" "${run_dir}/rollback-copy-off.nft" \
+    "${applied}" "${peers}" "${run_dir}/rollback.sh" "${run_dir}/sshd-previous.conf" "$(remote_alpha_host_firewall_unconfirmed_marker)"
   mv "${work}/candidate.nft" "${candidate}"
   mv "${work}/candidate-sshd.conf" "${sshd_candidate}"
   rm -rf "${work}"
 
-  # The rollback file restores exactly what is loaded now: the current
-  # tables if they exist, otherwise no tables.
+  # The rollback file restores exactly what is loaded now: the current tables
+  # if they exist, otherwise no tables. It makes them anew, and its lists are
+  # empty for a moment, so a copy of them stands beside it until it is done.
   {
-    printf 'table inet %s\ndelete table inet %s\n' "${remote_alpha_host_firewall_table}" "${remote_alpha_host_firewall_table}"
-    printf 'table bridge %s\ndelete table bridge %s\n' "${remote_alpha_host_firewall_table}" "${remote_alpha_host_firewall_table}"
+    remote_alpha_host_firewall_removal "${remote_alpha_host_firewall_table}"
     remote_alpha_host_firewall_live_listing
   } >"${rollback}"
-  chmod 0600 "${rollback}" "${candidate}" "${sshd_candidate}"
-  if ! nft -c -f "${rollback}" >/dev/null 2>&1; then
+  {
+    remote_alpha_host_firewall_removal "${remote_alpha_host_firewall_copy_table}"
+    remote_alpha_host_firewall_live_listing | sed "s/^\\(table [a-z]* \\)${remote_alpha_host_firewall_table} {\$/\\1${remote_alpha_host_firewall_copy_table} {/"
+  } >"${run_dir}/rollback-copy.nft"
+  remote_alpha_host_firewall_removal "${remote_alpha_host_firewall_copy_table}" >"${run_dir}/rollback-copy-off.nft"
+  chmod 0600 "${rollback}" "${run_dir}/rollback-copy.nft" "${run_dir}/rollback-copy-off.nft" "${candidate}" "${sshd_candidate}"
+  if ! nft -c -f "${rollback}" >/dev/null 2>&1 || ! nft -c -f "${run_dir}/rollback-copy.nft" >/dev/null 2>&1; then
     remote_alpha_host_firewall_die "the rollback file for the current rules does not load; nothing was changed"
     return 1
   fi
@@ -909,8 +1036,8 @@ remote_alpha_host_firewall_confirm() {
     return 1
   fi
 
-  rm -f "${candidate}" "${sshd_candidate}" "${rollback}" "${applied}" "${peers}" \
-    "${run_dir}/rollback.sh" "${run_dir}/sshd-previous.conf" "$(remote_alpha_host_firewall_unconfirmed_marker)"
+  rm -f "${candidate}" "${sshd_candidate}" "${rollback}" "${run_dir}/rollback-copy.nft" "${run_dir}/rollback-copy-off.nft" \
+    "${applied}" "${peers}" "${run_dir}/rollback.sh" "${run_dir}/sshd-previous.conf" "$(remote_alpha_host_firewall_unconfirmed_marker)"
   rm -rf "${work}"
   printf 'Installed %s and %s (enabled); the sshd drop-in %s stays. Rollback timer cancelled.\n' \
     "${ruleset_path}" "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}" "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_DROP_IN}"
@@ -918,9 +1045,9 @@ remote_alpha_host_firewall_confirm() {
 }
 
 remote_alpha_host_firewall_status() {
-  local ruleset_path listing_path status=0 work family missing=""
+  local ruleset_path listing_path status=0 work state family missing=""
   remote_alpha_host_firewall_require_root || return 1
-  remote_alpha_host_firewall_require_commands nft ip systemctl python3 sshd || return 1
+  remote_alpha_host_firewall_require_commands nft ip systemctl python3 sshd unshare || return 1
   ruleset_path=$(remote_alpha_host_firewall_ruleset_path)
   listing_path=$(remote_alpha_host_firewall_listing_path)
   printf 'Remote Alpha host firewall: status (read-only)\n'
@@ -940,31 +1067,40 @@ remote_alpha_host_firewall_status() {
       || missing="${missing}${missing:+, }table ${family} ${remote_alpha_host_firewall_table}"
   done
   if [[ -n "${missing}" ]]; then
-    printf 'loaded tables: MISSING (%s not loaded); the firewall is not in force\n' "${missing}"
+    printf 'loaded tables: MISSING (%s not loaded); the firewall is not in force; run %s\n' "${missing}" "$(remote_alpha_host_firewall_start_step)"
     [[ "${status}" -eq 0 ]] && status=1
   fi
   if [[ ! -f "${ruleset_path}" || ! -f "${listing_path}" ]]; then
     printf 'installed ruleset: none\n'
     [[ "${status}" -eq 0 ]] && status=1
   elif [[ ! -s "${ruleset_path}" || ! -s "${listing_path}" ]]; then
-    printf 'installed ruleset: EMPTY (%s or %s has no content, for example after a crash during an install); run --plan, --apply and --confirm again\n' \
-      "${ruleset_path}" "${listing_path}"
+    printf 'installed ruleset: EMPTY (%s or %s has no content, for example after a crash during an install); run %s\n' \
+      "${ruleset_path}" "${listing_path}" "$(remote_alpha_host_firewall_install_step)"
     [[ "${status}" -eq 0 ]] && status=1
   else
     printf 'installed ruleset: %s (sha256 %s)\n' "${ruleset_path}" "$(sha256sum "${ruleset_path}" | awk '{print $1}')"
+    if remote_alpha_host_firewall_loads_alone "${ruleset_path}"; then
+      printf 'nft accepts the installed ruleset: pass\n'
+    else
+      printf 'nft accepts the installed ruleset: FAIL (a start of the unit now would not load it); run %s\n' "$(remote_alpha_host_firewall_install_step)"
+      [[ "${status}" -eq 0 ]] && status=1
+    fi
     if [[ -z "${missing}" ]]; then
       if remote_alpha_host_firewall_live_listing | cmp -s - "${listing_path}"; then
-        printf 'loaded tables: match the installed ruleset\n'
+        printf 'loaded tables: as the last --confirm left them\n'
       else
-        printf 'loaded tables: DIFFER from the installed ruleset (edited or replaced)\n'
+        printf 'loaded tables: DIFFER from what the last --confirm left (edited, replaced, or an --apply waits)\n'
         [[ "${status}" -eq 0 ]] && status=1
       fi
+    fi
+    if ! remote_alpha_host_firewall_objects_check "${ruleset_path}"; then
+      [[ "${status}" -eq 0 ]] && status=1
     fi
     work=$(mktemp -d)
     if remote_alpha_host_firewall_py render >"${work}/rendered.nft" 2>/dev/null && cmp -s "${work}/rendered.nft" "${ruleset_path}"; then
       printf 'current settings: render the installed ruleset\n'
     else
-      printf 'current settings: do not render the installed ruleset (settings or host resolvers changed; --plan shows the new one)\n'
+      printf 'current settings: do not render the installed ruleset (settings or host resolvers changed, this script is newer than the last --confirm, or the file was edited; --plan shows the new one)\n'
     fi
     rm -rf "${work}"
   fi
@@ -990,15 +1126,26 @@ remote_alpha_host_firewall_status() {
     fi
     rm -f "${work}"
   fi
-  if systemctl is-enabled --quiet "${remote_alpha_host_firewall_unit}" 2>/dev/null; then
-    printf 'unit %s: enabled\n' "${remote_alpha_host_firewall_unit}"
+  # A unit that is enabled only until the next boot has another word here, and so
+  # has one that nothing starts.
+  state=$(systemctl is-enabled "${remote_alpha_host_firewall_unit}" 2>/dev/null || true)
+  if [[ "${state}" == "enabled" ]]; then
+    state=$(remote_alpha_host_firewall_unit_property ActiveState)
+    if [[ "${state}" == "active" ]]; then
+      printf 'unit %s: enabled, active\n' "${remote_alpha_host_firewall_unit}"
+    else
+      printf 'unit %s: enabled, but NOT active (%s); run %s\n' "${remote_alpha_host_firewall_unit}" "${state}" "$(remote_alpha_host_firewall_start_step)"
+      [[ "${status}" -eq 0 ]] && status=1
+    fi
   else
-    printf 'unit %s: NOT enabled\n' "${remote_alpha_host_firewall_unit}"
+    printf 'unit %s: NOT enabled for every boot (systemd calls it "%s"); run %s\n' "${remote_alpha_host_firewall_unit}" "${state:-not-found}" "$(remote_alpha_host_firewall_install_step)"
     [[ "${status}" -eq 0 ]] && status=1
   fi
-  if systemctl is-enabled --quiet nftables.service 2>/dev/null \
-    && grep -Eq '^[[:space:]]*flush[[:space:]]+ruleset' "${REMOTE_ALPHA_HOST_FIREWALL_NFTABLES_CONF}" 2>/dev/null; then
-    printf 'warning: nftables.service is enabled and flushes the whole ruleset when restarted\n'
+  if state=$(remote_alpha_host_firewall_nftables_service_effect); then
+    printf 'nftables.service: %s\n' "${state}"
+  else
+    printf 'nftables.service: WARNING: %s\n' "${state}"
+    [[ "${status}" -eq 0 ]] && status=1
   fi
   # Two checks of --apply that a later change on the host can break: a
   # bridge that is not a container interface loses every frame between its
@@ -1026,7 +1173,7 @@ remote_alpha_host_firewall_status() {
     nft list counters table bridge "${remote_alpha_host_firewall_table}" 2>/dev/null | awk '/counter /{name=$2} /packets/{print "  " name " " $0}' | sed 's/[[:space:]]\+/ /g'
   fi
   case "${status}" in
-    0) printf 'RESULT: installed and unchanged\n' ;;
+    0) printf 'RESULT: installed, and the loaded tables are unchanged\n' ;;
     3) printf 'RESULT: apply awaiting confirm\n' ;;
     *) printf 'RESULT: not installed, changed, or a host check failed\n' ;;
   esac
@@ -1048,9 +1195,10 @@ remote_alpha_host_firewall_rollback() {
     systemctl reset-failed "${remote_alpha_host_firewall_unit}" >/dev/null 2>&1 || true
   fi
   work=$(mktemp -d)
-  printf 'table inet %s\ndelete table inet %s\ntable bridge %s\ndelete table bridge %s\n' \
-    "${remote_alpha_host_firewall_table}" "${remote_alpha_host_firewall_table}" \
-    "${remote_alpha_host_firewall_table}" "${remote_alpha_host_firewall_table}" >"${work}/remove.nft"
+  {
+    remote_alpha_host_firewall_removal "${remote_alpha_host_firewall_table}"
+    remote_alpha_host_firewall_removal "${remote_alpha_host_firewall_copy_table}"
+  } >"${work}/remove.nft"
   if ! nft -f "${work}/remove.nft"; then
     rm -rf "${work}"
     remote_alpha_host_firewall_die "nft could not remove the tables"
