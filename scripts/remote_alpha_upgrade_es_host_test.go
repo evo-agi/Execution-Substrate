@@ -2557,6 +2557,13 @@ around("write_summary", "apply's last write")
 if "drop-retired-profile" in sys.argv:
     around("trust_view", "the profile's first read")
     around("atomic_replace", "the profile's first write", "the profile's last write")
+if "narrow-config" in sys.argv:
+    around("read_regular_file", "narrow-config's read")
+    around("atomic_replace", "narrow-config's first write", "narrow-config's last write")
+if "put-back-state" in sys.argv:
+    around("read_regular_file", "put-back-state's read of a config")
+    around("floors_in", "put-back-state's read of the floors")
+    around("refuse_running_es", "put-back-state's look at es.service")
 code = up.main(sys.argv[4:])
 ask("the end of the run")
 with open(out, "w") as handle:
@@ -3261,7 +3268,7 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 		// that takes this lock and the runbook's hand edit, and how to find
 		// the holder (re-check 18, O18-1; AR #29 audit, N29-1; re-check 20,
 		// N20-1).
-		const heldBy = "another apply, rollback, restore or drop-retired-profile of this upgrade, a run of the user identity helper " +
+		const heldBy = "another apply, rollback, restore, drop-retired-profile, narrow-config or put-back-state of this upgrade, a run of the user identity helper " +
 			"(scripts/remote_alpha_user_identity.sh), of the signing key rotation " +
 			"(scripts/remote_alpha_rotate_signing_keys.sh), of the service upgrade (scripts/remote_alpha_upgrade_service.sh), " +
 			"of the host updates (scripts/remote_alpha_host_updates.sh), " +

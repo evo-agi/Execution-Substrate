@@ -300,11 +300,8 @@ var ownerPolicyProcedures = []string{
 		"From then on the older ES does not start on this database.",
 	"5. Replace the older `es` with the new one, and start it. On a Remote Alpha host `scripts/remote_alpha_deploy_es_binaries.sh` does both.",
 	"Where the new ES is already in place and does not start, leave it stopped and go through the same steps, or put the older `es` back first.",
-	"An ES from before the installation database (\"state\", above) refuses an `es.json` that has `state`. " +
-		"So keep a copy of its `es.json` before you add `state`: with the new `es.json` in place that ES runs on, but it starts again only with the copy. " +
-		"It does not hold the database, so do not stop it in steps 2 and 4. " +
-		"While it runs, make the database with the new `es` (`es state init`, above), which prints the installation ID, and install the policy. " +
-		"Stop it for step 5, once the new `es policy show` says that the new ES takes the policy.",
+	"These steps are not for an ES from before the installation database (\"state\", above). " +
+		"It refuses an `es.json` that has `state`, and it moves only together with AGS and EGS (`.docs/system_overview/remote_supported_host_alpha.md`, \"Remote ES Binary Deployment Surface\", step 3).",
 	"**New rules.** Draft the next revision from the newest one, sign it with one everyday key, and install it with ES stopped:",
 	"```bash es policy draft -previous policy-1.json -rules rules.cedar > policy-2.json es policy signing-input -policy policy-2.json -role everyday > policy-2.everyday openssl dgst -sha384 -sign desk.key.pem -out policy-2.desk.sig policy-2.everyday es policy install -config <es.json> -policy policy-2.json -signature everyday:policy-2.desk.sig ```",
 	"Then start ES and look for the new revision and its digest in its log, as in step 6 above. Until the log names them, ES does not decide by the new rules.",
@@ -885,6 +882,12 @@ func TestNoDocumentStillNamesWhatIsGone(t *testing.T) {
 		t.Fatalf("control: found %q", got)
 	}
 	dated := regexp.MustCompile(`(?m)^- \*\*\d{4}-\d{2}-\d{2}:\*\*.*$`)
+	// One tool also works for an ES from before the owner policy, which has the
+	// first names.
+	const wayBack, olderCommand = "scripts/internal/remote_alpha_upgrade_es.py", `return ["state", "restore", "-config", config, "-trust-floor", egs]`
+	if got := strings.Count(mustRead(t, wayBack), olderCommand); got != 1 {
+		t.Fatalf("%s has the command of an older ES %d times, want once", wayBack, got)
+	}
 	checked := 0
 	for _, root := range []string{"PLANS.md", "README.md", "AGENTS.md", ".docs", ".runbooks", ".examples", "scripts"} {
 		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
@@ -892,7 +895,7 @@ func TestNoDocumentStillNamesWhatIsGone(t *testing.T) {
 				return err
 			}
 			checked++
-			if found := retired.FindString(compactText(dated.ReplaceAllString(mustRead(t, path), ""))); found != "" {
+			if found := retired.FindString(compactText(strings.ReplaceAll(dated.ReplaceAllString(mustRead(t, path), ""), olderCommand, ""))); found != "" {
 				t.Errorf("%s still names %s, which ES no longer has", path, found)
 			}
 			return nil

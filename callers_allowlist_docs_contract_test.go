@@ -149,7 +149,7 @@ var callersAllowlistMentions = map[string]struct {
 	"scripts/72_supported_local_setup.sh":                                    {4, "listed: the supported-local setup, which also reads ES's allowlist back for the rules it signs"},
 	"scripts/internal/client_failures.sh":                                    {1, "an error message that names the setting"},
 	"scripts/internal/remote_alpha_upgrade_service.py":                       {5, "listed: moves `operator` to `operator/local` (ALLOWLIST_MOVES)"},
-	"scripts/internal/remote_alpha_upgrade_es.py":                            {5, "listed: reads the allowlist for today's workload grants and checks its keys; writes no entry"},
+	"scripts/internal/remote_alpha_upgrade_es.py":                            {6, "listed: reads the allowlist for today's workload grants, checks its keys and lets a caller be taken out of it; writes no entry"},
 	"scripts/internal/remote_alpha_user_identity.py":                         {4, "listed: adds and removes one user/<name>"},
 	".examples/config/ars.json":                                              {1, "ARS's own allowlist, of the callers of ARS, which the list does not cover"},
 	".runbooks/system/Governed Execution ES Remote Alpha User Identity.md":   {1, "listed: \"Revoke by hand\" takes a user/<name> out of both allowlists"},

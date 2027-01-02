@@ -231,9 +231,11 @@ var decisionRecordProcedures = []string{
 		"ES and its commands leave a database of an older format as it is until there is a policy to store: " +
 		"`es policy install` brings it to format 4 with the first revision, and `es state mark-restored` does with a `-highest-policy-revision` above 0. " +
 		"Both keep the installation, the floors, the record and the run records. " +
-		"An older ES refuses a database of format 4. So before you install the first policy on a host where you may go back, stop ES and copy the folder. " +
+		"An older ES refuses a database of format 4. " +
+		"So before you install the first policy on a host where you may go back, stop ES and copy the folder. " +
 		"To go back, stop ES, keep the folder of format 4 elsewhere for its record, put the copy in its place, and apply the restore rule above with the older ES. " +
-		"That ES keeps no floor for the owner policy. " +
+		"On a Remote Alpha box, `sudo scripts/remote_alpha_upgrade_es.sh put-back-state` does this in an order in which ES can't start on the copy before the rule is applied (`.docs/system_overview/remote_supported_host_alpha.md`, \"Putting a copy of the installation database back\"). " +
+		"An ES from before the owner policy does not know it: it admits whatever its `es.json` allows, and keeps no floor for the policy. " +
 		"So when you upgrade it again, apply the restore rule with the new ES as well, before you install a policy: without `-highest-policy-revision` and `-policy-digest` from your record, the new ES would also start under a revision older than your newest.",
 }
 
@@ -321,28 +323,29 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 			"The lines carry nothing else of the request or the decision: the record is where the decision is kept, and a log line is no decision.",
 	)
 	assertContainsAll(t, "deployment of the binaries to the Remote Alpha host", compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")),
-		"The new ES does not start without an owner policy, so check-only and apply look for one in the installation database that `state.dir` in `es.json` names. "+
+		"The new ES does not start without an owner policy either, so check-only and apply look for one in that database. "+
 			"A database without one is the blocker `owner_policy`, unless an ES is just starting on it (below), and apply then installs nothing and restarts nothing. "+
 			"The way out is the first policy, installed with the new `es` as `.docs/system_overview/configuration.md` says (ES, \"The owner policy\", \"On a host with an ES from before the owner policy\"). "+
 			"An old ES that uses the database is stopped for that and refuses the database after it, so leave `es.service` stopped and run check-only and apply again: apply installs the new ES and starts it. "+
-			"A stopped `es.service` is a blocker otherwise. It is only a warning when nothing else is wrong with the unit, there is something to install, "+
-			"and the payload's `es policy show`, which the check then runs as the user `es`, names a policy that the new ES takes. "+
-			"A start also writes to the database, and the check does not try that: on a disk that takes no write the new ES does not start. "+
+			"A stopped `es.service` is a blocker otherwise. "+
+			"It is only a warning when nothing else is wrong with the unit, there is something to install, and the payload's `es policy show`, which the check then runs as the user `es`, names a policy that the new ES takes. "+
 			"An ES that uses the database holds it while it runs, and nothing else can read the policy then. "+
-			"The check then passes only when the unit's main process has this database open, in a format that holds the owner policy, "+
-			"because an ES does not run on such a database without a policy. It does not tell whether the new ES takes the rules. "+
+			"The check then passes only when the unit's main process has this database open, in a format that holds the owner policy, because an ES does not run on such a database without a policy. "+
+			"It does not tell whether the new ES takes the rules. "+
 			"A running ES that does not have this database open is the blocker `owner_policy` too. "+
 			"An ES that has just started does not have it open yet, so run the check again first. "+
-			"If the blocker stays, that ES does not use this database, such as an ES from before it. Do not stop it yet: it may not start again with this `es.json`. "+
-			"It does not hold the database, so while it runs the first policy can be installed, and the new `es policy show` says whether the new ES takes it. "+
+			"If the blocker stays, that ES does not use this database. "+
+			"Do not stop it yet: it may not start again with this `es.json`. "+
+			"One from before the installation database moves only together with AGS and EGS, as above. "+
+			"Any other one does not hold this database, so while it runs the first policy can be installed there, and the new `es policy show` says whether the new ES takes it. "+
 			"Stop `es.service` only once it says that the new ES does, and run the check again. "+
 			"An ES that is still starting opens the database before it looks for a policy, and with a long record of admission decisions it can take a minute or more after a reboot of the host to get there. "+
 			"Until that ES refuses to start, the check can pass. "+
 			"Apply then replaces an ES that did not work either. "+
 			"A database of a format that the new ES does not read is the blocker `owner_policy`, whether ES runs or not. "+
-			"The backup that apply makes holds the two binaries and not the installation database. "+
-			"Going back to an ES from before the owner policy needs a copy of the folder that `state.dir` names from before the first policy was installed (`.docs/system_overview/configuration.md`, ES, \"state\"). "+
-			"Going back to one from before the database needs a copy of its `es.json`.",
+			"They look no further. "+
+			"Whether the new ES starts only ES says. "+
+			"It also needs a database that it can use (its owner and modes, the folders above it, the file system, its content) on a disk that takes a write, an `es.service` whose own mounts and sandbox settings let ES see and write the folder, and an EGS whose signatures the new ES verifies and whose trust the database's floor accepts (`.docs/system_overview/contracts.md`, section 8, \"Trust floor\").",
 	)
 	for _, script := range []string{"scripts/01_bringup.sh", "scripts/10_health_check.sh"} {
 		assertContainsAll(t, script+", which the operator's procedures say waits 30 seconds", mustRead(t, script), `READY_TIMEOUT_SECONDS="${READY_TIMEOUT_SECONDS:-30}"`)

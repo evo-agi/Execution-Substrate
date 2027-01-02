@@ -6675,49 +6675,24 @@ The required operator flow for this binary-deployment surface is:
 3. Use `--apply` only after explicit approval and after the helper reports no
    blockers other than `deployment_needed`, with
    `plan.service_identity_matches_current_supported_posture=true`.
-   The new ES does not start without an owner policy, so check-only and apply
-   look for one in the installation database that `state.dir` in `es.json` names.
-   A database without one is the blocker `owner_policy`, unless an ES is just
-   starting on it (below), and apply then installs nothing and restarts nothing.
-   The way out is the first policy, installed with the new `es` as
-   `.docs/system_overview/configuration.md` says (ES, "The owner policy", "On a
-   host with an ES from before the owner policy"). An old ES that uses the
-   database is stopped for that and refuses the database after it, so leave
-   `es.service` stopped and run check-only and apply again: apply installs the
-   new ES and starts it. A stopped `es.service` is a blocker otherwise. It is
-   only a warning when nothing else is wrong with the unit, there is something
-   to install, and the payload's `es policy show`, which the check then runs as
-   the user `es`, names a policy that the new ES takes. A start also writes to
-   the database, and the check does not try that: on a disk that takes no write
-   the new ES does not start.
-   An ES that uses the database holds it while it runs, and nothing else can
-   read the policy then. The check then passes only when the unit's main process
-   has this database open, in a format that holds the owner policy, because an
-   ES does not run on such a database without a policy. It does not tell whether
-   the new ES takes the rules. A running ES that does not have this database
-   open is the blocker `owner_policy` too. An ES that has just started does not
-   have it open yet, so run the check again first. If the blocker stays, that ES
-   does not use this database, such as an ES from before it. Do not stop it yet:
-   it may not start again with this `es.json`. It does not hold the database, so
-   while it runs the first policy can be installed, and the new `es policy show`
-   says whether the new ES takes it. Stop `es.service` only once it says that
-   the new ES does, and run the check again. An ES that is still starting opens
-   the database before it looks for a policy, and with a long record of
-   admission decisions it can take a minute or more after a reboot of the host
-   to get there. Until that ES refuses to start, the check can pass. Apply then
-   replaces an ES that did not work either. A database of a format that the new
-   ES does not read is the blocker `owner_policy`, whether ES runs or not.
    The backup that apply makes holds the two binaries and not the installation
    database. Going back to an ES from before the owner policy needs a copy of
-   the folder that `state.dir` names from before the first policy was installed
-   (`.docs/system_overview/configuration.md`, ES, "state"). Going back to one
-   from before the database needs a copy of its `es.json`.
+   the folder that `state.dir` in `es.json` names from before the first policy
+   was installed (`.docs/system_overview/configuration.md`, ES, "state"). To go
+   back, change `es.json` only as the rollback notes in apply's summary say,
+   with `narrow-config` ("Narrowing es.json for an older ES" below), and never
+   put an older `es.json` back. An old ES that needs a setting which was taken
+   out of `es.json` for the new ES does not come back that way: keep the new
+   ES. Put the copy of the folder back only with `put-back-state` ("Putting a
+   copy of the installation database back" below). An ES from before the owner
+   policy does not know it and admits whatever `es.json` allows: keep the new ES
+   where the policy must hold.
    Check-only and apply both run the payload's three config checks on
    `/etc/execution-substrate/es.json`, `ags.json` and `egs.json` first. Each
    is a thin wrapper around its service's own `config.Load`
    (`scripts/internal/esconfigcheck`, `agsconfigcheck`, `egsconfigcheck`),
-   so a config that the ES, AGS or EGS of the payload's tree would refuse at
-   startup, such as one still on the repository's published signing keys
+   run as root and without the unit's environment. A config that it refuses,
+   such as one still on the repository's published signing keys
    (`.docs/system_overview/contracts.md`, section 3B), is the blocker
    `es_config_check`, `ags_config_check` or `egs_config_check`, and apply
    then installs nothing and restarts nothing. On the box this puts the
@@ -6730,9 +6705,64 @@ The required operator flow for this binary-deployment surface is:
    entry would keep serving it, the new ES would refuse that trust model and
    not start, and nothing would put the old ES back.
    `scripts/remote_alpha_deploy_es_binaries_revoked_digest_test.go` runs the
-   deployment with the real `egsconfigcheck` to hold this. The checks are
-   worth something only if `es.service` starts that binary with that
-   `es.json`, so `es_service_posture` is a blocker unless the unit has
+   deployment with the real `egsconfigcheck` to hold this.
+   `esconfigcheck` accepts an `es.json` without `state.dir`, and does not look
+   for the installation database, but ES does not start when either is
+   missing. So check-only and apply also look for the file
+   `es-state.sqlite3` in the folder that `state.dir` names. When `state.dir`
+   is not set, or no regular file is there, that is the blocker
+   `state_database`, and apply installs nothing and restarts nothing.
+
+   An ES from before the installation database is also from before the signed
+   statements (`.docs/system_overview/contracts.md`, section 3). No EGS serves
+   both that ES and the new one, so on such a host AGS, EGS and ES move
+   together, and ES can be down in between. This deployment replaces ES alone,
+   and this page has no order of steps for that move. Do not add `state` to
+   `es.json` only to get past the blocker: the old ES refuses it and would not
+   start again, and the new ES does not start on the old EGS.
+
+   The new ES does not start without an owner policy either, so check-only and
+   apply look for one in that database. A database without one is the blocker
+   `owner_policy`, unless an ES is just starting on it (below), and apply then
+   installs nothing and restarts nothing. The way out is the first policy,
+   installed with the new `es` as `.docs/system_overview/configuration.md` says
+   (ES, "The owner policy", "On a host with an ES from before the owner
+   policy"). An old ES that uses the database is stopped for that and refuses
+   the database after it, so leave `es.service` stopped and run check-only and
+   apply again: apply installs the new ES and starts it. A stopped `es.service`
+   is a blocker otherwise. It is only a warning when nothing else is wrong with
+   the unit, there is something to install, and the payload's `es policy show`,
+   which the check then runs as the user `es`, names a policy that the new ES
+   takes.
+
+   An ES that uses the database holds it while it runs, and nothing else can
+   read the policy then. The check then passes only when the unit's main process
+   has this database open, in a format that holds the owner policy, because an
+   ES does not run on such a database without a policy. It does not tell whether
+   the new ES takes the rules. A running ES that does not have this database
+   open is the blocker `owner_policy` too. An ES that has just started does not
+   have it open yet, so run the check again first. If the blocker stays, that ES
+   does not use this database. Do not stop it yet: it may not start again with
+   this `es.json`. One from before the installation database moves only together
+   with AGS and EGS, as above. Any other one does not hold this database, so
+   while it runs the first policy can be installed there, and the new `es policy
+   show` says whether the new ES takes it. Stop `es.service` only once it says
+   that the new ES does, and run the check again. An ES that is still starting
+   opens the database before it looks for a policy, and with a long record of
+   admission decisions it can take a minute or more after a reboot of the host
+   to get there. Until that ES refuses to start, the check can pass. Apply then
+   replaces an ES that did not work either. A database of a format that the new
+   ES does not read is the blocker `owner_policy`, whether ES runs or not.
+
+   They look no further. Whether the new ES starts only ES says. It also needs a
+   database that it can use (its owner and modes, the folders above it, the file
+   system, its content) on a disk that takes a write, an `es.service` whose own
+   mounts and sandbox settings let ES see and write the folder, and an EGS whose
+   signatures the new ES verifies and whose trust the database's floor accepts
+   (`.docs/system_overview/contracts.md`, section 8, "Trust floor").
+
+   The checks are worth something only if `es.service` starts that binary with
+   that `es.json`, so `es_service_posture` is a blocker unless the unit has
    exactly one `ExecStart`, whose program (systemd's `path=` in
    `systemctl show`, what it runs) is the pinned binary and whose
    arguments are that binary and `-config` (or `--config`, or either with
@@ -8588,6 +8618,16 @@ Operator interface:
   retired runtime profile `control-plane-normal-shell/v1` out of the
   installed `es.json` ("The retired runtime profile" below). With
   `--dry-run` it only prints what it would take out.
+- `sudo scripts/remote_alpha_upgrade_es.sh narrow-config --from <file>` puts a
+  changed copy of `es.json` in place of the installed one, and only if all it
+  does is take something out ("Narrowing es.json for an older ES" below).
+  With `--dry-run` it only compares.
+- `sudo scripts/remote_alpha_upgrade_es.sh put-back-state --from <folder>
+  --highest-egs-revision <n>`, for an ES that has the owner policy also with
+  `--highest-policy-revision <p> --policy-digest <d>`, puts a copy of ES's
+  installation database in place of the one in use, after the installed ES
+  applied the restore rule to it ("Putting a copy of the installation database
+  back" below).
 
 Hand the clone and the payload to root before `check` (`chown -R root:root`)
 so that no other account can change them between the check and the run;
@@ -8843,6 +8883,101 @@ it does not hold what `apply` backs up.
 in an `es.json` that already reaches Nomad over HTTPS: it refuses one that
 still has the retired profile or has no workload grants.
 
+### Narrowing es.json for an older ES
+
+When the ES binary deployment ("Remote ES Binary Deployment Surface") is taken
+back, the older ES can refuse the `es.json` that the newer one ran with.
+An `es.json` from before the deployment is no way out: it gives back every
+caller and grant that was taken out since, and it lacks every limit that was
+added since. So the operator takes what the older ES refuses out of a copy of
+the current `es.json`, and `narrow-config --from <the copy>` puts that copy in
+place after it has compared the two.
+
+The copy may lack these, and may differ in nothing else:
+
+- a caller, an entry of `authorization.allowed_spiffe_path_prefixes`;
+- a workload grant or an egress lane, an entry of
+  `admission_policy.workload_grants.rules` or `.egress_lanes`;
+- the agent runtime profile, the whole of `execution.runtime_profiles.agent`.
+
+Without one of them a caller or a run gets less. The order of the entries
+doesn't count. Every other difference is refused and named, and then nothing is
+changed: an entry that the current `es.json` does not have exactly so, or not
+as often, a setting that is left out, added or changed, and one that
+`narrow-config` does not know. So it never lifts the limit on a client CA
+(`security.namespace_issuers`), and never gives runs an identity. When the older
+ES needs such a change, keep the newer ES.
+
+It compares with the installed file at the moment it runs, so what the owner
+limited a minute ago counts. It can't see a change that was made in the
+installed file itself, so change only the copy; it refuses a `--from` that is
+the installed file. Nor does it know what the older ES's program allows, or
+what a newer ES limits outside `es.json`.
+
+It holds the user identity helper's lock from its first read to its last
+write. It keeps what it took out in `taken-out.json`, in a new folder
+`/var/backups/execution-substrate-es-upgrade/<UTC time>-narrow-config` (root,
+0700), and no copy of the older `es.json`. Then it replaces `es.json` in one
+rename, with the owner, group and mode that it had, and prints what it took
+out and the folder. When the two files say the same it writes nothing and
+prints no folder. It refuses a file that is a link, that is not JSON, or that
+Go could read otherwise than it does. It restarts nothing. What it took out
+stays out, also when the newer ES stays or comes back: giving it back is a new
+decision of the owner.
+
+### Putting a copy of the installation database back
+
+An older ES can refuse the format of the installation database, and then needs a
+copy of the `state.dir` folder from before the database had that format. A copy
+has the trust floor and the owner policy of its day, and ES can't see that it
+runs on one: started on the copy as it is, it would accept trust that ES had
+already left behind, and decide by rules that the owner had already replaced. So
+`put-back-state --from <the copy> --highest-egs-revision <n>` runs the restore
+rule (`.docs/system_overview/configuration.md`, ES, "state") before the copy gets
+the name that `es.json` knows. `<n>` is the highest `publication.update_revision`
+that EGS ever had on this host, from the record kept off it. For an ES that has
+the owner policy, add `--highest-policy-revision <p>` and `--policy-digest <d>`,
+which the restore rule takes from the same record. Without them the tool gives
+the command of an ES from before the owner policy, and an ES that has the policy
+refuses that one.
+
+It copies the database to a new folder beside `state.dir` and has the installed
+ES apply the rule to that, as ES's user. So first install the ES that is to run
+on it. The floors of the database in use it reads from a copy too, also as ES's
+user: that user can write the files beside a database, and SQLite does what they
+say, so root only copies them. Only when ES has applied the rule does it rename
+the folder in use to `<state.dir>.replaced-<UTC time>`, which keeps its owner
+policy, its record of admission decisions and its run records, and the new one to
+`state.dir`. It changes neither the copy nor `es.json`. It prints the kept folder
+and what ES said: set `publication.update_revision` in the current `egs.json`
+above the trust floor in it, and restart EGS before you start ES. It starts and
+restarts nothing. To go back to the newer ES, install that one and run it again
+with `--from` the kept folder and both options for the owner policy.
+
+It refuses, and puts nothing in place:
+
+- when `es.service` runs, at the start or at the exchange;
+- when `<n>` is below the trust floor of the database in use, or below
+  `publication.update_revision` in `egs.json`, or when it can't read one of
+  them. It can't see a higher revision that only the record off the host knows;
+- when `<p>` is below the newest revision of the owner policy that the database
+  in use has had, or is that revision and `<d>` is not its digest. It can't see
+  a later one that only the record knows;
+- when a folder above `state.dir` is a link, belongs to anyone but root, or can
+  be written by others and has no sticky bit: root works there;
+- when the copy is a link, also one written with a slash at its end, or is the
+  folder in use;
+- when a file of either database is a link, or belongs to another account than
+  the folder it is in, unless that folder is root's;
+- when ES does not apply the rule; the refusal gives ES's own words.
+
+It needs room beside `state.dir` for a copy of each of the two databases. A run
+that is cut off, or that can't remove everything at its end, can leave a folder
+`<state.dir>.putting-back-<random>`, which nothing uses: remove it.
+When the host stops between the two renames, `state.dir` is missing and ES does
+not start: give the kept folder its name again, and run the command again. It
+holds the user identity helper's lock as `narrow-config` does.
+
 ### Tests
 
 The tests (`scripts/remote_alpha_upgrade_es_test.go`,
@@ -8869,6 +9004,17 @@ commit or a modified build. They run
 hold the whole file to the old one without the profile, ES's own
 `config.Load` to the result, the file's owner and mode, the backup, the lock
 and each refusal.
+`scripts/remote_alpha_upgrade_es_narrow_config_test.go` runs `narrow-config` on
+each thing that may go, on an `es.json` from before the owner limited
+something, and on every setting that ES's `config.Config` has, left out,
+changed and added one at a time.
+`scripts/remote_alpha_upgrade_es_put_back_state_test.go` runs `put-back-state`
+with the ES of this tree on databases that it made, also on one that a crash left
+in the middle of a write, and on each refusal; the change to ES's user is a
+stand-in there, and so is the ES from before the owner policy. One test, which
+CI runs as root, changes to another account and lets that account's folder hold a
+journal that names `es.json`, a link to it, a second name of it and a damaged
+write-ahead log: `es.json` stays as it is. Its ES is a stand-in.
 `TestRemoteAlphaUpgradeESMovesARealNomadToHTTPS` runs `check`, `apply`, the
 in-place check and `rollback` against a real Nomad agent started on the
 box's own `nomad.hcl` (with a data folder, free ports and the TLS paths under

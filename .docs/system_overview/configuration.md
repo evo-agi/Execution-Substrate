@@ -1138,9 +1138,14 @@ installation is to join this database rather than a second store.
   older ES refuses a database of format 4. So before you install the first
   policy on a host where you may go back, stop ES and copy the folder. To go
   back, stop ES, keep the folder of format 4 elsewhere for its record, put the
-  copy in its place, and apply the restore rule above with the older ES. That ES keeps no floor for
-  the owner policy. So when you upgrade it again, apply the restore rule with
-  the new ES as well, before you install a policy: without
+  copy in its place, and apply the restore rule above with the older ES. On a
+  Remote Alpha box, `sudo scripts/remote_alpha_upgrade_es.sh put-back-state`
+  does this in an order in which ES can't start on the copy before the rule is
+  applied (`.docs/system_overview/remote_supported_host_alpha.md`, "Putting a
+  copy of the installation database back"). An ES from before the owner policy
+  does not know it: it admits whatever its `es.json` allows, and keeps no floor
+  for the policy. So when you upgrade it again, apply the restore rule with the
+  new ES as well, before you install a policy: without
   `-highest-policy-revision` and `-policy-digest` from your record, the new ES
   would also start under a revision older than your newest.
 
@@ -1248,13 +1253,10 @@ start again:
 Where the new ES is already in place and does not start, leave it stopped and go
 through the same steps, or put the older `es` back first.
 
-An ES from before the installation database ("state", above) refuses an `es.json`
-that has `state`. So keep a copy of its `es.json` before you add `state`: with the
-new `es.json` in place that ES runs on, but it starts again only with the copy. It
-does not hold the database, so do not stop it in steps 2 and 4. While it runs, make
-the database with the new `es` (`es state init`, above), which prints the
-installation ID, and install the policy. Stop it for step 5, once the new
-`es policy show` says that the new ES takes the policy.
+These steps are not for an ES from before the installation database ("state",
+above). It refuses an `es.json` that has `state`, and it moves only together with
+AGS and EGS (`.docs/system_overview/remote_supported_host_alpha.md`, "Remote ES
+Binary Deployment Surface", step 3).
 
 **New rules.** Draft the next revision from the newest one, sign it with one
 everyday key, and install it with ES stopped:

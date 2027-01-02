@@ -96,6 +96,7 @@ var layoutCrossServiceExceptions = map[layoutImport]string{
 	{"scripts/internal/arsconfigcheck/main.go", "ars/config"}:                                            "the service upgrade checks the ARS config with ARS's own loader",
 	{"scripts/remote_alpha_deploy_es_binaries_owner_policy_test.go", "es/controlstate/controlstatetest"}: "makes the installation database that an older ES left on a host",
 	{"scripts/remote_alpha_deploy_es_binaries_owner_policy_test.go", "es/ownerpolicy/ownerpolicytest"}:   "signs and installs the owner policy that the new ES needs to start",
+	{"scripts/remote_alpha_upgrade_es_put_back_state_test.go", "es/controlstate/controlstatetest"}:       "makes the copy that an ES from before the owner policy gets back",
 	{"scripts/remote_alpha_user_identity_test.go", "ags/api"}:                                            "serves the minted identity through the real AGS handlers",
 	{"scripts/remote_alpha_user_identity_test.go", "ags/publish"}:                                        "stubs the AGS publish service behind those handlers, whose types live in ags/publish",
 	{"scripts/remote_alpha_user_identity_test.go", "es/admission"}:                                       "stubs the ES admission service behind the ES handlers, whose types live in es/admission",

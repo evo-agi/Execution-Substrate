@@ -387,10 +387,10 @@ CONFIG_CHECKS = (
     ("ags", "agsconfigcheck", os.path.join(os.path.dirname(CONFIG_PATH), "ags.json")),
     ("egs", "egsconfigcheck", os.path.join(os.path.dirname(CONFIG_PATH), "egs.json")),
 )
-# The installation database, which state.dir in es.json names: its file, the
-# application ID in its header, the first format that holds the owner policy,
-# and the newest format that the payload's ES reads (FileName, applicationID,
-# ownerPolicyFormat and schemaVersion in es/controlstate).
+# ES's installation database: its file in state.dir, the application ID in its
+# header, the first format that holds the owner policy, and the newest format
+# that the payload's ES reads (FileName, applicationID, ownerPolicyFormat and
+# schemaVersion in es/controlstate).
 STATE_DATABASE_NAME = "es-state.sqlite3"
 STATE_DATABASE_ID = b"ESST"
 OWNER_POLICY_FORMAT = 4
@@ -401,6 +401,12 @@ OWNER_POLICY_TAKEN = "; the newest one installed, and this ES takes it"
 # es policy show reads the whole record of admission decisions, which can take a
 # minute or more after a reboot of the host.
 OWNER_POLICY_TIMEOUT_SECONDS = 180
+# What to do on a host whose ES doesn't know the installation database.
+OLDER_ES = (
+    "if the ES on this host is from before the installation database, leave es.json as that ES reads it, without state: "
+    "it moves only together with AGS and EGS "
+    '(.docs/system_overview/remote_supported_host_alpha.md, "Remote ES Binary Deployment Surface", step 3)'
+)
 
 
 def utc_now():
@@ -667,6 +673,52 @@ def load_runtime_config():
     return make_status("pass", "ES config contains the runtime probe endpoints for this slice", path=CONFIG_PATH, runtime=runtime)
 
 
+def state_database_status():
+    """Whether es.json sets state.dir and the installation database is there.
+    ES does not start when either is missing, and esconfigcheck reports
+    neither: config.Load accepts an es.json without state.dir, and does not
+    look for the database. This looks only for the file, as root and outside
+    the unit. Whether ES can use it only ES says, when it starts. What the file
+    holds is check_owner_policy's question."""
+    fields = {"config_path": CONFIG_PATH, "path": ""}
+    try:
+        config = json.loads(pathlib.Path(CONFIG_PATH).read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        # load_runtime_config reports why it could not be read.
+        return make_status("not_observed", "ES config could not be read, so its state.dir was not looked at", **fields)
+    state = config.get("state")
+    state_dir = state.get("dir") if isinstance(state, dict) else None
+    if not isinstance(state_dir, str) or not state_dir:
+        return make_status(
+            "blocker",
+            f"{CONFIG_PATH} does not set state.dir, without which the new es does not start, so nothing is installed: "
+            f"{OLDER_ES}; otherwise set state.dir to the folder of ES's database",
+            **fields,
+        )
+    fields["path"] = os.path.join(state_dir, STATE_DATABASE_NAME)
+    try:
+        info = os.lstat(fields["path"])
+    except (FileNotFoundError, NotADirectoryError):
+        return make_status(
+            "blocker",
+            f"state.dir {state_dir} has no installation database, without which the new es does not start, so nothing is installed: "
+            f"{OLDER_ES}; otherwise follow the restore rule (.docs/system_overview/configuration.md, ES, \"state\")",
+            **fields,
+        )
+    except (OSError, ValueError) as exc:
+        return make_status(
+            "blocker", f"could not look for the installation database in state.dir {state_dir}, so nothing is installed: {exc}", **fields
+        )
+    if not statmod.S_ISREG(info.st_mode):
+        return make_status(
+            "blocker",
+            f"the installation database {fields['path']} is not a regular file, without which the new es does not start, so nothing is installed: "
+            "put the database file itself there (.docs/system_overview/configuration.md, ES, \"state\")",
+            **fields,
+        )
+    return make_status("pass", "the installation database is there; only ES says whether it can use it, when it starts", **fields)
+
+
 def curl_command(env_values, *options):
     """curl with the operator's certificate, for one of ES's own URLs: -q
     first, so root's ~/.curlrc is not read; no proxy; HTTPS only; at most
@@ -877,7 +929,7 @@ def process_has_open(pid, path):
     return False
 
 
-def check_owner_policy(payload, service):
+def check_owner_policy(payload, service, state_database):
     """Whether the new ES finds an owner policy, without which it does not
     start. A running ES holds the installation database, so nothing else can read
     the policy. But an ES does not run on a database of OWNER_POLICY_FORMAT or
@@ -891,21 +943,11 @@ def check_owner_policy(payload, service):
     advice = 'install the first owner policy as .docs/system_overview/configuration.md says, ES, "The owner policy"'
     if payload is None:
         return make_status("not_observed", "no payload, so the owner policy was not looked for")
-    try:
-        config = json.loads(pathlib.Path(CONFIG_PATH).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return make_status("not_observed", f"{CONFIG_PATH} could not be read, so the owner policy was not looked for")
-    try:
-        state_dir = config["state"]["dir"]
-        database = os.path.join(state_dir, STATE_DATABASE_NAME)
-    except (KeyError, TypeError):
-        return make_status("blocker", f"{CONFIG_PATH} names no state.dir, so the new ES would not start, and nothing is installed: "
-                           "keep a copy of it, then set state.dir")
+    if state_database["classification"] != "pass":
+        return make_status("not_observed", "the installation database was not seen, so the owner policy was not looked for")
+    database = state_database["path"]
     try:
         found = state_database_format(database)
-    except FileNotFoundError:
-        return make_status("blocker", f"{state_dir} has no installation database, so the new ES would not start, and nothing is installed: "
-                           f"run es state init there, then {advice}")
     except OSError as exc:
         return make_status("blocker", f"could not read {database}, so nothing is installed: {exc.strerror}")
     if found == 0:
@@ -919,8 +961,8 @@ def check_owner_policy(payload, service):
         if process_has_open(service["main_pid"], database):
             return make_status("pass", f"es.service has {database} open, as an ES that started under an owner policy does")
         return make_status("blocker", f"es.service runs and is not seen to have {database} open, so the check cannot tell whether the new ES would start, "
-                           "and nothing is installed: run the check again, and if it says the same, stop es.service only once the new es policy show says that this ES takes the policy, "
-                           "and check once more")
+                           f"and nothing is installed: run the check again. When it says the same: {OLDER_ES}; "
+                           "otherwise stop es.service only once the new es policy show says that this ES takes the policy, and check once more")
     if service["active_state"] not in ("inactive", "failed"):
         return make_status("not_observed", "es.service neither runs nor is stopped, so the owner policy was not looked for")
     user, group = CURRENT_SUPPORTED_SERVICE_IDENTITY
@@ -942,8 +984,9 @@ def compute_check_summary():
     config_check_status = run_config_checks(payload)
     service_status = parse_systemctl_show()
     runtime_config_status = load_runtime_config()
+    state_status = state_database_status()
     health_env_status = load_healthcheck_env()
-    owner_policy_status = check_owner_policy(payload, service_status)
+    owner_policy_status = check_owner_policy(payload, service_status, state_status)
     binary_status = file_payload_status(BINARY_PATH, "0755")
     runtime_status = file_payload_status(RUNTIME_SUPPORT_PATH, "0755")
     local_binary_status = None
@@ -991,8 +1034,9 @@ def compute_check_summary():
     for scope, status in [
         ("service_posture", service_status),
         ("runtime_config", runtime_config_status),
-        ("healthcheck_env", health_env_status),
+        ("state_database", state_status),
         ("owner_policy", owner_policy_status),
+        ("healthcheck_env", health_env_status),
         ("live_es_binary", binary_status),
         ("live_runtime_support_binary", runtime_status),
     ] + [(f"{service}_config_check", config_check_status[service]) for service, _checker, _config in CONFIG_CHECKS]:
@@ -1056,9 +1100,10 @@ def compute_check_summary():
         "validation": {
             "es_service_posture": service_status,
             "runtime_config": runtime_config_status,
+            "state_database": state_status,
+            "owner_policy": owner_policy_status,
             "healthcheck_env": health_env_status,
             "config_checks": config_check_status,
-            "owner_policy": owner_policy_status,
         },
         "plan": plan,
         "blockers": blockers,
@@ -1122,6 +1167,7 @@ def create_backup(summary):
     }
     shutil.copyfile(BINARY_PATH, backup_dir / "es.pre-apply")
     shutil.copyfile(RUNTIME_SUPPORT_PATH, backup_dir / "es-runtime-support.pre-apply")
+    service_unit = SERVICE_NAME if SERVICE_NAME.endswith(".service") else SERVICE_NAME + ".service"
     write_json(backup_dir / "pre-apply-snapshot.json", pre_apply)
     return {
         "status": "created",
@@ -1130,11 +1176,13 @@ def create_backup(summary):
         "pre_apply_es_binary_copy": os.fspath(backup_dir / "es.pre-apply"),
         "pre_apply_runtime_support_copy": os.fspath(backup_dir / "es-runtime-support.pre-apply"),
         "rollback_notes": [
+            "These notes put back ES alone. They may not be enough when EGS, AGS, egs.json or ags.json changed too. Never put an older egs.json or ags.json back (.runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md). An old ES from before the owner policy does not know it and admits whatever es.json allows: keep the new ES where the policy must hold.",
+            f"First keep a copy of {BINARY_PATH} and {RUNTIME_SUPPORT_PATH}, with owner and mode (cp -p). To keep the new ES after all, stop {service_unit}, put these two back and leave es.json as it is: what was taken out of it stays out until the owner allows it again. If put-back-state replaced the state.dir folder, run it again, now for the new ES, with --from the folder that it kept and with both options for the owner policy, and raise EGS as the database note says. Then restart as the last note says.",
             f"Install {backup_dir / 'es.pre-apply'} back to {BINARY_PATH} as root:root mode 0755.",
             f"Install {backup_dir / 'es-runtime-support.pre-apply'} back to {RUNTIME_SUPPORT_PATH} as root:root mode 0755.",
-            "If the old ES refuses the format of the installation database, put back the copy of the state.dir folder made before the deployment and apply the restore rule with the old ES before you start it (.docs/system_overview/configuration.md, ES, \"state\").",
-            f"If the old ES refuses a setting in {CONFIG_PATH}, as one from before the installation database refuses state, put back the copy of that file from before the setting was added (.docs/system_overview/configuration.md, ES, \"The owner policy\").",
-            f"Restart {SERVICE_NAME if SERVICE_NAME.endswith('.service') else SERVICE_NAME + '.service'} once after restoring the old binaries.",
+            f"If the old ES refuses the current es.json, its log names what it refuses. Do not edit {CONFIG_PATH} itself. In a copy of it, take out only what the log names, with whatever it limits, such as a caller or a grant. Then run, from a checkout of the new ES on this host: sudo scripts/remote_alpha_upgrade_es.sh narrow-config --from <the copy>. It compares the copy with the current es.json and puts it in place only if nobody, and no run, gets more by it. Where it refuses, or the old ES needs a setting that es.json does not have, keep the new ES, as the second note says. Never put an older es.json back.",
+            f"If the old ES refuses the format of the installation database, stop {service_unit} and run, from a checkout of the new ES on this host: sudo scripts/remote_alpha_upgrade_es.sh put-back-state --from <the copy of the state.dir folder from before its database had that format> --highest-egs-revision <the highest publication.update_revision that EGS ever had on this host>. For an ES that has the owner policy, add --highest-policy-revision <the newest revision of it that this host ever had> --policy-digest <the digest of that revision>. It has the installed ES apply the restore rule to that copy before it puts it in place, and keeps the folder it replaces. Never put such a folder in place by hand. Then set publication.update_revision in the current egs.json above the trust floor that it prints, and restart EGS before you start ES.",
+            f"Restart {service_unit} once after restoring the old binaries. Run systemctl reset-failed {service_unit} first: systemd can refuse a start after too many failed ones.",
         ],
     }
 
