@@ -416,8 +416,8 @@ comes from an address outside the scope's own network.
   out. When it cannot be written, the request is refused.
 - **Settle.** When the answer is complete and has the closed form of section 5,
   the vendor's own token counts replace the reservation, before the run sees
-  the end of the answer. In every other case the request costs the full
-  reservation, also when the answer breaks off, or the run hangs up or is not
+  the end of the answer. Any other request that went out costs the full
+  reservation, also when its answer breaks off, or the run hangs up or is not
   active any more. If the counts that MAGS has read by then cost more than the
   reservation, that cost is charged instead.
 - **Release.** A reservation is released only when MAGS sent nothing, or for
@@ -583,8 +583,8 @@ These are settled by the change that needs them:
 
 - what a long run against the real vendor adds to the first closed list, since
   the measurement used short runs (section 5), whether the vendor's answers
-  keep to the closed form there, which is made from its documentation, and
-  whether the vendor's counts stay under the reservations of section 6, above
-  all for thinking that the agent sends back;
+  keep to the closed form there, which is made from its documentation and its
+  client libraries, and whether the vendor's counts stay under the
+  reservations of section 6, above all for thinking that the agent sends back;
 - which failed requests the vendor does not bill (section 6, "Release");
 - whether ES copies a summary of the ledger into its evidence of the run.
