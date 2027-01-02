@@ -1,4 +1,3 @@
-
 # Written by scripts/egress_lanes.sh. It closes every lane when the rules of the lanes do not load.
 table inet es_egress_lanes
 delete table inet es_egress_lanes

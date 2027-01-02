@@ -36,15 +36,20 @@ gone, whatever other rules say. They keep these, also without Docker's own walls
   service from starting, by listening there first. While nobody listens, a run
   is refused at once. What goes on from a time without these rules is in
   section 4.
-  The service has to open that address itself, as its account. A socket that
-  root opened for it, such as one of a systemd socket unit, answers nobody.
-  While its queue of new connections is full, further ones wait.
+  The service has to open that address itself, as its account, and so any other
+  port where it answers. A socket that root opened for it, such as one of a
+  systemd socket unit, answers nobody. While its queue of new connections is
+  full, further ones wait.
 - The account of the service opens connections only to the host's name
   resolvers, to port 443 of public addresses, and to the ports at `127.0.0.1`
   that its settings name. No address counts as public there that is in a range
   which IANA's registries of special addresses call not globally reachable.
   Besides the runs, only programs of the host get answers from the service, on
-  TCP connections that they opened.
+  TCP connections that they opened. A TCP connection that began without these
+  rules carries nothing more from the service, but for the one case in section 4.
+  And what a program of the service handed to the kernel before it closed its end
+  is still sent, also while the lanes are closed (section 3), because the kernel
+  then knows no account for it.
 
 What a run sends to anything but its endpoint leaves a record on the host: a
 line that begins with `egress lane refused:` in the log of the kernel
@@ -52,17 +57,20 @@ line that begins with `egress lane refused:` in the log of the kernel
 rule that dropped it (`nft list ruleset`). For each endpoint and each of the
 three places where such rules stand, the log takes 20 lines at once and then 10
 a minute, so that a run cannot fill it. The count has every packet, and it
-begins anew when the rules are loaded. A try to reach another run shows as the
-question for its hardware address. But most tries leave nothing, because they
-never get to the host: a run has no route out of its network, so its own kernel
-refuses an address elsewhere, and Docker answers what it looks up. Only the run
-itself can report those. A program that binds its socket to the network
-interface gets around that refusal, and then its try leaves a record too.
+begins anew when the rules are loaded. While the lanes are closed (section 3),
+neither is kept. A try to reach another run shows as the question for its
+hardware address. But most tries leave nothing, because they never get to the
+host: a run has no route out of its network, so its own kernel refuses an
+address elsewhere, and Docker answers what it looks up. Only the run itself can
+report those. A program that binds its socket to the network interface gets
+around that refusal, and then its try leaves a record too.
 
 `TestEgressLanesHoldAsRoot` tries this with real connections, with both walls
-and with the rules alone. It does not try a socket that root opened, a full
-queue of the service, or what the host answers by ARP. The same tries on the
-Remote Alpha box, against everything that it serves, come with WI-4e.
+and with the rules alone, and `TestEgressLanesKnowWhoOpenedAConnectionAsRoot`
+with connections that began without the rules. They do not try a socket that
+root opened, a full queue of the service, or what the host answers by ARP. The
+same tries on the Remote Alpha box, against everything that it serves, come with
+WI-4e.
 
 A table can drop what another one accepts, but not the other way round. A host
 firewall that drops what comes in from unknown bridges has to let these bridges
@@ -152,9 +160,9 @@ with another program's long rules in between, and nothing gets through.
   lasts until the right ones load, for example by `apply`, and `check` says so.
   `nftables.service` loads those in `/etc/nftables.conf` with them, so that the
   host is not without its own.
-- When `/etc/nftables.conf` itself has a mistake, a start fails as it would
-  without the lanes, and the host has none of its own rules until somebody
-  repairs that file and starts the unit again. The rules of the lanes stay, and
+- When `/etc/nftables.conf` itself is missing or has a mistake, a start fails as
+  it would without the lanes, and the host has none of its own rules until
+  somebody repairs that file and starts the unit again. The rules of the lanes stay, and
   after a start of the host their own unit loads them. `check` names the line.
 
 ## 4. What it relies on
@@ -175,9 +183,9 @@ with another program's long rules in between, and nothing gets through.
   further addresses from the other side of an MPTCP connection (`ip mptcp
   limits`, `add_addr_accepted 0`). With them, the kernel connects to an address
   that the other side names, also for the service.
-- No other tool of the host changes the mark of a connection to an endpoint (`ct
-  mark`). The rules know by it which ones the service opened. Where the mark is
-  lost, the connection carries nothing more.
+- No other tool of the host changes the mark (`ct mark`) of a connection to an
+  endpoint or of a service. The rules know by it which ones began as they allow.
+  Where the mark is lost, the connection carries nothing more from the service.
 - `/etc/subuid` is where the host keeps who may take which user numbers. The
   tool does not see those that come from a directory (`subid` in
   `/etc/nsswitch.conf`).
@@ -192,7 +200,9 @@ with another program's long rules in between, and nothing gets through.
   item 7).
 - systemd answers over the system bus (`busctl`). Without that, `apply` changes
   nothing and `check` does not say "ready".
-- While the rules are missing, a run can connect to another program that listens
-  in the place of the service. That connection goes on once the rules are there
-  when its ports are those of an earlier connection to the service. So end the
-  runs too when the rules were missing.
+- The service starts after the first `apply`. While the rules are missing, a run
+  can connect to another program that listens in the place of the service. That
+  connection goes on once the rules are there when its addresses and ports are
+  those of an earlier connection to the service. One of the service can go on in
+  the same way, and the others from that time carry nothing more from it. So when
+  the rules were missing, end the runs, and start the service again.

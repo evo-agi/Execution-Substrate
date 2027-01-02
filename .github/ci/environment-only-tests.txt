@@ -224,6 +224,7 @@ skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallSSHDDropInWi
 # in the step "Test".
 skips-itself execution-substrate/scripts TestEgressLanesHoldAsRoot
 skips-itself execution-substrate/scripts TestEgressLanesHoldWhileNftablesLoadsAsRoot
+skips-itself execution-substrate/scripts TestEgressLanesKnowWhoOpenedAConnectionAsRoot
 
 # Scripts package: the SPIRE agent helper's pin must refuse a copy directory
 # for its refresh timer that another account owns, as root on the box

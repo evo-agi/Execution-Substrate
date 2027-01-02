@@ -53,8 +53,10 @@ try:
         "units": lambda: tool.host_problem(L) or tool.unit_problem(L),
         "network": lambda: tool.network_problem(L, services[0].endpoints[0]),
         "rules.nft": lambda: tool.rules_text(L, services),
-        "with-host.nft": lambda: tool.with_host_text(L),
+        "with-host.nft": lambda: tool.with_host_text(L, L.rules),
         "closed.nft": lambda: tool.closed_text(L, services),
+        "closed-with-host.nft": lambda: tool.with_host_text(L, L.closed),
+        "write": lambda: tool.write_rules(L, tool.rules_text(L, services), tool.closed_text(L, services)) or "",
         "execution-substrate-egress-lanes.service": lambda: tool.unit_text(L),
         "execution-substrate-egress-lanes.conf": lambda: tool.dropin_text(L),
     }[sys.argv[4]]())
@@ -95,7 +97,7 @@ func TestEgressLanesFiles(t *testing.T) {
 	// The addition to nftables.service has to bring the rules back in the same
 	// step in which each of its three commands empties the tables of the host. Both
 	// units close the lanes when the rules do not load.
-	for _, name := range []string{"rules.nft", "with-host.nft", "closed.nft", "execution-substrate-egress-lanes.service", "execution-substrate-egress-lanes.conf"} {
+	for _, name := range []string{"rules.nft", "with-host.nft", "closed.nft", "closed-with-host.nft", "execution-substrate-egress-lanes.service", "execution-substrate-egress-lanes.conf"} {
 		stdout, stderr, code := egressLanes(t, map[string]any{"resolvers": resolvers}, egressLanesSettings, "render", name)
 		want, err := os.ReadFile(filepath.Join(executionSubstrateRepoRoot, "testdata/egress_lanes", name))
 		if err != nil {
@@ -103,6 +105,47 @@ func TestEgressLanesFiles(t *testing.T) {
 		}
 		if code != 0 || stdout != string(want) {
 			t.Errorf("%s: exit %d, %s\n%s", name, code, stderr, stdout)
+		}
+	}
+}
+
+// What nft does not take replaces no file of before, so that the next start of
+// the host still closes the lanes or brings them back.
+func TestEgressLanesKeepTheirFilesWhenNftRefusesNewOnes(t *testing.T) {
+	t.Parallel()
+	folder := t.TempDir()
+	at := func(name string) string { return filepath.Join(folder, name) }
+	places := map[string]any{"nft": at("nft"), "rules": at("rules.nft"), "with_host": at("with-host.nft"), "closed": at("closed.nft"), "closed_with_host": at("closed-with-host.nft")}
+	for _, test := range []struct {
+		refused string
+		changed []string
+	}{
+		{"rules.nft", nil},
+		{"closed.nft", []string{"rules.nft", "with-host.nft"}},
+		{"none", []string{"rules.nft", "with-host.nft", "closed.nft", "closed-with-host.nft"}},
+	} {
+		for _, name := range []string{"rules.nft", "with-host.nft", "closed.nft", "closed-with-host.nft"} {
+			writeFile(t, at(name), []byte("of before"), 0o600)
+		}
+		writeFile(t, at("nft"), []byte(`#!/bin/sh
+[ "$*" != "-c -f `+at(test.refused)+`.new" ]
+`), 0o700)
+		_, stderr, code := egressLanes(t, places, egressLanesSettings, "render", "write")
+		if (code == 0) != (test.refused == "none") {
+			t.Errorf("nft refuses %s: exit %d, %s", test.refused, code, stderr)
+		}
+		for _, name := range []string{"rules.nft", "with-host.nft", "closed.nft", "closed-with-host.nft"} {
+			got, err := os.ReadFile(at(name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "of before"
+			if slices.Contains(test.changed, name) {
+				want, _, _ = egressLanes(t, places, egressLanesSettings, "render", name)
+			}
+			if string(got) != want {
+				t.Errorf("nft refuses %s: %s holds %q, want %q", test.refused, name, got, want)
+			}
 		}
 	}
 }
@@ -711,7 +754,8 @@ def packets():
             data, client = s.recvfrom(512)
             note(data)
             if name == b"run": print("got", data, flush=True)
-            s.sendto(name, client)
+            try: s.sendto(name, client)
+            except OSError: pass # a rule dropped it
 threading.Thread(target=packets, daemon=True).start()
 # A stranger keeps no queue of connections that are not open yet. So the kernel
 # answers for it without one, and such an answer belongs to no account.
@@ -999,7 +1043,7 @@ func newEgressLab(t *testing.T) *egressLab {
 	writeFile(t, settings, []byte(strings.NewReplacer("10.231.0", l.lanes[0], "10.231.1", l.lanes[2], "10.231.2", l.lanes[1],
 		"8081", "8080", "8082", "8080", "[8445, 8200]", "["+l.local+"]", "[]", "["+l.hostPort+"]").Replace(egressLanesSettings)), 0o600)
 	l.places = map[string]any{
-		"settings": settings, "rules": l.rules, "with_host": filepath.Join(folder, "with-host.nft"), "closed": filepath.Join(folder, "closed.nft"), "host_rules": hostRules, "unit_dir": folder, "resolvers": resolvers, "systemctl": systemctl, "busctl": filepath.Join(folder, "busctl"),
+		"settings": settings, "rules": l.rules, "with_host": filepath.Join(folder, "with-host.nft"), "closed": filepath.Join(folder, "closed.nft"), "closed_with_host": filepath.Join(folder, "closed-with-host.nft"), "host_rules": hostRules, "unit_dir": folder, "resolvers": resolvers, "systemctl": systemctl, "busctl": filepath.Join(folder, "busctl"),
 		"lock": filepath.Join(folder, "lock"), "table": "es_" + l.id, "bridge": fmt.Sprintf("e%x", number%0xffff), "network": l.id + "-",
 	}
 	t.Cleanup(func() {
@@ -1354,7 +1398,7 @@ fcntl.ioctl(socket.socket(), 0x8916, struct.pack("16sH2s4s8x", b"eth0", socket.A
 	if stdout, stderr, code := l.tool("remove"); code != 0 {
 		t.Fatalf("remove: exit %d\n%s%s", code, stdout, stderr)
 	}
-	for _, place := range []string{"rules", "with_host", "closed"} {
+	for _, place := range []string{"rules", "with_host", "closed", "closed_with_host"} {
 		if _, err := os.Stat(l.places[place].(string)); !os.IsNotExist(err) {
 			t.Errorf("remove leaves %s: %v", l.places[place], err)
 		}
@@ -1398,9 +1442,10 @@ fcntl.ioctl(socket.socket(), 0x8916, struct.pack("16sH2s4s8x", b"eth0", socket.A
 		// Without the address of the endpoint in the two rules for its bridge.
 		{`(?m) ip daddr [0-9.]+ `, egressTry{"", l.runs[0], "tcp", l.lanes[2] + ".1", "8080", "service"}, ""},
 		{`(?m)^\t\tip daddr \S+/[0-9]+ drop\n`, egressTry{"", l.service, "tcp", egressNeighbour, "443", "neighbour"}, ""},
-		{`(?m)^\t\tdrop\n`, egressTry{"", l.service, "tcp", egressInternet, "80", "internet"}, ""},
-		{`(?m)^\t\toifname "lo" .* ct state established accept\n`, egressTry{"", l.another, "tcp", "127.0.0.1", l.health, "cut"}, ""},
-		{`(?m)^\t\toifname "lo" (.* ct state established accept)\n`, egressTry{"", l.machine, "tcp", egressHost, l.health, "service"}, "\t\t$1\n"},
+		// It opens, but has no mark, so nothing more goes out.
+		{`(?m)^\t\tdrop\n`, egressTry{"", l.service, "tcp", egressInternet, "80", "open"}, ""},
+		{`(?m)^\t\toifname "lo" .* accept\n`, egressTry{"", l.another, "tcp", "127.0.0.1", l.health, "cut"}, ""},
+		{`(?m)^\t\toifname "lo" (.* accept)\n`, egressTry{"", l.machine, "tcp", egressHost, l.health, "service"}, "\t\t$1\n"},
 		{`(?m)^\t\tmeta ibrname .* drop\n`, egressTry{"", l.runs[0], "arp", l.address[1], "7000", "0x2"}, ""},
 		// Where the kernel shows the frames of a bridge to the other rules too,
 		// those of the table inet also hold this one.
@@ -1447,7 +1492,7 @@ fcntl.ioctl(socket.socket(), 0x8916, struct.pack("16sH2s4s8x", b"eth0", socket.A
 	}
 
 	// Nor does a connection of another program open something for the service.
-	answers := regexp.MustCompile(`(?m)^\t\toifname "lo" .* ct state established accept\n`)
+	answers := regexp.MustCompile(`(?m)^\t\toifname "lo" .* syn == 0 .* accept\n`)
 	for i, test := range []struct{ rule, want string }{
 		{"", "cut cut cut"},
 		{"\t\tct state established accept\n", "neighbour neighbour host"},
@@ -1516,12 +1561,12 @@ fcntl.ioctl(socket.socket(), 0x8916, struct.pack("16sH2s4s8x", b"eth0", socket.A
 			t.Errorf("a connection to the service from %s: %s, want %s", test.name, got, test.want)
 		}
 	}
-	// What the service itself began meanwhile goes on only to where it may go.
-	anyWay := regexp.MustCompile(` ct direction reply `).ReplaceAll(whole, []byte(" "))
+	// What the service itself began meanwhile does not go on.
+	unmarked := regexp.MustCompile(`(?m)^.* ct mark != [0-9]+ drop\n`).ReplaceAll(whole, nil)
 	for _, test := range []struct {
 		rules      []byte
 		port, want string
-	}{{whole, l.local, "local"}, {whole, l.hostPort, "cut"}, {anyWay, l.hostPort, "host"}} {
+	}{{whole, l.local, "cut"}, {whole, l.hostPort, "cut"}, {unmarked, l.local, "local"}, {unmarked, l.hostPort, "cut"}} {
 		away()
 		began := l.talk(l.service, "open", egressOpened, "127.0.0.1", test.port)
 		load(test.rules)
@@ -1690,6 +1735,8 @@ func (l *egressLab) seesWhatIsWrong() {
 		{"no file for the rules of the host and of the lanes", func() { _ = os.Remove(l.places["with_host"].(string)) }, "problem: " + l.places["with_host"].(string) + " is missing\n"},
 		{"no file for closed lanes", func() { _ = os.Remove(l.places["closed"].(string)) }, "problem: " + l.places["closed"].(string) + " is missing\n"},
 		{"another file for closed lanes", func() { writeFile(t, l.places["closed"].(string), []byte("x"), 0o600) }, "problem: " + l.places["closed"].(string) + " differs from the settings\n"},
+		{"no file for the rules of the host and closed lanes", func() { _ = os.Remove(l.places["closed_with_host"].(string)) }, "problem: " + l.places["closed_with_host"].(string) + " is missing\n"},
+		{"another file for those", func() { writeFile(t, l.places["closed_with_host"].(string), []byte("x"), 0o600) }, "problem: " + l.places["closed_with_host"].(string) + " differs from the settings\n"},
 		{"nothing starts the unit with the host", func() { _ = os.Remove(wanted) }, "problem: " + wanted + " is missing, so the next start of the host does not load the rules; run apply\n"},
 		{"no unit", func() { _ = os.Remove(unit) }, "problem: execution-substrate-egress-lanes.service is missing\n"},
 		{"another unit", func() { writeFile(t, unit, []byte("x"), 0o600) }, "problem: execution-substrate-egress-lanes.service differs from what this tool writes\n"},
@@ -1819,7 +1866,7 @@ func TestEgressLanesHoldWhileNftablesLoadsAsRoot(t *testing.T) {
 	folder := t.TempDir()
 	places := map[string]any{"resolvers": filepath.Join(folder, "resolv.conf")}
 	file := map[string]string{}
-	for place, name := range map[string]string{"rules": "rules.nft", "with_host": "with-host.nft", "closed": "closed.nft", "host_rules": "nftables.conf"} {
+	for place, name := range map[string]string{"rules": "rules.nft", "with_host": "with-host.nft", "closed": "closed.nft", "closed_with_host": "closed-with-host.nft", "host_rules": "nftables.conf"} {
 		file[place] = filepath.Join(folder, name)
 		places[place] = file[place]
 	}
@@ -1837,6 +1884,7 @@ func TestEgressLanesHoldWhileNftablesLoadsAsRoot(t *testing.T) {
 	writeFile(t, file["rules"], []byte(rules), 0o600)
 	writeFile(t, file["with_host"], []byte(render("with-host.nft")), 0o600)
 	writeFile(t, file["closed"], []byte(render("closed.nft")), 0o600)
+	writeFile(t, file["closed_with_host"], []byte(render("closed-with-host.nft")), 0o600)
 	// What systemd runs at a start, a reload and a stop, with the addition.
 	commands := map[string]string{}
 	for line := range strings.Lines(strings.ReplaceAll(egressHostUnit, "/etc/nftables.conf", file["host_rules"]) + render("execution-substrate-egress-lanes.conf")) {
@@ -1959,18 +2007,25 @@ for f in /proc/sys/net/bridge/bridge-nf-call-*; do [ ! -e "$f" ] || echo 0 >"$f"
 			t.Errorf("after the stop: %s", tables)
 		}
 	}
-	// What a restart leaves when one of the two files has a mistake.
-	for _, test := range []struct{ place, want string }{
-		{"rules", "starts: table inet filter table inet es_egress_lanes table bridge es_egress_lanes"},
-		{"host_rules", "fails: table inet es_egress_lanes table bridge es_egress_lanes"},
+	// What a restart leaves when one of the two files has a mistake, or is gone.
+	for _, test := range []struct{ place, mistake, want string }{
+		{"rules", "broken {\n", "starts: table inet filter table inet es_egress_lanes table bridge es_egress_lanes"},
+		{"host_rules", "broken {\n", "fails: table inet es_egress_lanes table bridge es_egress_lanes"},
+		{"rules", "", "starts: table inet filter table inet es_egress_lanes table bridge es_egress_lanes"},
+		{"host_rules", "", "fails: table inet es_egress_lanes table bridge es_egress_lanes"},
 	} {
 		right, err := os.ReadFile(file[test.place])
 		if err != nil {
 			t.Fatal(err)
 		}
 		l.run(host[0], append(host[1:4:4], "/bin/sh", "-c", start)...)
-		writeFile(t, file[test.place], append(right[:len(right):len(right)], "broken {\n"...), 0o600)
+		writeFile(t, file[test.place], append(right[:len(right):len(right)], test.mistake...), 0o600)
 		_ = hostCommand(host[0], append(host[1:4:4], "/bin/sh", "-c", stop)...).Run()
+		if test.mistake == "" {
+			if err := os.Remove(file[test.place]); err != nil {
+				t.Fatal(err)
+			}
+		}
 		got := "starts:"
 		if hostCommand(host[0], append(host[1:4:4], "/bin/sh", "-c", start)...).Run() != nil {
 			got = "fails:"
@@ -1979,7 +2034,7 @@ for f in /proc/sys/net/bridge/bridge-nf-call-*; do [ ! -e "$f" ] || echo 0 >"$f"
 			got += " " + strings.TrimSpace(table)
 		}
 		if got != test.want {
-			t.Errorf("with a mistake in %s, a restart %s, want %s", file[test.place], got, test.want)
+			t.Errorf("with %q added to %s, or without that file, a restart %s, want %s", test.mistake, file[test.place], got, test.want)
 		}
 		writeFile(t, file[test.place], right, 0o600)
 	}
@@ -2004,6 +2059,186 @@ for f in /proc/sys/net/bridge/bridge-nf-call-*; do [ ! -e "$f" ] || echo 0 >"$f"
 			if count != "0" {
 				t.Errorf("when the rules do not load at a start of %s, %s packets went from %s", unit.name, count, names[i])
 			}
+		}
+	}
+}
+
+// egressEnd is one end of a connection. Once it is told to, it takes its steps:
+// it hears something, stays until the other end has gone, or says the word. Then
+// it closes its end, and prints what it heard.
+const egressEnd = `
+import socket, sys
+if sys.argv[1] == "takes":
+    listener = socket.create_server((sys.argv[2], int(sys.argv[3])))
+    print("ready", flush=True)
+    s, _ = listener.accept()
+else:
+    s = socket.create_connection((sys.argv[2], int(sys.argv[3])), 5)
+    print("ready", flush=True)
+sys.stdin.readline()
+heard = "nothing"
+for step in sys.argv[4:]:
+    s.settimeout(10 if step == "stay" else 3)
+    try:
+        if step == "hear": heard = s.recv(64).decode() or "nothing"
+        elif step == "stay":
+            while s.recv(64): pass
+        else: s.sendall(step.encode())
+    except OSError: pass
+s.close()
+print(heard)
+`
+
+// egressFromPort asks from a port of its own and says what came back.
+const egressFromPort = `
+import socket, sys
+kind, port, address, to = sys.argv[1:]
+s = socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_DGRAM if kind == "udp" else socket.SOCK_STREAM)
+s.bind(("", int(port)))
+s.settimeout(2)
+try:
+    s.connect((address, int(to)))
+    s.sendall(b"x")
+    print(s.recv(64).decode() or "cut")
+except OSError: print("cut")
+`
+
+// The service answers the programs of the host and nobody else, and no
+// connection that began without the rules carries anything of it. On this host
+// only the rules make the kernel keep its list of connections, so the list goes
+// when they go.
+func TestEgressLanesKnowWhoOpenedAConnectionAsRoot(t *testing.T) {
+	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
+		t.Skip("needs root on Linux, with nftables")
+	}
+	folder := t.TempDir()
+	resolvers := filepath.Join(folder, "resolv.conf")
+	writeFile(t, resolvers, []byte("nameserver "+egressInternet+"\nnameserver "+egressInternet6+"\n"), 0o600)
+	whole, stderr, code := egressLanes(t, map[string]any{"resolvers": resolvers}, egressLanesSettings, "render", "rules.nft")
+	if code != 0 {
+		t.Fatal(stderr)
+	}
+	l := &egressLab{t: t, id: fmt.Sprintf("egk%d", os.Getpid())}
+	host, machine := []string{"ip", "netns", "exec", l.id}, []string{"ip", "netns", "exec", l.id + "b"}
+	for _, space := range [][]string{host, machine} {
+		l.run("ip", "netns", "add", space[3])
+		t.Cleanup(func() { _ = hostCommand("ip", "netns", "delete", space[3]).Run() })
+		l.run("ip", "-n", space[3], "link", "set", "lo", "up")
+	}
+	l.run("ip", "-n", l.id, "link", "add", "uplink", "type", "veth", "peer", "name", "uplink", "netns", machine[3])
+	l.run("ip", "-n", l.id, "address", "add", egressHost+"/30", "dev", "uplink")
+	l.run("ip", "-n", machine[3], "address", "add", egressInternet+"/30", "dev", "uplink")
+	hosts := []string{egressHost}
+	if hostCommand("ip", "-n", l.id, "address", "add", egressHost6+"/126", "dev", "uplink", "nodad").Run() == nil {
+		l.run("ip", "-n", machine[3], "address", "add", egressInternet6+"/126", "dev", "uplink", "nodad")
+		hosts = append(hosts, egressHost6)
+	} else {
+		t.Log("this host has no IPv6, so nothing is tried with it")
+	}
+	l.run("ip", "-n", l.id, "link", "set", "uplink", "up")
+	l.run("ip", "-n", machine[3], "link", "set", "uplink", "up")
+
+	as := func(account string) []string {
+		return append(host[:4:4], "setpriv", "--reuid", account, "--regid", account, "--clear-groups")
+	}
+	service, another := as("1"), as("2")
+	load := func(rules string) {
+		t.Helper()
+		file := filepath.Join(folder, "rules.nft")
+		writeFile(t, file, []byte(rules), 0o600)
+		l.run(host[0], append(host[1:4:4], "/usr/sbin/nft", "-f", file)...)
+	}
+	without := func(rules string, patterns ...string) string {
+		t.Helper()
+		for _, pattern := range patterns {
+			rule := regexp.MustCompile(pattern)
+			if !rule.MatchString(rules) {
+				t.Fatalf("no rule is like %s", pattern)
+			}
+			rules = rule.ReplaceAllString(rules, "")
+		}
+		return rules
+	}
+	// Two rules hold that a connection began as it has to, and the two together
+	// hold that nobody else gets an answer.
+	const began, unmarked = ` ct direction original`, `(?m)^\t\ttcp flags & \(syn \| ack\) != syn ct mark != [0-9]+ drop\n`
+
+	// Another machine can ask from the port of a server that the service may ask
+	// itself, and the resolver is such a machine.
+	anybody := without(whole, began, unmarked)
+	for i, host := range hosts {
+		for round, rules := range []string{whole, anybody} {
+			// Each round asks at a port of its own, where no earlier try is left.
+			to := fmt.Sprint(9000 + 10*i + round)
+			l.serve(0, service, []string{"0.0.0.0", "::"}[i], to, "service")
+			load(rules)
+			for _, ask := range []struct{ kind, port, whole, anybody string }{
+				{"tcp", "443", "cut", "service"}, {"tcp", "53", "cut", "service"}, {"udp", "53", "cut", "service"},
+				{"tcp", "5000", "cut", "cut"}, {"udp", "443", "cut", "cut"},
+			} {
+				want := []string{ask.whole, ask.anybody}[round]
+				if got := l.run(machine[0], append(machine[1:4:4], "/usr/bin/python3", "-I", "-c", egressFromPort, ask.kind, ask.port, host, to)...); got != want {
+					t.Errorf("another machine from its port %s to %s, %s, in round %d: %s, want %s", ask.port, host, ask.kind, round, got, want)
+				}
+			}
+			for _, address := range []string{host, []string{"127.0.0.1", "::1"}[i]} {
+				if got := l.ask(another, "tcp", address, to); got != "service" {
+					t.Errorf("a program of the host to %s in round %d: %s, want service", address, round, got)
+				}
+			}
+		}
+	}
+
+	// The service on a connection with another program of the host. Either of them
+	// began it, with the rules or without, and either speaks first. 8445 is a port
+	// that the settings name.
+	reply := regexp.MustCompile(`(?m)^(\t\toifname "lo" )tcp flags & syn == 0 (ct direction reply )ct mark [0-9]+ accept\n`)
+	anyReply := reply.ReplaceAllString(without(whole, unmarked), "${1}${2}accept\n")
+	for _, test := range []struct {
+		rules, begins, port   string
+		byService             bool
+		service, other, heard string
+	}{
+		{"the rules", "without rules", "7000", true, "hear secret stay", "hello hear", "nothing"},
+		{"the rules", "without rules", "7000", true, "secret stay", "hear", "nothing"},
+		{"the rules", "without rules", "8445", true, "hear secret stay", "hello hear", "nothing"},
+		{"the rules", "without rules", "8445", true, "secret stay", "hear", "nothing"},
+		{"the rules", "without rules", "9100", false, "hear secret stay", "hello hear", "nothing"},
+		{"the rules", "without rules", "9100", false, "secret stay", "hear", "nothing"},
+		// The same rules are loaded again meanwhile.
+		{"the rules", "with them", "8445", true, "hear secret stay", "hello hear", "secret"},
+		{"the rules", "with them", "8445", true, "secret stay", "hear", "secret"},
+		{"the rules", "with them", "9100", false, "hear secret stay", "hello hear", "secret"},
+		// What is left to send when the service closes its end has no account.
+		{"the rules", "without rules", "7000", true, "secret", "hear", "secret"},
+		{"rules that let each answer out", "without rules", "7000", true, "hear secret stay", "hello hear", "secret"},
+		{"rules that ask for no mark", "without rules", "8445", true, "secret stay", "hear", "secret"},
+	} {
+		rules := map[string]string{"the rules": whole, "rules that let each answer out": anyReply, "rules that ask for no mark": without(whole, unmarked)}[test.rules]
+		if test.begins == "without rules" {
+			l.run(host[0], append(host[1:4:4], "/usr/sbin/nft", "flush", "ruleset")...)
+		} else {
+			load(rules)
+		}
+		ends := []struct {
+			as    []string
+			steps string
+		}{{another, test.other}, {service, test.service}}
+		if !test.byService {
+			slices.Reverse(ends)
+		}
+		takes := l.talk(ends[0].as, "ready", egressEnd, append([]string{"takes", "127.0.0.1", test.port}, strings.Fields(ends[0].steps)...)...)
+		opens := l.talk(ends[1].as, "ready", egressEnd, append([]string{"opens", "127.0.0.1", test.port}, strings.Fields(ends[1].steps)...)...)
+		load(rules)
+		opened := make(chan string)
+		go func() { opened <- opens() }()
+		heard := []string{takes(), <-opened}
+		if !test.byService {
+			slices.Reverse(heard)
+		}
+		if heard[0] != test.heard {
+			t.Errorf("with %s, on a connection to port %s that began %s, the service did %q, and the other program, which did %q, heard %s, want %s",
+				test.rules, test.port, test.begins, test.service, test.other, heard[0], test.heard)
 		}
 	}
 }

@@ -101,10 +101,12 @@ table inet es_egress_lanes {
 		meta skuid 300000 goto service_300000
 	}
 	chain service_1 {
-		oifname "lo" meta l4proto tcp ct direction reply ct state established accept
-		ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept
-		ip6 daddr 2001:db8::53 meta l4proto { tcp, udp } th dport 53 accept
-		ip daddr 127.0.0.1 tcp dport { 8200, 8445 } accept
+		oifname "lo" tcp flags & (syn | ack) == (syn | ack) ct direction reply ct mark set 1 accept
+		oifname "lo" tcp flags & syn == 0 ct direction reply ct mark 1 accept
+		tcp flags & (syn | ack) != syn ct mark != 1 drop
+		ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 ct direction original ct mark set 1 accept
+		ip6 daddr 2001:db8::53 meta l4proto { tcp, udp } th dport 53 ct direction original ct mark set 1 accept
+		ip daddr 127.0.0.1 tcp dport { 8200, 8445 } ct direction original ct mark set 1 accept
 		ip daddr 0.0.0.0/8 drop
 		ip daddr 10.0.0.0/8 drop
 		ip daddr 100.64.0.0/10 drop
@@ -125,13 +127,15 @@ table inet es_egress_lanes {
 		ip6 daddr 2001:db8::/32 drop
 		ip6 daddr 2002::/16 drop
 		ip6 daddr 3fff::/20 drop
-		tcp dport 443 accept
+		tcp dport 443 ct direction original ct mark set 1 accept
 		drop
 	}
 	chain service_300000 {
-		oifname "lo" meta l4proto tcp ct direction reply ct state established accept
-		ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept
-		ip6 daddr 2001:db8::53 meta l4proto { tcp, udp } th dport 53 accept
+		oifname "lo" tcp flags & (syn | ack) == (syn | ack) ct direction reply ct mark set 300000 accept
+		oifname "lo" tcp flags & syn == 0 ct direction reply ct mark 300000 accept
+		tcp flags & (syn | ack) != syn ct mark != 300000 drop
+		ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 ct direction original ct mark set 300000 accept
+		ip6 daddr 2001:db8::53 meta l4proto { tcp, udp } th dport 53 ct direction original ct mark set 300000 accept
 		ip daddr 0.0.0.0/8 drop
 		ip daddr 10.0.0.0/8 drop
 		ip daddr 100.64.0.0/10 drop
@@ -152,7 +156,7 @@ table inet es_egress_lanes {
 		ip6 daddr 2001:db8::/32 drop
 		ip6 daddr 2002::/16 drop
 		ip6 daddr 3fff::/20 drop
-		tcp dport 443 accept
+		tcp dport 443 ct direction original ct mark set 300000 accept
 		drop
 	}
 }
