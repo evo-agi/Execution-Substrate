@@ -24,13 +24,30 @@ type resolvedLane struct {
 	endpoint netip.AddrPort
 	// addon and scope are empty when the endpoint is no add-on.
 	addon, scope string
-	variables    []esconfig.LaneVariable
+	// environment holds the variables that the lane sets in a run, as they go
+	// into its job. runIdentity says that the run gets its identity, which one
+	// of them then names.
+	environment map[string]string
+	runIdentity bool
+	// network is the host's name for the lane's network, from readyLane.
+	network string
 }
 
 func (l resolvedLane) selected() bool { return l.name != "" }
 
+// networkModeNone gives a run no network at all.
+const networkModeNone = "none"
+
+// networkMode is the network of a run: its lane's own, or none at all.
+func (l resolvedLane) networkMode() string {
+	if !l.selected() || l.network == "" {
+		return networkModeNone
+	}
+	return l.network
+}
+
 func copyResolvedLane(lane resolvedLane) resolvedLane {
-	lane.variables = append([]esconfig.LaneVariable(nil), lane.variables...)
+	lane.environment = copyStringMap(lane.environment)
 	return lane
 }
 
@@ -44,7 +61,7 @@ func (s *Service) resolveLane(name string, environment map[string]string) (resol
 	if !ok {
 		return resolvedLane{}, networkAccessNotGrantedError()
 	}
-	lane := resolvedLane{name: configured.Name, variables: configured.Variables}
+	lane := resolvedLane{name: configured.Name, environment: map[string]string{}}
 	switch endpoint := configured.Endpoint.(type) {
 	case esconfig.AddonEndpoint:
 		lane.endpoint, lane.addon, lane.scope = endpoint.Address, endpoint.Name, endpoint.Scope
@@ -53,54 +70,55 @@ func (s *Service) resolveLane(name string, environment map[string]string) (resol
 	default:
 		return resolvedLane{}, networkAccessNotGrantedError()
 	}
-	for _, variable := range lane.variables {
-		key := laneVariableName(variable)
+	for _, variable := range configured.Variables {
+		var key string
+		switch variable := variable.(type) {
+		case esconfig.StaticVariable:
+			key = variable.Name
+			lane.environment[key] = variable.Value
+		case esconfig.RunIdentityVariable:
+			key = variable.Name
+			lane.environment[key] = runIdentityReference
+			lane.runIdentity = true
+		}
 		if _, set := environment[key]; set {
 			return resolvedLane{}, quotingRequestError(codeInvalidRequest, "environment key is set by the egress lane of this run: leave it out", ": "+key, "")
 		}
 	}
-	return copyResolvedLane(lane), nil
+	return lane, nil
 }
 
-func laneVariableName(variable esconfig.LaneVariable) string {
-	switch variable := variable.(type) {
-	case esconfig.StaticVariable:
-		return variable.Name
-	case esconfig.RunIdentityVariable:
-		return variable.Name
-	}
-	return ""
-}
-
-// readyLane asks whether a run may start on lane now, and returns the network to
-// which the run has to be attached. It asks anew for each run: first the host,
-// whether the lane is in place, and then the add-on, whether it could serve one
-// more run. The caller learns which of the two was not ready, and ES's log why.
-func (s *Service) readyLane(ctx context.Context, lane resolvedLane) (string, *Error) {
+// readyLane asks whether a run may start on lane now, and returns the lane with
+// the network to which the run has to be attached. It asks anew for each run:
+// first the host, whether the lane is in place, and then the add-on, whether it
+// could serve one more run. The caller learns which of the two was not ready,
+// and ES's log why.
+func (s *Service) readyLane(ctx context.Context, lane resolvedLane) (resolvedLane, *Error) {
 	if !lane.selected() {
-		return "", nil
+		return lane, nil
 	}
 	network, err := s.laneState.Network(ctx, lane.endpoint)
 	if err != nil {
 		log.Printf("es admission: egress lane %s: %v", lane.name, err)
-		return "", &Error{
+		return resolvedLane{}, &Error{
 			Status:  http.StatusServiceUnavailable,
 			Code:    codeEgressLaneUnavailable,
 			Message: "egress lane " + lane.name + " is not in place",
 		}
 	}
+	lane.network = network
 	if lane.addon == "" {
-		return network, nil
+		return lane, nil
 	}
 	if err := s.addonReady(ctx, lane.addon); err != nil {
 		log.Printf("es admission: egress lane %s: %v", lane.name, err)
-		return "", &Error{
+		return resolvedLane{}, &Error{
 			Status:  http.StatusServiceUnavailable,
 			Code:    codeAddonUnavailable,
 			Message: "add-on " + lane.addon + " is not ready",
 		}
 	}
-	return network, nil
+	return lane, nil
 }
 
 // laneState is what lanestate.Client does.

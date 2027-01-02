@@ -1328,6 +1328,7 @@ func TestEveryMessageThatIsNotFixedIsKnown(t *testing.T) {
 			`quotingRequestError(quoted): ": %q" of key`,
 			`quotingRequestError(quoted): ": " + key`,
 			`quotingRequestError(quoted): ": " + key`,
+			`quotingRequestError(quoted): ": " + key`,
 			`quotingRequestError(quoted): ": " + mount.TargetPath`,
 			`quotingRequestError(quoted): " " + key`,
 			// A status number of a dependency's answer.
@@ -1340,6 +1341,9 @@ func TestEveryMessageThatIsNotFixedIsKnown(t *testing.T) {
 			// The name of a field, and a limit of ES or of its owner.
 			`aboveRunLimitError: "%s must be at most %d" of field`,
 			`resourceLimitExceededError: "%s is above the owner's maximum for runtime profile agent/v1: ask for at most %d" of field, maximum`,
+			// The name of a lane or of an add-on, which the owner gave it.
+			`readyLane: "egress lane " + lane.name + " is not in place"`,
+			`readyLane: "add-on " + lane.addon + " is not ready"`,
 			// Why a log may have parts missing: one of two fixed texts, and no
 			// answer to a prepare or a submit.
 			`logsIncompleteError: reason + ": ask again with ?allow_incomplete=true to get what is there"`,

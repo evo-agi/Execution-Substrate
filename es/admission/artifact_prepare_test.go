@@ -117,7 +117,7 @@ func TestFetchArtifactEvidenceBlobReturnsEvidencePayloadAndMapsFailure(t *testin
 }
 
 func TestPrepareArtifactFromDiscoveryValidatesRequestBindingAndReturnsPreparedArtifact(t *testing.T) {
-	fixture := newPreparedArtifactFixture(t)
+	fixture := newPreparedArtifactFixture(t).withNetworkAccess(t)
 	service := fixture.service()
 	req := fixture.prepareRequest()
 

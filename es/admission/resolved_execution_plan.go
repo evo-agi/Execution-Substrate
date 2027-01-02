@@ -249,14 +249,12 @@ type resolvedRunProjection struct {
 	// submitter is the run's submitter: the caller of the Submit, or the
 	// bound caller of a private delivery (contracts section 4, run
 	// submitter).
-	submitter      grantcaller.Caller
-	layout         executionPackageLayout
-	runtimeCommand resolvedRuntimeCommand
-	runtimeImage   string
-	environment    map[string]string
-	mounts         []resolvedMountPlan
-	// networkMode is networkModeNone until attachTo names the network of the
-	// run's lane.
+	submitter          grantcaller.Caller
+	layout             executionPackageLayout
+	runtimeCommand     resolvedRuntimeCommand
+	runtimeImage       string
+	environment        map[string]string
+	mounts             []resolvedMountPlan
 	networkMode        string
 	lane               resolvedLane
 	resources          resolvedTaskResources
@@ -587,6 +585,13 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 		}
 	}
 
+	// The last question, because nothing may change a plan once it is made. A
+	// run that does not start leaves nothing behind: its admit comes later.
+	lane, laneErr := s.readyLane(ctx, prepared.lane)
+	if laneErr != nil {
+		return resolvedExecution{}, laneErr
+	}
+
 	profile := resolvedRuntimeProfile{
 		name:  runtimeProfile.name,
 		image: strings.TrimSpace(runtimeProfile.image),
@@ -638,7 +643,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 		semanticEnvironment:      semanticEnvironment,
 		mounts:                   mountPlans,
 		networkAccess:            prepared.artifact.networkAccess,
-		lane:                     prepared.lane,
+		lane:                     lane,
 		authority:                authority,
 		runtimeSupportDigest:     runtimeSupportDigest,
 		runtimeIdentityTmpfsSize: runtimeIdentityTmpfsSize,
@@ -869,7 +874,7 @@ func newResolvedRunProjection(plan resolvedExecutionPlan, host hostMaterializati
 		runtimeImage:       plan.runtimeProfile.image,
 		environment:        environment,
 		mounts:             copyResolvedMountPlans(plan.mounts),
-		networkMode:        networkModeNone,
+		networkMode:        plan.lane.networkMode(),
 		lane:               copyResolvedLane(plan.lane),
 		resources:          plan.resources,
 		runtimeMountInputs: mountInputs,
@@ -879,17 +884,6 @@ func newResolvedRunProjection(plan resolvedExecutionPlan, host hostMaterializati
 		derivationDigest:   plan.derivationSpecDigest,
 		outputID:           plan.outputID,
 		authorityHandoff:   authority,
-	}
-}
-
-// networkModeNone gives a run no network at all.
-const networkModeNone = "none"
-
-// attachTo puts a run that has a lane on network, the lane's own. A run without
-// a lane keeps no network, whatever network says.
-func (run *resolvedRunProjection) attachTo(network string) {
-	if run.lane.selected() && network != "" {
-		run.networkMode = network
 	}
 }
 

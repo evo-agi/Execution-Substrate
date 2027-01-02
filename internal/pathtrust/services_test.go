@@ -573,6 +573,13 @@ var noPath = strings.Fields(`
 	admission_policy.configured_static_script_literal_deny.entries.input_class
 	admission_policy.configured_static_script_literal_deny.entries.literal
 	admission_policy.configured_static_script_literal_deny.mode
+	admission_policy.workload_grants.egress_lanes.endpoints.address
+	admission_policy.workload_grants.egress_lanes.endpoints.name
+	admission_policy.workload_grants.egress_lanes.endpoints.scope
+	admission_policy.workload_grants.egress_lanes.endpoints.type
+	admission_policy.workload_grants.egress_lanes.env.name
+	admission_policy.workload_grants.egress_lanes.env.type
+	admission_policy.workload_grants.egress_lanes.env.value
 	admission_policy.workload_grants.egress_lanes.name
 	admission_policy.workload_grants.rules.artifact_type
 	admission_policy.workload_grants.rules.caller_principal

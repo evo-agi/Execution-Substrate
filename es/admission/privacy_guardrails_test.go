@@ -291,6 +291,7 @@ func TestPreparedAdmissionLocalStructure(t *testing.T) {
 		"admittedRequest",
 		"result",
 		"artifact",
+		"lane",
 		"workloadVaultPlan",
 		"workloadZoneVaultConfigRef",
 		"trustModel",

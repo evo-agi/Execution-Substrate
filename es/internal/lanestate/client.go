@@ -67,7 +67,7 @@ func (c *Client) Network(ctx context.Context, endpoint netip.AddrPort) (string, 
 func (c *Client) network(ctx context.Context, endpoint netip.AddrPort) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	connection, err := (&net.Dialer{}).DialContext(ctx, "unix", c.socket)
+	connection, err := (&net.Dialer{Timeout: c.timeout}).DialContext(ctx, "unix", c.socket)
 	if err != nil {
 		return "", err
 	}

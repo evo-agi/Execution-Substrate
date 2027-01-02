@@ -1198,10 +1198,10 @@ func validatePlanStructInventories(sources map[string]string) error {
 			"privateExecutionValue", "artifactDigest:string", "verifiedArtifactDigest:string", "payloadDigest:string", "targetPath:string", "readOnly:bool",
 		},
 		"resolvedPlanFacts": {
-			"privateExecutionValue", "requestSchemaVersion:string", "invocationSchemaVersion:string", "mode:ExecutionMode", "timeoutSeconds:int", "resources:resolvedTaskResources", "runtimeProfile:resolvedRuntimeProfile", "artifactDigest:string", "payloadDigest:string", "derivationSpecDigest:string", "outputID:string", "runtimeCommand:resolvedRuntimeCommand", "semanticEnvironment:map[string]string", "mounts:[]resolvedMountPlan", "networkAccess:bool", "authority:resolvedAuthorityPlan", "runtimeSupportDigest:string", "runtimeIdentityTmpfsSize:int64", "jobEnvelope:resolvedJobEnvelope",
+			"privateExecutionValue", "requestSchemaVersion:string", "invocationSchemaVersion:string", "mode:ExecutionMode", "timeoutSeconds:int", "resources:resolvedTaskResources", "runtimeProfile:resolvedRuntimeProfile", "artifactDigest:string", "payloadDigest:string", "derivationSpecDigest:string", "outputID:string", "runtimeCommand:resolvedRuntimeCommand", "semanticEnvironment:map[string]string", "mounts:[]resolvedMountPlan", "networkAccess:bool", "lane:resolvedLane", "authority:resolvedAuthorityPlan", "runtimeSupportDigest:string", "runtimeIdentityTmpfsSize:int64", "jobEnvelope:resolvedJobEnvelope",
 		},
 		"resolvedExecutionPlan": {
-			"privateExecutionValue", "requestSchemaVersion:string", "invocationSchemaVersion:string", "mode:ExecutionMode", "timeoutSeconds:int", "resources:resolvedTaskResources", "runtimeProfile:resolvedRuntimeProfile", "artifactDigest:string", "payloadDigest:string", "derivationSpecDigest:string", "outputID:string", "runtimeCommand:resolvedRuntimeCommand", "semanticEnvironment:map[string]string", "mounts:[]resolvedMountPlan", "networkAccess:bool", "authority:resolvedAuthorityPlan", "runtimeSupportDigest:string", "runtimeIdentityTmpfsSize:int64", "jobEnvelope:resolvedJobEnvelope",
+			"privateExecutionValue", "requestSchemaVersion:string", "invocationSchemaVersion:string", "mode:ExecutionMode", "timeoutSeconds:int", "resources:resolvedTaskResources", "runtimeProfile:resolvedRuntimeProfile", "artifactDigest:string", "payloadDigest:string", "derivationSpecDigest:string", "outputID:string", "runtimeCommand:resolvedRuntimeCommand", "semanticEnvironment:map[string]string", "mounts:[]resolvedMountPlan", "networkAccess:bool", "lane:resolvedLane", "authority:resolvedAuthorityPlan", "runtimeSupportDigest:string", "runtimeIdentityTmpfsSize:int64", "jobEnvelope:resolvedJobEnvelope",
 		},
 		"resolvedMaterialFacts": {
 			"privateExecutionValue", "payloadBytes:[]byte", "runtimeSupportBytes:[]byte", "mounts:[]validatedMountArchive", "trust:resolvedTrustMaterial",
@@ -1216,10 +1216,10 @@ func validatePlanStructInventories(sources map[string]string) error {
 			"privateExecutionValue", "stagingRootDir:string", "resultsRootDir:string", "spireSourceDir:string", "datacenter:string",
 		},
 		"resolvedRunProjection": {
-			"privateExecutionValue", "runID:string", "jobID:string", "submitter:grantcaller.Caller", "layout:executionPackageLayout", "runtimeCommand:resolvedRuntimeCommand", "runtimeImage:string", "environment:map[string]string", "mounts:[]resolvedMountPlan", "networkMode:string", "resources:resolvedTaskResources", "runtimeMountInputs:resolvedRuntimeMountInputs", "jobEnvelope:resolvedJobEnvelope", "datacenters:[]string", "artifactDigest:string", "derivationDigest:string", "outputID:string", "authorityHandoff:executionAuthorityHandoffProjection",
+			"privateExecutionValue", "runID:string", "jobID:string", "submitter:grantcaller.Caller", "layout:executionPackageLayout", "runtimeCommand:resolvedRuntimeCommand", "runtimeImage:string", "environment:map[string]string", "mounts:[]resolvedMountPlan", "networkMode:string", "lane:resolvedLane", "resources:resolvedTaskResources", "runtimeMountInputs:resolvedRuntimeMountInputs", "jobEnvelope:resolvedJobEnvelope", "datacenters:[]string", "artifactDigest:string", "derivationDigest:string", "outputID:string", "authorityHandoff:executionAuthorityHandoffProjection",
 		},
 		"resolvedNomadJobProjection": {
-			"privateExecutionValue", "runID:string", "jobID:string", "submitter:grantcaller.Caller", "layout:executionPackageLayout", "runtimeCommand:resolvedRuntimeCommand", "runtimeImage:string", "environment:map[string]string", "stagedMounts:[]stagedRuntimeMount", "networkMode:string", "resources:resolvedTaskResources", "runtimeMountInputs:resolvedRuntimeMountInputs", "jobEnvelope:resolvedJobEnvelope", "datacenters:[]string", "artifactDigest:string", "mountArtifactDigests:string", "derivationDigest:string", "outputID:string", "authorityMetadata:executionAuthorityMetadataProjection",
+			"privateExecutionValue", "runID:string", "jobID:string", "submitter:grantcaller.Caller", "layout:executionPackageLayout", "runtimeCommand:resolvedRuntimeCommand", "runtimeImage:string", "environment:map[string]string", "stagedMounts:[]stagedRuntimeMount", "networkMode:string", "lane:resolvedLane", "resources:resolvedTaskResources", "runtimeMountInputs:resolvedRuntimeMountInputs", "jobEnvelope:resolvedJobEnvelope", "datacenters:[]string", "artifactDigest:string", "mountArtifactDigests:string", "derivationDigest:string", "outputID:string", "authorityMetadata:executionAuthorityMetadataProjection",
 		},
 	}
 	got := make(map[string][]string, len(want))
@@ -2609,10 +2609,11 @@ func TestExecutionSubstrateProductionHasNoA3LeaseRegistryOrPoisonDesign(t *testi
 		t.Fatalf("production synchronization-field inventory changed: got %v want %v", synchronizationFields, wantSynchronizationFields)
 	}
 	wantHeldStageReferences := []string{
-		// NewService fills addonClients and nothing changes it afterwards.
-		// This map is what brings the two references to Service,
-		// Service.trustModelOwner and handoffOwner.service, onto this list.
+		// NewService fills these two and nothing changes them afterwards.
+		// They bring the two references to Service, Service.trustModelOwner
+		// and handoffOwner.service, onto this list.
 		"execution-substrate/es/admission:Service.addonClients:map[string]*addon.Client",
+		"execution-substrate/es/admission:Service.egressLanes:map[string]config.EgressLane",
 		"execution-substrate/es/admission:Service.trustModelOwner:*admission.Service",
 		"execution-substrate/es/admission:handoffOwner.service:*admission.Service",
 		"execution-substrate/es/admission:handoffOwner.stage:*admission.stagingCustody",
@@ -2625,11 +2626,9 @@ func TestExecutionSubstrateProductionHasNoA3LeaseRegistryOrPoisonDesign(t *testi
 	// (.docs/execution_lifecycle/es_execution_admission_model.md, section 7.4).
 	wantMapsBesideSynchronization := append(wantHeldStageReferences,
 		// The runs whose handoff is being stored, so that each has one write, and
-		// the fields that lead to them, two of them through their Service.
+		// the fields that lead to them.
 		"execution-substrate/es/admission:Service.handoffs:admission.runHandoffs",
-		"execution-substrate/es/admission:Service.trustModelOwner:*admission.Service",
 		"execution-substrate/es/admission:decision.handoffs:*admission.runHandoffs",
-		"execution-substrate/es/admission:handoffOwner.service:*admission.Service",
 		"execution-substrate/es/admission:runHandoffs.waiting:map[string]bool",
 		"execution-substrate/es/controlstate:sqliteStore.entriesOf:map[string]int64",
 		// The run records as the database has them, read each time it is opened.
@@ -8836,6 +8835,9 @@ es/admission/executionpackage.go:executionPackageLayout.stagePayload
 es/admission/executionpackage.go:executionPackageLayout.stageWorkloadVaultTrustMaterial
 es/admission/executionpackage.go:materializeExecutionInputs
 es/admission/executionpackage.go:newExecutionPackageLayoutFromHost
+es/admission/lane.go:copyResolvedLane
+es/admission/lane.go:resolvedLane.networkMode
+es/admission/lane.go:resolvedLane.selected
 es/admission/lifecycle.go:nomadUnavailableError
 es/admission/mounts.go:materializeValidatedMountEntries
 es/admission/mounts.go:materializeValidatedRuntimeMounts
@@ -8913,6 +8915,7 @@ es/admission/staging_custody_darwin.go:platformOpenAtNoFollow
 es/admission/staging_custody_darwin.go:platformStatSnapshotStable
 es/admission/submit.go:Service.Submit#post-freeze
 es/admission/submit.go:applyAgentContainer
+es/admission/submit.go:applyLane
 es/admission/submit.go:buildNomadJobSpec
 es/admission/submit.go:nomadClient.submitJob
 es/admission/submit.go:nomadTaskMeta
@@ -8961,6 +8964,7 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Write 1
 io/fs:(io/fs.FileMode).Perm 8
 io:io.ReadAll 1
 log:log.Printf 5
+maps:maps.Copy 1
 net/http:(*net/http.Client).Do 3
 net/http:(net/http.Header).Set 3
 net/http:net/http.NewRequestWithContext 3
@@ -9130,6 +9134,7 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Write 1
 io/fs:(io/fs.FileMode).Perm 8
 io:io.ReadAll 1
 log:log.Printf 5
+maps:maps.Copy 1
 net/http:(*net/http.Client).Do 3
 net/http:(net/http.Header).Set 3
 net/http:net/http.NewRequestWithContext 3

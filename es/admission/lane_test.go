@@ -340,18 +340,19 @@ func TestASubmitThatEndsDuringTheQuestionAboutItsLaneStartsNoRun(t *testing.T) {
 	assertDirectoryEmpty(t, run.stagingRoot)
 }
 
-// A run has a network only through attachTo, which gives it to a run with a lane.
-func TestOnlyAttachToGivesARunANetwork(t *testing.T) {
+// A run has a network only from its lane, as the plan holds it. Nothing names
+// another one afterwards.
+func TestOnlyItsLaneGivesARunANetwork(t *testing.T) {
 	endpoint := netip.MustParseAddrPort(testLaneEndpoint)
 	for _, test := range []struct {
-		lane    resolvedLane
-		network string
-		want    string
+		lane resolvedLane
+		want string
 	}{
-		{resolvedLane{name: testLane, endpoint: endpoint}, testLaneNetwork, testLaneNetwork},
-		{resolvedLane{name: testLane, endpoint: endpoint}, "", "none"},
-		{resolvedLane{}, testLaneNetwork, "none"},
-		{resolvedLane{endpoint: endpoint}, testLaneNetwork, "none"},
+		{resolvedLane{name: testLane, endpoint: endpoint, network: testLaneNetwork}, testLaneNetwork},
+		{resolvedLane{name: testLane, endpoint: endpoint}, "none"},
+		{resolvedLane{network: testLaneNetwork}, "none"},
+		{resolvedLane{endpoint: endpoint, network: testLaneNetwork}, "none"},
+		{resolvedLane{}, "none"},
 	} {
 		plan := newResolvedExecutionPlan(resolvedPlanFacts{networkAccess: true, lane: test.lane, jobEnvelope: defaultResolvedJobEnvelope()})
 		locator, err := resolveExecutionLocator("run-0123456789abcdef")
@@ -359,12 +360,8 @@ func TestOnlyAttachToGivesARunANetwork(t *testing.T) {
 			t.Fatal(err)
 		}
 		run := newResolvedRunProjection(plan, hostMaterializationContext{}, grantCaller(testGrantCaller), locator)
-		if run.networkMode != "none" {
-			t.Errorf("lane %q: network %q before attachTo", test.lane.name, run.networkMode)
-		}
-		run.attachTo(test.network)
 		if run.networkMode != test.want {
-			t.Errorf("lane %q attached to %q: network %q, want %q", test.lane.name, test.network, run.networkMode, test.want)
+			t.Errorf("lane %q on %q: network %q, want %q", test.lane.name, test.lane.network, run.networkMode, test.want)
 		}
 	}
 
@@ -406,10 +403,9 @@ func TestOnlyAttachToGivesARunANetwork(t *testing.T) {
 	}
 	slices.Sort(written)
 	want := []string{
-		"attachTo sets it to network",
 		"buildNomadJobSpec names network_mode",
 		"buildNomadJobSpec writes network_mode: projection.networkMode",
-		"newResolvedRunProjection writes networkMode: networkModeNone",
+		"newResolvedRunProjection writes networkMode: plan.lane.networkMode()",
 		"nomadJobProjection writes networkMode: run.networkMode",
 	}
 	if !slices.Equal(written, want) {

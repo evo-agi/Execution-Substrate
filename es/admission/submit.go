@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -69,15 +70,6 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (_ SubmitResul
 	if resolveErr != nil {
 		return SubmitResult{}, resolveErr
 	}
-	// Both questions come before the admit, so a run that does not start
-	// leaves nothing behind.
-	laneNetwork, laneErr := s.readyLane(ctx, resolved.plan.lane)
-	if ctx.Err() != nil {
-		return SubmitResult{}, requestEndedSubmissionError(ctx, laneErr)
-	}
-	if laneErr != nil {
-		return SubmitResult{}, laneErr
-	}
 	decision.at(stageNomadAccess)
 	accessErr := s.nomadClient.verifyAccessControl(ctx)
 	if ctx.Err() != nil {
@@ -112,7 +104,6 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (_ SubmitResul
 		}()
 	}
 	run := newResolvedRunProjection(resolved.plan, resolved.host, submitter, locator)
-	run.attachTo(laneNetwork)
 	roots, rootsErr := qualifyExecutionRoots(resolved.custodyPlacement.stagingRootDir, resolved.custodyPlacement.resultsRootDir, nil)
 	if rootsErr != nil {
 		return SubmitResult{}, stagingClaimSubmissionError(rootsErr)
@@ -390,8 +381,10 @@ func applyAgentContainer(job map[string]any, group map[string]any, task map[stri
 }
 
 // runIdentityName is the name of the run identity in a job. Nomad puts the
-// identity into the run as NOMAD_TOKEN_ and this name.
+// identity into the run as NOMAD_TOKEN_ and this name, and runIdentityReference
+// in a job's environment becomes the same value.
 const runIdentityName = "run"
+const runIdentityReference = "${NOMAD_TOKEN_" + runIdentityName + "}"
 
 // applyLane writes what a run gets from its lane into its job, beside the
 // network: the lane's variables, and for an add-on the two facts that the lookup
@@ -406,20 +399,15 @@ func applyLane(jobMeta map[string]any, task map[string]any, lane resolvedLane) {
 	if environment == nil {
 		environment = map[string]string{}
 	}
-	for _, variable := range lane.variables {
-		switch variable := variable.(type) {
-		case esconfig.StaticVariable:
-			environment[variable.Name] = variable.Value
-		case esconfig.RunIdentityVariable:
-			environment[variable.Name] = "${NOMAD_TOKEN_" + runIdentityName + "}"
-			task["Identities"] = []any{map[string]any{
-				"Name":     runIdentityName,
-				"Audience": []string{runidentity.Audience},
-				"Env":      true,
-			}}
-		}
-	}
+	maps.Copy(environment, lane.environment)
 	task["Env"] = environment
+	if lane.runIdentity {
+		task["Identities"] = []any{map[string]any{
+			"Name":     runIdentityName,
+			"Audience": []string{runidentity.Audience},
+			"Env":      true,
+		}}
+	}
 }
 
 // nomadTaskMetaMountArtifactDigestsKey names the task meta key that holds a
