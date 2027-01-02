@@ -8423,18 +8423,19 @@ Modes:
   the last `--confirm` left them, whether nft accepts the installed ruleset,
   whether every chain, set and
   counter of the loaded tables is one of it, whether the drop-in matches the
-  settings and `sshd -T` agrees, whether the unit is enabled and active,
-  whether it follows `nftables.service` when that service is enabled or
-  running, a pending rollback, whether every bridge is
+  settings and `sshd -T` agrees, whether the unit is enabled for every boot
+  and active, whether it follows `nftables.service`, a pending rollback,
+  whether every bridge is
   still a container interface and no container interface has a global or unique-local IPv6
   address (so a bridge or an IPv6 network added after `--apply` shows up
   here, not only at the next `--apply`), the source Vault sees for the box
   and the counters. Exit 0 only when both tables are loaded and as the last
   `--confirm` left them, nothing else is in them, nft accepts the installed
   ruleset, the drop-in and `sshd -T` are as the settings say, the unit is
-  enabled and active and follows `nftables.service` if that is in use, no
-  apply is pending, and both host checks pass. What it does not look at stands
-  in the known limits
+  enabled for every boot and active and follows `nftables.service`, no apply is
+  pending, and both host checks pass. Two results do not count: the source
+  Vault sees, and whether the current settings render the installed ruleset.
+  What it does not look at stands in the known limits
 - `--probe`: two short-lived containers from `PROBE_IMAGE` (never pulled);
   Vault, DNS and the internet must work, and the box's LAN services (at
   `PROBE_LAN_ADDRESS`, default `auto`: the source address of the default
@@ -8453,9 +8454,9 @@ console with `sudo bash scripts/remote_alpha_host_firewall.sh --rollback`,
 or by changing `SSH_SOURCES` and running `--apply` and then `--confirm` with
 `REMOTE_ALPHA_HOST_FIREWALL_CONFIRM_WITHOUT_NEW_SSH=1`.
 
-Host facts (`--plan`): interfaces, the default route, whether
-`nftables.service` is enabled or running and whether the unit is set up to
-load the rules again after its restart, ufw, iptables, whether `br_netfilter` is active (read from
+Host facts (`--plan`): interfaces, the default route, whether the unit is set
+up to load the rules again after a restart of `nftables.service`, ufw,
+iptables, whether `br_netfilter` is active (read from
 `/proc/sys/net/bridge/bridge-nf-call-iptables`, which exists whether it is
 a module or built in), every bridge and whether it is a container
 interface, the tables, the unit, the rollback timer and the source check.
@@ -8480,9 +8481,9 @@ Known limits:
   not active (somebody stopped it, or its last start failed), while it is one
   that an earlier version installed, while the installed ruleset is missing,
   empty or one that nft refuses, and before the first `--confirm`. They
-  also stay away after a stop of that service, and after a start of it by
-  hand when its file begins with `flush ruleset`. `--status` names each of
-  these and the next step, and does not exit with 0
+  also stay away after a stop of that service, and after a start of it while
+  it does not run when its file begins with `flush ruleset`. `--status` names
+  each of these and the next step, and does not exit with 0
 - they can stay away, too, when `nftables.service` is reloaded while this unit
   is still loading them, for example right after a restart or another reload:
   systemd may then not pass the reload on. Then the tables are missing until
@@ -8490,12 +8491,14 @@ Known limits:
   not before. Leave a few seconds between two such commands and run
   `--status` after them
 - `--status` and `--plan` judge the next start of this unit by what systemd has
-  loaded of it and by what nft says of the installed file now. They do not see
-  an addition to the unit that changes what it runs or when, or a unit file
-  that systemd has not read yet. Nor do they compare the rules in the file with
+  loaded of it and by whether nft accepts the installed file now on a host
+  without tables (they ask in a network namespace of its own). They do not see
+  a change to the unit, in its file or beside it, that changes what it runs or
+  when, or a unit file that systemd has not read yet. Nor do they compare the rules in the file with
   the loaded ones: one that somebody edited into other rules that nft accepts
   shows only as "current settings: do not render the installed ruleset", which
-  a change of the settings causes too, and the next start loads it
+  a change of the settings and a newer version of this script cause too, and
+  the next start loads it
 - listener classification treats a UDP socket on a port in the ephemeral
   range as a client socket that only gets replies; a real UDP service on
   such a port is blocked like any other unlisted listener, and the
