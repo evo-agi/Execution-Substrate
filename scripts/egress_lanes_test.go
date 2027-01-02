@@ -213,7 +213,8 @@ func TestEgressLanesKnowWhichDockerKeepsNamesInside(t *testing.T) {
 		t.Fatal(err)
 	}
 	places := map[string]any{"uid": os.Getuid(), "lock": filepath.Join(folder, "lock"), "settings": settings, "rules": rules, "unit_dir": folder,
-		"nft": "/usr/bin/true", "docker": docker, "systemctl": "/usr/bin/true", "kernel": folder}
+		"nft": "/usr/bin/true", "docker": docker, "systemctl": "/usr/bin/true", "busctl": filepath.Join(folder, "busctl"), "kernel": folder}
+	writeFile(t, filepath.Join(folder, "busctl"), []byte(egressBusctl), 0o700)
 	for _, test := range []struct{ version, fastOpen, want string }{
 		{"25.0.13", "1", "Docker 25.0.13 can look up a name outside a closed network; install version 26 or newer\n"},
 		{"26.0.0", "3", "a server can get data before its answer opens the connection; set net.ipv4.tcp_fastopen to 1\n"},
