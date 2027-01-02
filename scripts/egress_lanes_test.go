@@ -44,6 +44,12 @@ if places.pop("open", False):
 if wrong := places.pop("wrong", None):
     tool.shared_problems = lambda L, services: wrong["every"]
     tool.network_problem = lambda L, endpoint: wrong.get(str(endpoint.address), "")
+# A host on which nothing is wrong, and that only says what it is told to do.
+if places.pop("calm", False):
+    tool.docker_problem = tool.kernel_problem = tool.host_problem = tool.check = lambda L: ""
+    tool.together_problem, tool.networks = lambda L, path: "", lambda L, name=None: []
+    tool.es_account = lambda L: "es-account"
+    tool.run = lambda argv, **more: print(*argv)
 L = tool.Layout(**places)
 if sys.argv[3] != "render":
     sys.exit(tool.main(sys.argv[3:], L))
@@ -504,6 +510,60 @@ func TestEgressLanesStartScript(t *testing.T) {
 
 // Each of these is a part of the wall, so a network that differs in only one of
 // them is not in place.
+func TestEgressLanesPutTheirUnitsInPlaceAndAway(t *testing.T) {
+	t.Parallel()
+	folder, err := filepath.EvalSymlinks(t.TempDir()) // on macOS, /var is a link
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := func(name string) string { return filepath.Join(folder, name) }
+	writeFile(t, at("settings.json"), []byte(egressLanesSettings), 0o600)
+	writeFile(t, at("resolv.conf"), nil, 0o600)
+	places := map[string]any{"calm": true, "uid": os.Getuid(), "lock": at("lock"), "settings": at("settings.json"), "resolvers": at("resolv.conf"),
+		"rules": at("rules.nft"), "with_host": at("with-host.nft"), "unit_dir": folder, "tool": at("libexec/egress_lanes.py"), "nft": "nft", "systemctl": "systemctl", "docker": "docker"}
+	const lanes, ask = "execution-substrate-egress-lanes.service", "execution-substrate-egress-lanes-state.socket"
+	files := func() []string {
+		var found []string
+		if err := filepath.WalkDir(folder, func(path string, entry os.DirEntry, err error) error {
+			if err == nil && !entry.IsDir() {
+				found = append(found, strings.TrimPrefix(path, folder+"/"))
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	before := append([]string{"lock"}, files()...)
+	says := func(command, want string) {
+		t.Helper()
+		stdout, stderr, code := egressLanes(t, places, "", command)
+		var told []string
+		for _, line := range strings.Split(stdout, "\n") {
+			if !strings.HasPrefix(line, "docker ") {
+				told = append(told, line)
+			}
+		}
+		if got := strings.Join(told, "\n"); code != 0 || stderr != "" || got != want {
+			t.Errorf("%s: exit %d, %s\n%s\nnot\n%s", command, code, stderr, got, want)
+		}
+	}
+	says("apply", "nft -c -f "+at("rules.nft.new")+"\nsystemctl daemon-reload\nsystemctl enable --quiet "+lanes+" "+ask+"\nsystemctl restart "+lanes+" "+ask+"\n")
+	tool, err := os.ReadFile(filepath.Join(executionSubstrateRepoRoot, "scripts/internal/egress_lanes.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if written, err := os.ReadFile(at("libexec/egress_lanes.py")); err != nil || !bytes.Equal(written, tool) {
+		t.Errorf("the unit runs a tool that is not this one: %v", err)
+	}
+	const gone = "systemctl daemon-reload\nnft table inet es_egress_lanes; delete table inet es_egress_lanes\nnft table bridge es_egress_lanes; delete table bridge es_egress_lanes\nremoved: the networks, the rules and the units\n"
+	says("remove", "systemctl disable --now --quiet "+ask+"\nsystemctl disable --now --quiet "+lanes+"\n"+gone)
+	says("remove", gone) // a unit that is not there is not stopped
+	if left := files(); !slices.Equal(slices.Sorted(slices.Values(left)), slices.Sorted(slices.Values(before))) {
+		t.Errorf("remove leaves %q, not %q", left, before)
+	}
+}
+
 func TestEgressLanesKnowTheirNetwork(t *testing.T) {
 	t.Parallel()
 	const name, right = "egress-lane-10.231.0.1", `[{"Driver": "bridge", "Internal": true, "EnableIPv6": false,
