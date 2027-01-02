@@ -2479,14 +2479,13 @@ ES_USER_ENVIRONMENT = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF
 # A session keyring goes along to every program that a process starts, also
 # past a change of the account, and who has it can use the keys in it. So this
 # joins a new, empty one while it is still root, and then becomes its arguments.
-# Where the kernel has no keyrings (ENOSYS), there is none that could go along.
 IN_NEW_SESSION_KEYRING = """
-import ctypes, errno, os, sys
+import ctypes, os, sys
 system = os.uname()
 KEYCTL = {("Linux", "x86_64"): 250, ("Linux", "aarch64"): 219}[system.sysname, system.machine]
 JOIN_SESSION_KEYRING = 1
 libc = ctypes.CDLL(None, use_errno=True)
-if libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None) < 0 and ctypes.get_errno() != errno.ENOSYS:
+if libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None) < 0:
     sys.exit("cannot join a new session keyring: " + os.strerror(ctypes.get_errno()))
 os.execvp(sys.argv[1], sys.argv[1:])
 """

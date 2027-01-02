@@ -502,7 +502,7 @@ with sqlite3.connect(sys.argv[1]) as db:
 
 // putBackStateDriver runs the tool with one of its parts replaced.
 const putBackStateDriver = `
-import importlib.util, os, signal, stat, sys
+import ctypes, errno, importlib.util, os, signal, stat, sys
 tool, how = sys.argv[1:3]
 spec = importlib.util.spec_from_file_location("upgrade", tool)
 up = importlib.util.module_from_spec(spec)
@@ -518,7 +518,7 @@ def watched(source, target):
         for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             os.kill(os.getpid(), signum)
 os.rename = watched
-if how in ("as root", "with an account for ES", "no new keyring", "a kernel without keyrings"):
+if how in ("as root", "with an account for ES", "no new keyring", "a kernel that refuses", "no such call"):
     ids = os.getuid(), os.getgid()
     es_ids = {"as root": (65533, 65534), "with an account for ES": (65534, 65534)}.get(how, ids)
     up.test_mode, up.root_ids, up.user_ids = (lambda: False), (lambda: ids), (lambda name: es_ids if name == "es" else None)
@@ -558,11 +558,21 @@ if how == "as root":
     os.chown, os.open, os.close, os.fsync, os.chmod, os.rename = chown, opening, closing, sync, chmod, renaming
 if how == "no new keyring":
     up.IN_NEW_SESSION_KEYRING = up.IN_NEW_SESSION_KEYRING.replace("JOIN_SESSION_KEYRING = 1", "JOIN_SESSION_KEYRING = -1")
-if how == "a kernel without keyrings":
-    # It answers each number that it doesn't know in the same way.
+if how == "a kernel that refuses":
+    # No name may start with a dot (EPERM).
+    up.IN_NEW_SESSION_KEYRING = up.IN_NEW_SESSION_KEYRING.replace("KEYRING), None)", "KEYRING), b'.es')")
+if how == "no such call":
+    # The kernel answers so to each number that it doesn't know.
     up.IN_NEW_SESSION_KEYRING = up.IN_NEW_SESSION_KEYRING.replace(": 250", ": 99999").replace(": 219", ": 99999")
-if sys.platform != "linux":
-    # Only Linux has keyrings. macOS gives every Python a variable of its own.
+def no_keyrings():
+    """Only Linux has keyrings. And the closed room in which a change is tried before its review answers "no such call"."""
+    if sys.platform != "linux":
+        return True
+    number, get_id, of_this_session = {"x86_64": 250, "aarch64": 219}[os.uname().machine], 0, -3
+    libc = ctypes.CDLL(None, use_errno=True)
+    return libc.syscall(*map(ctypes.c_long, (number, get_id, of_this_session, 0))) < 0 and ctypes.get_errno() == errno.ENOSYS
+if no_keyrings():
+    # macOS gives every Python a variable of its own.
     up.IN_NEW_SESSION_KEYRING = "import os, sys; os.environ.pop('__CF_USER_TEXT_ENCODING', None); os.execvp(sys.argv[1], sys.argv[1:])"
 if how == "short time limits":
     run = up.run

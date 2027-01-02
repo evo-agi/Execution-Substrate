@@ -89,23 +89,23 @@ func TestRemoteAlphaUpgradeESPutBackStateStartsESsProgramsInANewKeyring(t *testi
 		t.Fatal(err)
 	}
 
-	// Both answers come from the kernel: it has no such operation, and then no
-	// such call.
+	// Each answer comes from the kernel. "No such call" doesn't show that it has
+	// no keyrings: a system-call filter can say so too.
 	before := h.snapshot()
-	if out, code := drivePutBackState(t, h, "no new keyring"); code != 1 || !strings.Contains(out, "cannot join a new session keyring: Operation not supported") || !strings.HasSuffix(out, "nothing was changed\n") {
-		t.Errorf("without a new keyring: exit %d: %s", code, out)
-	}
-	if _, err := os.Lstat(seen); !os.IsNotExist(err) {
-		t.Errorf("without a new keyring: setpriv ran (%v)", err)
-	}
-	assertRestored(t, before, h.snapshot())
-	if out, code := drivePutBackState(t, h, "a kernel without keyrings"); code != 0 {
-		t.Errorf("on a kernel without keyrings: exit %d: %s", code, out)
+	for how, answer := range map[string]string{
+		"no new keyring":        "Operation not supported",
+		"a kernel that refuses": "Operation not permitted",
+		"no such call":          "Function not implemented",
+	} {
+		if out, code := drivePutBackState(t, h, how); code != 1 || !strings.Contains(out, "cannot join a new session keyring: "+answer) || !strings.HasSuffix(out, "nothing was changed\n") {
+			t.Errorf("%s: exit %d: %s", how, code, out)
+		}
+		if _, err := os.Lstat(seen); !os.IsNotExist(err) {
+			t.Errorf("%s: setpriv ran (%v)", how, err)
+		}
+		assertRestored(t, before, h.snapshot())
 	}
 
-	if err := os.Remove(seen); err != nil {
-		t.Fatal(err)
-	}
 	if out, code := drivePutBackState(t, h, "as root"); code != 0 {
 		t.Fatalf("exit %d: %s", code, out)
 	}
