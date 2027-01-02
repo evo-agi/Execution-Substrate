@@ -524,13 +524,13 @@ sys.exit(1)
 const spireAgentHelperFakeSetpriv = `import json, os, sys
 LOG, USER, GROUP = %q, %q, %q
 args = sys.argv[1:]
-expected = ["--reuid=" + USER, "--regid=" + GROUP, "--init-groups", "--reset-env", "--"]
-if args[:5] != expected or len(args) < 6:
+expected = ["--reuid=" + USER, "--regid=" + GROUP, "--init-groups", "--inh-caps=-all", "--reset-env", "--"]
+if args[:6] != expected or len(args) < 7:
     sys.stderr.write("fake setpriv: unexpected arguments %%r\n" %% (args,))
     sys.exit(97)
 with open(LOG, "a") as fh:
     fh.write(json.dumps({"tool": "setpriv", "argv": args}) + "\n")
-os.execve(args[5], args[5:], {"PATH": "/usr/local/bin:/bin:/usr/bin", "HOME": "/", "USER": USER, "LOGNAME": USER})
+os.execve(args[6], args[6:], {"PATH": "/usr/local/bin:/bin:/usr/bin", "HOME": "/", "USER": USER, "LOGNAME": USER})
 `
 
 // A shim in front of a real SPIRE binary logs its argv, and for

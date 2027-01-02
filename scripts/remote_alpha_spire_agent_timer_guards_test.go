@@ -1694,12 +1694,13 @@ if args[0] == "show":
 sys.exit(1)
 `
 
-// The fake setpriv logs the first two words of each command it runs.
+// The fake setpriv logs the first two words of each command it runs. Eight words
+// before the command are the look at the account.
 const spireAgentGuardSetpriv = `import json, os, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 i = sys.argv.index("--")
 with open(os.path.join(ROOT, "setpriv.log"), "a") as log:
-    log.write(json.dumps(sys.argv[i + 1:i + 3]) + "\n")
+    log.write(json.dumps(sys.argv[i + 9:i + 11]) + "\n")
 os.execv(sys.argv[i + 1], sys.argv[i + 1:])
 `
 
