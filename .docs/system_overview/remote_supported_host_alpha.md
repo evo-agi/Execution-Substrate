@@ -8825,13 +8825,14 @@ as `locked-http`. Nothing prints a key or a token. A rollback, or any
 redeploy, to an ES build from before the run submitter rule
 (`.docs/execution_lifecycle/contracts.md` section 4, run submitter) undoes
 that rule until ES is upgraded again: the older ES answers every run to
-every allowed caller, and a result retained under `result.commit.v2`
-answers `result_unavailable` on it. After the upgrade, a run the older ES
-submitted answers `execution_not_found` to every caller, its submitter
-included, and a result the older ES retained is never served through ES
+every allowed caller, and a result retained under `result.commit.v2` or
+`result.commit.v3` answers `result_unavailable` on it. After the upgrade, a
+run the older ES submitted answers `execution_not_found` to every caller, its
+submitter included, and a result the older ES retained is never served through ES
 (`result_unavailable` while Nomad holds a job that names the caller as its
 submitter, `execution_not_found` otherwise); the operator can still read
-both on the host.
+both on the host. An ES that has this rule but does not know
+`result.commit.v3` cannot read a result retained under that record.
 
 A rollback to an ES that gives its runs a login for Vault (`es.json` has
 `workload_vault_auth`) brings back that login's settings and not the Vault it

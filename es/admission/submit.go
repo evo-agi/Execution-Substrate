@@ -13,6 +13,7 @@ import (
 
 	"execution-substrate/es/admission/internal/grantcaller"
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/controlstate"
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/observability"
 )
@@ -88,6 +89,18 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (_ SubmitResul
 	if recordErr := decision.admit(ctx, locator); recordErr != nil {
 		return SubmitResult{}, recordErr
 	}
+	submitJobCalled := false
+	if decision.hasRunRecords() {
+		defer func() {
+			recovered := recover()
+			if recovered != nil {
+				panic(recovered)
+			}
+			if !submitJobCalled {
+				decision.setRunHandoff(controlstate.HandoffNeverTaken)
+			}
+		}()
+	}
 	run := newResolvedRunProjection(resolved.plan, resolved.host, submitter, locator)
 	roots, rootsErr := qualifyExecutionRoots(resolved.custodyPlacement.stagingRootDir, resolved.custodyPlacement.resultsRootDir, nil)
 	if rootsErr != nil {
@@ -147,6 +160,7 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (_ SubmitResul
 	}
 
 	_, submitErr := s.nomadClient.submitJob(ctx, jobSpec)
+	submitJobCalled = true
 	if submitErr != nil {
 		decision.notConfirmed()
 		return SubmitResult{}, &Error{
@@ -155,6 +169,7 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (_ SubmitResul
 			Message: "execution submission failed",
 		}
 	}
+	decision.setRunHandoff(controlstate.HandoffConfirmed)
 	return SubmitResult{
 		Success:          true,
 		Submitted:        true,
@@ -315,6 +330,11 @@ func applyAgentContainer(job map[string]any, group map[string]any, task map[stri
 	}
 	// Nomad kills the run at this age even when the supervisor does not.
 	group["MaxRunDuration"] = container.maxRunDuration
+	task["KillTimeout"] = container.killTimeout
+	// Without it Docker sends the signal that the image names. Programs ignore
+	// some of those unless they ask for them, so a stop that comes before the
+	// supervisor does would be lost.
+	task["KillSignal"] = "SIGTERM"
 	task["LogConfig"] = map[string]any{"MaxFiles": 10, "MaxFileSizeMB": 10}
 
 	// The supervisor takes the place of the image's entrypoint, and the

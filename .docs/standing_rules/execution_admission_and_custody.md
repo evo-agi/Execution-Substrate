@@ -808,6 +808,12 @@ following bounded slice rules without beginning the later semantic-plan repair:
   design and cannot be inferred from lifecycle or retained-result facts. The one
   accepted exception, not implemented, is a finished run's own output
   ([run record](../execution_lifecycle/run_record.md), section 9).
+- ES retains a result only with the supervisor's hand-back marker, which the
+  supervisor writes after the last workload process is gone and the run's
+  folders are handed back, however the run ended. The marker and the
+  authenticated record say how the workload ended. An incomplete result, as
+  `.docs/execution_lifecycle/contracts.md` section 9 defines it, is never handed
+  out unless the request asks for it.
 - Retained-result publication constructs, validates, normalizes, and syncs a
   complete temporary bundle, then publishes it with the existing platform
   no-replace rename primitive. A conflict is idempotent success only after the
@@ -1014,6 +1020,7 @@ decisions that the
 [Workstream D decision record](workstream_decisions.md#workstream-d-decision-record)
 accepts is not such a store: it says what ES decided, not what a run did
 (`.docs/execution_lifecycle/contracts.md`, section 5C). The
-[run record](../execution_lifecycle/run_record.md), accepted and not implemented,
-does say what a run did. It is a narrow exception to that prohibition: it holds
-how a run began and how it ended, and no state in between.
+[run record](../execution_lifecycle/run_record.md) does say what a run did. It is
+a narrow exception to that prohibition: it holds how a run began and how it
+ended, and no state in between. How a run began is implemented, and how it ended
+is not.

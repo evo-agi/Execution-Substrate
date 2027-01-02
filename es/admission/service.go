@@ -76,6 +76,8 @@ const (
 	codeResultUnavailable               = "result_unavailable"
 	codeResultNotFound                  = "result_not_found"
 	codeResultTooLarge                  = "result_too_large"
+	codeResultIncomplete                = "result_incomplete"
+	codeResultLost                      = "result_lost"
 	codeMountConflict                   = "mount_conflict"
 	codeMountArtifactInvalid            = "mount_artifact_invalid"
 )
@@ -476,6 +478,11 @@ type Service struct {
 	decisions       controlstate.DecisionRecord
 	decisionConfig  *controlstate.DecisionConfig
 	decisionRelease *controlstate.DecisionRelease
+	// runs is the port to the run records in the same database. NewService sets
+	// it once. It is nil in a Service made without NewService.
+	runs controlstate.RunRecords
+	// handoffs stores there how the handoff of a run went.
+	handoffs runHandoffs
 
 	mu sync.RWMutex
 	// trustModel and trustModelSequence are the trust lists and the sequence
@@ -681,6 +688,7 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		operationalRelease:         operationalReleaseOf(debug.ReadBuildInfo, runningExecutableSHA256),
 		trustFloor:                 trustFloor,
 		decisions:                  trustFloor,
+		runs:                       trustFloor,
 		decisionConfig:             decisionConfigOf(cfg),
 		// The floor read at start is not trusted at its own sequence until
 		// confirmTrustFloor has written it again.

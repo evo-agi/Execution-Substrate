@@ -1067,7 +1067,7 @@ Current successful response shapes:
 - `:submit` is the primary public execution handoff in the current slice and its successful receipt is centered on `run_id`, not backend-specific scheduler IDs.
 - ES currently fetches payload bytes via the explicit payload reference carried in the ARS discovery record and cross-checks that reference against aggregate evidence.
 - ES now localizes submit-time payload staging, mount staging, and runtime-ready package assembly behind one internal execution-package layout rather than letting that contract drift across submit, mount, and handoff helpers.
-- ES reserves `/execution/run/result` as the current bounded workload-authored terminal result directory for the `static-script` slice, then stores non-empty terminal result contents as an opaque tar.gz bundle under `execution.results_root_dir`.
+- ES reserves `/execution/run/result` as the current bounded workload-authored terminal result directory for the `static-script` slice, then stores non-empty terminal result contents as an opaque tar.gz bundle under `execution.results_root_dir`. It does so only once the supervisor has stopped every workload process and handed the files back, and it hands out an incomplete result only to a request that asks for it (`.docs/execution_lifecycle/contracts.md`, section 9).
 - ES serves retained opaque result bundles without interpreting checkpoint, review, finalization, or other Control Plane state semantics from their contents. The current result route is not a logs wrapper, checkpoint API, or Control Plane state surface.
 - ES result retention is independent of staging retention. Publication success,
   absence, conflict, or failure never authorizes staging mutation. The current
@@ -1160,11 +1160,11 @@ Current successful response shapes:
   finished run's own output there once the time that the owner set for it
   is over, or when the owner trims the record.
 - Lifecycle is Nomad-backed only:
-  - ES does not persist run state
+  - ES does not persist run state: its run record says who submitted a run and what ES knows of its handoff (`.docs/execution_lifecycle/run_record.md`)
   - ES resolves status, logs, result readiness when no retained bundle exists, and cancel through Nomad
-  - ES answers status, logs, result and cancel only for the run's submitter, the caller that submitted it; any other caller gets the `execution_not_found` answer of a run that does not exist. The submitter is recorded in the Nomad job's meta and in the retained-result record, not in an ES run store (`.docs/execution_lifecycle/contracts.md` section 4, run submitter)
+  - ES answers status, logs, result and cancel only for the run's submitter, the caller that submitted it; as a rule, any other caller gets the `execution_not_found` answer of a run that does not exist. The submitter is recorded in ES's run record, which decides, and in the Nomad job's meta and the retained-result record, which decide for a run without a run record (`.docs/execution_lifecycle/contracts.md` section 4, run submitter)
   - ES derives the minimal public lifecycle `status` value from Nomad-backed state as `submitted`, `running`, or `terminal`
-  - ES includes `lifecycle_projection.source = "nomad"` and an opaque `lifecycle_projection.revision` in status responses so consumers can compare status observations without inferring Nomad IDs or ES-owned run persistence
+  - ES includes `lifecycle_projection.source = "nomad"` and an opaque `lifecycle_projection.revision` in status responses so consumers can compare status observations without inferring Nomad IDs or run states kept by ES
   - ES includes additive `outcome_evidence` on status and cancel JSON responses and successful logs/result headers to label the bounded observation or retained output source without exposing scheduler IDs, staging paths, or payload contents
   - ES may include `authority_handoff` in status from submitted runtime handoff metadata/environment, but that fact remains read-only runtime handoff evidence and is not lifecycle state
   - logs are stdout-only for task `task`
