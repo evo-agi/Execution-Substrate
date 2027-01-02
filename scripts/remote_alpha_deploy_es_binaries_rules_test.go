@@ -74,6 +74,7 @@ func DeployESRulesRunApply(
 			t.Fatal(readErr)
 		}
 		run.summary = parseESBinaryDeploymentOutput(t, data)
+		requireESBinaryDeploymentBackup(t, run.summary, fixture)
 	}
 	return run
 }
@@ -1172,20 +1173,9 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesApplyWritesModesAndPreApplySn
 	if contract["classification"] != "pass" || contract["response"] != `{"schema_version":"execution-substrate.producer-contract/v1"}` {
 		t.Fatalf("contract probe status is %v, want the raw body", contract)
 	}
-	notes, _ := backup["rollback_notes"].([]any)
-	if len(notes) != 4 {
-		t.Fatalf("rollback notes are %v", backup["rollback_notes"])
-	}
-	joined := fmt.Sprint(notes)
-	wantNotes := []string{
-		filepath.Join(backupPath, "es.pre-apply"),
-		filepath.Join(backupPath, "es-runtime-support.pre-apply"),
-		"put back the copy of the state.dir folder",
-		"Restart es.service once",
-	}
-	for _, want := range wantNotes {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("rollback notes %q do not contain %q", joined, want)
+	for _, rule := range []string{"Never restore EGS to an older configuration", "Putting back any older `ags.json` by hand"} {
+		if !strings.Contains(mustRead(t, esBinaryDeploymentRevocationRunbook), rule) {
+			t.Fatalf("the runbook that the rollback notes name does not say %q", rule)
 		}
 	}
 }

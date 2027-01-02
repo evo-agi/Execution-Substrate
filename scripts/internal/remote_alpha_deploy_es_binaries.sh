@@ -387,6 +387,9 @@ CONFIG_CHECKS = (
     ("ags", "agsconfigcheck", os.path.join(os.path.dirname(CONFIG_PATH), "ags.json")),
     ("egs", "egsconfigcheck", os.path.join(os.path.dirname(CONFIG_PATH), "egs.json")),
 )
+# The file of ES's installation database in state.dir
+# (es/controlstate/controlstate.go, FileName).
+STATE_DATABASE_NAME = "es-state.sqlite3"
 
 
 def utc_now():
@@ -653,6 +656,56 @@ def load_runtime_config():
     return make_status("pass", "ES config contains the runtime probe endpoints for this slice", path=CONFIG_PATH, runtime=runtime)
 
 
+def state_database_status():
+    """Whether es.json sets state.dir and the installation database is there.
+    ES does not start when either is missing, and esconfigcheck reports
+    neither: config.Load accepts an es.json without state.dir, and does not
+    look for the database. This looks only for the file, as root and outside
+    the unit. Whether ES can use it only ES says, when it starts."""
+    fields = {"config_path": CONFIG_PATH, "path": ""}
+    older = (
+        "if the ES on this host is from before the installation database, leave es.json as that ES reads it, without state: "
+        "it moves only together with AGS and EGS "
+        '(.docs/system_overview/remote_supported_host_alpha.md, "Remote ES Binary Deployment Surface", step 3)'
+    )
+    try:
+        config = json.loads(pathlib.Path(CONFIG_PATH).read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        # load_runtime_config reports why it could not be read.
+        return make_status("not_observed", "ES config could not be read, so its state.dir was not looked at", **fields)
+    state = config.get("state")
+    state_dir = state.get("dir") if isinstance(state, dict) else None
+    if not isinstance(state_dir, str) or not state_dir:
+        return make_status(
+            "blocker",
+            f"{CONFIG_PATH} does not set state.dir, without which the new es does not start, so nothing is installed: "
+            f"{older}; otherwise set state.dir to the folder of ES's database",
+            **fields,
+        )
+    fields["path"] = os.path.join(state_dir, STATE_DATABASE_NAME)
+    try:
+        info = os.lstat(fields["path"])
+    except (FileNotFoundError, NotADirectoryError):
+        return make_status(
+            "blocker",
+            f"state.dir {state_dir} has no installation database, without which the new es does not start, so nothing is installed: "
+            f"{older}; otherwise follow the restore rule (.docs/system_overview/configuration.md, ES, \"state\")",
+            **fields,
+        )
+    except (OSError, ValueError) as exc:
+        return make_status(
+            "blocker", f"could not look for the installation database in state.dir {state_dir}, so nothing is installed: {exc}", **fields
+        )
+    if not statmod.S_ISREG(info.st_mode):
+        return make_status(
+            "blocker",
+            f"the installation database {fields['path']} is not a regular file, without which the new es does not start, so nothing is installed: "
+            "put the database file itself there (.docs/system_overview/configuration.md, ES, \"state\")",
+            **fields,
+        )
+    return make_status("pass", "the installation database is there; only ES says whether it can use it, when it starts", **fields)
+
+
 def curl_command(env_values, *options):
     """curl with the operator's certificate, for one of ES's own URLs: -q
     first, so root's ~/.curlrc is not read; no proxy; HTTPS only; at most
@@ -839,6 +892,7 @@ def compute_check_summary():
     config_check_status = run_config_checks(payload)
     service_status = parse_systemctl_show()
     runtime_config_status = load_runtime_config()
+    state_status = state_database_status()
     health_env_status = load_healthcheck_env()
     binary_status = file_payload_status(BINARY_PATH, "0755")
     runtime_status = file_payload_status(RUNTIME_SUPPORT_PATH, "0755")
@@ -865,6 +919,7 @@ def compute_check_summary():
     for scope, status in [
         ("service_posture", service_status),
         ("runtime_config", runtime_config_status),
+        ("state_database", state_status),
         ("healthcheck_env", health_env_status),
         ("live_es_binary", binary_status),
         ("live_runtime_support_binary", runtime_status),
@@ -942,6 +997,7 @@ def compute_check_summary():
         "validation": {
             "es_service_posture": service_status,
             "runtime_config": runtime_config_status,
+            "state_database": state_status,
             "healthcheck_env": health_env_status,
             "config_checks": config_check_status,
         },
@@ -1007,6 +1063,7 @@ def create_backup(summary):
     }
     shutil.copyfile(BINARY_PATH, backup_dir / "es.pre-apply")
     shutil.copyfile(RUNTIME_SUPPORT_PATH, backup_dir / "es-runtime-support.pre-apply")
+    service_unit = SERVICE_NAME if SERVICE_NAME.endswith(".service") else SERVICE_NAME + ".service"
     write_json(backup_dir / "pre-apply-snapshot.json", pre_apply)
     return {
         "status": "created",
@@ -1015,10 +1072,13 @@ def create_backup(summary):
         "pre_apply_es_binary_copy": os.fspath(backup_dir / "es.pre-apply"),
         "pre_apply_runtime_support_copy": os.fspath(backup_dir / "es-runtime-support.pre-apply"),
         "rollback_notes": [
+            "These notes put back ES alone. They may not be enough when EGS, AGS, egs.json or ags.json changed too. Never put an older egs.json or ags.json back (.runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md).",
+            f"First keep a copy of {BINARY_PATH} and {RUNTIME_SUPPORT_PATH}, with owner and mode (cp -p). To keep the new ES after all, stop {service_unit}, put these two back and leave es.json as it is: what was taken out of it stays out until the owner allows it again. If put-back-state replaced the state.dir folder, run it again, now for the new ES, with --from the folder that it kept, and raise EGS as the database note says. Then restart as the last note says.",
             f"Install {backup_dir / 'es.pre-apply'} back to {BINARY_PATH} as root:root mode 0755.",
             f"Install {backup_dir / 'es-runtime-support.pre-apply'} back to {RUNTIME_SUPPORT_PATH} as root:root mode 0755.",
-            "If the old ES refuses the format of the installation database, put back the copy of the state.dir folder made before the deployment and run es state restore with the old ES before you start it (.docs/system_overview/configuration.md, ES, \"state\").",
-            f"Restart {SERVICE_NAME if SERVICE_NAME.endswith('.service') else SERVICE_NAME + '.service'} once after restoring the old binaries.",
+            f"If the old ES refuses the current es.json, its log names what it refuses. Do not edit {CONFIG_PATH} itself. In a copy of it, take out only what the log names, with whatever it limits, such as a caller or a grant. Then run, from a checkout of the new ES on this host: sudo scripts/remote_alpha_upgrade_es.sh narrow-config --from <the copy>. It compares the copy with the current es.json and puts it in place only if nobody, and no run, gets more by it. Where it refuses, or the old ES needs a setting that es.json does not have, keep the new ES, as the second note says. Never put an older es.json back.",
+            f"If the old ES refuses the format of the installation database, stop {service_unit} and run, from a checkout of the new ES on this host: sudo scripts/remote_alpha_upgrade_es.sh put-back-state --from <the copy of the state.dir folder made before the deployment> --trust-floor <the highest publication.update_revision that EGS ever had on this host>. It runs es state restore of the installed ES on that copy before it puts it in place, and keeps the folder it replaces. Never put such a folder in place by hand. Then set publication.update_revision in the current egs.json above the trust floor that it prints, and restart EGS before you start ES.",
+            f"Restart {service_unit} once after restoring the old binaries. Run systemctl reset-failed {service_unit} first: systemd can refuse a start after too many failed ones.",
         ],
     }
 

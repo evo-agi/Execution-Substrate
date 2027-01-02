@@ -1128,7 +1128,11 @@ installation is to join this database rather than a second store.
   of format 3. So before you upgrade ES on a host where you may go back, stop
   ES and copy the folder. To go back, stop ES, keep the folder of format 3
   elsewhere for its record, put the copy in its place, and apply the restore
-  rule above with the older ES.
+  rule above with the older ES. On a Remote Alpha box,
+  `sudo scripts/remote_alpha_upgrade_es.sh put-back-state` does this in an order
+  in which ES can't start on the copy before the rule is applied
+  (`.docs/system_overview/remote_supported_host_alpha.md`, "Putting a copy of the
+  installation database back").
 
 ### Folders that runs reach
 
