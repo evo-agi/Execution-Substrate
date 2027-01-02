@@ -2617,12 +2617,21 @@ func TestRemoteAlphaHostFirewallEndsAnApplyOnce(t *testing.T) {
 			"error: sshd did not reload; restored the state from before --apply\n", "earlier", 1},
 		{"the timer runs out within --apply", "--apply", listing, "FAKE_CALLER_WAITS=1", 1,
 			"error: the rollback timer ran out before --apply ended; restored the state from before --apply. Run --apply again\n", "earlier", 2},
+		{"it takes the first tables away while --apply reads them", "first --apply", listing, "FAKE_CALLER_WAITS=1", 1,
+			"error: the loaded tables went away before --apply ended, as when the rollback timer runs out; restored the state from before --apply. Run --apply again\n", "nothing", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			earlier, state, ruleset, _ := confirmedHostFirewallFakes(t)
 			env := hostFirewallEnvWith(earlier, "REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS=10.0.0.31/32", "REMOTE_ALPHA_HOST_FIREWALL_SSH_PASSWORD_SOURCES=10.0.0.29/32")
-			if tc.mode == "--apply" {
+			mode, first := strings.CutPrefix(tc.mode, "first ")
+			if first {
+				hostFirewallRun(t, env, "--rollback")
+				if err := os.MkdirAll(hostFirewallEnvValue(t, env, "REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR"), 0o700); err != nil { // the stand-in for install makes none
+					t.Fatal(err)
+				}
+			}
+			if mode == "--apply" {
 				// Only the timer of the --apply below may run out.
 				if err := os.Remove(filepath.Join(state, "rollback-command")); err != nil {
 					t.Fatal(err)
@@ -2636,7 +2645,7 @@ func TestRemoteAlphaHostFirewallEndsAnApplyOnce(t *testing.T) {
 			if tc.extra != "" {
 				now = hostFirewallEnvWith(now, tc.extra)
 			}
-			stdout, stderr, code := runHostFirewall(t, now, tc.mode)
+			stdout, stderr, code := runHostFirewall(t, now, mode)
 			if code != tc.code || !strings.Contains(stdout+stderr, tc.said) {
 				t.Errorf("%s: exit %d\n%s%s", tc.mode, code, stdout, stderr)
 			}
@@ -4094,10 +4103,10 @@ func TestRemoteAlphaHostFirewallRealKernelLoads(t *testing.T) {
 	for _, round := range []struct{ name, script string }{
 		{"the rules were loaded", `nft -f "$1"`},
 		{"the rules were loaded, with another program's chains between", `nft -f "$1" && nft -f "$2"`},
-		{"the undo step brought the rules of an earlier version back", `nft -f "$1" && nft -f "$2" && sh "$3"`},
+		{"the undo step brought the rules of an earlier version back", `nft -f "$1" && nft -f "$2" && : >"$4" && sh "$3"`}, // with its marker, or it does nothing
 	} {
 		script := `end=$(($(date +%s) + 4)); while [ $(date +%s) -lt $end ]; do ` + round.script + ` || exit; done`
-		for i, n := range arrived("5", script, filepath.Join(root, "run", "rollback.sh")) {
+		for i, n := range arrived("5", script, filepath.Join(root, "run", "rollback.sh"), filepath.Join(root, "run", "unconfirmed")) {
 			if n != 0 {
 				t.Errorf("%d packets went from %s while %s", n, paths[i].name, round.name)
 			}

@@ -388,7 +388,7 @@ remote_alpha_host_firewall_live_listing() {
   local table=${1:-${remote_alpha_host_firewall_table}} family
   for family in inet bridge; do
     if nft list table "${family}" "${table}" >/dev/null 2>&1; then
-      nft -s list table "${family}" "${table}"
+      nft -s list table "${family}" "${table}" || return 1
     fi
   done
 }
@@ -906,7 +906,12 @@ remote_alpha_host_firewall_apply() {
     remote_alpha_host_firewall_die "nft refused the ruleset; the transaction changed nothing"
     return 1
   fi
-  remote_alpha_host_firewall_live_listing >"${applied}"
+  # The timer can run out between two looks at the tables.
+  if ! remote_alpha_host_firewall_live_listing >"${applied}"; then
+    remote_alpha_host_firewall_undo_apply
+    remote_alpha_host_firewall_die "the loaded tables went away before --apply ended, as when the rollback timer runs out; restored the state from before --apply. Run --apply again"
+    return 1
+  fi
 
   # The sshd drop-in: install, check what sshd would now do, then reload.
   # Existing SSH sessions are not affected by a reload.
