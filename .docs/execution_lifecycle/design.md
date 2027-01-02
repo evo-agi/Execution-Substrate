@@ -302,7 +302,7 @@ This is intentionally not a general output platform. It does not create callback
 - `POST /v1/executions:prepare` is active today as a bounded milestone/public slice surface.
 - `GET /v1/executions:contract` is active today as a bounded producer-side compatibility declaration, not as a broad capability registry.
 - Submission is currently async-only.
-- `agent/v1` is one explicit opt-in runtime-profile overlay on the current `static-script` package/runtime path, for a program its owner does not fully trust. It exists to run one agent inside limits the owner sets, cut off from the workload-zone Vault and, until WI-4, from every network (contracts.md section 6, agent runtime profile). The profile is a separate name rather than a stricter default because the default profile serves callers whose runs need an identity and carry no owner limits.
+- `agent/v1` is one explicit opt-in runtime-profile overlay on the current `static-script` package/runtime path, for a program its owner does not fully trust. It exists to run one agent inside limits the owner sets, cut off from the workload-zone Vault, and from every network but the egress lane that a workload grant gives it (contracts.md sections 5B and 6, agent runtime profile). The profile is a separate name rather than a stricter default because the default profile serves callers whose runs need an identity and carry no owner limits.
 - The `execution_substrate.runtime_profile` annotation remains preserved
   unless an explicit migration/versioning plan exists.
 - A run's workload starts at most once. Nomad can start the run's container again without asking ES, so the runtime supervisor, not the job's restart settings, enforces this ([contracts](contracts.md) section 12A).

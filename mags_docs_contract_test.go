@@ -100,7 +100,7 @@ func TestTheSectionsAboutMAGSAreDocumented(t *testing.T) {
 	assertContainsAll(t, "README MAGS", compactText(mustRead(t, "README.md")),
 		"MAGS, an optional add-on, does too, but for the address where runs call it and for the vendor, to which it shows no certificate.",
 		"Optional add-ons live in `addons/`. ES and every run that does not use an add-on work without it, and no other code in this repository may need it.",
-		"| MAGS (Model Access Governance Service) | The way from a run to a model API, for runs such as coding agents. Holds the vendor keys, lets a run use only the models that the owner listed, and stops it at its spending cap. No run uses it yet: ES gives no run a way to it. |",
+		"| MAGS (Model Access Governance Service) | The way from a run to a model API, for runs such as coding agents. Holds the vendor keys, lets a run use only the models that the owner listed, and stops it at its spending cap. A run reaches it only when the owner grants it an egress lane that leads there. |",
 		"- `addons/` for optional add-ons, one folder each: `addons/mags/`",
 		"An add-on keeps its programs in its own folder, such as `addons/mags/cmd/mags`",
 		"The folder of every service and add-on has the same shape:",

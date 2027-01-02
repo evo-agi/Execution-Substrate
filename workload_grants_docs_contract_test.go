@@ -109,7 +109,7 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 	grants := compactDocSection(t, lifecycleRaw, "## 5B. Workload grants contract", "## 5C. Admission decision record contract")
 
 	assertContainsAll(t, "workload grants status", grants,
-		"The network part of this contract is implemented: WI-2 landed it.",
+		"The network part of this contract is implemented, with the lanes of `.docs/system_overview/egress_lanes.md`.",
 		"The identity part is decided and not yet implemented; it lands with WI-3",
 		"The pull request that lands it moves that text to this contract in the same change. The identity part is `workload_identities`, a rule's `workload_identity`, evaluation steps 4 and 5, and the identity values of the decision.",
 		"Steps 4 and 5 are the identity part.",
@@ -120,8 +120,6 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 		"Requests cannot carry grants, CP does not define or supply them, and IM remains readiness, provenance and diagnostics only.",
 		"No setting turns grants off. A configuration without `workload_grants`, or with no rules, admits only runs that request no network and whose runtime profile needs no credential, and those runs receive no identity.",
 		"A name is 1 to 63 characters from `a-z`, `0-9` and `-`, starting with a letter or a digit.",
-		"Until WI-4, the only accepted lane is `unrestricted` with `reaches_workload_vault=true`, realized as the current `bridge` network mode. On the Remote Supported Host Alpha box that network sits under the host firewall",
-		"Supported-local hosts have no host firewall, so there `unrestricted` is the full `bridge` network, which reaches the local network and host services.",
 		"five required match fields, compared byte for byte: `publisher_principal`, the AGS caller that published the artifact, as the verified evidence names it; `caller_principal`, the ES caller that asks ES to run it, as ES authenticated it over mTLS for the request;",
 		"Both principals are SPIFFE IDs that the caller authentication contract in `.docs/system_overview/contracts.md`, section 3A, accepts, written in that form, with at least two path segments.",
 		"The caller principal comes only from the client certificate of the connection the request arrived on, never from the request body, the evidence or a header. ES's server accepts each TLS connection through caller authentication, which does the connection's TLS handshake itself, verifying the client's certificate chain, and hands the connection's TLS state to no other code: a request carries none, and no other package can read or change the certificates the handshake verified. It resumes no TLS session, so every connection's chain comes from that connection's own full handshake, and it refuses a server configuration that names no client CAs or that sets a callback that sees or decides the verified chains, during the handshake or when a session is saved or resumed. Caller authentication keeps the connection with its requests under a context key no other package can set and reads the caller from that state. Only caller authentication can make such a connection caller, and admission takes no other kind. Admission keeps the caller in a type whose fields only its own small package can set, and that package builds one only from a connection caller or from the caller a private reliable submit delivery is bound to (step 1 of the decision below). So the Go compiler, not a test, keeps a value from a request, a header, the evidence, configuration or a built connection state from becoming a connection's caller, and keeps code elsewhere from reaching the certificates it is read from.",
@@ -130,11 +128,10 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 		"The publisher principal is the one `claims.package.publication` claim ES admission reads, as this match fact and as the publisher the record of admission decisions names (section 5C): it does not become ES request or response grammar, and no other publication claim reaches admission.",
 		"ES startup refuses: more than 32 rules; a duplicate rule ID; two rules with the same five match fields, so at most one rule matches a run;",
 		"a principal with fewer than two path segments; a principal that is a workload identity, since workload identities are never callers; a `caller_principal` that `authorization.allowed_spiffe_path_prefixes` does not admit, since ES would refuse that caller before admission;",
-		"a lane other than `unrestricted`, or `unrestricted` with `reaches_workload_vault=false`, before WI-4;",
-		"and a rule that grants an identity without a lane that reaches the workload-zone Vault.",
+		"a name not in its list; and a lane that `.docs/system_overview/egress_lanes.md`, section 5, refuses.",
 		"Until WI-3, ES startup refuses `workload_identities` and a rule's `workload_identity` as unknown keys, so no configuration can name an identity that ES would not give.",
 		"ES startup also refuses rules that could never match a run, and values that differ from a matching one only in what cannot be seen: a `signer_key_id` other than `verification.provenance.key_id`, the only key ES admits artifact evidence from; a `runtime_profile` other than `static-script/default` and `agent/v1`;",
-		"a lane without `reaches_workload_vault`; and two lanes with the same name.",
+		"and two lanes with the same name.",
 	)
 
 	assertContainsAll(t, "workload grants evaluation", grants,
@@ -142,7 +139,7 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 		"A request that names a runtime profile ES does not support gets no grant decision: the runtime-profile check refuses it with `400 unsupported_runtime_profile`, as it does without grants.",
 		"That refusal comes at the grant step, before the content policies, so such a request reads no payload, whoever the caller is.",
 		"A request selects the default profile only by naming none: the runtime-profile annotation does not accept `static-script/default`.",
-		"The decision holds the matching rule ID, the effective identity name and the effective lane name. These are safe, non-secret values. Until WI-3, nothing acts on them: the only lane, `unrestricted`, is realized as the network mode signed `network_access` already selects.",
+		"The decision holds the matching rule ID, the effective identity name and the effective lane name. These are safe, non-secret values. Runtime realization turns the lane into the run's network and variables (\"Starting a run on a lane\" below), and the record of admission decisions names it (section 5C). WI-3 hands the identity name to runtime realization and carries it into durable formats, and WI-5 does the latter for the lane name.",
 		"The effective lane is none when signed `network_access` is false, whatever the rule grants.",
 		"ES finds the rule whose five match fields equal the run's facts: the publisher principal and signer key ID from the verified evidence, with surrounding white space removed; the caller principal ES authenticated for the request; the artifact type; and the effective runtime profile, as the runtime-profile check resolves it.",
 		"A private reliable submit delivery, which has no public listener yet, matches on the caller its claim is bound to, the authenticated peer of its handoff (for a synthetic replay, the caller fact the replay is bound to), and on no other. A request or delivery that carries no authenticated ES caller matches no rule.",
@@ -153,10 +150,16 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 		"Every delivery that can cause an effect evaluates the grants again with the configuration ES runs with at that time, and refuses when a grant was removed or narrowed. Read-only receipt recovery does not evaluate them. This settles, for workload grants only, the question that `.docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md` section 11 leaves open for mutable admission policy.",
 	)
 
-	assertContainsAll(t, "workload grants temporary edge and its removal condition", grants,
-		"While any rule grants the lane `unrestricted`, readiness reports `workload_egress_unrestricted=true`. This is a `Temporary compatibility edge`",
-		"a granted run reaches the internet without an egress filter of its own, through the host firewall on the Remote Supported Host Alpha box and through the full `bridge` network on supported-local hosts.",
-		"WI-4 removes the value, and from then on ES startup refuses a configuration that uses it. Four tests in `es/config` are the trigger. While ES still accepts `unrestricted`, they fail once an egress lane gains a field; once ES accepts another lane named by one of the tests' sample names, alone or listed in any other configuration list as well, or by any string written in ES's source; once any code keeps the decision that a call of `decideWorkloadGrants` returns; or once any non-test Go code other than the grant validation in `es/config` and the grant code in admission reads a field that holds a lane. The code that hands a run's lane to the record of admission decisions, which only stores it, is pinned word for word. The check for code that reads a lane looks for the names of those fields in the source: code that prints, encodes or compares a whole value that holds a lane, such as an entry of the record, passes it.",
+	assertContainsAll(t, "starting a run on a lane", grants,
+		"### Starting a run on a lane A `:submit` of a run on a lane asks two more questions, after every check of the request and before ES stores the admit:",
+		"1. Is the lane in place on this host? ES asks the host each time (`.docs/system_overview/egress_lanes.md`, section 4, item 7). When it is not, or the host does not answer, the submit ends with `503 egress_lane_unavailable`.",
+		"2. When the endpoint is an add-on: could it serve one more run? ES asks it (`.docs/system_overview/addons.md`, section 4). When it could not, or does not answer, the submit ends with `503 addon_unavailable`.",
+		"- A submit that ends so leaves nothing behind but its entry in the record of admission decisions: no run ID, no folder and no job. The caller may send it again.",
+		"- The message names the lane or the add-on. Why it is not ready is in ES's log. The entry has the stage `execution`, and its code says which of the two it was.",
+		"- `:prepare` asks neither question, because it starts nothing.",
+		"- The questions say how things stand before the start. ES does not ask again while the run goes on.",
+		"The job of the run has the lane's network, its variables, and nothing else about the lane. For a variable with the `type` `reference`, the job asks the scheduler for the run identity, and ES itself never has its value. A run without a lane has the job that it had before there were lanes, byte for byte.",
+		"- A request that sets a variable of its lane itself is refused with `400 invalid_request`, on `:prepare` and `:submit` alike. The message names the variable and not its value.",
 	)
 
 	assertContainsAll(t, "workload grants guardrails", grants,
@@ -165,7 +168,8 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 		"Signed `network_access` stays the publisher's least-privilege request, and only a request: AGS signs what the publisher declared and checks nothing about networks, and the ES grant is the one authority that gives a network.",
 		"A grant never gives a network to a run that did not request one, and a signed request without a grant that names both the publisher and the ES caller gets none.",
 		"A grant names one ES caller. Another caller of the same artifact, such as a principal under a `user/` prefix that the caller allowlist admits, gets a network only where a rule names it.",
-		"Grants are not a sandbox, an egress filter or a firewall. Until WI-4, a granted run's network is the current `bridge` network: under the host firewall on the Remote Supported Host Alpha box, and without one on supported-local hosts.",
+		"Grants are not a sandbox, an egress filter or a firewall. A grant names a lane, and the host keeps a run on it to the lane's endpoint (`.docs/system_overview/egress_lanes.md`, section 4).",
+		"- A lane limits where a run connects, not what it sends: what the run can read, it can send to the service at its endpoint.",
 	)
 
 	idempotency := compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md"), "## 11. Replay, Authorization, And Admission", "## 12. Retention And Expiry")
@@ -202,7 +206,7 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 		"It closes two gaps that existed before F1: every workload run shared one SPIFFE ID and one Vault role, so any workload could read any other workload's secrets; and the publisher's signed `network_access` alone decided network access.",
 		"`spiffe://execution.internal/workload/<name>`, with its own SPIRE entry (Docker label selector plus `unix:uid:0`) and its own Vault role and policy.",
 		"The entry that gives `spiffe://execution.internal/workload` to every root process on the host is removed. ES picks the name from owner grant rules and holds no SPIRE or Vault administrative access; publishers request no name.",
-		"Until lanes land, the only lane is `unrestricted`, a `Temporary compatibility edge` that readiness reports as `workload_egress_unrestricted=true`; its removal condition is WI-4.",
+		"The first form of a lane, `unrestricted`, which reached everything, ended with WI-4d.",
 		"Workload identities are never callers, a run without an identity grant gets no identity handoff, admission decides in names only, and runtime realization alone maps names to Nomad and Docker values.",
 		"`workload/<name>/run/<run_id>` is reserved so per-run identities can be added later without removing code.",
 		"WI-5 the durable format revision, before D3 makes those formats live state.",
@@ -261,7 +265,7 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 	)
 	esContract := compactDocSection(t, contractsRaw, "## 7. ES Admission And Execution Contract", "## 8.")
 	assertContainsAll(t, "ES network mapping F1 change", esContract,
-		"A run that requests the network is admitted only with an owner grant in ES configuration that names its publisher and its ES caller and grants an egress lane, and is otherwise refused with `network_access_not_granted` (`.docs/execution_lifecycle/contracts.md`, section 5B). The only lane, `unrestricted`, is this `bridge` mapping. From WI-4, a granted run joins its egress lane's network instead of `bridge`.",
+		"A run that requests the network is admitted only with an owner grant in ES configuration that names its publisher and its ES caller and grants an egress lane, and is otherwise refused with `network_access_not_granted` (`.docs/execution_lifecycle/contracts.md`, section 5B). The host names the network of a lane when ES asks it whether the lane is in place (`.docs/system_overview/egress_lanes_on_a_host.md`, section 4).",
 	)
 	agsPublication := compactDocSection(t, contractsRaw, "## 5. AGS Publication Contract", "## 6. ARS Storage And Discoverability Contract")
 	assertContainsAll(t, "AGS signs the network request without checking it", agsPublication,
@@ -286,12 +290,11 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 		"each keyed on publisher principal (the AGS caller that published the artifact), caller principal (the ES caller, as ES authenticated it over mTLS), evidence signer key ID, artifact type and runtime profile.",
 		"A run whose signed evidence requests the network needs a rule that names its publisher and its caller and grants an egress lane, and is otherwise refused with `403 network_access_not_granted`. The signed request alone gives no network.",
 		"A rule's `caller_principal` must be a caller that `authorization.allowed_spiffe_path_prefixes` admits, and both principals need at least two path segments. Neither may be a workload identity: workload identities are never callers (`contracts.md` section 3A).",
-		"A prefix whose first segment is `user`, in any letter case, gets no grant: a person's caller gets a network only where the owner writes a rule that names it.",
 		"ES reads `es.json` with exact keys: it refuses a key repeated in one object and a key that matches a field only in another letter case, anywhere in the file. `scripts/10_health_check.sh` refuses a repeated key anywhere too, and a key in another letter case along the path it reads (`admission_policy`, `workload_grants`, `rules`, `egress_lane`). So for every file ES starts with, it reports the lanes ES reads; for a file ES refuses only for a key elsewhere, it still prints its line.",
 		"No setting turns grants off: a configuration without grants admits only runs that request no network.",
 		"A rule's `signer_key_id` must be `verification.provenance.key_id`, the only key ES admits artifact evidence from, and its `runtime_profile` must be `static-script/default` or `agent/v1`.",
-		"Today's grants, written by the example configurations, `scripts/72_supported_local_setup.sh` and the Remote Alpha ES upgrade (`scripts/internal/remote_alpha_upgrade_es.py migrate-config`), give the lane `unrestricted` to `static-script` runs on `static-script/default`, and none to runs on `agent/v1`, for each `<prefix>` in `authorization.allowed_spiffe_path_prefixes`, where `spiffe://execution.internal/<prefix>` is both the publisher and the caller, signed with the provenance key.",
-		"While any rule grants the lane `unrestricted`, readiness reports `workload_egress_unrestricted=true`: `scripts/10_health_check.sh` prints that line in its \"workload grants\" section.",
+		"The example configurations, `scripts/72_supported_local_setup.sh` and the Remote Alpha ES upgrade (`scripts/internal/remote_alpha_upgrade_es.py migrate-config`) write no lane and no grant, because only the owner knows what a run may reach. So no run has a network until the owner writes a lane and a rule that names it.",
+		"- Each lane has the one address that its runs may reach, in `endpoints`, and the environment variables that they get, in `env` (`.docs/system_overview/egress_lanes.md`, section 5). ES asks the host before each start whether the lane is in place (`.docs/system_overview/egress_lanes_on_a_host.md`, section 4), so `scripts/egress_lanes.sh apply` has to run there first.",
 		"Workstream F slice F1 is that replacement (`.docs/system_overview/runtime_identity_handoff.md`, section 11)",
 	)
 
@@ -353,15 +356,7 @@ var f1StatusSentences = []struct {
 		[]string{"identity grants (WI-3)"}},
 	{".docs/execution_lifecycle/contracts.md", "Until WI-3, the credential condition and the identity do not apply: such a configuration admits every run that requests no network, and every run receives the shared workload identity, except a run on `agent/v1`, which receives none.",
 		[]string{"identity grants (WI-3)"}},
-	{".docs/execution_lifecycle/contracts.md", "- Until WI-3, ES startup refuses every rule whose `runtime_profile` is `agent/v1` and whose `egress_lane` names a lane with `reaches_workload_vault=true`, whether or not `execution.runtime_profiles.agent.enabled` is set.",
-		[]string{"identity grants (WI-3)"}},
-	{".docs/system_overview/configuration.md", "- Until WI-3, ES refuses to start when a rule for `agent/v1` grants an egress lane with `reaches_workload_vault=true`.",
-		[]string{"identity grants (WI-3)"}},
-	{"PLANS.md", "Until WI-3, ES refuses to start when a grant gives it an egress lane that reaches the workload-zone Vault.",
-		[]string{"identity grants (WI-3)"}},
 	{".docs/execution_lifecycle/contracts.md", "- Until WI-3, ES startup refuses `workload_identities` and a rule's `workload_identity` as unknown keys, so no configuration can name an identity that ES would not give.",
-		[]string{"identity grants (WI-3)"}},
-	{".docs/execution_lifecycle/contracts.md", "Until WI-3, nothing acts on them: the only lane, `unrestricted`, is realized as the network mode signed `network_access` already selects.",
 		[]string{"identity grants (WI-3)"}},
 	{".docs/execution_lifecycle/es_execution_admission_model.md", "It adds two built-in ES policies that read owner grants from ES deployment/admin config, `admission_policy.workload_grants`: `execution-substrate.admission.network-grant/v1` (reason code `network_access_not_granted`, implemented by WI-2) and `execution-substrate.admission.workload-identity-grant/v1` (reason code `workload_identity_not_granted`, lands with WI-3).",
 		[]string{"identity grants (WI-3)"}},
@@ -377,12 +372,6 @@ var f1StatusSentences = []struct {
 		[]string{"identity grants (WI-3)"}},
 	{".docs/system_overview/remote_supported_host_alpha.md", "It lands with WI-3, with a box run and scripted rollback.",
 		[]string{"identity grants (WI-3)"}},
-	{egressLanesDoc, "ES puts no run on a lane yet, and does none of what sections 4 (item 7), 5 and 6 ask of it.",
-		[]string{"lanes in ES (WI-4d)"}},
-	{addonsDoc, "Nothing asks an add-on when a run starts yet, and no lane can name an add-on, so no run has a run identity.",
-		[]string{"lanes in ES (WI-4d)"}},
-	{modelAccessGovernanceDoc, "No run reaches it yet: ES gives no run a lane or an identity to show.",
-		[]string{"lanes in ES (WI-4d)"}},
 	{namedWorkloadIdentitiesDoc, "Nothing on this page is implemented.",
 		[]string{"identity grants (WI-3)"}},
 	{standingWorkstreamsPath, "Until the others land, ES refuses a configuration that names an identity.",
@@ -576,24 +565,4 @@ func TestF1StatusSentencesSayNotYetLandedOnlyWhileTrue(t *testing.T) {
 			}
 		}
 	}
-}
-
-// A list of allowed hosts and ports limits where a run connects, not what it
-// sends, and both places that describe a run's network say so.
-func TestAllowedHostListsLimitConnectionsNotWhatARunSends(t *testing.T) {
-	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
-	assertContainsAll(t, "configuration workload grants allowed host list", configuration,
-		"- A list of allowed hosts and ports limits where a run connects, not what it sends:",
-		"a program that may talk to a site where anyone can store something, such as a code host, can send data there.",
-		"Allow such a host only for runs that hold nothing secret.",
-		"ES has no such list yet (WI-4).",
-	)
-	lifecycle := mustRead(t, ".docs/execution_lifecycle/contracts.md")
-	grants := compactDocSection(t, lifecycle, "## 5B. Workload grants contract", "## 6. Submit contract")
-	assertContainsAll(t, "workload grants allowed host list", grants,
-		"- A list of allowed hosts and ports limits where a run connects, not what it sends:",
-		"a program that may talk to a site where anyone can store something, such as a code host, can send data there.",
-		"Allow such a host only for runs that hold nothing secret.",
-		"ES has no such list yet (WI-4).",
-	)
 }

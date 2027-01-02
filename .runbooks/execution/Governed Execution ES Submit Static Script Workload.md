@@ -288,7 +288,7 @@ A failing helper prints `<phase>: failed`, a `failure category:`, a `message:` a
   - Docker-backed for runtime
 - Runtime networking still comes only from the signed `network_access` input:
   - `false` -> Docker `network_mode = none`
-  - `true` -> Docker `network_mode = bridge`
+  - `true` -> the network of an egress lane, and only for a run on `agent/v1` whose workload grant names a lane. ES refuses every other with `403 network_access_not_granted`
 - Runtime mounts remain bounded to governed artifact digests mounted read-only under `/execution/mounts/...`
 
 ## Test Evidence
@@ -305,3 +305,4 @@ A failing helper prints `<phase>: failed`, a `failure category:`, a `message:` a
 - **2026-11-25:** Nomad over HTTPS: `NOMAD_ADDR` is `https://127.0.0.1:4646`, and `NOMAD_CACERT` is required (PR #60).
 - **2026-11-25:** restructured into the layout of the project's other runbooks (What is it?, What do I need?, How to use it? with numbered steps and the output to expect, Notes, Test Evidence, History); the bring-up runbook it builds on was renamed to `Governed Execution ES System Bring-Up.md`. The note on inspecting retained staging is under Notes rather than under step 7, because it applies after a success too. No command changed.
 - **2026-12-11:** the helpers read the caller's certificate and key from `CALLER_CERT` and `CALLER_KEY`, which replace `OPERATOR_CERT` and `OPERATOR_KEY`, so What do I need? names the new variables; `scripts/60_execute_loop.sh --artifact-digest` runs an artifact that is already published (PR #119).
+- **2027-01-02:** Notes: a signed `network_access=true` gives a run an egress lane, on `agent/v1` only, in place of the Docker network `bridge`. No step changed.

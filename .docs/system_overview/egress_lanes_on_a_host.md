@@ -3,8 +3,8 @@
 This page says how `scripts/egress_lanes.sh` keeps what
 `.docs/system_overview/egress_lanes.md`, section 4, asks of a runtime, items 1
 to 6, on a Linux host with Docker. That page is the contract; this one names
-the products. ES does not use the lanes yet (WI-4d), and the tool is not part of
-the setup of the Remote Alpha box yet (WI-4e).
+the products. The tool is not part of the setup of the Remote Alpha box yet
+(WI-4e).
 
 ## 1. Two walls
 

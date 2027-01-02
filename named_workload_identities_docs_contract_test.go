@@ -30,7 +30,7 @@ var namedWorkloadIdentitiesText = []string{
 	"WI-3b does not open the network to code the owner does not trust. A run that can reach Vault can send it the requests that need no login, and named identities are not there yet. So the rule stays that no such code gets a lane that reaches Vault before WI-3f has landed, unless the owner decides otherwise. An ES that has a runtime profile for agents keeps refusing to start when a grant gives that profile such a lane, and WI-3b does not remove that refusal.",
 	"This page recommends that WI-3c to WI-3g wait until a run needs a secret inside the run. The owner has not decided it. A key for a service on the network does not count: it belongs in a service outside the run, which adds the key to the run's requests, because a run cannot leak a key it never holds. What remains is a secret the run itself has to work with.",
 	"Nothing can use a named identity by accident in the meantime. ES refuses to start when its configuration names one (the grants contract). WI-3d, WI-3e and WI-3f reach `trunk_dev` together, so that ES never accepts a name that the owner could not cut off.",
-	"An identity also needs an egress lane that reaches Vault: ES refuses to start when a rule names an identity without one (the grants contract). The egress lanes of WI-4 replace the lane `unrestricted`, and from then on no lane reaches Vault. If that happens first, WI-3d to WI-3g wait for a new one, because their tests admit runs that hold an identity. Designing that lane is then the first part of WI-3d, and its design goes into the grants contract before any code.",
+	"An identity also needs an egress lane that reaches Vault, and no lane does (`.docs/system_overview/egress_lanes.md`, section 7). So WI-3d to WI-3g wait for one, because their tests admit runs that hold an identity. Designing that lane is the first part of WI-3d, and its design goes into the grants contract before any code.",
 	"## 3. Runs without an identity",
 	"After WI-3b this holds for every run, because no grant can name an identity yet.",
 	"What the run no longer gets:",
@@ -151,7 +151,7 @@ var namedWorkloadIdentitiesText = []string{
 	"| Identity tokens signed by the scheduler | Fewer parts, but the identity would belong to one scheduler, and ES is to work with more than one runtime |",
 	"| A timer that copies SPIRE's keys to Vault | It needs a stored Vault token that may change how Vault checks every login |",
 	"## 12. Still open",
-	"- Which lane reaches Vault once `unrestricted` is gone (section 2). WI-3d to WI-3g need one.",
+	"- Which lane reaches Vault (section 2). WI-3d to WI-3g need one.",
 	"- Whether the runs with an identity share the services' Vault or get a Vault of their own (section 5).",
 	"- How a runtime other than Docker reports which run is asking.",
 }

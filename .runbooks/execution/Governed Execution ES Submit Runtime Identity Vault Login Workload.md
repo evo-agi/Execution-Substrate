@@ -2,6 +2,8 @@
 
 ## What is it?
 
+**This flow cannot run at the moment.** The workload needs the network to reach Vault, and a run with a workload identity gets none: ES gives a network only to runs on `agent/v1`, over an egress lane, and no lane leads to Vault ([contracts](../../.docs/execution_lifecycle/contracts.md) section 5B). ES refuses the submit with `403 network_access_not_granted`. The flow comes back with a lane that reaches Vault ([named workload identities](../../.docs/system_overview/named_workload_identities.md) section 2), and the steps below stay as they were for that.
+
 This runbook proves the current bounded useful credential flow through the governed execution path: a workload logs in to Vault with the identity the platform gives it, and reads one secret.
 
 `AGS publish -> ARS -> ES submit -> Nomad/Docker -> workload uses EXEC_WORKLOAD_IDENTITY_ENDPOINT -> workload performs Vault auth/jwt/login -> workload reads one secret`
@@ -172,7 +174,7 @@ The final log line is a JSON status object containing:
 
 ## Test Evidence
 
-- **Automated, in CI on every pull request:** the Linux workflow `go.yml`, whose required check is "build, vet and test", runs `TestSubmitFlowUsesPlatformOwnedIdentityForVaultLoginAndSecretRead`, which submits this runbook's workload, `.examples/runtime_identity_vault_login/entrypoint`, through ES to a real Nomad agent and Docker, with a mock Vault-compatible server in place of the Vault dev/test target. It also runs `TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget`, the native-Linux bootstrap validation named in Notes.
+- **Automated, in CI on every pull request:** the Linux workflow `go.yml`, whose required check is "build, vet and test", runs `TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget`, the native-Linux bootstrap validation named in Notes. No test submits this runbook's workload while the flow cannot run. `TestTheProofOfVaultSecretsRestsOnlyWhileNoGrantNamesSecrets` fails as soon as a grant can name secrets of Vault, and says where the test that did is.
 - **Not run:** the manual steps above, as written, were not run end to end when this runbook was restructured into this layout on 2026-11-25; no step's commands changed then.
 
 ## History
@@ -182,3 +184,4 @@ The final log line is a JSON status object containing:
 - **2026-11-23:** renamed to its current name (PR #37).
 - **2026-11-25:** restructured into the layout of the project's other runbooks (What is it?, What do I need?, How to use it? with numbered steps and the output to expect, Notes, Test Evidence, History), with the former sections "What This Flow Proves" and "What This Does Not Prove" under "What does it prove?"; the bring-up runbook was renamed to `Governed Execution ES System Bring-Up.md`. No command changed.
 - **2026-12-23:** step 1, the supported-local proof wrapper `scripts/73_supported_local_proof.sh`, left with the script, and the other steps moved up by one.
+- **2027-01-02:** the flow cannot run until a lane leads to Vault, and the test of it rests until then ("What is it?", Test Evidence). No step changed.

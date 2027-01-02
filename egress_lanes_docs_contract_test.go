@@ -396,7 +396,7 @@ var modelAccessGovernanceText = []string{
 // may name them.
 var egressLanesOnAHostText = []string{
 	"# Egress Lanes on a Host",
-	"This page says how `scripts/egress_lanes.sh` keeps what `.docs/system_overview/egress_lanes.md`, section 4, asks of a runtime, items 1 to 6, on a Linux host with Docker. That page is the contract; this one names the products. ES does not use the lanes yet (WI-4d), and the tool is not part of the setup of the Remote Alpha box yet (WI-4e).",
+	"This page says how `scripts/egress_lanes.sh` keeps what `.docs/system_overview/egress_lanes.md`, section 4, asks of a runtime, items 1 to 6, on a Linux host with Docker. That page is the contract; this one names the products. The tool is not part of the setup of the Remote Alpha box yet (WI-4e).",
 	"## 1. Two walls",
 	"**The network.** For each endpoint there is one Docker network without a way out. The endpoint is the host's own address on it. Lanes with the same endpoint share the network. Docker lets no run on it connect to another one, and answers no lookup of a name outside it.",
 	"That alone is not enough. On such a network a run reaches every port that the host serves at the endpoint's address, and every program of the host reaches the endpoint.",
@@ -489,7 +489,7 @@ func TestEgressLaneContractsAreDocumented(t *testing.T) {
 		"- The design of add-ons makes one exception to that rule, the run identity of an add-on's lane (`.docs/system_overview/addons.md`, section 5). It follows from the owner's decision that ES signs nothing for an add-on and that its code names none (`.docs/standing_rules/workstream_decisions.md`, Workstream F): the scheduler signs the identity, ES has it put into the environment of its run, and ES checks it when an add-on asks about the run. It is a secret, but neither a workload identity nor a workload credential. ES signs nothing, writes no such identity down itself, and issues nothing in exchange for one.",
 	)
 	assertContainsAll(t, "workload grants point to the egress lanes", compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md")),
-		"The lanes that replace it, and the fields a lane gains with them, are in `.docs/system_overview/egress_lanes.md`.",
+		"- `egress_lanes` lists the lanes. Each has a `name` under the same rule as identity names, the one address that its runs may reach, in `endpoints`, and the environment variables that they get, in `env`. What the fields mean and which values ES startup refuses is in `.docs/system_overview/egress_lanes.md`, section 5. A change of a lane takes effect when ES restarts. A run that has started keeps the network and the variables that it got.",
 	)
 	assertContainsAll(t, "host network slice egress lanes", hostRuntimeSection(t, raHostNetworkHeading),
 		"WI-4 keeps the firewall as the second wall under egress lanes: it limits what a lane network reaches and what the service at a lane's endpoint, such as MAGS, reaches (`.docs/system_overview/egress_lanes.md`, section 4). Once the workload-zone Vault is the endpoint of a lane, each workload Vault role's bound CIDRs cover that lane's subnet.",
