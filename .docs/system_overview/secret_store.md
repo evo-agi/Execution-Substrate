@@ -295,7 +295,11 @@ operator are in the runbook
   else can change, or that has an access control list, and `configure` gives it
   back its rights. When somebody else could read a private key, or change a
   certificate or its CA, `configure` makes all three new: they could have put a
-  CA of their own there, and go on with that.
+  CA of their own there, and go on with that. It does so, too, when the file of
+  a CA holds anything besides that one CA, and when a service's CA is not the one
+  that Vault has for its login. But only the rights show that somebody could read
+  a key, or put other files in the place of all that Vault's own certificate
+  consists of. So run `configure` before anybody repairs them by hand.
 - **Only the unit's own Vault gets the unseal key.** While `vault.service` does
   not run, or runs with another configuration, another program could answer at
   Vault's address, if it ever got hold of Vault's private key or could change
