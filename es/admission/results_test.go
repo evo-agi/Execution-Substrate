@@ -21,6 +21,7 @@ import (
 	"time"
 
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/internal/ownershipnorm"
 	"golang.org/x/sys/unix"
 )
 
@@ -89,7 +90,7 @@ func TestGovernedResultRetentionLogsContainOnlyValidatedRunID(t *testing.T) {
 }
 
 func TestRetainTerminalResultPackagesResultDirectory(t *testing.T) {
-	service, locator, layout := newResultTestService(t)
+	service, locator, layout := newFinishedRunTestService(t)
 	if err := os.MkdirAll(filepath.Join(layout.resultStageDir, "nested"), 0o755); err != nil {
 		t.Fatalf("mkdir result dir: %v", err)
 	}
@@ -164,7 +165,7 @@ func TestRetainTerminalResultKeepsNestedFileAndFileBeforeEmptyDirectory(t *testi
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			service, locator, layout := newResultTestService(t)
+			service, locator, layout := newFinishedRunTestService(t)
 			test.prepare(t, layout)
 			retained, err := service.retainTerminalResult(locator, testRunSubmitter)
 			if err != nil || !retained {
@@ -183,7 +184,7 @@ func TestRetainTerminalResultKeepsNestedFileAndFileBeforeEmptyDirectory(t *testi
 }
 
 func TestRetainedResultBundleRemainsESOwnedOpaqueOutput(t *testing.T) {
-	service, locator, layout := newResultTestService(t)
+	service, locator, layout := newFinishedRunTestService(t)
 	for _, dir := range []string{
 		layout.resultStageDir,
 		filepath.Join(layout.resultStageDir, "materialized-workspace"),
@@ -270,7 +271,7 @@ func TestRetainedResultBundleRemainsESOwnedOpaqueOutput(t *testing.T) {
 }
 
 func TestRetainTerminalResultFailsClosedForSymlinkResultEntry(t *testing.T) {
-	service, locator, layout := newResultTestService(t)
+	service, locator, layout := newFinishedRunTestService(t)
 	if err := os.MkdirAll(layout.resultStageDir, 0o755); err != nil {
 		t.Fatalf("mkdir result dir: %v", err)
 	}
@@ -294,7 +295,7 @@ func TestRetainTerminalResultFailsClosedForSymlinkResultEntry(t *testing.T) {
 }
 
 func TestRetainTerminalResultFailsClosedForHardLinkedResultFile(t *testing.T) {
-	service, locator, layout := newResultTestService(t)
+	service, locator, layout := newFinishedRunTestService(t)
 	if err := os.MkdirAll(layout.resultStageDir, 0o755); err != nil {
 		t.Fatalf("mkdir result dir: %v", err)
 	}
@@ -319,7 +320,7 @@ func TestRetainTerminalResultFailsClosedForHardLinkedResultFile(t *testing.T) {
 }
 
 func TestRetainTerminalResultFailsClosedForSpecialResultFile(t *testing.T) {
-	service, locator, layout := newResultTestService(t)
+	service, locator, layout := newFinishedRunTestService(t)
 	if err := os.MkdirAll(layout.resultStageDir, 0o755); err != nil {
 		t.Fatalf("mkdir result dir: %v", err)
 	}
@@ -340,7 +341,7 @@ func TestRetainTerminalResultFailsClosedForSpecialResultFile(t *testing.T) {
 }
 
 func TestRetainedResultPublicationConcurrentWinnerAndValidatedLoser(t *testing.T) {
-	service, locator, layout := newResultTestService(t)
+	service, locator, layout := newFinishedRunTestService(t)
 	if err := os.MkdirAll(layout.resultStageDir, 0o755); err != nil {
 		t.Fatalf("mkdir result dir: %v", err)
 	}
@@ -547,7 +548,7 @@ func TestRetainedResultPublicationFaultsBeforeCommitAndDuringValidation(t *testi
 
 func TestResultPublicationConflictRetainsStageRoot(t *testing.T) {
 	service, locator, _ := newResultTestService(t)
-	custody, layout := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+	custody, layout := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 	if err := custody.ensureDirectory(executionRunStageDirName+"/"+executionResultStageDirName, stableStageDirMode); err != nil {
 		t.Fatalf("create staged result directory: %v", err)
 	}
@@ -570,7 +571,7 @@ func TestResolvedPlanCustodyRepairCleanupRetainsDisplacedResultTemporary(t *test
 	for _, replacementKind := range []string{"regular", "symlink"} {
 		t.Run(replacementKind, func(t *testing.T) {
 			service, locator, _ := newResultTestService(t)
-			custody, layout := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+			custody, layout := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 			if err := custody.writeFile("run/result/summary.txt", []byte("owned result"), stableStageFileMode); err != nil {
 				t.Fatal(err)
 			}
@@ -635,7 +636,7 @@ func TestResolvedPlanCustodyRepairCleanupRetainsDisplacedResultTemporary(t *test
 
 func TestResolvedPlanCustodyRepairPublicationRejectsSubstitutedWinnerBeforePublicRead(t *testing.T) {
 	service, locator, _ := newResultTestService(t)
-	custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+	custody, _ := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 	if err := custody.writeFile("run/result/summary.txt", []byte("validated result"), stableStageFileMode); err != nil {
 		t.Fatal(err)
 	}
@@ -697,7 +698,7 @@ func TestResolvedPlanCustodyRepairPublicationRejectsSubstitutedWinnerBeforePubli
 
 func TestRetainedResultAuthReaderWaitsForCommittedPublication(t *testing.T) {
 	service, locator, _ := newResultTestService(t)
-	custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+	custody, _ := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 	if err := custody.writeFile("run/result/summary.txt", []byte("validated result"), stableStageFileMode); err != nil {
 		t.Fatal(err)
 	}
@@ -746,7 +747,7 @@ func TestRetainedResultAuthPublisherErrorsAfterInstallAndCommit(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			service, locator, _ := newResultTestService(t)
-			custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+			custody, _ := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 			if err := custody.writeFile("run/result/summary.txt", []byte("validated result"), stableStageFileMode); err != nil {
 				t.Fatal(err)
 			}
@@ -773,7 +774,7 @@ func TestRetainedResultAuthRefusesTemporaryInterference(t *testing.T) {
 	for _, kind := range []string{"disappearance", "replacement", "in-place mutation"} {
 		t.Run(kind, func(t *testing.T) {
 			service, locator, _ := newResultTestService(t)
-			custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+			custody, _ := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 			if err := custody.writeFile("run/result/summary.txt", []byte("legitimate"), stableStageFileMode); err != nil {
 				t.Fatal(err)
 			}
@@ -840,7 +841,7 @@ func TestRetainedResultAuthFinalInterferenceBeforeAndAfterRecord(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			service, locator, _ := newResultTestService(t)
-			custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+			custody, _ := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 			if err := custody.writeFile("run/result/summary.txt", []byte("legitimate"), stableStageFileMode); err != nil {
 				t.Fatal(err)
 			}
@@ -894,7 +895,7 @@ func TestRetainedResultAuthFinalInterferenceBeforeAndAfterRecord(t *testing.T) {
 
 func TestRetainedResultAuthPublisherErrorWhilePublicReaderExecutes(t *testing.T) {
 	service, locator, _ := newResultTestService(t)
-	custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+	custody, _ := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 	if err := custody.writeFile("run/result/summary.txt", []byte("legitimate"), stableStageFileMode); err != nil {
 		t.Fatal(err)
 	}
@@ -926,7 +927,7 @@ func TestRetainedResultAuthPublisherErrorWhilePublicReaderExecutes(t *testing.T)
 
 func TestRetainedResultAuthConflictingPublisherDoesNotOverwrite(t *testing.T) {
 	service, locator, _ := newResultTestService(t)
-	custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+	custody, _ := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 	if err := custody.writeFile("run/result/summary.txt", []byte("first"), stableStageFileMode); err != nil {
 		t.Fatal(err)
 	}
@@ -986,7 +987,7 @@ func TestRetainedResultAuthConflictingPublisherDoesNotOverwrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	beforeRecord, err := os.ReadFile(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName))
+	beforeRecord, err := os.ReadFile(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordCurrent.fileName))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -998,7 +999,7 @@ func TestRetainedResultAuthConflictingPublisherDoesNotOverwrite(t *testing.T) {
 	if err != nil || !bytes.Equal(afterFinal, beforeFinal) {
 		t.Fatalf("conflicting publisher changed final: err=%v", err)
 	}
-	afterRecord, err := os.ReadFile(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName))
+	afterRecord, err := os.ReadFile(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordCurrent.fileName))
 	if err != nil || !bytes.Equal(afterRecord, beforeRecord) {
 		t.Fatalf("conflicting publisher changed record: err=%v", err)
 	}
@@ -1026,7 +1027,7 @@ func TestRetainedResultPublicationSecondPublisherInsideBeforePublishHook(t *test
 			if secondErr != nil {
 				return secondErr
 			}
-			finishedRecord, secondErr = os.Lstat(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName))
+			finishedRecord, secondErr = os.Lstat(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordCurrent.fileName))
 			return secondErr
 		},
 	})
@@ -1040,7 +1041,7 @@ func TestRetainedResultPublicationSecondPublisherInsideBeforePublishHook(t *test
 	if err != nil || !os.SameFile(finishedFinal, afterFinal) {
 		t.Fatalf("first publisher replaced the second publisher's final: err=%v", err)
 	}
-	afterRecord, err := os.Lstat(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName))
+	afterRecord, err := os.Lstat(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordCurrent.fileName))
 	if err != nil || !os.SameFile(finishedRecord, afterRecord) {
 		t.Fatalf("first publisher replaced the second publisher's record: err=%v", err)
 	}
@@ -1094,7 +1095,7 @@ func retainedResultReviewInventory(t *testing.T, path string) map[string]retaine
 
 func TestRetainedResultReviewRepeatedTerminalObservationsReuseAuthenticatedPair(t *testing.T) {
 	service, locator, _ := newResultTestService(t)
-	custody, layout := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+	custody, layout := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 	if err := custody.writeFile("run/result/summary.txt", []byte("first"), stableStageFileMode); err != nil {
 		t.Fatal(err)
 	}
@@ -1123,7 +1124,7 @@ func TestRetainedResultReviewRepeatedTerminalObservationsReuseAuthenticatedPair(
 	}
 	runPath := service.retainedResultRunDir(locator)
 	baseline := retainedResultReviewInventory(t, runPath)
-	if len(baseline) != 2 {
+	if len(baseline) != 3 {
 		t.Fatalf("unexpected initial result inventory: %v", baseline)
 	}
 	stagePath := filepath.Join(service.cfg.Execution.StagingRootDir, locator.RunID, "run", "result", "summary.txt")
@@ -1165,7 +1166,7 @@ func TestRetainedResultReviewInvalidExistingPairCannotRepublish(t *testing.T) {
 	for _, damage := range []string{"partial", "invalid"} {
 		t.Run(damage, func(t *testing.T) {
 			service, locator, _ := newResultTestService(t)
-			custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+			custody, _ := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 			if err := custody.writeFile("run/result/summary.txt", []byte("new staged bytes"), stableStageFileMode); err != nil {
 				t.Fatal(err)
 			}
@@ -1173,7 +1174,7 @@ func TestRetainedResultReviewInvalidExistingPairCannotRepublish(t *testing.T) {
 				t.Fatal(err)
 			}
 			writeRetainedResultBundleBytes(t, service, locator, []byte("previous committed bytes"))
-			recordPath := filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName)
+			recordPath := filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordCurrent.fileName)
 			if damage == "partial" {
 				if err := os.Remove(recordPath); err != nil {
 					t.Fatal(err)
@@ -1342,7 +1343,7 @@ func TestRetainedResultCustodyRefusesConfiguredRootReplacementBeforeRead(t *test
 	if err := os.WriteFile(filepath.Join(resultsRoot, runID, resultBundleFileName), []byte("retained"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(resultsRoot, runID, retainedResultRecordFileName), []byte("record"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(resultsRoot, runID, retainedResultRecordCurrent.fileName), []byte("record"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	owner, err := executionPlatformStateOwnerFromPath(resultsRoot)
@@ -1364,7 +1365,7 @@ func TestRetainedResultCustodyRefusesConfiguredRootReplacementBeforeRead(t *test
 	if payload, _, err := directory.readRegularFile(resultBundleFileName); err == nil {
 		t.Fatalf("retained-result read accepted replaced configured root: %q", payload)
 	}
-	if record, _, err := directory.readRetainedResultRecordBytes(); err == nil {
+	if record, _, err := directory.readRetainedResultRecordBytes(retainedResultRecordCurrent); err == nil {
 		t.Fatalf("retained-result record read accepted replaced configured root: %q", record)
 	}
 	if entries, err := os.ReadDir(resultsRoot); err != nil || len(entries) != 0 {
@@ -1748,7 +1749,7 @@ func TestResultRejectsUnsafeResultReferencesBeforeStorageLookup(t *testing.T) {
 }
 
 func TestRetainTerminalResultDoesNotSynthesizeInternalResultSidecars(t *testing.T) {
-	service, locator, layout := newResultTestService(t)
+	service, locator, layout := newFinishedRunTestService(t)
 	if err := os.MkdirAll(layout.resultStageDir, 0o755); err != nil {
 		t.Fatalf("mkdir result dir: %v", err)
 	}
@@ -2032,6 +2033,30 @@ func newResultTestService(t *testing.T) (*Service, executionLocator, executionPa
 	return service, locator, layout
 }
 
+// newFinishedRunTestService is newResultTestService with a run whose supervisor
+// has handed the files back after the workload ended by itself.
+func newFinishedRunTestService(t *testing.T) (*Service, executionLocator, executionPackageLayout) {
+	t.Helper()
+	service, locator, layout := newResultTestService(t)
+	writeOwnershipNormalizationMarker(t, layout.platformStageDir, validOwnershipNormalizationMarker(locator.RunID), stableStageFileMode)
+	return service, locator, layout
+}
+
+// claimFinishedRunCustody is claimTestStagingCustody for a run whose
+// supervisor has handed the files back after the workload ended by itself.
+func claimFinishedRunCustody(t *testing.T, stagingRoot string, runID string) (*stagingCustody, executionPackageLayout) {
+	t.Helper()
+	custody, layout := claimTestStagingCustody(t, stagingRoot, runID)
+	marker, err := json.Marshal(validOwnershipNormalizationMarker(runID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := custody.writeFile(ownershipnorm.MarkerPath("run/platform"), marker, stableStageFileMode); err != nil {
+		t.Fatalf("write the marker of a finished run: %v", err)
+	}
+	return custody, layout
+}
+
 func writeRetainedResultBundleBytes(t *testing.T, service *Service, locator executionLocator, payload []byte) {
 	t.Helper()
 	writeRetainedResultBundleBytesFor(t, service, locator, payload, testRunSubmitter.digest())
@@ -2063,13 +2088,14 @@ func writeRetainedResultBundleBytesFor(t *testing.T, service *Service, locator e
 		keyID:     service.resultAuth.keyID,
 		runID:     locator.RunID,
 		submitter: submitter,
+		end:       ownershipnorm.WorkloadExited,
 		root:      directory.rootIdentity,
 		run:       directory.runIdentity,
 		final:     custodyIdentityFromStat(finalStat),
 		length:    uint64(len(payload)),
 		digest:    sha256.Sum256(payload),
 	}
-	if err := os.WriteFile(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName), service.resultAuth.encodeRecord(record), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordCurrent.fileName), service.resultAuth.encodeRecord(retainedResultRecordCurrent, record), 0o600); err != nil {
 		t.Fatalf("write synthetic committed result record: %v", err)
 	}
 }
@@ -2325,11 +2351,11 @@ func TestRetainTerminalResultWithNoResultOutputIsNoResult(t *testing.T) {
 		wantError bool
 	}{
 		{"no result directory", func(t *testing.T, service *Service, layout executionPackageLayout) {
-			custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, runID)
+			custody, _ := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, runID)
 			_ = custody.close()
 		}, false},
 		{"empty result directory", func(t *testing.T, service *Service, layout executionPackageLayout) {
-			custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, runID)
+			custody, _ := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, runID)
 			if err := custody.ensureDirectory(executionRunStageDirName+"/"+executionResultStageDirName, stableStageDirMode); err != nil {
 				t.Fatal(err)
 			}
@@ -2341,7 +2367,7 @@ func TestRetainTerminalResultWithNoResultOutputIsNoResult(t *testing.T) {
 			}
 		}, false},
 		{"unreadable stage run", func(t *testing.T, service *Service, layout executionPackageLayout) {
-			custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, runID)
+			custody, _ := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, runID)
 			if err := custody.writeFile("run/result/summary.txt", []byte("ok\n"), stableStageFileMode); err != nil {
 				t.Fatal(err)
 			}
@@ -2375,12 +2401,12 @@ func TestReadRetainedResultBundleRejectsInvalidPairFileWithoutCounterpart(t *tes
 		breakPair func(*Service, executionLocator)
 	}{
 		{"invalid final alone", func(service *Service, locator executionLocator) {
-			_ = os.Remove(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName))
+			_ = os.Remove(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordCurrent.fileName))
 			_ = os.Chmod(service.retainedResultBundlePath(locator), 0o644)
 		}},
 		{"invalid record alone", func(service *Service, locator executionLocator) {
 			_ = os.Remove(service.retainedResultBundlePath(locator))
-			_ = os.Chmod(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName), 0o644)
+			_ = os.Chmod(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordCurrent.fileName), 0o644)
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -2480,10 +2506,10 @@ func TestRetainedResultDirectoryFileRulesRejectEachUnsafeFile(t *testing.T) {
 	}
 }
 
+// newRetainedResultStage stages a finished run that left one result file.
 func newRetainedResultStage(t *testing.T, service *Service, locator executionLocator) executionPackageLayout {
 	t.Helper()
-	custody, layout := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
-	stageSupervisor(t, custody)
+	custody, layout := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 	if err := custody.writeFile("run/result/summary.txt", []byte("ok\n"), stableStageFileMode); err != nil {
 		t.Fatal(err)
 	}
@@ -2516,7 +2542,7 @@ func TestRetainedResultHooksReportFailedStepsAndStoreNoAcceptedResult(t *testing
 		{
 			"record publish failure",
 			func(service *Service, locator executionLocator) retainedResultInstallHooks {
-				recordPath := filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName)
+				recordPath := filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordCurrent.fileName)
 				return retainedResultInstallHooks{afterFinalInstall: func() error {
 					return os.WriteFile(recordPath, []byte("conflicting record\n"), 0o600)
 				}}
@@ -2666,7 +2692,7 @@ func TestRetainedResultRevalidationAndEffectFailuresAreRefused(t *testing.T) {
 		if name != "" || file != nil || !errors.Is(err, unix.EPERM) {
 			t.Fatalf("createTempFile = %q file:%t err:%v, want EPERM refusal", name, file != nil, err)
 		}
-		for _, stored := range []string{resultBundleFileName, retainedResultRecordFileName} {
+		for _, stored := range []string{resultBundleFileName, retainedResultRecordCurrent.fileName} {
 			if _, statErr := os.Lstat(filepath.Join(runPath, stored)); !os.IsNotExist(statErr) {
 				t.Fatalf("failed temp creation stored %s: %v", stored, statErr)
 			}
