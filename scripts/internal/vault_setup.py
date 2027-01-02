@@ -42,6 +42,7 @@ import contextlib
 import ctypes
 import dataclasses
 import datetime
+import errno
 import fcntl
 import functools
 import grp
@@ -1099,12 +1100,13 @@ def join_new_session_keyring() -> None:
     """Give this process a new, empty session keyring. Call it while still root,
     before a change of the account: a session keyring goes along to every
     program that a process starts, also past such a change, and who has it can
-    use the keys in it."""
+    use the keys in it. Where the kernel has no keyrings (ENOSYS), there is none
+    that could go along."""
     system = os.uname()
     KEYCTL = {("Linux", "x86_64"): 250, ("Linux", "aarch64"): 219}[system.sysname, system.machine]
     JOIN_SESSION_KEYRING = 1
     libc = ctypes.CDLL(None, use_errno=True)
-    if libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None) < 0:
+    if libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None) < 0 and ctypes.get_errno() != errno.ENOSYS:
         raise Failure(f"cannot join a new session keyring: {os.strerror(ctypes.get_errno())}")
 
 

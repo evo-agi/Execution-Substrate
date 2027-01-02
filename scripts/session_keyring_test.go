@@ -414,12 +414,12 @@ func TestAccountChangeCheckFindsEachForm(t *testing.T) {
 // remote_alpha_in_new_session_keyring. Each script has a copy of its own, so
 // that none of them loads code from another file for it.
 const inNewSessionKeyring = `
-import ctypes, os, sys
+import ctypes, errno, os, sys
 system = os.uname()
 KEYCTL = {("Linux", "x86_64"): 250, ("Linux", "aarch64"): 219}[system.sysname, system.machine]
 JOIN_SESSION_KEYRING = 1
 libc = ctypes.CDLL(None, use_errno=True)
-if libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None) < 0:
+if libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None) < 0 and ctypes.get_errno() != errno.ENOSYS:
     sys.exit("cannot join a new session keyring: " + os.strerror(ctypes.get_errno()))
 os.execvp(sys.argv[1], sys.argv[1:])
 `
@@ -430,7 +430,7 @@ const joinNewSessionKeyring = `system = os.uname()
 KEYCTL = {("Linux", "x86_64"): 250, ("Linux", "aarch64"): 219}[system.sysname, system.machine]
 JOIN_SESSION_KEYRING = 1
 libc = ctypes.CDLL(None, use_errno=True)
-if libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None) < 0:
+if libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None) < 0 and ctypes.get_errno() != errno.ENOSYS:
 `
 
 // inNewSessionKeyringElsewhere is for a test that loads the SPIRE agent helper
@@ -472,6 +472,7 @@ func TestOtherAccountsInTheScriptsDocs(t *testing.T) {
 		"A session keyring goes along to every program that a process starts, also past a change of the account, and who has it can use the keys in it.",
 		"So the script joins a new one while it is still root, and changes the account after that.",
 		"Where the kernel or a unit refuses a new one, nothing runs as the other account: a tool stops with `cannot join a new session keyring` and the reason, and a check that only looks answers `unknown`.",
+		"Only a kernel without keyrings (`ENOSYS`) is an exception: it has none that could go along, so the script goes on.",
 		"`TestScriptsChangeTheAccountOnlyAfterANewSessionKeyring` fails on every line under `scripts/` that names a way to change the account, such as `setpriv`, `runuser`, `sudo -u`, `os.setuid` or the `user=` of Python's `subprocess`, and that is not in its list of places.",
 		"It lists the exact text from the step to the change of the account, and each line that only names one of them, with the reason.",
 		"Other tests run each place with a key in the keyring of the one who starts the script.",

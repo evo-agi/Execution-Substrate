@@ -10526,7 +10526,8 @@ account, and who has it can use the keys in it. So the script joins a new one
 while it is still root, and changes the account after that. Where the kernel
 or a unit refuses a new one, nothing runs as the other account: a tool stops
 with `cannot join a new session keyring` and the reason, and a check that only
-looks answers `unknown`.
+looks answers `unknown`. Only a kernel without keyrings (`ENOSYS`) is an
+exception: it has none that could go along, so the script goes on.
 
 `TestScriptsChangeTheAccountOnlyAfterANewSessionKeyring` fails on every line
 under `scripts/` that names a way to change the account, such as `setpriv`,

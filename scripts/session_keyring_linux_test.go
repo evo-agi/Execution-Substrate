@@ -17,9 +17,9 @@ import (
 	"execution-substrate/internal/testutil"
 )
 
-// sessionKey is a key in the session keyring of a test, and a program that
-// looks for it. That keyring goes along to every program that a process
-// starts, also past a change of the account.
+// sessionKey is a program that looks for a key in its session keyring, and the
+// host for it. That keyring goes along to every program that a process starts,
+// also past a change of the account.
 type sessionKey struct {
 	t *testing.T
 	// Every account can read and enter this folder.
@@ -28,19 +28,31 @@ type sessionKey struct {
 	look, seen string
 }
 
+// sessionKeyName is the name of the key.
+const sessionKeyName = "scripts-test"
+
+// newSessionKey puts the key into the keyring of the test.
 func newSessionKey(t *testing.T) *sessionKey {
 	t.Helper()
 	// The keyring belongs to this thread and to what it starts. The thread is
 	// never unlocked, so it ends with the test.
 	runtime.LockOSThread()
 	ring, err := unix.KeyctlJoinSessionKeyring(t.Name())
+	if err == unix.ENOSYS {
+		t.Skip("this kernel has no keyrings")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	const key = "scripts-test"
-	if _, err := unix.AddKey("user", key, []byte("x"), ring); err != nil {
+	if _, err := unix.AddKey("user", sessionKeyName, []byte("x"), ring); err != nil {
 		t.Fatal(err)
 	}
+	return newSessionKeyLook(t)
+}
+
+// newSessionKeyLook makes the program alone. It needs no kernel with keyrings.
+func newSessionKeyLook(t *testing.T) *sessionKey {
+	t.Helper()
 	k := &sessionKey{t: t, dir: t.TempDir()}
 	if err := os.Chmod(filepath.Dir(k.dir), 0o755); err != nil {
 		t.Fatal(err)
@@ -52,7 +64,7 @@ import ctypes, os
 found = ctypes.CDLL(None).syscall(%d, %d, %d, b"user", b"%s", 0) > 0
 with open("%s", "a") as seen:
     print("as", os.getuid(), "with the key" if found else "without the key", file=seen)
-`, unix.SYS_KEYCTL, unix.KEYCTL_SEARCH, unix.KEY_SPEC_SESSION_KEYRING, key, k.seen))
+`, unix.SYS_KEYCTL, unix.KEYCTL_SEARCH, unix.KEY_SPEC_SESSION_KEYRING, sessionKeyName, k.seen))
 	return k
 }
 
@@ -61,6 +73,16 @@ func (k *sessionKey) program(name, text string) string {
 	path := filepath.Join(k.dir, name)
 	testutil.WriteExecutable(k.t, path, []byte(text), 0o755)
 	return path
+}
+
+// changed returns a copy of a script with one text in the place of another.
+func (k *sessionKey) changed(script, old, new string) string {
+	k.t.Helper()
+	source := mustRead(k.t, script)
+	if strings.Count(source, old) != 1 {
+		k.t.Fatalf("%s has %q %d times, want once", script, old, strings.Count(source, old))
+	}
+	return k.program("changed-"+filepath.Base(script), strings.Replace(source, old, new, 1))
 }
 
 func (k *sessionKey) clear() {
@@ -176,6 +198,14 @@ func (k *sessionKey) bash(script string, uid int, real bool, function ...string)
 	return k.run(env, append([]string{"bash", "-c", `set -euo pipefail; source "$1"; shift; "$@"`, "bash", script}, function...)...)
 }
 
+func because(refusal string) func(string) string {
+	return func(reason string) string { return refusal + reason }
+}
+
+func always(answer string) func(string) string {
+	return func(string) string { return answer }
+}
+
 // accountChanges lists each script that starts a program, or a process, as
 // another account. start runs the script's own code for that and returns its
 // answer. Without real, which needs root, something stands in for the change of
@@ -186,9 +216,9 @@ var accountChanges = []struct {
 	// What start returns, and as whom look runs: uid, or the number here.
 	answer string
 	as     []int
-	// What start returns when there can be no new keyring. Nothing may run as
-	// the other account then.
-	refused string
+	// What start returns when the join of a new keyring fails for reason.
+	// Nothing may run as the other account then.
+	refused func(reason string) string
 }{
 	{
 		name: "SPIRE agent helper", script: "scripts/internal/remote_alpha_spire_agent.py",
@@ -207,7 +237,7 @@ except mod.CommandError as exc:
 `, nil, strconv.Itoa(uid), setpriv)
 		},
 		answer: "0", as: []int{0},
-		refused: "look  exited 1: cannot join a new session keyring: Operation not supported",
+		refused: because("look  exited 1: cannot join a new session keyring: "),
 	},
 	{
 		name: "service upgrade", script: "scripts/internal/remote_alpha_upgrade_service.py",
@@ -225,7 +255,7 @@ except mod.Refusal as exc:
 `, nil, strconv.Itoa(uid), map[bool]string{true: "real", false: filepath.Join(k.dir, "setpriv")}[real])
 		},
 		answer: "0", as: []int{0},
-		refused: "cannot run look: cannot join a new session keyring: Operation not supported",
+		refused: because("cannot run look: cannot join a new session keyring: "),
 	},
 	{
 		name: "Vault setup", script: "scripts/internal/vault_setup.py",
@@ -241,7 +271,7 @@ except mod.Failure as exc:
 `, nil, strconv.Itoa(uid), map[bool]string{true: "real", false: "stand-in"}[real])
 		},
 		answer: "0", as: []int{0},
-		refused: "cannot join a new session keyring: Operation not supported",
+		refused: because("cannot join a new session keyring: "),
 	},
 	{
 		name: "runtime identity summary", script: "scripts/remote_alpha_runtime_identity_helper_summary.sh",
@@ -258,56 +288,56 @@ except mod.Failure as exc:
 			return fmt.Sprintf("%v %v %v", checks["uid_10000_direct_socket_access"], checks["passwordless_sudo_for_ds"], checks["ds_direct_socket_access"])
 		},
 		answer: "false false false", as: []int{10000, 0, 0},
-		refused: "unknown unknown unknown",
+		refused: always("unknown unknown unknown"),
 	},
 	{
 		name: "AGS hardening", script: "scripts/internal/remote_alpha_harden_ags_service.sh",
 		start: func(k *sessionKey, script string, uid int, real bool) string {
 			return k.bash(script, uid, real, "remote_alpha_ags_hardening_passwordless_sudo_for_ds")
 		},
-		answer: "false", as: []int{0}, refused: "unknown",
+		answer: "false", as: []int{0}, refused: always("unknown"),
 	},
 	{
 		name: "ARS hardening", script: "scripts/internal/remote_alpha_harden_ars_service.sh",
 		start: func(k *sessionKey, script string, uid int, real bool) string {
 			return k.bash(script, uid, real, "remote_alpha_ars_hardening_passwordless_sudo_for_ds")
 		},
-		answer: "false", as: []int{0}, refused: "unknown",
+		answer: "false", as: []int{0}, refused: always("unknown"),
 	},
 	{
 		name: "EGS hardening", script: "scripts/internal/remote_alpha_harden_egs_service.sh",
 		start: func(k *sessionKey, script string, uid int, real bool) string {
 			return k.bash(script, uid, real, "remote_alpha_egs_hardening_passwordless_sudo_for_ds")
 		},
-		answer: "false", as: []int{0}, refused: "unknown",
+		answer: "false", as: []int{0}, refused: always("unknown"),
 	},
 	{
 		name: "ES config and TLS prep", script: "scripts/internal/remote_alpha_prepare_es_config_tls.sh",
 		start: func(k *sessionKey, script string, uid int, real bool) string {
 			return k.bash(script, uid, real, "remote_alpha_es_config_tls_prep_passwordless_sudo_for_ds")
 		},
-		answer: "false", as: []int{0}, refused: "unknown",
+		answer: "false", as: []int{0}, refused: always("unknown"),
 	},
 	{
 		name: "Vault and workload check, sudo", script: "scripts/internal/remote_alpha_vault_workload_auth_check.sh",
 		start: func(k *sessionKey, script string, uid int, real bool) string {
 			return k.bash(script, uid, real, "remote_alpha_vault_passwordless_sudo_for_ds")
 		},
-		answer: "false", as: []int{0}, refused: "unknown",
+		answer: "false", as: []int{0}, refused: always("unknown"),
 	},
 	{
 		name: "Vault and workload check, socket as ds", script: "scripts/internal/remote_alpha_vault_workload_auth_check.sh",
 		start: func(k *sessionKey, script string, uid int, real bool) string {
 			return k.bash(script, uid, real, "remote_alpha_vault_access_probe_for_user", filepath.Join(k.dir, "no.sock"), "ds", "NO_ANSWER_GIVEN")
 		},
-		answer: "false", as: []int{0}, refused: "unknown",
+		answer: "false", as: []int{0}, refused: always("unknown"),
 	},
 	{
 		name: "Vault and workload check, socket as 10000", script: "scripts/internal/remote_alpha_vault_workload_auth_check.sh",
 		start: func(k *sessionKey, script string, uid int, real bool) string {
 			return k.bash(script, uid, real, "remote_alpha_vault_access_probe_for_uid", filepath.Join(k.dir, "no.sock"), "10000", "10000", "NO_ANSWER_GIVEN")
 		},
-		answer: "false", as: []int{10000}, refused: "unknown",
+		answer: "false", as: []int{10000}, refused: always("unknown"),
 	},
 }
 
@@ -324,14 +354,9 @@ func TestScriptsStartAnotherAccountInANewSessionKeyring(t *testing.T) {
 			k.requireFound(uid)
 
 			// The join fails for real here: the kernel has no such operation.
-			const join = "JOIN_SESSION_KEYRING = 1\n"
-			source := mustRead(t, change.script)
-			if strings.Count(source, join) != 1 {
-				t.Fatalf("%s has %q %d times, want once", change.script, join, strings.Count(source, join))
-			}
-			refuses := k.program("refuses-"+filepath.Base(change.script), strings.Replace(source, join, "JOIN_SESSION_KEYRING = -1\n", 1))
-			if got := change.start(k, refuses, uid, false); got != change.refused {
-				t.Errorf("without a new keyring the answer is %q, want %q", got, change.refused)
+			refuses := k.changed(change.script, "JOIN_SESSION_KEYRING = 1\n", "JOIN_SESSION_KEYRING = -1\n")
+			if got, want := change.start(k, refuses, uid, false), change.refused("Operation not supported"); got != want {
+				t.Errorf("without a new keyring the answer is %q, want %q", got, want)
 			}
 			if got := mustRead(t, k.seen); got != "" {
 				t.Errorf("without a new keyring this ran: %q", got)
@@ -350,7 +375,41 @@ func TestScriptsStartAnotherAccountInANewSessionKeyring(t *testing.T) {
 	}
 }
 
-// The same with a real change of the account.
+// Every failure of the join but one stops the script before the change of the
+// account. A kernel without keyrings has none that could go along, so there the
+// script goes on. This test needs no kernel with keyrings: it puts another
+// system call in the place of the join.
+func TestScriptsGoOnWithoutANewSessionKeyringOnlyWhereThereAreNone(t *testing.T) {
+	t.Parallel()
+	const numbers = `{("Linux", "x86_64"): 250, ("Linux", "aarch64"): 219}`
+	for _, change := range accountChanges {
+		t.Run(change.name, func(t *testing.T) {
+			t.Parallel()
+			k := newSessionKeyLook(t)
+			uid := os.Getuid()
+			// fchdir of a pipe fails on every kernel.
+			other := k.changed(change.script, numbers, fmt.Sprintf(`{("Linux", "x86_64"): %[1]d, ("Linux", "aarch64"): %[1]d}`, unix.SYS_FCHDIR))
+			if got, want := change.start(k, other, uid, false), change.refused("Not a directory"); got != want {
+				t.Errorf("after another failure the answer is %q, want %q", got, want)
+			}
+			if got := mustRead(t, k.seen); got != "" {
+				t.Errorf("after another failure this ran: %q", got)
+			}
+			k.clear()
+
+			// The kernel answers each number that it doesn't know in the same way.
+			none := k.changed(change.script, numbers, `{("Linux", "x86_64"): 99999, ("Linux", "aarch64"): 99999}`)
+			if got := change.start(k, none, uid, false); got != change.answer {
+				t.Errorf("on a kernel without keyrings the answer is %q, want %q", got, change.answer)
+			}
+			if got, want := mustRead(t, k.seen), strings.Repeat(fmt.Sprintf("as %d without the key\n", uid), len(change.as)); got != want {
+				t.Errorf("on a kernel without keyrings what runs as the other account says %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// What runs after a real change of the account has none of root's keys.
 func TestScriptsGiveAnotherAccountNoKeyOfRootsAsRoot(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("only root can run a program as another account")
@@ -405,7 +464,7 @@ func TestEachAccountChangeOfTheScriptsIsRun(t *testing.T) {
 // that never ran, and names the checker in both.
 func TestServiceUpgradeKnowsAProgramThatNeverRanAsTheService(t *testing.T) {
 	t.Parallel()
-	k := newSessionKey(t)
+	k := newSessionKeyLook(t)
 	k.fakes(os.Getuid(), false)
 	setpriv, refuses := filepath.Join(k.dir, "setpriv"), k.program("refuses", "#!/bin/sh\necho 'setpriv: setresuid failed' >&2\nexit 127\n")
 	for _, test := range []struct{ name, setpriv, program, want string }{

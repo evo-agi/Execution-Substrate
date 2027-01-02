@@ -313,8 +313,8 @@ if "euid" in cfg:
 
         def syscall(self, number, operation, name):
             assert (number.value, operation.value, name) == (250, 1, None)
-            if cfg.get("no_new_keyring"):
-                ctypes.set_errno(errno.EPERM)
+            if "no_new_keyring" in cfg:
+                ctypes.set_errno(getattr(errno, cfg["no_new_keyring"]))
                 return -1
             note("new session keyring")
             return 7
@@ -2592,7 +2592,7 @@ func TestRemoteAlphaRuntimeIdentityHelperRules(t *testing.T) {
 			"socket_access":  map[string]any{"501": true, "10000": true},
 			"sudo_paths":     []any{"/usr/bin/sudo"},
 			"sudo_exit":      0,
-			"no_new_keyring": true,
+			"no_new_keyring": "EPERM",
 		}
 		noKeyring := runRemoteAlphaIdentityHelperRules(t, fixture,
 			remoteAlphaIdentityHelperRulesArgs(fixture, filepath.Join(t.TempDir(), "no-keyring.json"), "--dry-run"),
@@ -2608,6 +2608,20 @@ func TestRemoteAlphaRuntimeIdentityHelperRules(t *testing.T) {
 		}
 		if len(noKeyring.simLog) != 0 {
 			t.Errorf("without a new keyring this ran: %v", noKeyring.simLog)
+		}
+		// A kernel without keyrings has none that could go along.
+		noKeyringSim["no_new_keyring"] = "ENOSYS"
+		keyringless := runRemoteAlphaIdentityHelperRules(t, fixture,
+			remoteAlphaIdentityHelperRulesArgs(fixture, filepath.Join(t.TempDir(), "keyringless.json"), "--dry-run"),
+			map[string]string{}, noKeyringSim)
+		if keyringless.exitCode != 0 {
+			t.Fatalf("dry-run on a kernel without keyrings failed: %d\n%s%s", keyringless.exitCode, keyringless.stdout, keyringless.stderr)
+		}
+		keyringlessChecks := remoteAlphaIdentityHelperRulesObject(t, remoteAlphaIdentityHelperRulesDecode(t, []byte(keyringless.stdout)), "exposure_checks")
+		for _, check := range []string{"uid_10000_direct_socket_access", "passwordless_sudo_for_ds", "ds_direct_socket_access"} {
+			if keyringlessChecks[check] != "true" {
+				t.Errorf("on a kernel without keyrings %s = %v, want true", check, keyringlessChecks[check])
+			}
 		}
 		sudoNoPathSim := map[string]any{
 			"euid":          0,
