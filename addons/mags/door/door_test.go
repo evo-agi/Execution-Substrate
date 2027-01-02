@@ -2005,7 +2005,21 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 		{"a count with a strange name", func(f *fixture) {
 			f.answerWith(streams(startEvent + strings.Replace(deltaEvent, "output_tokens", vendorKey, 1) + stopEvent))
 			hello(f)
-		}, []string{"a request of " + runID + " is charged in full: the answer "}},
+		}, []string{"a request of " + runID + " costs at least its reservation: the answer "}},
+		{"a new count and an unknown price", func(f *fixture) {
+			f.answerWith(streams(startEvent + strings.Replace(deltaEvent, `"output_tokens"`, `"service_tier":"priority","new_tokens":1,"output_tokens"`, 1) + stopEvent))
+			hello(f)
+		}, []string{
+			"a request of " + runID + ` costs at least its reservation: the answer has a usage field that MAGS cannot read: "new_tokens"`,
+			"the budget of " + runID + " ends: unknown price: service_tier",
+		}},
+		{"a new count and a charge above the reservation", func(f *fixture) {
+			f.answerWith(streams(startEvent + strings.Replace(deltaEvent, `"output_tokens":`, `"new_tokens":1,"output_tokens":9999`, 1) + stopEvent))
+			hello(f)
+		}, []string{
+			"a request of " + runID + ` costs at least its reservation: the answer has a usage field that MAGS cannot read: "new_tokens"`,
+			"the budget of " + runID + " ends: charge above reservation",
+		}},
 		{"a broken answer", func(f *fixture) {
 			f.answerWith(func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = io.WriteString(w, startEvent)
@@ -2013,7 +2027,7 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 				panic(http.ErrAbortHandler)
 			})
 			hello(f)
-		}, []string{"a request of " + runID + " is charged in full: the answer broke off", "an answer of anthropic-messages did not pass whole: the connection ended before the whole answer was there"}},
+		}, []string{"a request of " + runID + " costs at least its reservation: the answer broke off", "an answer of anthropic-messages did not pass whole: the connection ended before the whole answer was there"}},
 		{"an unknown price", func(f *fixture) {
 			f.answerWith(streams(strings.Replace(startEvent, model, "claude-opus-5-6", 1) + deltaEvent + stopEvent))
 			hello(f)
