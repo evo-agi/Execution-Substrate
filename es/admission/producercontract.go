@@ -136,6 +136,7 @@ func producerOutcomeEvidenceDeclaration() ProducerOutcomeEvidenceDeclaration {
 				OutcomeHeaderSource,
 				OutcomeHeaderObservation,
 				OutcomeHeaderAccessClass,
+				ResultHeaderWorkloadEnd,
 			},
 			Source:       outcomeEvidenceSourceRetainedResultStore,
 			Observations: []string{outcomeObservationRetainedResultBundle},
