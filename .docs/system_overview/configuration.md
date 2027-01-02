@@ -541,6 +541,37 @@ only while nobody else can use those keys.
   key, so re-signing it would vouch for evidence the host cannot tell from a
   forgery.
 
+## Ask a service before it starts
+
+`Bounded slice rule`
+
+`ags diagnose -config <ags.json>` and `egs diagnose -config <egs.json>` say
+whether AGS or EGS can start with a configuration. The command does what a
+start does until it would listen, with the same code: it reads the file, looks
+at every path that the service trusts, loads the TLS files, logs in to the
+secret store and has the store sign once. Then it listens for a moment on the
+configured address, with a port that the host picks, and ends.
+
+- Exit status 0, and one line on stdout: the service can start, if it gets its
+  port. 1: something stopped the command, and the last line on stderr is the
+  one that a start writes then. About the address it names port 0, which
+  stands for the port that the host picks. 2: the arguments are wrong. `-h`
+  prints the usage and ends with 0 too, without a line on stdout.
+- It doesn't ask for the configured port, and it takes no request, so it can
+  run beside the service. Only a start shows whether another program has that
+  port and whether the service may use it. Where a host lets the service use no
+  other port than its own, the command stops at the address, and a start
+  doesn't.
+- The answer holds for the user, the folders and the network that the command
+  runs with, and for that moment. A store that is sealed later stops the next
+  start all the same.
+- `diagnose` stands before the options. An older build that doesn't have the
+  command then ends with `-config is required`, and does not start. Every
+  other argument is refused, and so is the word behind the options, at a start
+  too.
+
+ARS and ES don't have the command.
+
 ## Callers the repository's configs allow
 
 AGS and ES each read the callers they allow from

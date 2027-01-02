@@ -20,8 +20,21 @@ func main() {
 
 func run() int {
 	configPath := flag.String("config", "", "Absolute path to the AGS JSON config file")
-	flag.Parse()
+	// The word comes before the options: a build that doesn't know it finds
+	// no -config and ends, where after the options it would be passed over
+	// and that build would start.
+	args := os.Args[1:]
+	diagnose := len(args) > 0 && args[0] == "diagnose"
+	if diagnose {
+		args = args[1:]
+	}
+	// It exits by itself on an option that it does not know.
+	_ = flag.CommandLine.Parse(args)
 
+	if flag.NArg() != 0 {
+		fmt.Fprintf(os.Stderr, "unexpected argument %q; usage: ags [diagnose] -config <ags.json>\n", flag.Arg(0))
+		return 2
+	}
 	if *configPath == "" {
 		fmt.Fprintln(os.Stderr, "-config is required")
 		return 2
@@ -47,6 +60,15 @@ func run() int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if diagnose {
+		if err := service.Diagnose(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "start app: %v\n", err)
+			return 1
+		}
+		fmt.Printf("AGS can start with %s; port %d itself was not tried, so it can still be taken or not allowed\n", *configPath, cfg.HTTP.Port)
+		return 0
+	}
 
 	addr, err := service.Start(ctx)
 	if err != nil {

@@ -79,13 +79,39 @@ func (a *App) Addr() string {
 	return a.listener.Addr().String()
 }
 
-func (a *App) Start(ctx context.Context) (string, error) {
+// prepare does everything that a start needs before it listens. What a start
+// comes to need later belongs here too, where `ags diagnose` runs it
+// (.docs/system_overview/configuration.md, "Ask a service before it starts").
+func (a *App) prepare(ctx context.Context) (*tls.Config, error) {
 	tlsConfig, err := a.loadTLSConfig()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if err := a.service.CheckSigner(ctx); err != nil {
-		return "", fmt.Errorf("check the signing key: %w", err)
+		return nil, fmt.Errorf("check the signing key: %w", err)
+	}
+	return tlsConfig, nil
+}
+
+// Diagnose says whether Start can listen, as far as that shows without the
+// configured port: it listens for a moment on the configured address, with a
+// port that the host picks, so it can run beside AGS.
+func (a *App) Diagnose(ctx context.Context) error {
+	if _, err := a.prepare(ctx); err != nil {
+		return err
+	}
+	listener, err := net.Listen("tcp", net.JoinHostPort(a.cfg.HTTP.BindAddress, "0"))
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	_ = listener.Close()
+	return nil
+}
+
+func (a *App) Start(ctx context.Context) (string, error) {
+	tlsConfig, err := a.prepare(ctx)
+	if err != nil {
+		return "", err
 	}
 
 	listener, err := net.Listen("tcp", a.httpServer.Addr)
