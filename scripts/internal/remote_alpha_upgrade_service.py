@@ -123,6 +123,7 @@ CHECKER_PARENT = os.path.dirname(BINARY_DIR)
 HEALTH_WAIT_SECONDS = 60
 SYSTEMCTL = "/usr/bin/systemctl"
 CURL = "/usr/bin/curl"
+SETPRIV = "/usr/bin/setpriv"
 # Where the kernel shows each process's own root folder and mounts.
 PROC = "/proc"
 CHILD_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
@@ -768,8 +769,8 @@ def kill_group(proc):
         pass
 
 
-def read_output(proc, timeout):
-    """(stdout, stderr) of proc, once it has ended. A service that answers
+def read_output(proc, name, timeout):
+    """(stdout, stderr) of proc, which runs name, once it has ended. A service that answers
     without end must not take the host's memory, so more than OUTPUT_MAX_BYTES
     is refused."""
     deadline = time.monotonic() + timeout
@@ -787,27 +788,67 @@ def read_output(proc, timeout):
                 if not data:
                     pipes.unregister(key.fileobj)
             if sum(len(data) for data in found.values()) > OUTPUT_MAX_BYTES:
-                raise Refusal(f"{os.path.basename(proc.args[0])} printed more than {OUTPUT_MAX_BYTES} bytes")
+                raise Refusal(f"{os.path.basename(name)} printed more than {OUTPUT_MAX_BYTES} bytes")
     proc.wait(timeout=max(0, deadline - time.monotonic()))
     for pipe in found:
         pipe.close()
     return bytes(found[proc.stdout]), bytes(found[proc.stderr])
 
 
+# A session keyring goes along to every program that a process starts, also
+# past a change of the account, and who has it can use the keys in it. So this
+# joins a new, empty one while it is still root, and then becomes its arguments.
+# A system-call filter around the tool can answer for the kernel. What isn't
+# a keyring's number is refused. In general the tool can't notice a filter
+# that reports success for a call that was not made. Only whoever starts the
+# tool can set one.
+IN_NEW_SESSION_KEYRING = """
+import ctypes, os, sys
+system = os.uname()
+KEYCTL = {("Linux", "x86_64"): 250, ("Linux", "aarch64"): 219}[system.sysname, system.machine]
+JOIN_SESSION_KEYRING = 1
+libc = ctypes.CDLL(None, use_errno=True)
+ring = libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None)
+if ring <= 0:
+    sys.exit("cannot join a new session keyring: " + (os.strerror(ctypes.get_errno()) if ring else "the answer is 0, which is no keyring's number"))
+os.execvp(sys.argv[1], sys.argv[1:])
+"""
+
+
+# The last step before a program of another account. It looks whether the
+# process has that account's rights and no others, and then becomes its
+# arguments.
+ONLY_THIS_ACCOUNT = """
+import os, sys
+uid, gid = int(sys.argv[1]), int(sys.argv[2])
+groups = []
+want = {"Uid:": {str(uid)}, "Gid:": {str(gid)}, "Groups:": set(map(str, groups)),
+        **dict.fromkeys(("CapInh:", "CapPrm:", "CapEff:", "CapAmb:"), {"0" * 16})}
+with open("/proc/self/status") as status:
+    has = {name: set(values) for name, *values in map(str.split, status) if name in want}
+if has != want:
+    sys.exit(f"not exactly the account {uid}, but " + ", ".join(" ".join([name, *sorted(has[name])]) for name in want if has[name] != want[name]))
+os.execv(sys.argv[3], sys.argv[3:])
+"""
+
+
 def run(args, timeout=60, env=None, cwd=None, account=None, umask=-1):
     """Run a command with no input and a fixed environment, in a process
     group of its own, and kill the whole group if it outlives the timeout or
-    prints too much. account: (uid, gid) to run it as, with no other groups.
-    umask: the child's, when not -1."""
-    as_account = {} if account is None else {"user": account[0], "group": account[1], "extra_groups": []}
+    prints too much. account: (uid, gid) to run it as, with no other groups
+    and in a new, empty session keyring. umask: the child's, when not -1."""
+    as_account = [] if account is None else [
+        sys.executable, "-I", "-c", IN_NEW_SESSION_KEYRING, program("SETPRIV", SETPRIV),
+        f"--reuid={account[0]}", f"--regid={account[1]}", "--clear-groups", "--inh-caps=-all", "--",
+        sys.executable, "-I", "-c", ONLY_THIS_ACCOUNT, str(account[0]), str(account[1])]
     try:
-        proc = subprocess.Popen(args, stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen([*as_account, *args], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(env or CHILD_ENV),
-                                cwd=cwd or "/", start_new_session=True, close_fds=True, umask=umask, **as_account)
+                                cwd=cwd or "/", start_new_session=True, close_fds=True, umask=umask)
     except OSError as exc:
         raise Refusal(f"cannot run {args[0]}: {exc.strerror}") from None
     try:
-        out, err = read_output(proc, timeout)
+        out, err = read_output(proc, args[0], timeout)
     except subprocess.TimeoutExpired:
         kill_group(proc)
         raise Refusal(f"{' '.join(os.path.basename(a) if i == 0 else a for i, a in enumerate(args[:3]))} "
@@ -815,6 +856,12 @@ def run(args, timeout=60, env=None, cwd=None, account=None, umask=-1):
     except BaseException:
         kill_group(proc)
         raise
+    if as_account and proc.returncode < 0:
+        # A system-call filter ends a step like this, and then the program
+        # never ran. Nor is it an answer of a program that did.
+        raise Refusal(f"cannot run {args[0]}: it was ended by signal {-proc.returncode} ({signal.strsignal(-proc.returncode)})")
+    if as_account and proc.returncode != 0 and err.startswith((b"cannot join a new session keyring: ", b"setpriv: ", b"not exactly the account ", b"Traceback ")):
+        raise Refusal(f"cannot run {args[0]}: {err.decode(errors='replace').strip().splitlines()[-1][:300]}")
     return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 

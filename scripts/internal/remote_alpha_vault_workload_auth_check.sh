@@ -1189,6 +1189,50 @@ print(json.dumps(addresses, sort_keys=True))
 PY
 }
 
+# Runs a command in a new, empty session keyring. A session keyring goes along
+# to every program that a process starts, also past a change of the account,
+# and who has it can use the keys in it. So this joins a new one while it is
+# still root, and then becomes the command. On the way it drops the inheritable
+# capabilities: a change of the account leaves those.
+# A system-call filter around the tool can answer for the kernel. What isn't
+# a keyring's number is refused. In general the tool can't notice a filter
+# that reports success for a call that was not made. Only whoever starts the
+# tool can set one.
+# TestSessionKeyringStepIsTheSameEverywhere keeps its copies the same.
+remote_alpha_in_new_session_keyring() {
+  local step=""
+  IFS= read -r -d '' step <<'PY' || true
+import ctypes, os, sys
+system = os.uname()
+KEYCTL = {("Linux", "x86_64"): 250, ("Linux", "aarch64"): 219}[system.sysname, system.machine]
+JOIN_SESSION_KEYRING = 1
+libc = ctypes.CDLL(None, use_errno=True)
+ring = libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None)
+if ring <= 0:
+    sys.exit("cannot join a new session keyring: " + (os.strerror(ctypes.get_errno()) if ring else "the answer is 0, which is no keyring's number"))
+os.execvp(sys.argv[1], sys.argv[1:])
+PY
+  python3 -I -c "${step}" setpriv --inh-caps=-all -- "$@"
+}
+
+# Prints the last step before a program of another account. It looks whether the
+# process has that account's rights and no others, and then becomes its
+# arguments.
+remote_alpha_only_this_account() {
+  cat <<'PY'
+import os, pwd, sys
+uid, gid = int(sys.argv[1]), int(sys.argv[2])
+groups = os.getgrouplist(pwd.getpwuid(uid).pw_name, gid)
+want = {"Uid:": {str(uid)}, "Gid:": {str(gid)}, "Groups:": set(map(str, groups)),
+        **dict.fromkeys(("CapInh:", "CapPrm:", "CapEff:", "CapAmb:"), {"0" * 16})}
+with open("/proc/self/status") as status:
+    has = {name: set(values) for name, *values in map(str.split, status) if name in want}
+if has != want:
+    sys.exit(f"not exactly the account {uid}, but " + ", ".join(" ".join([name, *sorted(has[name])]) for name in want if has[name] != want[name]))
+os.execv(sys.argv[3], sys.argv[3:])
+PY
+}
+
 remote_alpha_vault_access_probe_for_user() {
   local socket_path=$1
   local target_user=$2
@@ -1201,7 +1245,7 @@ remote_alpha_vault_access_probe_for_user() {
     return 0
   fi
 
-  python3 -I - "${socket_path}" "${target_user}" <<'PY'
+  remote_alpha_in_new_session_keyring python3 -I - "${socket_path}" "${target_user}" <<'PY' || printf 'unknown'
 import os
 import pwd
 import socket
@@ -1215,10 +1259,18 @@ if os.geteuid() != 0:
     raise SystemExit(0)
 
 record = pwd.getpwnam(target_user)
+uid, gid, groups = record.pw_uid, record.pw_gid, os.getgrouplist(record.pw_name, record.pw_gid)
 try:
-    os.setgroups([])
-    os.setgid(record.pw_gid)
-    os.setuid(record.pw_uid)
+    os.setgroups(groups)
+    os.setgid(gid)
+    os.setuid(uid)
+    # As in remote_alpha_only_this_account.
+    want = {"Uid:": {str(uid)}, "Gid:": {str(gid)}, "Groups:": set(map(str, groups)),
+            **dict.fromkeys(("CapInh:", "CapPrm:", "CapEff:", "CapAmb:"), {"0" * 16})}
+    with open("/proc/self/status") as status:
+        has = {name: set(values) for name, *values in map(str.split, status) if name in want}
+    if has != want:
+        raise OSError(f"not exactly the account {uid}, but " + ", ".join(" ".join([name, *sorted(has[name])]) for name in want if has[name] != want[name]))
 except Exception:
     print("unknown")
     raise SystemExit(0)
@@ -1249,23 +1301,29 @@ remote_alpha_vault_access_probe_for_uid() {
     return 0
   fi
 
-  python3 -I - "${socket_path}" "${target_uid}" "${target_gid}" <<'PY'
+  remote_alpha_in_new_session_keyring python3 -I - "${socket_path}" "${target_uid}" "${target_gid}" <<'PY' || printf 'unknown'
 import os
 import socket
 import sys
 
 socket_path = sys.argv[1]
-target_uid = int(sys.argv[2])
-target_gid = int(sys.argv[3])
+uid, gid, groups = int(sys.argv[2]), int(sys.argv[3]), []
 
 if os.geteuid() != 0:
     print("unknown")
     raise SystemExit(0)
 
 try:
-    os.setgroups([])
-    os.setgid(target_gid)
-    os.setuid(target_uid)
+    os.setgroups(groups)
+    os.setgid(gid)
+    os.setuid(uid)
+    # As in remote_alpha_only_this_account.
+    want = {"Uid:": {str(uid)}, "Gid:": {str(gid)}, "Groups:": set(map(str, groups)),
+            **dict.fromkeys(("CapInh:", "CapPrm:", "CapEff:", "CapAmb:"), {"0" * 16})}
+    with open("/proc/self/status") as status:
+        has = {name: set(values) for name, *values in map(str.split, status) if name in want}
+    if has != want:
+        raise OSError(f"not exactly the account {uid}, but " + ", ".join(" ".join([name, *sorted(has[name])]) for name in want if has[name] != want[name]))
 except Exception:
     print("unknown")
     raise SystemExit(0)
@@ -1285,6 +1343,7 @@ PY
 
 remote_alpha_vault_passwordless_sudo_for_ds() {
   local override_value="${REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS:-}"
+  local uid="" gid="" answer=0
 
   if [[ -n "${override_value}" ]]; then
     printf '%s' "${override_value}"
@@ -1300,11 +1359,19 @@ remote_alpha_vault_passwordless_sudo_for_ds() {
     return 0
   fi
 
-  if sudo -u ds -H sh -lc 'sudo -n true >/dev/null 2>&1'; then
-    printf 'true'
-  else
-    printf 'false'
+  if ! uid="$(id -u ds 2>/dev/null)" || ! gid="$(id -g ds 2>/dev/null)"; then
+    printf 'unknown'
+    return 0
   fi
+  remote_alpha_in_new_session_keyring sudo -u ds -H python3 -I -c "$(remote_alpha_only_this_account)" "${uid}" "${gid}" \
+    /bin/sh -lc 'sudo -n true >/dev/null 2>&1 || { grep -q "^NoNewPrivs:.0" /proc/self/status && exit 3; exit 4; }' </dev/null >/dev/null || answer=$?
+  # Under no_new_privs no sudo works, which says nothing about ds: 4. Every
+  # other number means that the last program did not run to its end.
+  case "${answer}" in
+    0) printf 'true' ;;
+    3) printf 'false' ;;
+    *) printf 'unknown' ;;
+  esac
 }
 
 remote_alpha_vault_ds_not_in_docker_group() {

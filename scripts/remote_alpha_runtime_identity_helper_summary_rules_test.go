@@ -225,18 +225,31 @@ esac
 exit 1
 `
 
-const remoteAlphaIdentityHelperRulesPreamble = `import errno
+const remoteAlphaIdentityHelperRulesPreamble = `import builtins
+import ctypes
+import errno
 import grp
+import io
 import json
 import os
 import pathlib
 import pwd
 import socket
 import subprocess
+import types
 
 cfg = json.loads(os.environ.get("IHR_SIM_JSON", "{}"))
 calls_path = os.environ.get("IHR_CALLS_PATH", "")
 orig_run = subprocess.run
+sim_log = os.environ.get("IHR_SIM_LOG", "")
+
+
+def note(kind, value=""):
+    if not sim_log:
+        return
+    line = kind if value == "" else kind + " " + str(value)
+    with open(sim_log, "a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
 
 
 def log_call(cmd, kwargs):
@@ -249,6 +262,7 @@ def log_call(cmd, kwargs):
     record = {"args": argv, "timeout": kwargs.get("timeout")}
     if "stdout" in kwargs:
         record["stdout_devnull"] = kwargs["stdout"] == subprocess.DEVNULL
+    record["stdin_devnull"] = kwargs.get("stdin") == subprocess.DEVNULL
     with open(calls_path, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(record) + "\n")
 
@@ -265,6 +279,12 @@ def wrapped_run(cmd, *args, **kwargs):
     if base in cfg.get("timeout_commands", []):
         raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 0))
     if base == "sudo":
+        if kwargs.get("preexec_fn") is not None:
+            try:
+                kwargs["preexec_fn"]()
+            except Exception:
+                raise subprocess.SubprocessError("Exception occurred in preexec_fn.")
+        note("sudo")
         out = cfg.get("sudo_stdout", "")
         err = cfg.get("sudo_stderr", "")
         return subprocess.CompletedProcess(cmd, int(cfg.get("sudo_exit", 0)), out, err)
@@ -287,6 +307,31 @@ if "replace_fail_target" in cfg:
 if "euid" in cfg:
     sim_euid = int(cfg["euid"])
     os.geteuid = lambda: sim_euid
+    # Only Linux has session keyrings. This kernel has them on every host.
+    os.uname = lambda: types.SimpleNamespace(sysname="Linux", machine="x86_64")
+
+    class SimLibrary:
+        def __init__(self, name, use_errno=False):
+            assert name is None
+            self.use_errno = use_errno
+
+        def syscall(self, number, operation, name):
+            assert (self.use_errno, number.value, operation.value, name) == (True, 250, 1, None)
+            if "no_new_keyring" in cfg:
+                ctypes.set_errno(getattr(errno, cfg["no_new_keyring"]))
+                return -1
+            note("new session keyring")
+            return 7
+
+        def capget(self, header, sets):
+            assert list(header) == [0x20080522, 0]
+            sets[:] = [1, 2, 3, 4, 5, 6]
+
+        def capset(self, header, sets):
+            assert list(header) == [0x20080522, 0]
+            note("capset", list(sets))
+
+    ctypes.CDLL = SimLibrary
 
 if "sudo_paths" in cfg:
     allowed_sudo = set(cfg["sudo_paths"])
@@ -309,6 +354,7 @@ if "identity" in cfg:
             if not ident.get("ds_present", True):
                 raise KeyError(name)
             return type("SimPasswd", (), {
+                "pw_name": name,
                 "pw_uid": int(ident.get("ds_uid", 501)),
                 "pw_gid": int(ident.get("ds_gid", 20)),
             })()
@@ -338,6 +384,10 @@ if "identity" in cfg:
                 return sim_group(item)
         raise KeyError(name)
 
+    def sim_getgrouplist(name, gid):
+        return [gid] + [int(item["gid"]) for item in groups if name in item.get("members", [])]
+
+    os.getgrouplist = sim_getgrouplist
     grp.getgrall = sim_getgrall
     grp.getgrgid = sim_getgrgid
     grp.getgrnam = sim_getgrnam
@@ -345,21 +395,25 @@ if "identity" in cfg:
 if "socket_access" in cfg:
     access = cfg["socket_access"]
     sim_state = {"uid": None}
-    sim_log = os.environ.get("IHR_SIM_LOG", "")
+    orig_open = builtins.open
 
-    def note(kind, value=""):
-        if not sim_log:
-            return
-        line = kind if value == "" else kind + " " + str(value)
-        with open(sim_log, "a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+    def sim_open(path, *args, **kwargs):
+        if path != "/proc/self/status":
+            return orig_open(path, *args, **kwargs)
+        note("look at the account")
+        capabilities = "".join(f"{name}: {0:016}\n" for name in ("CapInh", "CapPrm", "CapEff", "CapAmb"))
+        return io.StringIO("Uid: {uid}\nGid: {gid}\nGroups: {groups}\n".format(**sim_state) + capabilities)
+
+    builtins.open = sim_open
 
     def sim_setgroups(groups):
+        sim_state["groups"] = " ".join(map(str, groups))
         note("setgroups", repr(list(groups)))
 
     os.setgroups = sim_setgroups
 
     def sim_setgid(gid):
+        sim_state["gid"] = str(gid)
         note("setgid", gid)
 
     os.setgid = sim_setgid
@@ -380,7 +434,7 @@ if "socket_access" in cfg:
 
         def connect(self, path):
             note("connect", path)
-            if not access.get(sim_state["uid"], False):
+            if not access.get(sim_state["uid"], False) and str(cfg.get("socket_group")) not in sim_state["groups"].split():
                 raise OSError("simulated socket access denied")
 
         def close(self):
@@ -410,6 +464,7 @@ type remoteAlphaIdentityHelperRulesSubprocessCall struct {
 	Args          []string `json:"args"`
 	Timeout       *float64 `json:"timeout"`
 	StdoutDevnull bool     `json:"stdout_devnull"`
+	StdinDevnull  bool     `json:"stdin_devnull"`
 }
 
 type remoteAlphaIdentityHelperRulesResult struct {
@@ -2490,7 +2545,9 @@ func TestRemoteAlphaRuntimeIdentityHelperRules(t *testing.T) {
 					map[string]any{"name": "docker", "gid": 999, "members": []any{"zoe", "ds", "alice"}},
 				},
 			},
-			"socket_access": map[string]any{"501": true, "10000": false},
+			// Only a group of ds opens the socket, not ds itself.
+			"socket_access": map[string]any{"501": false, "10000": false},
+			"socket_group":  999,
 			"sudo_paths":    []any{"/usr/bin/sudo"},
 			"sudo_exit":     0,
 		}
@@ -2511,15 +2568,24 @@ func TestRemoteAlphaRuntimeIdentityHelperRules(t *testing.T) {
 			t.Fatalf("root exposure checks = %v", exposureChecks)
 		}
 		wantSimLog := []string{
+			"new session keyring",
+			"capset [1, 2, 0, 4, 5, 0]",
 			"setgroups []",
 			"setgid 10000",
 			"setuid 10000",
+			"look at the account",
 			"settimeout 1",
 			"connect " + fixture.defaultAgentPath,
 			"close",
-			"setgroups []",
+			"new session keyring",
+			"capset [1, 2, 0, 4, 5, 0]",
+			"sudo",
+			"new session keyring",
+			"capset [1, 2, 0, 4, 5, 0]",
+			"setgroups [20, 999]",
 			"setgid 20",
 			"setuid 501",
+			"look at the account",
 			"settimeout 1",
 			"connect " + fixture.defaultAgentPath,
 			"close",
@@ -2531,8 +2597,11 @@ func TestRemoteAlphaRuntimeIdentityHelperRules(t *testing.T) {
 		for _, call := range exposure.subCalls {
 			if len(call.Args) > 0 && strings.HasSuffix(call.Args[0], "sudo") {
 				foundSudo = true
-				wantSudo := []string{"sudo", "-u", "ds", "-H", "sh", "-lc", "sudo -n true >/dev/null 2>&1"}
-				if !slices.Equal(call.Args, wantSudo) || call.Timeout == nil || *call.Timeout != 5 {
+				wantSudo := []string{"sudo", "-u", "ds", "-H", "PYTHON", "-I", "-c", onlyThisAccount, "501", "20", "/bin/sh", "-lc", `sudo -n true >/dev/null 2>&1 || { grep -q "^NoNewPrivs:.0" /proc/self/status && exit 3; exit 4; }`}
+				if len(call.Args) > 4 && filepath.IsAbs(call.Args[4]) {
+					call.Args[4] = "PYTHON"
+				}
+				if !slices.Equal(call.Args, wantSudo) || call.Timeout == nil || *call.Timeout != 5 || !call.StdinDevnull {
 					t.Fatalf("sudo subprocess call = %+v", call)
 				}
 			}
@@ -2540,22 +2609,55 @@ func TestRemoteAlphaRuntimeIdentityHelperRules(t *testing.T) {
 		if !foundSudo {
 			t.Fatalf("no sudo probe recorded: %v", exposure.subCalls)
 		}
-		sudoFailSim := map[string]any{
-			"euid":          0,
-			"identity":      exposurePassSim["identity"],
-			"socket_access": map[string]any{"501": false, "10000": false},
-			"sudo_paths":    []any{"/usr/bin/sudo"},
-			"sudo_exit":     1,
+		// The program of ds ends with 0 or 3 when it knows the answer. Every other
+		// number is of a program that didn't get that far, and -1 stands for one
+		// that took too long.
+		for exit, want := range map[int]string{3: "false", 1: "unknown", 4: "unknown", 127: "unknown", -1: "unknown"} {
+			sim := map[string]any{
+				"euid":          0,
+				"identity":      exposurePassSim["identity"],
+				"socket_access": map[string]any{"501": false, "10000": false},
+				"sudo_paths":    []any{"/usr/bin/sudo"},
+				"sudo_exit":     exit,
+			}
+			if exit == -1 {
+				sim["timeout_commands"] = []any{"sudo"}
+			}
+			sudoFail := runRemoteAlphaIdentityHelperRules(t, fixture,
+				remoteAlphaIdentityHelperRulesArgs(fixture, filepath.Join(t.TempDir(), "sudo-fail.json"), "--dry-run"),
+				map[string]string{}, sim)
+			if sudoFail.exitCode != 0 {
+				t.Fatalf("sudo fail dry-run failed: %d\n%s%s", sudoFail.exitCode, sudoFail.stdout, sudoFail.stderr)
+			}
+			sudoFailChecks := remoteAlphaIdentityHelperRulesObject(t, remoteAlphaIdentityHelperRulesDecode(t, []byte(sudoFail.stdout)), "exposure_checks")
+			if sudoFailChecks["passwordless_sudo_for_ds"] != want {
+				t.Errorf("sudo ended with %d: %v, want %s", exit, sudoFailChecks, want)
+			}
 		}
-		sudoFail := runRemoteAlphaIdentityHelperRules(t, fixture,
-			remoteAlphaIdentityHelperRulesArgs(fixture, filepath.Join(t.TempDir(), "sudo-fail.json"), "--dry-run"),
-			map[string]string{}, sudoFailSim)
-		if sudoFail.exitCode != 0 {
-			t.Fatalf("sudo fail dry-run failed: %d\n%s%s", sudoFail.exitCode, sudoFail.stdout, sudoFail.stderr)
-		}
-		sudoFailChecks := remoteAlphaIdentityHelperRulesObject(t, remoteAlphaIdentityHelperRulesDecode(t, []byte(sudoFail.stdout)), "exposure_checks")
-		if sudoFailChecks["passwordless_sudo_for_ds"] != "false" {
-			t.Fatalf("sudo fail result = %v", sudoFailChecks)
+		// "No such call" is a refusal too: a system-call filter can say so.
+		for _, answer := range []string{"EPERM", "ENOSYS"} {
+			noKeyring := runRemoteAlphaIdentityHelperRules(t, fixture,
+				remoteAlphaIdentityHelperRulesArgs(fixture, filepath.Join(t.TempDir(), "no-keyring.json"), "--dry-run"),
+				map[string]string{}, map[string]any{
+					"euid":           0,
+					"identity":       exposurePassSim["identity"],
+					"socket_access":  map[string]any{"501": true, "10000": true},
+					"sudo_paths":     []any{"/usr/bin/sudo"},
+					"sudo_exit":      0,
+					"no_new_keyring": answer,
+				})
+			if noKeyring.exitCode != 0 {
+				t.Fatalf("%s: dry-run without a new keyring failed: %d\n%s%s", answer, noKeyring.exitCode, noKeyring.stdout, noKeyring.stderr)
+			}
+			noKeyringChecks := remoteAlphaIdentityHelperRulesObject(t, remoteAlphaIdentityHelperRulesDecode(t, []byte(noKeyring.stdout)), "exposure_checks")
+			for _, check := range []string{"uid_10000_direct_socket_access", "passwordless_sudo_for_ds", "ds_direct_socket_access"} {
+				if noKeyringChecks[check] != "unknown" {
+					t.Errorf("%s: without a new keyring %s = %v, want unknown", answer, check, noKeyringChecks[check])
+				}
+			}
+			if len(noKeyring.simLog) != 0 {
+				t.Errorf("%s: without a new keyring this ran: %v", answer, noKeyring.simLog)
+			}
 		}
 		sudoNoPathSim := map[string]any{
 			"euid":          0,
@@ -2604,7 +2706,7 @@ func TestRemoteAlphaRuntimeIdentityHelperRules(t *testing.T) {
 				"groups":     []any{map[string]any{"name": "staff", "gid": 20, "members": []any{}}},
 			},
 			"socket_access": map[string]any{"501": false, "10000": false},
-			"sudo_paths":    []any{},
+			"sudo_paths":    []any{"/usr/bin/sudo"},
 		}
 		missingDS := runRemoteAlphaIdentityHelperRules(t, fixture,
 			remoteAlphaIdentityHelperRulesArgs(fixture, filepath.Join(t.TempDir(), "no-ds.json"), "--dry-run"),
@@ -2614,6 +2716,7 @@ func TestRemoteAlphaRuntimeIdentityHelperRules(t *testing.T) {
 		}
 		missingDSChecks := remoteAlphaIdentityHelperRulesObject(t, remoteAlphaIdentityHelperRulesDecode(t, []byte(missingDS.stdout)), "exposure_checks")
 		if missingDSChecks["ds_in_docker_group"] != "unknown" ||
+			missingDSChecks["passwordless_sudo_for_ds"] != "unknown" ||
 			missingDSChecks["ds_direct_socket_access"] != "unknown" {
 			t.Fatalf("missing ds checks = %v", missingDSChecks)
 		}

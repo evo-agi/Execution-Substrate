@@ -164,6 +164,7 @@ remote_alpha_runtime_identity_helper_main() {
   REMOTE_ALPHA_WORKLOAD_SPIFFE_ID="${workload_spiffe_id}" \
   REMOTE_ALPHA_SPIRE_JWT_AUDIENCE="${audience}" \
   python3 -I <<'PY'
+import ctypes
 import datetime
 import getpass
 import grp
@@ -212,15 +213,72 @@ def sanitize(value, *, max_len=240):
     return text
 
 
-def run_command(args, *, timeout=10, discard_stdout=False, sanitize_stdout=True):
+def join_new_session_keyring():
+    """Give this process a new, empty session keyring. Call it while still root,
+    before a change of the account: a session keyring goes along to every
+    program that a process starts, also past such a change, and who has it can
+    use the keys in it. What isn't a keyring's number is refused. In general
+    the tool can't notice a system-call filter that reports success for a call
+    that was not made. Only whoever starts the tool can set one."""
+    system = os.uname()
+    KEYCTL = {("Linux", "x86_64"): 250, ("Linux", "aarch64"): 219}[system.sysname, system.machine]
+    JOIN_SESSION_KEYRING = 1
+    libc = ctypes.CDLL(None, use_errno=True)
+    ring = libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None)
+    if ring <= 0:
+        raise OSError("cannot join a new session keyring: " + (os.strerror(ctypes.get_errno()) if ring else "the answer is 0, which is no keyring's number"))
+
+
+def drop_inheritable_capabilities():
+    """A change of the account takes root's other capabilities away, and leaves
+    the inheritable ones."""
+    libc, LINUX_CAPABILITY_VERSION_3 = ctypes.CDLL(None), 0x20080522
+    header, sets = (ctypes.c_uint32 * 2)(LINUX_CAPABILITY_VERSION_3), (ctypes.c_uint32 * 6)()
+    libc.capget(header, sets)
+    sets[2] = sets[5] = 0
+    libc.capset(header, sets)
+
+
+def require_only_this_account(uid, gid, groups):
+    """See that this process has the rights of the account and no others. Call
+    it right after a change of the account."""
+    want = {"Uid:": {str(uid)}, "Gid:": {str(gid)}, "Groups:": set(map(str, groups)),
+            **dict.fromkeys(("CapInh:", "CapPrm:", "CapEff:", "CapAmb:"), {"0" * 16})}
+    with open("/proc/self/status") as status:
+        has = {name: set(values) for name, *values in map(str.split, status) if name in want}
+    if has != want:
+        raise OSError(f"not exactly the account {uid}, but " + ", ".join(" ".join([name, *sorted(has[name])]) for name in want if has[name] != want[name]))
+
+
+# The last step before a program of another account. It looks whether the
+# process has that account's rights and no others, and then becomes its
+# arguments.
+ONLY_THIS_ACCOUNT = """
+import os, pwd, sys
+uid, gid = int(sys.argv[1]), int(sys.argv[2])
+groups = os.getgrouplist(pwd.getpwuid(uid).pw_name, gid)
+want = {"Uid:": {str(uid)}, "Gid:": {str(gid)}, "Groups:": set(map(str, groups)),
+        **dict.fromkeys(("CapInh:", "CapPrm:", "CapEff:", "CapAmb:"), {"0" * 16})}
+with open("/proc/self/status") as status:
+    has = {name: set(values) for name, *values in map(str.split, status) if name in want}
+if has != want:
+    sys.exit(f"not exactly the account {uid}, but " + ", ".join(" ".join([name, *sorted(has[name])]) for name in want if has[name] != want[name]))
+os.execv(sys.argv[3], sys.argv[3:])
+"""
+
+
+def run_command(args, *, timeout=10, discard_stdout=False, sanitize_stdout=True, before=None):
+    """Run a command without input. before: what its process does first."""
     try:
         proc = subprocess.run(
             args,
             check=False,
             text=True,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL if discard_stdout else subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=timeout,
+            preexec_fn=before,
         )
     except FileNotFoundError:
         return {
@@ -451,15 +509,21 @@ def spire_fetch_smoke():
     }
 
 
-def can_connect_socket_as(uid, gid):
+def can_connect_socket_as(uid, gid, groups):
     if os.geteuid() != 0:
         return "unknown"
     pid = os.fork()
     if pid == 0:
         try:
-            os.setgroups([])
+            join_new_session_keyring()
+            drop_inheritable_capabilities()
+            os.setgroups(groups)
             os.setgid(gid)
             os.setuid(uid)
+            require_only_this_account(uid, gid, groups)
+        except Exception:
+            os._exit(12)
+        try:
             client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             client.settimeout(1)
             try:
@@ -482,7 +546,7 @@ def direct_socket_access_for_user(name):
         record = pwd.getpwnam(name)
     except KeyError:
         return "unknown"
-    return can_connect_socket_as(record.pw_uid, record.pw_gid)
+    return can_connect_socket_as(record.pw_uid, record.pw_gid, os.getgrouplist(record.pw_name, record.pw_gid))
 
 
 def docker_group_members():
@@ -508,14 +572,23 @@ def passwordless_sudo_for_ds():
         return "unknown"
     if not pathlib.Path("/usr/bin/sudo").exists() and not pathlib.Path("/bin/sudo").exists():
         return "unknown"
-    proc = run_command(["sudo", "-u", "ds", "-H", "sh", "-lc", "sudo -n true >/dev/null 2>&1"], timeout=5)
-    return "true" if proc["ok"] else "false"
+    try:
+        record = pwd.getpwnam("ds")
+        proc = run_command(["sudo", "-u", "ds", "-H", sys.executable, "-I", "-c", ONLY_THIS_ACCOUNT, str(record.pw_uid), str(record.pw_gid),
+                            "/bin/sh", "-lc", 'sudo -n true >/dev/null 2>&1 || { grep -q "^NoNewPrivs:.0" /proc/self/status && exit 3; exit 4; }'], timeout=5,
+                           before=lambda: (join_new_session_keyring(), drop_inheritable_capabilities()))
+    except (KeyError, subprocess.SubprocessError):
+        # There is no ds, or without a new session keyring sudo did not run.
+        return "unknown"
+    # Under no_new_privs no sudo works, which says nothing about ds: 4. Every
+    # other number means that the last program did not run to its end.
+    return {0: "true", 3: "false"}.get(proc["returncode"], "unknown")
 
 
 def exposure_checks():
     uid_10000_access = "unknown"
     if os.geteuid() == 0:
-        uid_10000_access = can_connect_socket_as(10000, 10000)
+        uid_10000_access = can_connect_socket_as(10000, 10000, [])
     return {
         "ds_in_docker_group": ds_in_docker_group(),
         "docker_group_members": docker_group_members(),

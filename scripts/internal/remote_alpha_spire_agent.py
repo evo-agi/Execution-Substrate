@@ -475,6 +475,23 @@ class OutputTooLarge(CommandError):
     pass
 
 
+def how_it_ended(returncode: int) -> str:
+    if returncode >= 0:
+        return f"exited {returncode}"
+    return f"was ended by signal {-returncode} ({signal.strsignal(-returncode)})"
+
+
+def end_process(proc: subprocess.Popen) -> None:
+    """Kill a started process and wait for its end. One that leads a group of
+    its own is killed together with what it started."""
+    if proc.returncode is None:
+        # Without such a group this finds none and kills nothing.
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    proc.kill()
+    proc.wait()
+
+
 def collect_output(proc: subprocess.Popen, stdin: bytes | None, limit: int, timeout: float) -> tuple[bytes, bytes]:
     """Feed stdin to a started process and read its stdout and stderr until
     it exits. A process that prints more than limit bytes on either, or runs
@@ -521,8 +538,7 @@ def collect_output(proc: subprocess.Popen, stdin: bytes | None, limit: int, time
         proc.wait(timeout=max(deadline - time.monotonic(), 0.001))
         return bytes(bufs[proc.stdout]), bytes(bufs[proc.stderr])
     except BaseException:
-        proc.kill()
-        proc.wait()
+        end_process(proc)
         raise
     finally:
         sel.close()
@@ -544,6 +560,43 @@ def require_spire_view(what: str) -> None:
         raise AssertionError(f"{what} parses data from SPIRE and runs only in the SPIRE data check, as the SPIRE account, never as root")
 
 
+# A session keyring goes along to every program that a process starts, also
+# past a change of the account, and who has it can use the keys in it. So this
+# joins a new, empty one while it is still root, and then becomes its arguments.
+# A system-call filter around the tool can answer for the kernel. What isn't
+# a keyring's number is refused. In general the tool can't notice a filter
+# that reports success for a call that was not made. Only whoever starts the
+# tool can set one.
+IN_NEW_SESSION_KEYRING = """
+import ctypes, os, sys
+system = os.uname()
+KEYCTL = {("Linux", "x86_64"): 250, ("Linux", "aarch64"): 219}[system.sysname, system.machine]
+JOIN_SESSION_KEYRING = 1
+libc = ctypes.CDLL(None, use_errno=True)
+ring = libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None)
+if ring <= 0:
+    sys.exit("cannot join a new session keyring: " + (os.strerror(ctypes.get_errno()) if ring else "the answer is 0, which is no keyring's number"))
+os.execvp(sys.argv[1], sys.argv[1:])
+"""
+
+
+# The last step before a program of another account. It looks whether the
+# process has that account's rights and no others, and then becomes its
+# arguments.
+ONLY_THIS_ACCOUNT = """
+import os, pwd, sys
+uid, gid = int(sys.argv[1]), int(sys.argv[2])
+groups = os.getgrouplist(pwd.getpwuid(uid).pw_name, gid)
+want = {"Uid:": {str(uid)}, "Gid:": {str(gid)}, "Groups:": set(map(str, groups)),
+        **dict.fromkeys(("CapInh:", "CapPrm:", "CapEff:", "CapAmb:"), {"0" * 16})}
+with open("/proc/self/status") as status:
+    has = {name: set(values) for name, *values in map(str.split, status) if name in want}
+if has != want:
+    sys.exit(f"not exactly the account {uid}, but " + ", ".join(" ".join([name, *sorted(has[name])]) for name in want if has[name] != want[name]))
+os.execv(sys.argv[3], sys.argv[3:])
+"""
+
+
 class Runner:
     def __init__(self, layout: Layout, report: Report):
         self.L = layout
@@ -556,13 +609,21 @@ class Runner:
         if _IN_SPIRE_VIEW:
             # The SPIRE data check already runs as the SPIRE account.
             return list(argv)
+        try:
+            uid, gid = resolve_ids(self.L.spire_user, self.L.spire_group)
+        except KeyError as exc:
+            raise CommandError(f"cannot run {argv[0]} as {self.L.spire_user}: {exc.args[0]}") from None
+        # -S as in python_argv: no site directory, so no .pth file runs as root.
         return [
+            sys.executable, "-I", "-B", "-S", "-c", IN_NEW_SESSION_KEYRING,
             self.L.setpriv_bin,
             f"--reuid={self.L.spire_user}",
             f"--regid={self.L.spire_group}",
             "--init-groups",
+            "--inh-caps=-all",
             "--reset-env",
             "--",
+            sys.executable, "-I", "-B", "-S", "-c", ONLY_THIS_ACCOUNT, str(uid), str(gid),
         ] + argv
 
     def run(self, argv: list[str], *, spire: bool = False, stdin: bytes | None = None,
@@ -570,28 +631,43 @@ class Runner:
         full = self.as_spire(argv) if spire else list(argv)
         name = f"{os.path.basename(argv[0])} {' '.join(argv[1:3])}"
         limit = max_output if max_output is not None else self.L.command_output_max_bytes
+        child = None
         try:
-            child = subprocess.Popen(
-                full,
-                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=self.env(),
-                cwd="/",
-            )
-        except OSError as exc:
-            raise CommandError(f"cannot run {argv[0]}: {exc.strerror}") from None
-        try:
+            # As in attest_once: a stop signal waits until child is set, and the
+            # program starts with the normal mask.
+            with signals_deferred() as mask:
+                child = subprocess.Popen(
+                    full,
+                    stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=self.env(),
+                    cwd="/",
+                    # What runs as the SPIRE account gets a session of its own,
+                    # without the operator's terminal. Ctrl-C doesn't reach that
+                    # session, so a stop ends its group. What the SPIRE data check
+                    # starts stays in the session of the check.
+                    start_new_session=spire and not _IN_SPIRE_VIEW,
+                    preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, mask),
+                )
             out, err = collect_output(child, stdin, limit, timeout if timeout is not None else self.L.command_timeout_seconds)
-        except subprocess.TimeoutExpired:
-            raise CommandError(f"{name} timed out") from None
-        except OutputTooLarge:
-            raise OutputTooLarge(f"{name} printed more than {limit} bytes; it was stopped") from None
+        except BaseException as exc:
+            if child is None:
+                if isinstance(exc, OSError):
+                    raise CommandError(f"cannot run {argv[0]}: {exc.strerror}") from None
+                raise
+            # collect_output has done this, unless a stop came before it.
+            end_process(child)
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise CommandError(f"{name} timed out") from None
+            if isinstance(exc, OutputTooLarge):
+                raise OutputTooLarge(f"{name} printed more than {limit} bytes; it was stopped") from None
+            raise
         proc = subprocess.CompletedProcess(full, child.returncode, out, err)
         if check and proc.returncode != 0:
             output = (proc.stderr or b"").decode("utf-8", "replace").strip() or (proc.stdout or b"").decode("utf-8", "replace").strip()
             raise CommandError(
-                f"{os.path.basename(argv[0])} {' '.join(argv[1:3])} exited {proc.returncode}: {output[-600:]}",
+                f"{name} {how_it_ended(proc.returncode)}: {output[-600:]}",
                 proc.returncode,
                 output,
             )
@@ -700,7 +776,7 @@ def spire_view(r: Runner, request: dict, max_output: int) -> dict:
         raise CommandError(f"{what}: {exc}") from None
     if proc.returncode != 0:
         tail = printable((proc.stderr or b"").decode("utf-8", "replace").strip()[-600:], 600)
-        raise CommandError(f"{what} exited {proc.returncode}: {tail}")
+        raise CommandError(f"{what} {how_it_ended(proc.returncode)}: {tail}")
     try:
         reply = json.loads(proc.stdout)
     except (ValueError, RecursionError):

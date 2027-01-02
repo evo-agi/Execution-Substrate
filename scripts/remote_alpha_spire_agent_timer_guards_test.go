@@ -39,7 +39,7 @@ spec = importlib.util.spec_from_file_location("ra_spire_agent_guard", sys.argv[1
 mod = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = mod
 spec.loader.exec_module(mod)
-case, root = sys.argv[2], sys.argv[3]
+` + inNewSessionKeyringElsewhere + withoutALookAtTheAccount + `case, root = sys.argv[2], sys.argv[3]
 cfg = json.load(open(os.path.join(root, "layout.json")))
 L = mod.Layout(**{k: tuple(v) if isinstance(v, list) else v for k, v in cfg.items()})
 rep = mod.Report(case, True)
@@ -1694,12 +1694,13 @@ if args[0] == "show":
 sys.exit(1)
 `
 
-// The fake setpriv logs the first two words of each command it runs.
+// The fake setpriv logs the first two words of each command it runs. Eight words
+// before the command are the look at the account.
 const spireAgentGuardSetpriv = `import json, os, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 i = sys.argv.index("--")
 with open(os.path.join(ROOT, "setpriv.log"), "a") as log:
-    log.write(json.dumps(sys.argv[i + 1:i + 3]) + "\n")
+    log.write(json.dumps(sys.argv[i + 9:i + 11]) + "\n")
 os.execv(sys.argv[i + 1], sys.argv[i + 1:])
 `
 

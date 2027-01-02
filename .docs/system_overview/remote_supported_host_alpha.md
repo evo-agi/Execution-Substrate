@@ -8147,12 +8147,17 @@ The SPIRE data check: everything SPIRE produces that the helper parses as
 certificates (the server bundle, the bundle file it was copied into, the
 agent's SVID in `agent-data.json`) is parsed in a separate process that
 root starts as `spire` with `setpriv` (`/usr/bin/python3 -I -B -S -c`,
-with the helper's own code and the request on stdin). That process runs
-`spire-server bundle show` and every `openssl x509` itself, refuses to run
-as any account other than `spire`, and has 120 s to answer. A flaw in
-`openssl` or in the PEM parsing therefore gives no more than the `spire`
-account already has, and `spire` already decides what the server bundle
-is. Root reads only the files' bytes and the check's JSON reply; it passes
+with the helper's own code and the request on stdin). Like every command that
+the helper runs as `spire`, it starts in a new, empty session keyring; where
+the kernel or the refresh unit refuses one, the command does not run. What
+root starts as `spire` also has a session of its own, without the operator's
+terminal. When the check takes too long or prints too much, or a stop signal
+such as Ctrl-C comes, the helper ends its whole process group. That
+process runs `spire-server bundle show` and every `openssl x509` itself,
+refuses to run as any account other than `spire`, and has 120 s to answer. A
+flaw in `openssl` or in the PEM parsing therefore gives no more than the
+`spire` account already has, and `spire` already decides what the server
+bundle is. Root reads only the files' bytes and the check's JSON reply; it passes
 `agent-data.json`, which lies in a directory `spire` owns, to the check
 only when `spire` owns the opened file (and it has a single link), so root
 never passes on a file `spire` cannot already read: no link, unlink or
@@ -9739,8 +9744,8 @@ only on such a payload.
 The payload's config checker calls the service's own `config.Load` and nothing
 else (a test keeps each that thin). `check` and `apply` run it on the config
 `apply` would write and on the live one as the service's account (`ars`, `ags`
-or `egs`, with no other groups), never as root, so no code of the payload runs
-as root. Each goes into a new root:<service> `0750` folder, removed at once:
+or `egs`, with no other groups and in a new, empty session keyring), never as
+root, so no code of the payload runs as root. Each goes into a new root:<service> `0750` folder, removed at once:
 the config it judges (`0640` root:<service>) under `/run`, a memory file
 system on the box, and the checker (`0750` root:<service>) under
 `/usr/local/lib/execution-substrate`, on the file system the service itself
@@ -10649,6 +10654,55 @@ commands printed for the operator to run in the Infrastructure Manager
 checkout on the Mac (they need `PYTHONPATH=src`), an image, package or
 field name, and a message. The test lists each one with its reason. A line
 that occurs more than once is listed once for each occurrence.
+
+## Other Accounts In The Scripts
+
+What a script under `scripts/` starts as another account than root, a program
+or a process of its own, starts in a new, empty session keyring. A session
+keyring goes along to every program that a process starts, also past a change
+of the account, and who has it can use the keys in it. So the script joins a
+new one while it is still root, and changes the account after that. It also
+drops the inheritable capabilities, which a change of the account leaves. The
+process then looks in `/proc/self/status` whether it has exactly that
+account's user, group and groups, and no capability, before it starts a
+program or goes on. The config checker of the service upgrade and the socket
+probe for the uid 10000 run with one group, which the script names, and no
+others.
+
+Where the kernel or a unit refuses a new keyring, or the look finds something
+else, nothing runs as the other account: a tool stops with `cannot join a new
+session keyring` or `not exactly the account` and the reason, and a check that
+only looks answers `unknown`. That holds for every failure, also when the
+kernel says that it has no such call (`ENOSYS`): a system-call filter can say
+so too. An answer that is no keyring's number is a failure as well. In general
+a script can't notice a filter that reports success for a call that was not
+made. Only whoever starts the script can set one. Where a filter ends the
+process in place of an answer, a tool stops and says that, and a check that
+only looks answers `unknown`.
+
+A program that a tool starts as such an account has a session of its own,
+without the terminal of whoever runs the tool. A process that runs only the
+script's own code keeps it. The probes whether `ds` can become root are
+different: `ds`'s login shell gets no input from the terminal, but it can open
+it. Under `no_new_privs`, where no `sudo` works for `ds`, they answer
+`unknown`.
+
+`TestScriptsChangeTheAccountOnlyAfterANewSessionKeyring` reads every file
+under `scripts/` but the Go tests and compiled Python. It fails on a line that
+names one of the ways it knows to change the account, such as `setpriv`,
+`runuser`, `sudo -u`, `os.setuid` or the `user=` of Python's `subprocess`, and
+that is not in its list of places. It lists the exact text from the step to
+the look at the account, and each line that only names one of them, with the
+reason. Other tests run each place with a key in the keyring of the one who
+starts the script, and with an account that is not exactly the right one.
+
+The test reads the text only, and can't know every way to write a change of
+the account. The rows of `TestAccountChangeCheckFindsEachForm` are the ones
+that it knows. Some that it doesn't see stand there too: a name that is put
+together while the script runs, a system call's number in place of its name,
+options that are in a variable, a dictionary that is filled elsewhere, and
+other languages. A program that systemd or Docker starts is not the script's
+child and gets no keyring from it, so the test does not look for those.
 
 ## Non-Goals
 
