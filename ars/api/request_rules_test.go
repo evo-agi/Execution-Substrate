@@ -1051,6 +1051,65 @@ func TestRequestRulesRegistrationValidationRefusals(t *testing.T) {
 	}
 }
 
+func TestRequestRulesRegistrationValidatesArtifactType(t *testing.T) {
+	writer := RequestRulesState(t, RequestRulesWriterPath)
+	accepted := []struct {
+		name         string
+		artifactType string
+	}{
+		{"longest artifact type", strings.Repeat("t", 128)},
+		{"each allowed sign once", "AZaz09._+/-"},
+		{"longest artifact type with white space around it", " \t" + strings.Repeat("t", 128) + "\n "},
+	}
+	for _, tc := range accepted {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newRequestRulesArtifactFixture(t)
+			fixture.Discovery["artifact"].(map[string]any)["artifact_type"] = tc.artifactType
+			fixture.RequestRulesStoreDiscovery(t)
+			handler := NewServer(fixture.Store, fixture.Index, nil, RequestRulesBootstrapIssuer, func() bool { return true }).Handler()
+			recorder := RequestRulesDo(handler, http.MethodPost, "/v1/artifacts:register", RequestRulesDiscoveryOnlyRequest(t, fixture), writer)
+			want := RequestRulesRegisterResponseBody(t, true, fixture.ArtifactDigest, fixture.DiscoveryDigest, "")
+			if recorder.Code != http.StatusCreated || recorder.Body.String() != want {
+				t.Fatalf("registration answered %d %q, want 201 %q", recorder.Code, recorder.Body.String(), want)
+			}
+			if len(fixture.Index.registrations) != 1 {
+				t.Fatalf("registration made %d index registrations, want 1", len(fixture.Index.registrations))
+			}
+		})
+	}
+
+	refused := []struct {
+		name         string
+		artifactType string
+	}{
+		{"one character over the longest", strings.Repeat("t", 129)},
+		{"padded one character over the longest", "  " + strings.Repeat("t", 129) + "\n"},
+		{"control character", "static\x00script"},
+		{"line break in the middle", "static\nscript"},
+		{"space in the middle", "static script"},
+		{"character that is not ASCII", "static-é"},
+		{"double quote", `static"script`},
+		{"single quote", "static'script"},
+	}
+	for _, tc := range refused {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newRequestRulesArtifactFixture(t)
+			fixture.Discovery["artifact"].(map[string]any)["artifact_type"] = tc.artifactType
+			fixture.RequestRulesStoreDiscovery(t)
+			handler := NewServer(fixture.Store, fixture.Index, nil, RequestRulesBootstrapIssuer, func() bool { return true }).Handler()
+			recorder := RequestRulesDo(handler, http.MethodPost, "/v1/artifacts:register", RequestRulesDiscoveryOnlyRequest(t, fixture), writer)
+			t.Logf("%s: %d %s", tc.name, recorder.Code, recorder.Body.String())
+			want := RequestRulesArtifactErrorBody(t, "invalid registration request", fixture.ArtifactDigest, fixture.DiscoveryDigest)
+			if recorder.Code != http.StatusBadRequest || recorder.Body.String() != want {
+				t.Fatalf("registration answered %d %q, want 400 %q", recorder.Code, recorder.Body.String(), want)
+			}
+			if len(fixture.Index.registrations) != 0 {
+				t.Fatalf("refused registration made %d index registrations", len(fixture.Index.registrations))
+			}
+		})
+	}
+}
+
 func TestRequestRulesRegistrationErrorsAndDescriptorTrimming(t *testing.T) {
 	writer := RequestRulesState(t, RequestRulesWriterPath)
 	fixture := newRequestRulesArtifactFixture(t)

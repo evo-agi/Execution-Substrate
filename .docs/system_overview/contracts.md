@@ -553,6 +553,11 @@ Current response shape:
 - AGS computes `payload_digest` from payload bytes.
 - AGS derives `artifact_digest` separately from deterministic package identity inputs: `payload_digest`, `artifact_type`, `intent_digest`, and the publisher, which AGS takes from the verified caller identity of the publish request and never from the request body (claims schema `v2`, section 3). Artifact identity is no longer equal to payload identity by shortcut, and it is no longer derived from admission/runtime claim material.
 - AGS refuses a publish request whose `artifact.intent_digest`, `publication.build_log_digest` or `admission.derivation.derivation_spec_digest` is not a labeled SHA-256 digest (`sha256:` and 64 lower-case hex digits, with no white space before or after), with `400 invalid_request` and a message naming the field, before it uploads any blob or contacts ARS.
+- AGS refuses a publish request whose `artifact.artifact_type`, after surrounding
+  white space is removed, is not 1 to 128 characters from `A-Z`, `a-z`, `0-9`,
+  `.`, `_`, `+`, `/` and `-` (`ars/contract.ValidateArtifactType`), with
+  `400 invalid_request` and a message naming the field, the length and the
+  characters, before it uploads any blob or contacts ARS.
 - AGS now also assembles and signs one aggregate `internal/contracts/evidence` record whose `claims` section is deliberately split between:
   - `claims.package` for publication/discoverability-facing meaning
   - `claims.admission.authorization` for derivation request-binding meaning only
@@ -677,6 +682,13 @@ Current registration record is discovery-centered:
   - reading the referenced blob through the storage layer
   - rejecting missing or corrupted blobs
   - requiring JSON validity for the discovery, evidence, and any secondary descriptor/manifest blobs the registration includes
+- ARS accepts a new registration only when the discovery record's
+  `artifact.artifact_type`, after surrounding white space is removed, is 1 to
+  128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `+`, `/` and `-`
+  (`ars/contract.ValidateArtifactType`), and refuses any other with `400`
+  `invalid registration request` before it adds the artifact to the index.
+  Records already stored with another type stay readable, and ARS starts with
+  them.
 - Registration is idempotent for the same discovery/descriptor tuple and a conflict for a different tuple under the same `artifact_digest`. ARS answers that conflict `409` with `error` `artifact already registered with different digests` (`ars/contract.ArtifactAlreadyRegisteredError`, the one definition AGS also reads) and the `artifact_digest`; its other registration `409` answers name a referenced blob that is missing, does not match its digest, or is not JSON.
 - ARS read paths treat referenced blob corruption as a storage failure, not as valid discoverability.
 
