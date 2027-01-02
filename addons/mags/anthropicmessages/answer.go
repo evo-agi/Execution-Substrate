@@ -2,6 +2,7 @@ package anthropicmessages
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -29,7 +30,7 @@ const maxLineBytes = 2 << 20
 type meter struct {
 	asked string // the model that the request asked for
 
-	line  []byte // the line so far, at most one byte more than MAGS reads
+	line  []byte // the line so far, at most two bytes more than MAGS reads
 	next  linePart
 	event string // the name of the event whose data is the next line
 	stage stage
@@ -73,7 +74,9 @@ func (m *meter) Write(chunk []byte) (int, error) {
 			m.after = true
 			m.doubt("the answer goes on after its end")
 		}
-		m.line = append(m.line, line[:min(len(line), maxLineBytes+1-len(m.line))]...)
+		// One byte more can be the carriage return at the end, and a second
+		// one shows that the line goes on.
+		m.line = append(m.line, line[:min(len(line), maxLineBytes+2-len(m.line))]...)
 		if ended {
 			m.endLine(bytes.TrimSuffix(m.line, []byte("\r")))
 			m.line = m.line[:0]
@@ -180,7 +183,12 @@ func (m *meter) read(data []byte) {
 		message := event.object("message")
 		m.only(event, startFields)
 		m.only(message, messageFields)
-		m.model = message.text("model")
+		if m.price == "" { // from then on the ledger names the model of that time
+			m.model = message.text("model")
+		}
+		if m.anotherModel(message) {
+			m.surprise("model")
+		}
 		m.container(message)
 		m.usage(message.object("usage"))
 	case "content_block_start":
@@ -377,6 +385,9 @@ func (m *meter) usage(fields object) {
 			m.surprise("server_tool_use")
 		}
 	})
+	if !isNull(fields["server_tool_use"]) && fields.object("server_tool_use") == nil {
+		m.surprise("server_tool_use")
+	}
 	if !isNull(fields["fallback_credit"]) {
 		m.surprise("fallback_credit")
 	}
@@ -419,7 +430,7 @@ func (m *meter) iterations(value json.RawMessage) {
 	}
 	var sums tally
 	for _, entry := range entries {
-		if entry.text("type") != "message" || !isNull(entry["model"]) && !m.sameModel(entry.text("model")) {
+		if entry.text("type") != "message" || m.anotherModel(entry) {
 			m.surprise(field)
 			continue
 		}
@@ -517,9 +528,9 @@ func (m *meter) doubtField(name string) {
 	m.doubt(reason)
 }
 
-// surprise notes a price that the table does not hold. name is one of this
-// file, never one that only the vendor knows.
-func (m *meter) surprise(name string) { m.price = name }
+// surprise notes a price that the table does not hold. The first one stands.
+// name is one of this file, never one that only the vendor knows.
+func (m *meter) surprise(name string) { m.price = cmp.Or(m.price, name) }
 
 // AtEnd implements modelapi.Meter.
 func (m *meter) AtEnd() bool {
@@ -530,10 +541,11 @@ func (m *meter) AtEnd() bool {
 // version of it.
 var snapshotDate = regexp.MustCompile(`^-[0-9]{8}$`)
 
-// sameModel reports whether the vendor means the model that was asked for.
-func (m *meter) sameModel(name string) bool {
-	date, ok := strings.CutPrefix(name, m.asked)
-	return ok && (date == "" || snapshotDate.MatchString(date))
+// anotherModel reports whether fields name a model that is not the one that was
+// asked for.
+func (m *meter) anotherModel(fields object) bool {
+	date, ok := strings.CutPrefix(fields.text("model"), m.asked)
+	return !isNull(fields["model"]) && !(ok && (date == "" || snapshotDate.MatchString(date)))
 }
 
 // Reading implements modelapi.Meter.
@@ -545,9 +557,6 @@ func (m *meter) Reading() modelapi.Reading {
 			Input: counts.input, Output: counts.output, CacheRead: counts.read,
 			CacheWrite5m: counts.writes - counts.writes1h, CacheWrite1h: counts.writes1h,
 		},
-	}
-	if m.model != "" && !m.sameModel(m.model) {
-		reading.UnknownPrice = "model"
 	}
 	_, hasInput := m.counts[inputTokens]
 	switch {

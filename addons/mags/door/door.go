@@ -541,6 +541,9 @@ func price(outcome *spend.Outcome, order order, reading modelapi.Reading, whole 
 	if reading.Complete || cost > order.reservation {
 		outcome.Tokens = &reading.Tokens
 	}
+	if reading.Unclear != "" {
+		log.Printf("mags: a request of %s costs at least its reservation: %s", runID, reading.Unclear)
+	}
 	switch {
 	case reading.UnknownPrice != "":
 		outcome.Charge = max(cost, order.reservation)
@@ -550,8 +553,6 @@ func price(outcome *spend.Outcome, order order, reading modelapi.Reading, whole 
 		outcome.EndsBudget = "charge above reservation"
 	case reading.Unclear == "":
 		outcome.Charge = cost
-	default:
-		log.Printf("mags: a request of %s is charged in full: %s", runID, reading.Unclear)
 	}
 	if outcome.EndsBudget != "" {
 		log.Printf("mags: the budget of %s ends: %s", runID, outcome.EndsBudget)

@@ -357,6 +357,24 @@ func growth(text string, asJSON bool) int64 {
 	return more + 2 + max(escaped(text), escaped(normalized))
 }
 
+// A text that was read in part leaves nothing for the next one.
+func TestATextAfterOneThatWasReadInPart(t *testing.T) {
+	t.Parallel()
+
+	var w walk
+	for first := range norm.NFKC.String("\ufdfa\u0300") {
+		left := first + 1
+		w.normalized("\ufdfa\u0300", func([]byte) bool { left--; return left > 0 })
+		for _, text := range []string{"", "a", "\u0300", "e\u0301\uff21", strings.Repeat("\u0300", 64), strings.Repeat("\ufdfa", 9)} {
+			var got []byte
+			w.normalized(text, func(piece []byte) bool { got = append(got, piece...); return true })
+			if want := norm.NFKC.String(text); string(got) != want {
+				t.Errorf("after %d pieces, %+q becomes %+q, not %+q", first+1, text, got, want)
+			}
+		}
+	}
+}
+
 // The count stops at the size that is enough, and is exact below it.
 func TestTheSizeThatIsEnough(t *testing.T) {
 	t.Parallel()

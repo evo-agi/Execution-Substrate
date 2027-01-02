@@ -1,6 +1,7 @@
 package anthropicmessages
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
@@ -296,6 +297,13 @@ func TestAnswersOutsideTheClosedForm(t *testing.T) {
 			t.Errorf("%s: %+v", name, reading)
 		}
 	}
+	// A line that is no data says nothing.
+	_, data, _ := strings.Cut(higher, "data: ")
+	for _, line := range []string{data, ": " + data, "id: " + data, "event: " + data} {
+		if reading := read(t, startEvent+line+deltaEvent+stopEvent); reading.Tokens.Output != 15 || reading.Unclear == "" {
+			t.Errorf("%.9q: %+v", line, reading)
+		}
+	}
 }
 
 func TestAnAnswerThatBreaksOff(t *testing.T) {
@@ -380,11 +388,16 @@ func TestTheLongestLine(t *testing.T) {
 
 	const name, head, tail = "event: content_block_delta\n", `data:{"type":"content_block_delta","delta":{"type":"signature_delta","signature":"`, `"}}`
 	line := head + strings.Repeat("x", 2<<20-len(head)-len(tail)) + tail
-	if reading := read(t, startEvent+name+line+"\n\n"+deltaEvent+stopEvent); !isCertain(reading) {
-		t.Errorf("2 MiB: %+v", reading)
+	for _, end := range []string{"\n\n", "\r\n\n"} {
+		if reading := read(t, startEvent+name+line+end+deltaEvent+stopEvent); !isCertain(reading) {
+			t.Errorf("2 MiB and %q: %+v", end, reading)
+		}
 	}
-	if reading := read(t, startEvent+name+line+" \n\n"+deltaEvent+stopEvent); !strings.Contains(reading.Unclear, "too long") {
-		t.Errorf("2 MiB and a byte: %+v", reading)
+	// Whatever MAGS leaves out of a line, the answer is in doubt then.
+	for _, more := range []string{" ", " \r", "\r\r", "\r ", "\r" + strings.Repeat("x", 100)} {
+		if reading := read(t, startEvent+name+line+more+"\n\n"+deltaEvent+stopEvent); !strings.Contains(reading.Unclear, "too long") {
+			t.Errorf("2 MiB and %.9q: %+v", more, reading)
+		}
 	}
 }
 
@@ -504,6 +517,7 @@ func TestTheIterationsOfAnAnswer(t *testing.T) {
 		`[{"type":1}]`: "price",
 		`[{}]`:         "price",
 		`[null]`:       "price",
+		`[1]`:          "price",
 	} {
 		reading := read(t, withUsage(totals+iterations))
 		got := ""
@@ -515,6 +529,17 @@ func TestTheIterationsOfAnAnswer(t *testing.T) {
 		}
 		if got != want || got == "unclear" && !strings.Contains(reading.Unclear, `usage field that MAGS cannot read: "`) || got == "price" && reading.UnknownPrice != "iterations" {
 			t.Errorf("%s: %+v, want %q", iterations, reading, want)
+		}
+	}
+}
+
+// An entry need not say what it has none of.
+func TestAnIterationWithoutACount(t *testing.T) {
+	t.Parallel()
+
+	for _, more := range []string{"", `,"cache_creation_input_tokens":null,"cache_read_input_tokens":null,"cache_creation":null`, `,"cache_creation":{"ephemeral_5m_input_tokens":null}`} {
+		if reading := read(t, withUsage(`"input_tokens":5,"iterations":[{"type":"message","input_tokens":5`+more+`}]`)); !isCertain(reading) {
+			t.Errorf("%s: %+v", more, reading)
 		}
 	}
 }
@@ -755,7 +780,12 @@ func TestAnAnswerWithAPriceThatTheTableDoesNotHold(t *testing.T) {
 		`"speed":"fast"`:                                          "speed",
 		`"inference_geo":"us"`:                                    "inference_geo",
 		`"server_tool_use":{"web_search_requests":1}`:             "server_tool_use",
+		`"server_tool_use":{"web_fetch_requests":"0"}`:            "server_tool_use",
 		`"server_tool_use":{"new_requests":1}`:                    "server_tool_use",
+		`"server_tool_use":3`:                                     "server_tool_use",
+		`"server_tool_use":"none"`:                                "server_tool_use",
+		`"server_tool_use":[]`:                                    "server_tool_use",
+		`"server_tool_use":false`:                                 "server_tool_use",
 		`"fallback_credit":{"type":"redeemed"}`:                   "fallback_credit",
 		`"iterations":[{"type":"message"},{"type":"compaction"}]`: "iterations",
 		`"cache_creation":{"ephemeral_1d_input_tokens":1}`:        "cache_creation",
@@ -802,6 +832,60 @@ func TestTheModelOfAnAnswer(t *testing.T) {
 		text := swap(t, answer, `"model":"claude-sonnet-5-5",`, `"model":"`+model+`",`)
 		if reading := read(t, text); reading.UnknownPrice != want || reading.VendorModel != model {
 			t.Errorf("%s: %+v", model, reading)
+		}
+	}
+	for _, model := range []string{`""`, "1", "false", `["claude-sonnet-5-5"]`, `{"id":"claude-sonnet-5-5"}`} {
+		text := swap(t, answer, `"model":"claude-sonnet-5-5",`, `"model":`+model+`,`)
+		if reading := read(t, text); reading.UnknownPrice != "model" || reading.VendorModel != "" {
+			t.Errorf("%s: %+v", model, reading)
+		}
+	}
+	// It counts wherever it stands, and the ledger names it. An answer that
+	// names two models is in doubt for its order already.
+	const asked, other = "claude-sonnet-5-5", "claude-opus-5-6"
+	opus := swap(t, startEvent, asked, other)
+	none := swap(t, startEvent, `"model":"claude-sonnet-5-5",`, "")
+	for name, text := range map[string]string{
+		"first":                     opus + startEvent + deltaEvent + stopEvent,
+		"first, and then none":      opus + none + deltaEvent + stopEvent,
+		"last":                      startEvent + opus + deltaEvent + stopEvent,
+		"after the counts":          startEvent + deltaEvent + opus + stopEvent,
+		"alone, with another price": swap(t, opus, `"service_tier":"standard"`, `"service_tier":"priority"`) + deltaEvent + stopEvent,
+	} {
+		if reading := read(t, text); reading.UnknownPrice != "model" || reading.VendorModel != other {
+			t.Errorf("another model %s: %+v", name, reading)
+		}
+	}
+}
+
+// A surprise, a doubt and a count stand, whatever follows them.
+func TestNoLaterEventTakesAnythingBack(t *testing.T) {
+	t.Parallel()
+
+	opus := swap(t, startEvent, testModel, "claude-opus-5-6")
+	priority := swap(t, deltaEvent, `"output_tokens_details"`, `"service_tier":"priority","output_tokens_details"`)
+	events := []string{
+		startEvent, deltaEvent, stopEvent, pingEvent, opus, priority,
+		swap(t, startEvent, `"model":"claude-sonnet-5-5",`, ""),
+		swap(t, startEvent, `"container":null`, `"container":{"id":"c"}`),
+		event("error", `{"type":"error"}`), "data: x\n",
+	}
+	prices := map[string]string{opus: "model", priority: "service_tier", events[7]: "container"}
+	for _, one := range events {
+		for _, two := range events {
+			for _, three := range events {
+				m := api.NewMeter(testModel).(*meter)
+				price, doubt, most := "", "", modelapi.TokenCounts{}
+				for _, next := range []string{one, two, three} {
+					_, _ = m.Write([]byte(next))
+					price, doubt = cmp.Or(price, prices[next]), cmp.Or(doubt, m.unclear)
+					reading := m.Reading()
+					if reading.UnknownPrice != price || m.unclear != doubt || reading.Tokens.Output < most.Output || reading.Tokens.Input < most.Input {
+						t.Fatalf("%q, %q, %q: %+v, want the price %q and the doubt %q", one, two, three, reading, price, doubt)
+					}
+					most = reading.Tokens
+				}
+			}
 		}
 	}
 }

@@ -84,8 +84,9 @@ type Facts struct {
 	// bytes, and those that the vendor could add before it counts tokens. It
 	// may rewrite text in Unicode normalization form NFKC, which makes some
 	// characters up to eleven times longer. And it may write the values of
-	// Free and JSONText as JSON in a form of its own. From the number on that
-	// was enough for Check, it can be too low, and is never below that number.
+	// Free and JSONText as JSON in a form of its own, for which indentation is
+	// not counted. From the number on that was enough for Check, it can be too
+	// low, and is never below that number.
 	TextBytes int64
 }
 
@@ -184,6 +185,7 @@ func (w *walk) short() int64 { return w.enough - w.facts.TextBytes }
 func (w *walk) normalized(text string, each func(piece []byte) bool) {
 	for w.texts.InitString(norm.NFKC, text); !w.texts.Done(); {
 		if !each(w.texts.Next()) {
+			w.texts = norm.Iter{} // or it would mix what is left into the next text
 			return
 		}
 	}
@@ -203,7 +205,7 @@ func (w *walk) addNormalizedGrowth(text string) {
 }
 
 // addRewrittenGrowth bounds what a value can gain when it is written as JSON
-// again: a space or a line break before and after it, the escaped form of
+// again, without indentation: a space before and after it, the escaped form of
 // every character that a JSON writer may escape, and all digits of a number
 // with an exponent. The text can be brought into NFKC first, and then it has
 // other characters.
