@@ -518,9 +518,9 @@ def watched(source, target):
         for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             os.kill(os.getpid(), signum)
 os.rename = watched
-if how in ("as root", "with an account for ES", "no new keyring"):
+if how in ("as root", "with an account for ES", "no new keyring", "a kernel without keyrings"):
     ids = os.getuid(), os.getgid()
-    es_ids = {"as root": (65533, 65534), "no new keyring": ids}.get(how, (65534, 65534))
+    es_ids = {"as root": (65533, 65534), "with an account for ES": (65534, 65534)}.get(how, ids)
     up.test_mode, up.root_ids, up.user_ids = (lambda: False), (lambda: ids), (lambda name: es_ids if name == "es" else None)
 if how == "as root":
     # The steps that give a folder or a file to ES's user, and the exchange.
@@ -558,6 +558,9 @@ if how == "as root":
     os.chown, os.open, os.close, os.fsync, os.chmod, os.rename = chown, opening, closing, sync, chmod, renaming
 if how == "no new keyring":
     up.IN_NEW_SESSION_KEYRING = up.IN_NEW_SESSION_KEYRING.replace("JOIN_SESSION_KEYRING = 1", "JOIN_SESSION_KEYRING = -1")
+if how == "a kernel without keyrings":
+    # It answers each number that it doesn't know in the same way.
+    up.IN_NEW_SESSION_KEYRING = up.IN_NEW_SESSION_KEYRING.replace(": 250", ": 99999").replace(": 219", ": 99999")
 if sys.platform != "linux":
     # Only Linux has keyrings. macOS gives every Python a variable of its own.
     up.IN_NEW_SESSION_KEYRING = "import os, sys; os.environ.pop('__CF_USER_TEXT_ENCODING', None); os.execvp(sys.argv[1], sys.argv[1:])"

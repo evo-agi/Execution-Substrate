@@ -22,6 +22,9 @@ func newKeyringHost(t *testing.T) *putBackStateHost {
 	// never unlocked, so it ends with the test.
 	runtime.LockOSThread()
 	ring, err := unix.KeyctlJoinSessionKeyring(t.Name())
+	if err == unix.ENOSYS {
+		t.Skip("this kernel has no keyrings")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +89,8 @@ func TestRemoteAlphaUpgradeESPutBackStateStartsESsProgramsInANewKeyring(t *testi
 		t.Fatal(err)
 	}
 
-	// The join fails for real here: the kernel has no such operation.
+	// Both answers come from the kernel: it has no such operation, and then no
+	// such call.
 	before := h.snapshot()
 	if out, code := drivePutBackState(t, h, "no new keyring"); code != 1 || !strings.Contains(out, "cannot join a new session keyring: Operation not supported") || !strings.HasSuffix(out, "nothing was changed\n") {
 		t.Errorf("without a new keyring: exit %d: %s", code, out)
@@ -95,7 +99,13 @@ func TestRemoteAlphaUpgradeESPutBackStateStartsESsProgramsInANewKeyring(t *testi
 		t.Errorf("without a new keyring: setpriv ran (%v)", err)
 	}
 	assertRestored(t, before, h.snapshot())
+	if out, code := drivePutBackState(t, h, "a kernel without keyrings"); code != 0 {
+		t.Errorf("on a kernel without keyrings: exit %d: %s", code, out)
+	}
 
+	if err := os.Remove(seen); err != nil {
+		t.Fatal(err)
+	}
 	if out, code := drivePutBackState(t, h, "as root"); code != 0 {
 		t.Fatalf("exit %d: %s", code, out)
 	}
