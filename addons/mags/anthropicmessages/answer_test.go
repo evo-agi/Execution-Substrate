@@ -448,6 +448,12 @@ func TestCountsThatMAGSCannotRead(t *testing.T) {
 			t.Errorf("%s: %+v, want %q", name, reading, test.want)
 		}
 	}
+	// A model can spend all of its output on thinking.
+	for _, thinking := range []string{"2", "0", "null"} {
+		if reading := read(t, withUsage(`"input_tokens":1,"output_tokens":2,"output_tokens_details":{"thinking_tokens":`+thinking+`}`)); !isCertain(reading) || reading.Tokens.Output != 2 {
+			t.Errorf("%s tokens of thinking in 2 of output: %+v", thinking, reading)
+		}
+	}
 	if reading := read(t, withUsage(`"input_tokens":1000000000`)); !isCertain(reading) || reading.Tokens.Input != 1_000_000_000 {
 		t.Errorf("the largest count: %+v", reading)
 	}
