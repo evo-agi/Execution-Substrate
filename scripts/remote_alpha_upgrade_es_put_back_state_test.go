@@ -378,7 +378,10 @@ with sqlite3.connect(sys.argv[1]) as db:
 			return nil
 		}, "cannot read the trust floor of the database in /var/lib/es-state (\"'NoneType' object is not subscriptable\")"},
 		{"a link beside the database in use", func(t *testing.T, h *putBackStateHost) []string {
-			if err := os.Symlink(h.path(dropProfileESConfig), filepath.Join(h.path(putBackStateDir), database+"-journal")); err != nil {
+			// ES keeps a file of that name beside its database.
+			journal := filepath.Join(h.path(putBackStateDir), database+"-journal")
+			remove(t, journal)
+			if err := os.Symlink(h.path(dropProfileESConfig), journal); err != nil {
 				t.Fatal(err)
 			}
 			return nil
@@ -816,10 +819,15 @@ func TestRemoteAlphaUpgradeESPutBackStateExchange(t *testing.T) {
 		}
 		// Once ES's user has a folder, that user can put a link in it. What lies
 		// around its two folders stays root's, and ES's group can read it.
-		const in = "chown es-state.sqlite3 es es {'follow_symlinks': False}\nchown "
-		want = regexp.MustCompile(`^chown (es-state\.putting-back-\S+) root es \{\}\nchmod \S+ 0750\n` + regexp.QuoteMeta(
-			in+"in-use es es {'follow_symlinks': False}\n"+in+"state es es {'follow_symlinks': False}\n"+
-				"fsync es.json\nchown es.json root es {}\nchmod es.json 0640\n") + `rename es-state (es-state\.replaced-\S+)\nrename state es-state\nfsync lib\n$`)
+		// The database in use and the -journal file that ES keeps beside it come
+		// in either order. No ES has opened the copy, so that has no such file.
+		own := func(name string) string {
+			return regexp.QuoteMeta("chown " + name + " es es {'follow_symlinks': False}\n")
+		}
+		database, journal := own("es-state.sqlite3"), own("es-state.sqlite3-journal")
+		both := "(?:" + database + journal + "|" + journal + database + ")"
+		want = regexp.MustCompile(`^chown (es-state\.putting-back-\S+) root es \{\}\nchmod \S+ 0750\n` + both + own("in-use") + database + own("state") +
+			regexp.QuoteMeta("fsync es.json\nchown es.json root es {}\nchmod es.json 0640\n") + `rename es-state (es-state\.replaced-\S+)\nrename state es-state\nfsync lib\n$`)
 		if got := mustRead(t, filepath.Join(h.state, "steps")); !want.MatchString(got) {
 			t.Errorf("the steps were\n%s\nwant\n%s", got, want)
 		}
