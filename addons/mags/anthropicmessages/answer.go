@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strings"
 
 	"execution-substrate/addons/mags/modelapi"
 )
@@ -90,32 +91,26 @@ func (m *meter) endLine() {
 }
 
 func (m *meter) endEvent(data []byte) {
-	var event struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(data, &event); err != nil {
+	var event, message, usage object
+	var kind string
+	if json.Unmarshal(data, &event) != nil || event.read("type", &kind) != nil {
 		m.fail("an event of the answer is not JSON that MAGS can read")
 		return
 	}
-	switch event.Type {
+	if namesTwice(json.NewDecoder(bytes.NewReader(data))) {
+		m.fail("an event of the answer names a field twice")
+		return
+	}
+	switch kind {
 	case "message_start":
-		var start struct {
-			Message struct {
-				Model string                     `json:"model"`
-				Usage map[string]json.RawMessage `json:"usage"`
-			} `json:"message"`
-		}
-		if m.state != beforeStart || json.Unmarshal(data, &start) != nil {
+		if m.state != beforeStart || event.read("message", &message) != nil || message.read("model", &m.model) != nil || message.read("usage", &usage) != nil {
 			m.fail("the answer has a start that MAGS cannot read")
 			return
 		}
-		m.state, m.model = started, start.Message.Model
-		m.usage(start.Message.Usage)
+		m.state = started
+		m.usage(usage)
 	case "message_delta":
-		var delta struct {
-			Usage map[string]json.RawMessage `json:"usage"`
-		}
-		if m.state == beforeStart || json.Unmarshal(data, &delta) != nil {
+		if m.state == beforeStart || event.read("usage", &usage) != nil {
 			m.fail("the answer has counts that MAGS cannot read")
 			return
 		}
@@ -123,10 +118,10 @@ func (m *meter) endEvent(data []byte) {
 		// so one without a number leaves the answer without its final count.
 		m.state = started
 		var output *int64
-		if json.Unmarshal(delta.Usage[outputTokens], &output) == nil && output != nil {
+		if json.Unmarshal(usage[outputTokens], &output) == nil && output != nil {
 			m.state = counted
 		}
-		m.usage(delta.Usage)
+		m.usage(usage)
 	case "message_stop":
 		if m.state != counted {
 			m.fail("the answer ends without its final counts")
@@ -136,6 +131,47 @@ func (m *meter) endEvent(data []byte) {
 	case "error":
 		m.fail("the answer ends with an error")
 	}
+}
+
+// object is a JSON object by the exact names of its fields. Go's reader takes
+// "Usage" for the field "usage" of a struct, and the vendor has no such name.
+type object map[string]json.RawMessage
+
+// read takes the field of that name into value. Without one, value stays as it
+// is.
+func (o object) read(name string, value any) error {
+	field, ok := o[name]
+	if !ok {
+		return nil
+	}
+	return json.Unmarshal(field, value)
+}
+
+// namesTwice reports whether an object in the next value of d, which is valid
+// JSON, has a name twice, letter case aside. Which of the two fields is meant is
+// not for MAGS to guess.
+func namesTwice(d *json.Decoder) bool {
+	token, _ := d.Token()
+	if token != json.Delim('{') && token != json.Delim('[') {
+		return false
+	}
+	names := map[string]bool{}
+	for d.More() {
+		if token == json.Delim('{') {
+			token, _ := d.Token()
+			name, _ := token.(string)
+			name = strings.ToLower(name)
+			if names[name] {
+				return true
+			}
+			names[name] = true
+		}
+		if namesTwice(d) {
+			return true
+		}
+	}
+	_, _ = d.Token() // the closing bracket
+	return false
 }
 
 // The counts of an answer. The vendor's counts at the end of an answer are
@@ -154,7 +190,7 @@ const (
 // charged as this one.
 const maxCount = 1_000_000_000
 
-func (m *meter) usage(fields map[string]json.RawMessage) {
+func (m *meter) usage(fields object) {
 	for _, name := range slices.Sorted(maps.Keys(fields)) {
 		value := fields[name]
 		switch name {
@@ -162,7 +198,7 @@ func (m *meter) usage(fields map[string]json.RawMessage) {
 			m.count(name, value)
 			continue
 		case "cache_creation":
-			var writes map[string]json.RawMessage
+			var writes object
 			if json.Unmarshal(value, &writes) != nil {
 				m.doubt(name)
 			}
@@ -187,20 +223,22 @@ func (m *meter) usage(fields map[string]json.RawMessage) {
 		case "inference_geo":
 			m.expect(name, value, "global", "not_available")
 		case "iterations":
-			var iterations []struct {
-				Type string `json:"type"`
-			}
+			var iterations []object
 			if json.Unmarshal(value, &iterations) != nil {
 				m.doubt(name)
 			}
 			for _, iteration := range iterations {
+				var kind string
+				if iteration.read("type", &kind) != nil {
+					m.doubt(name)
+				}
 				// The tokens of any other type are not in the totals.
-				if iteration.Type != "message" {
+				if kind != "message" {
 					m.surprise(name)
 				}
 			}
 		case "server_tool_use":
-			var uses map[string]json.RawMessage
+			var uses object
 			if json.Unmarshal(value, &uses) != nil {
 				m.doubt(name)
 			}

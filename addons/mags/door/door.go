@@ -39,7 +39,7 @@ const (
 
 // limits are the times that the parts of a request may take.
 type limits struct {
-	body    time.Duration // to send the body, once MAGS knows the run
+	body    time.Duration // to send the body, once MAGS has the ledger and has looked at the run again
 	request time.Duration // from the start of the request to the end of its answer
 	write   time.Duration // for the run to accept the next piece of the answer
 }

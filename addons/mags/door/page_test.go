@@ -43,7 +43,7 @@ func TestTheLimitsOnTheContractPage(t *testing.T) {
 		"| Headers of a request | 32 KiB |",
 		"| Time to send the headers | 10 seconds |",
 		"| Body of a request | 8 MiB |",
-		"| Time to send the body, from when MAGS knows the run | 60 seconds |",
+		"| Time to send the body, from when MAGS has the run's ledger and has looked at the run again | 60 seconds |",
 		"| Time for the run to take the next piece of an answer | 5 minutes |",
 		"| One request from start to end | 1 hour, or until ES says that the run is not active, or until its `expires_at` |",
 		"| Idle connection | 2 minutes |",

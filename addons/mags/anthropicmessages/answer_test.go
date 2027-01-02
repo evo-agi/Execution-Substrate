@@ -3,6 +3,7 @@ package anthropicmessages
 import (
 	"fmt"
 	"math/rand/v2"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -197,6 +198,7 @@ func TestCountsThatMAGSCannotRead(t *testing.T) {
 		"cache writes as a list": {withUsage(`"input_tokens":1,"cache_creation":[1]`), `"cache_creation"`},
 		"cache writes as no":     {withUsage(`"input_tokens":1,"cache_creation":false`), `"cache_creation"`},
 		"iterations as a number": {withUsage(`"input_tokens":1,"iterations":3`), `"iterations"`},
+		"an iteration of none":   {withUsage(`"input_tokens":1,"iterations":[{"type":1}]`), `"iterations"`},
 		"tool uses as a number":  {withUsage(`"input_tokens":1,"server_tool_use":3`), `"server_tool_use"`},
 		"a new count":            {withUsage(`"input_tokens":1,"new_tokens":3`), `"new_tokens"`},
 	} {
@@ -216,9 +218,70 @@ func TestCountsThatMAGSCannotRead(t *testing.T) {
 		}
 	}
 	// The reason goes into the log, and the vendor can write anything here.
-	for _, name := range []string{"sk-ant-api00-key", "Input_tokens", `a\nb`, strings.Repeat("a", 65), ""} {
+	for _, name := range []string{"sk-ant-api00-key", "New_tokens", `a\nb`, strings.Repeat("a", 65), ""} {
 		if reading := read(t, withUsage(`"input_tokens":1,"`+name+`":3`)); reading.Unclear != "the answer has a usage field that MAGS cannot read" {
 			t.Errorf("a field named %q: %+v", name, reading)
+		}
+	}
+}
+
+// Readers of JSON differ about a name that stands twice: most take the last one,
+// some the first. So MAGS cannot know which of two counts is the right one.
+func TestAnAnswerThatNamesAFieldTwice(t *testing.T) {
+	t.Parallel()
+
+	const iterations = `"usage":{"iterations":[{"type":"message"}],`
+	answer := strings.ReplaceAll(answer, `"usage":{`, iterations)
+	if reading := read(t, answer); reading.Unclear != "" {
+		t.Fatalf("each name once: %+v", reading)
+	}
+	places := regexp.MustCompile(`[{,]"([a-z0-9_]+)":`).FindAllStringSubmatchIndex(answer, -1)
+	tried := map[string]bool{}
+	for _, at := range places {
+		name := answer[at[2]:at[3]]
+		tried[name] = true
+		for _, again := range []string{name, strings.ToUpper(name)} {
+			// The one that the vendor means is the last of the two here.
+			text := answer[:at[0]+1] + `"` + again + `":null,` + answer[at[0]+1:]
+			if reading := read(t, text); reading.Unclear != "an event of the answer names a field twice" {
+				t.Errorf("%q before %q at byte %d: %+v", again, name, at[2], reading)
+			}
+		}
+	}
+	for _, name := range []string{"type", "message", "model", "usage", "input_tokens", "output_tokens", "ephemeral_1h_input_tokens", "iterations", "delta"} {
+		if !tried[name] {
+			t.Errorf("no answer named %q twice", name)
+		}
+	}
+	// The same name in two objects is no repetition, and nor is a name in a text.
+	for _, text := range []string{
+		strings.Replace(answer, `"applied_edits":[]`, `"applied_edits":[{"type":"a"},{"type":"a"}]`, 1),
+		strings.Replace(answer, `"text":"data: `, `"text":"{\"a\":1,\"a\":1} `, 1),
+		strings.Replace(answer, `{"type": "ping"}`, `{"type": "ping","new":[1e999,{"a":null}],"old":{"a":null}}`, 1),
+	} {
+		if reading := read(t, text); reading.Unclear != "" {
+			t.Errorf("%+v\n%s", reading, text)
+		}
+	}
+}
+
+// MAGS goes by the vendor's own names and by no other spelling of them.
+func TestACountUnderAnotherSpellingIsNone(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct{ old, spelling, want string }{
+		"the type of the end": {`{"type":"message_delta"`, `{"Type":"message_delta"`, "without its final counts"},
+		"the message":         {`"message":{`, `"Message":{`, "names no model"},
+		"the model":           {`"model":`, `"Model":`, "names no model"},
+		"the usage":           {`"usage":{"input_tokens":25,"cache_creation_input_tokens":300,"cache_read_input_tokens":4000,"output_tokens"`, `"Usage":{"output_tokens"`, "without its final counts"},
+		"the long s of usage": {`"usage":{"input_tokens":25,"cache_creation_input_tokens":300,"cache_read_input_tokens":4000,"output_tokens"`, `"u\u017fage":{"output_tokens"`, "without its final counts"},
+		"the output":          {`"output_tokens":15`, `"Output_tokens":15`, "without its final counts"},
+	} {
+		if !strings.Contains(answer, test.old) {
+			t.Fatalf("%s: the answer has no %s", name, test.old)
+		}
+		if reading := read(t, strings.Replace(answer, test.old, test.spelling, 1)); !strings.Contains(reading.Unclear, test.want) {
+			t.Errorf("%s: %+v, want %q", name, reading, test.want)
 		}
 	}
 }
