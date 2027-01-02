@@ -237,7 +237,7 @@ var ownerPolicyContract = []string{
 		"The digest of the policy in ES's log and in the decision record, compared with the owner's own record, shows that.",
 	"- The rules are as good as the facts. `publisher` is what AGS signed about who published.",
 	"- `cpu_mhz` is the `cpu` of the request's `resources`, in MHz as Nomad counts it, or what the runtime profile gives a run whose request leaves it out.",
-	"- A time limit is what the request asks for. A run on `agent/v1` always has one (section 6, agent runtime profile). " +
+	"- A time limit is what the request asks for, and a run that reaches it still has up to 20 seconds to finish (section 9). A run on `agent/v1` always has a time limit (section 6, agent runtime profile). " +
 		"On `static-script/default` the rules decide whether ES admits a run without one (\"What a rule looks like\" above).",
 	"### Guardrails",
 	"- There is no other rule language, no evaluator outside ES's process, no rule in a request or in `es.json`, and no reason code or message that the owner or a caller defines.",
