@@ -42,6 +42,8 @@ import argparse
 import contextlib
 import dataclasses
 import fcntl
+import functools
+import glob
 import ipaddress
 import json
 import os
@@ -55,6 +57,7 @@ SCHEMA = {"name": "execution-substrate.egress-lanes", "version": "v1"}
 LABEL = "execution-substrate.egress-lanes"
 # So each line about a refused packet begins in the log of the kernel.
 REFUSED = "egress lane refused: "
+HOST_UNIT = "nftables.service"
 # Where a service at an endpoint must not go: every address that is not public.
 NOT_PUBLIC_V4 = (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
@@ -89,6 +92,7 @@ class Layout:
     nft: str = "/usr/sbin/nft"
     docker: str = "/usr/bin/docker"
     systemctl: str = "/usr/bin/systemctl"
+    busctl: str = "/usr/bin/busctl"
     unshare: str = "/usr/bin/unshare"
     ip: str = "/usr/sbin/ip"
     # The user that runs the tool and owns what it writes.
@@ -488,25 +492,45 @@ def dropin_text(L: Layout) -> str:
     return "\n".join(lines) + "\n"
 
 
-def host_unit(L: Layout) -> str:
-    """The file of nftables.service, or nothing when no such unit can start here."""
-    shown = run([L.systemctl, "show", "--property=FragmentPath,LoadState", "nftables.service"]).stdout.splitlines()
-    return next(line for line in shown if line.startswith("FragmentPath=")).partition("=")[2] if "LoadState=loaded" in shown else ""
+def systemd(L: Layout, *call: str):
+    """What systemd answers, as data: as the text of systemctl show, two different commands can look the same."""
+    return json.loads(run([L.busctl, "--json=short", *call]).stdout)["data"]
+
+
+@functools.cache
+def unit_folders(L: Layout) -> tuple[str, ...]:
+    """Where systemd looks for units. The first one wins."""
+    return tuple(systemd(L, "get-property", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "UnitPath"))
+
+
+def files_of_unit(L: Layout, unit: str) -> tuple[str, list[str]]:
+    """The file of a unit, or nothing, and all additions to it. systemd may not have read them yet."""
+    name, _, kind = unit.rpartition(".")
+    folders = [f"{unit}.d", f"{kind}.d", *(f"{name[:dash.end()]}.{kind}.d" for dash in re.finditer("-", name))]
+    file = next((f"{place}/{unit}" for place in unit_folders(L) if os.path.lexists(f"{place}/{unit}")), "")
+    return file, [path for place in unit_folders(L) for folder in folders for path in sorted(glob.glob(f"{glob.escape(place)}/{folder}/*.conf"))]
 
 
 def host_problem(L: Layout) -> str:
-    """Says why the commands of this tool cannot take the place of the unit's own."""
-    if not (unit := host_unit(L)):
+    """Says what somebody else has made of the two units, so that this tool cannot give them their commands."""
+    host, additions = files_of_unit(L, HOST_UNIT)
+    lanes, more = files_of_unit(L, L.unit)
+    for unit, path in (*((HOST_UNIT, path) for path in additions), (L.unit, lanes), *((L.unit, path) for path in more)):
+        if path not in ("", f"{L.unit_dir}/{L.unit}", f"{L.unit_dir}/{L.dropin}"):
+            return f"{path} changes {unit}; delete it"
+    if not host:
         return ""
-    with open(unit, encoding="utf-8") as f:
-        found = sorted(line.strip() for line in f if line.startswith("Exec"))
+    if problem := systemd_problem(L, HOST_UNIT, LoadState="loaded"):
+        return problem
+    with open(host, encoding="utf-8") as f:
+        found = sorted(line.strip() for line in f if line.strip().startswith("Exec"))
     known = [f"ExecReload={L.nft} -f {L.host_rules}", f"ExecStart={L.nft} -f {L.host_rules}", f"ExecStop={L.nft} flush ruleset"]
-    return "" if found == known else f"{unit} has other commands than on Ubuntu, which are the only ones this tool can replace; put those back"
+    return "" if found == known else f"{host} has other commands than on Ubuntu, which are the only ones this tool can replace; put those back"
 
 
 def together_problem(L: Layout, path: str) -> str:
     """Says why nftables.service cannot load the rules of the host and of the lanes in one step."""
-    tried = run([L.nft, "-c", "-f", path], ok=(0, 1)) if host_unit(L) else None
+    tried = run([L.nft, "-c", "-f", path], ok=(0, 1)) if files_of_unit(L, HOST_UNIT)[0] else None
     if not tried or not tried.returncode:
         return ""
     reason = next((line for line in tried.stderr.splitlines() if "Error:" in line), "nft gives no reason")
@@ -521,24 +545,35 @@ def unit_problem(L: Layout) -> str:
                     return f"{name} differs from what this tool writes"
         except FileNotFoundError:
             return f"{name} is missing"
-    for word in ("is-enabled", "is-active"):
-        if run([L.systemctl, word, "--quiet", L.unit], ok=(0, 1, 3, 4)).returncode:
-            return f"{L.unit} is not {word[3:]}"
-    return commands_problem(L, L.unit, lanes_commands(L)) or host_unit(L) and commands_problem(L, "nftables.service", host_commands(L))
+    lanes, addition, host = f"{L.unit_dir}/{L.unit}", f"{L.unit_dir}/{L.dropin}", files_of_unit(L, HOST_UNIT)[0]
+    return (
+        systemd_problem(L, L.unit, LoadState="loaded", Names=[L.unit], FragmentPath=lanes, DropInPaths=[], NeedDaemonReload=False,
+                        UnitFileState="enabled", ActiveState="active", commands=lanes_commands(L))
+        or systemd_problem(L, HOST_UNIT, Names=[HOST_UNIT], FragmentPath=host, DropInPaths=[addition] if host else [], NeedDaemonReload=False,
+                           commands=host_commands(L) if host else {})
+    )
 
 
-def commands_problem(L: Layout, unit: str, wanted: dict[str, list[str]]) -> str:
-    """Says what somebody else's addition to a unit changes in the commands that it runs."""
-    # Without the names of the commands, because then systemd shows every kind
-    # that it knows. It shows each command twice, the second time as Exec...Ex.
-    shown = run([L.systemctl, "show", unit]).stdout
-    if "NeedDaemonReload=yes" in shown.splitlines():
-        return f"{unit} has changed since systemd read it; run systemctl daemon-reload"
-    found = [command for command in re.findall(r"^(Exec\w+)=\{ path=(.*)", shown, re.M) if not command[0].endswith("Ex")]
-    known = [(kind, f"{argv[0]} ; argv[]={' '.join(argv)}") for kind, argv in wanted.items()]
-    if sorted((kind, words.partition(" ; ignore_errors=")[0]) for kind, words in found) != sorted(known):
-        return f"{unit} runs other commands than this tool gives it; take away what changes them (systemctl cat {unit})"
-    return ""
+def systemd_problem(L: Layout, unit: str, commands: dict[str, list[str]] | None = None, **wanted) -> str:
+    """Says what systemd has for a unit that is not as it has to be. The first fault says best what to do."""
+    place = "/org/freedesktop/systemd1/unit/" + re.sub("[^A-Za-z0-9]", lambda c: f"_{ord(c[0]):02x}", unit)
+    answer = systemd(L, "call", "org.freedesktop.systemd1", place, "org.freedesktop.DBus.Properties", "GetAll", "s", "")
+    state = {name: value["data"] for name, value in answer[0].items()}
+    repairs = {
+        "LoadState": f"repair what systemctl status {unit} names", "Names": "delete the other names",
+        "UnitFileState": "run apply", "ActiveState": "run apply",
+    }
+    for name, value in wanted.items():
+        if state.get(name) != value:
+            return f"systemd has {name}={json.dumps(state.get(name))} for {unit} in place of {json.dumps(value)}; {repairs.get(name, 'run systemctl daemon-reload')}"
+    if commands is None:
+        return ""
+    # Each kind of command that systemd knows, also those that this tool gives to
+    # no unit. systemd has each one twice: with a mark for a failure that does
+    # not count, and as Exec...Ex with a list of such marks.
+    found = {name: [command[:3] for command in value] for name, value in state.items() if name.startswith("Exec") and isinstance(value, list) and value}
+    known = {kind + form: [[argv[0], argv, marks]] for kind, argv in commands.items() for form, marks in (("", False), ("Ex", []))}
+    return "" if found == known else f"systemd has other commands for {unit} than this tool gives it; run systemctl daemon-reload"
 
 
 def write_file(path: str, text: str, accept=lambda path: None) -> None:
@@ -562,7 +597,7 @@ def write_file(path: str, text: str, accept=lambda path: None) -> None:
 def problems(L: Layout, services: tuple[Service, ...]) -> list[str]:
     endpoints = [e for s in services for e in s.endpoints]
     found = [
-        docker_problem(L), kernel_problem(L), host_problem(L), unit_problem(L),
+        docker_problem(L), kernel_problem(L), host_problem(L) or unit_problem(L),
         rules_problem(L, rules_text(L, services)) or together_problem(L, L.with_host), *(network_problem(L, e) for e in endpoints),
     ]
     names = {network_name(L, e) for e in endpoints}
