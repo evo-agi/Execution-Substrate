@@ -3,6 +3,8 @@
 #   sudo scripts/vault_setup.sh init       # a new, empty Vault with one unseal key
 #   sudo scripts/vault_setup.sh configure  # keys, roles and policies as they should be
 #   sudo scripts/vault_setup.sh configure --new-signing-key ags  # and its next key
+#   sudo scripts/vault_setup.sh configure --addon mags  # and an optional service
+#   sudo scripts/vault_setup.sh put-secret mags/agent-runs  # or delete-secret
 #   sudo scripts/vault_setup.sh unseal     # after a restart of the host
 #   sudo scripts/vault_setup.sh check      # asks for nothing, changes nothing
 # A service that runs as another user than its own name: --account es=root

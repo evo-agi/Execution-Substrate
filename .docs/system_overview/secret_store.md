@@ -18,7 +18,7 @@ place without a change to a service.
 its vendor keys from it ([MAGS](configuration.md#mags)). ES still reads its
 Nomad token and result key from files. They move in a change of their own,
 which updates this paragraph. `scripts/vault_setup.sh` sets Vault up for this
-contract (section 7), but not yet for MAGS.
+contract (section 7).
 
 This contract is about the secrets of the services. It is not about workloads:
 a run never reaches this store, and what a workload gets from Vault is
@@ -169,7 +169,7 @@ How the Vault client uses Vault, and so what the setup of Vault has to provide:
 | the tokens of each role | batch tokens that live 60 seconds at most, without Vault's policy `default`, and taken only from the host of the service |
 | secrets engine `transit/` | the signing keys, type `ed25519`, with export and plaintext backup off |
 | secrets engine `secrets/` | KV version 2. The secret `nomad-token` of the role `es` is at `es/nomad-token`, in the field `value` |
-| one policy for each role | `update` on `transit/sign/<key>` for each key the service signs with, and `read` on `secrets/data/<role>/*` if it reads secrets. Nothing else |
+| one policy for each role | its name is another one for each login certificate (section 7). It gives `update` on `transit/sign/<key>` for each key the service signs with, and `read` on `secrets/data/<role>/*` if it reads secrets. Nothing else |
 | listener | TLS 1.3 |
 | in Vault's configuration file | `enable_unauthenticated_access = ["generate-root"]`. Without it Vault 2 makes no root token from the unseal key, and `configure` needs one |
 
@@ -210,7 +210,7 @@ works, without a restart of the service.
 `Bounded slice rule`
 
 `scripts/vault_setup.sh` gives a host the Vault of section 6, for AGS, EGS and
-ES. It runs as root on that host, and only from a copy that no other user can
+ES, and for each add-on that the owner names. It runs as root on that host, and only from a copy that no other user can
 change, because whoever can change it can take the unseal key. The steps for an
 operator are in the runbook
 [Secret Store Setup](../../.runbooks/system/Governed%20Execution%20ES%20Secret%20Store%20Setup.md).
@@ -218,9 +218,11 @@ operator are in the runbook
 | Action | What it does | What it asks for |
 | --- | --- | --- |
 | `init` | makes a new, empty Vault, then does what `configure` does | a confirmation, and the new unseal key typed back |
-| `configure` | makes everything as this page says, and keeps the signing keys, and the certificates that are good. With `--new-signing-key ags`, or `egs`, or both, it also makes the next signing key | the unseal key |
+| `configure` | makes everything as this page says, and keeps the signing keys, and the certificates that are good. With `--new-signing-key ags`, or `egs`, or both, it also makes the next signing key. With `--addon mags` it does all this for MAGS too | the unseal key |
 | `unseal` | opens Vault after a restart | the unseal key |
 | `check` | says whether Vault runs as the script set it up, and whether each service can do its work in it. It also tries a list of things that the service must not be able to do, as the service's user, and changes nothing | nothing |
+| `put-secret` | stores the secret `<service>/<name>`, which that service reads, or puts a new value in its place | the secret, and the unseal key |
+| `delete-secret` | deletes the secret `<service>/<name>` | the unseal key |
 
 | Place on the host | What | Who can read it |
 | --- | --- | --- |
@@ -240,10 +242,68 @@ operator are in the runbook
   and it is asked for at a terminal only. Without it, everything in that Vault
   is lost: the services then need new signing keys from a new `init`, and
   the key rotation moves them there with `--new-store`.
-- **No root token is kept.** `configure` has Vault make one from the unseal
-  key. At its end it revokes that token, and at its start every other token
-  that Vault has stored. When new ones have come since then, it says so and
-  fails.
+- **No root token is kept.** `configure`, `put-secret` and `delete-secret` have
+  Vault make one from the unseal key and revoke it at their end. They also
+  revoke every other token that Vault has stored, at their start: none of those
+  that Vault's log may have shown stays good, also when nothing is stored in
+  the end. The last two do it again once they have done their work. When new
+  ones have come since its start, `configure` says so and fails. One kind it
+  revokes too, says so and goes on: every user of the host can have Vault wrap
+  an answer, also without a login, and the token for that opens this one answer
+  and nothing else. Whoever
+  has such a token can move the answer to a new one again and again, so an answer
+  can outlast the script. It holds nothing that they could not have read before.
+  But whoever has the login of a service can have a secret of it wrapped, so the
+  runbook says what to do when `configure` counts such answers.
+  A token that ends by itself meanwhile holds nothing up, and neither does an
+  entry of Vault's list that no token belongs to. Many of them do: each takes
+  about as long as a request.
+- **An add-on is named once.** `--addon <name>`, with `init` or `configure`,
+  gives an optional service a role, a policy, a login certificate and settings
+  like those of ES: it reads the secrets in its own folder and does nothing
+  else. Every later run knows it by any one of its four files and treats the
+  add-on like the other services. `configure --remove-addon <name>` takes its
+  rights, every secret in its folder and its files away again, and fails when
+  Vault still has one of the secrets. It also revokes the tokens for wrapped
+  answers, as said above. The script refuses a name whose files or policy would
+  be those of Vault, of AGS, EGS or ES, or of another add-on, such as `vault-ca`
+  or one that ends like the name of a policy, in `-login-` and 16 hexadecimal
+  digits. When somebody else has made a role or a policy with the add-on's name,
+  the add-on's takes its place.
+- **A secret is typed in at a terminal.** `put-secret` asks for it without
+  showing it, and it goes to Vault only. Vault's log gets it as a hash: before
+  the script sends the secret, it puts the settings of its own log right, and it
+  refuses when Vault writes to another log too. The secret is one line of up to
+  2,048 ASCII characters, without a space at either end, and not the unseal key
+  of this Vault. Once `put-secret` has ended well, Vault has deleted the value
+  from before, and has revoked the tokens for wrapped answers, as said above.
+  Vault's files can still hold that value, encrypted, and so can a copy of them:
+  whoever has such a file and the unseal key can get it back. The service gets
+  the new one the next time it reads: most read only when they start
+  (section 5).
+- **A new login certificate ends the logins from before.** A login lasts up to
+  60 seconds, or longer when the host's clock is set back, and nobody can take
+  it back. So a service's policy has another name for each login certificate:
+  `<service>-login-`, and then the start of the SHA-256 of the certificate's CA.
+  When `configure` has given a service a new certificate, it deletes the policy
+  from before. From then on a login from before reads no secret and signs
+  nothing. Only a request that Vault is already answering still gets its
+  answer.
+- **Vault reads a role anew for each login.** It can also keep the roles that it
+  has read, and one that is replaced in the same instant could then go on
+  counting. `configure` turns that off, and so do `put-secret` and
+  `delete-secret`.
+- **A secret waits until its service's login is in order.** `put-secret` refuses
+  while the service's role in Vault is missing or is not the one for the
+  certificate on the host, and while a policy from before is still there. It
+  also refuses while the certificate is not good: when one of its files is
+  missing or does not belong to the others, when its private key does not belong
+  to root, or has another mode or an access control list, or when it ends in
+  less than 90 days. It looks at this service only. Somebody with a root token
+  can have given another login, or a token of their own, the right to read the
+  secret. `put-secret` does not look for that. `configure` compares all roles,
+  policies and login methods, and nothing finds a token that Vault does not
+  list.
 - **What the script does not know is a fault.** When Vault holds a login
   method, an engine, a role, a policy, a signing key or an audit log that the
   script does not make, `configure` names it, leaves it alone and fails. It
@@ -253,9 +313,10 @@ operator are in the runbook
   rights from them, because a token that somebody left behind can have one, and
   Vault does not list every token.
 - **A user and a group for each.** Vault and every service need a user of their
-  own, and nobody else may be in the group of one, because a private key is
-  for that group. A service may run as root. `init` and `configure` refuse
-  other users, and `check` names them.
+  own, and nobody else may be in the group of one, because a private key is for
+  that group. A service may run as root. `init` and `configure` refuse other
+  users, and `check` names them. The other actions do not ask for the services'
+  users, so a missing one keeps nobody from opening Vault.
 - **Vault runs as the script says.** The unit starts Vault with one
   configuration file and no other argument. When Vault was started before its
   program, its unit file, a drop-in, its configuration or its certificate was
@@ -367,10 +428,12 @@ operator are in the runbook
   rotation
   ([Remote Signing Key Rotation](remote_supported_host_alpha.md#remote-signing-key-rotation))
   moves them to the new keys, and ES no longer accepts what the old ones sign.
-  A secret that ES reads has to be replaced where it was made.
+  Every secret that ES or an add-on reads, such as the model key of MAGS, has
+  to be replaced where it was made.
 - **An earlier Vault** on the host is stopped, and neither its data nor its
-  configuration is deleted. A service that signs through it cannot sign any
-  more, and does not start.
+  configuration is deleted. So its data folder still has the secrets of ES and
+  of the add-ons, for whoever has that folder and its unseal key. A service that
+  signs through it cannot sign any more, and does not start.
 - **Runs lose their Vault.** An ES whose `es.json` has the setting
   `workload_vault_auth` gives its runs a login for the earlier Vault. The new
   one has no login method, role or secret for runs, and no run can reach

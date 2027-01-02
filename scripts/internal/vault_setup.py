@@ -1,8 +1,12 @@
 #!/usr/bin/env -S python3 -I
 """Set up, open and check the Vault that keeps the services' secrets.
 
-usage: vault_setup.py init|configure|unseal|check [--account SERVICE=USER]...
+usage: vault_setup.py init|configure|check [--account SERVICE=USER]...
+       vault_setup.py unseal
        vault_setup.py configure --new-signing-key ags|egs... [--account ...]...
+       vault_setup.py init|configure --addon NAME... [--account ...]...
+       vault_setup.py configure --remove-addon NAME... [--account ...]...
+       vault_setup.py put-secret|delete-secret SERVICE/SECRET
 
 What Vault has to provide is said in .docs/system_overview/secret_store.md.
 This tool is the one place that makes it so on a host. It runs as root and
@@ -25,6 +29,14 @@ talks to Vault only at 127.0.0.1, over TLS, trusting only the CA it made.
              work. It tries a list of such things, as that service's account.
              Only configure, which has a root token, compares all rights.
              Asks for nothing and changes nothing.
+  put-secret, delete-secret
+             Store or delete a secret of ES or of an add-on. Asks for the
+             secret and for the unseal key, makes a root token from the key,
+             and revokes that token and every other one at the end.
+
+An add-on is an optional service. --addon gives it the rights of a service
+that reads its own secrets, and every later run knows it by its files.
+--remove-addon takes its rights, its secrets and its files away again.
 
 Nothing secret is printed, logged, written to a file or put on a command line,
 except the private keys of the login certificates and of Vault's own
@@ -45,6 +57,7 @@ import datetime
 import fcntl
 import functools
 import grp
+import hashlib
 import http.client
 import json
 import os
@@ -60,6 +73,7 @@ import sys
 import tempfile
 import termios
 import time
+import urllib.parse
 
 
 @dataclasses.dataclass(frozen=True)
@@ -74,6 +88,12 @@ SERVICES = (
     Service("egs", signs=True, reads=False),
     Service("es", signs=False, reads=True),
 )
+# The contract's rule for a role and for the name of a secret.
+STORE_NAME = re.compile(r"(?=.{1,63}\Z)[a-z][a-z0-9]*(?:-[a-z0-9]+)*", re.ASCII)
+SECRET = re.compile(r"[!-~](?:[ -~]{0,2046}[!-~])?", re.ASCII)  # a terminal cuts a line off at 4095
+# check tries these two because nobody has them.
+NO_SERVICE, NO_SECRET = "no-such-service", "no-such-secret"
+ROLE_TOKEN_SECONDS = 60
 
 
 @dataclasses.dataclass(frozen=True)
@@ -90,6 +110,8 @@ class Layout:
     # What the services get: Vault's CA, their login certificates and keys,
     # and for each one the settings for its configuration.
     services_dir: str = "/etc/execution-substrate/secret-store"
+    # Whose secrets the Vault keeps. main adds the add-ons.
+    services: tuple[Service, ...] = SERVICES
     data_parent: str = "/var/lib/execution-substrate-vault"
     # A folder in memory for the short life of the CA keys.
     scratch_parent: str = "/run"
@@ -124,7 +146,6 @@ class Layout:
 
 SERVER_NAME = "127.0.0.1"
 AUDIT_DEVICE = "stdout"
-ROLE_TOKEN_SECONDS = 60
 PROBE_TEXT = b"execution-substrate: this signature only shows that the setup of Vault works"
 UNSEAL_KEY = re.compile(r"[A-Za-z0-9+/]{43}=", re.ASCII)
 DATA_FOLDER = re.compile(r'^  path    = "([^"\n]+)"$', re.MULTILINE)
@@ -410,27 +431,50 @@ class Terminal:
             if not chunk:
                 raise Failure("the terminal was closed")
             line += chunk
-        return line.decode("utf-8", "replace").strip()
+        return line.decode("utf-8", "replace").rstrip("\r\n")
 
-    def ask_hidden(self, question: str) -> str:
+    @contextlib.contextmanager
+    def hidden(self):
+        """Show nothing of what is typed or pasted in here. What came before is
+        thrown away, and so is what nobody has read at the end."""
         with self.needed():
             before = termios.tcgetattr(self.fd)
-            hidden = termios.tcgetattr(self.fd)
-            hidden[3] &= ~termios.ECHO
-            termios.tcsetattr(self.fd, termios.TCSAFLUSH, hidden)
+            settings = termios.tcgetattr(self.fd)
+            settings[3] &= ~termios.ECHO
+            termios.tcsetattr(self.fd, termios.TCSAFLUSH, settings)
         try:
-            return self.ask(question)
+            yield settings
         finally:
             with contextlib.suppress(Failure), self.needed():
                 termios.tcsetattr(self.fd, termios.TCSAFLUSH, before)
-                self.write("\n")
+
+    def ask_hidden(self, question: str) -> str:
+        """The line that was typed or pasted, and none when it was several."""
+        with self.hidden() as settings:
+            try:
+                line = self.ask(question)
+                with self.needed():
+                    # A terminal that hands over whole lines hides an unfinished one.
+                    settings[3] &= ~termios.ICANON
+                    termios.tcsetattr(self.fd, termios.TCSANOW, settings)
+                    return "" if select.select([self.fd], [], [], 0.2)[0] else line
+            finally:
+                with contextlib.suppress(Failure):
+                    self.write("\n")
 
     def ask_unseal_key(self) -> str:
         while True:
-            key = self.ask_hidden("Unseal key (not shown while you type or paste): ")
+            key = self.ask_hidden("Unseal key (not shown while you type or paste): ").strip()
             if UNSEAL_KEY.fullmatch(key):
                 return key
             self.write("That does not look like an unseal key: it has 44 characters and ends with =\n")
+
+    def ask_secret(self, name: str) -> str:
+        while True:
+            value = self.ask_hidden(f"Secret {name} (not shown while you type or paste): ")
+            if SECRET.fullmatch(value):
+                return value
+            self.write("A secret is one line of 1 to 2048 ASCII letters, digits, signs and spaces, with no space at either end\n")
 
     def hand_over(self, key: str) -> None:
         """Show the new unseal key until the operator has shown that it is kept."""
@@ -447,7 +491,7 @@ class Terminal:
             finally:
                 with contextlib.suppress(Failure):
                     self.write("\x1b[2J\x1b[H\x1b[?1049l")
-            if self.ask_hidden("Now copy it from the password manager and paste it here (not shown): ") == key:
+            if self.ask_hidden("Now copy it from the password manager and paste it here (not shown): ").strip() == key:
                 return
             self.write("That is not the key. It is shown once more.\n")
             time.sleep(2)
@@ -913,7 +957,7 @@ def ensure_host_files(L: Layout, unit: Unit, data: str) -> None:
     for folder in (L.server_dir, L.services_dir, os.path.dirname(L.dropin)):
         make_folder(L, folder)
     if ensure_certificate(L, server_files(L), "vault", "serverAuth", f"IP:{SERVER_NAME}", unit.account.pw_gid):
-        for service in SERVICES:
+        for service in L.services:
             advise_restart(service)
     write_file(L, L.config, config_text(L, data), 0o640, unit.account.pw_gid)
     write_file(L, L.dropin, dropin_text(L, unit), 0o644)
@@ -1170,11 +1214,26 @@ def policy_text(service: Service, keys: list[str]) -> str:
     return "".join(lines)
 
 
-def role_document(service: Service, ca: str) -> dict:
+def policy_name(L: Layout, service: Service) -> str:
+    """A service's login lasts up to a minute, and nobody can take it back. So
+    the policy has another name for each login certificate: a login from before
+    has no rights any more once the policy from then is gone."""
+    ca = read_file(login_files(L, service)[0]) or b""
+    return f"{service.name}-login-{hashlib.sha256(ca).hexdigest()[:16]}"
+
+
+def policies_of(vault: Vault, service: Service) -> list[str]:
+    """The service's policies in Vault, also those for logins from before, and
+    one that has only the service's name."""
+    ours = re.compile(rf"{service.name}(-login-[0-9a-f]{{16}})?", re.ASCII)
+    return [name for name in vault.names("sys/policies/acl") if ours.fullmatch(name)]
+
+
+def role_document(L: Layout, service: Service) -> dict:
     return {
-        "certificate": ca,
+        "certificate": (read_file(login_files(L, service)[0]) or b"").decode("ascii", "replace"),
         "allowed_uri_sans": [login_san(service).removeprefix("URI:")],
-        "token_policies": [service.name],
+        "token_policies": [policy_name(L, service)],
         "token_no_default_policy": True,
         "token_type": "batch",
         "token_ttl": ROLE_TOKEN_SECONDS,
@@ -1201,6 +1260,8 @@ def ensure_policy(vault: Vault, name: str, text: str) -> None:
 
 
 VAULTS_POLICIES = ("default", "default-ceiling")
+# Vault lets nobody write or delete these.
+FIXED_POLICIES = ("root", "response-wrapping", "control-group")
 NO_RIGHTS = "# No service has this policy, and it gives no rights.\n"
 
 
@@ -1209,6 +1270,11 @@ def empty_vaults_policies(vault: Vault) -> None:
     somebody left behind can have one, and Vault does not list every token."""
     for name in VAULTS_POLICIES:
         ensure_policy(vault, name, NO_RIGHTS)
+
+
+# For the secrets engine and for each secret: Vault keeps as many values of a
+# secret as the larger of the two numbers says.
+KEEPS_ONE_VALUE = {"max_versions": 1, "cas_required": False, "delete_version_after": "0s"}
 
 
 def ensure_engines(vault: Vault) -> None:
@@ -1224,7 +1290,16 @@ def ensure_engines(vault: Vault) -> None:
             say(f"{kind} {name} added")
         elif found["type"] != body["type"] or (found["options"] or {}) != body.get("options", {}):
             raise Failure(f"Vault has a {kind} {name} of another kind: this script cannot go on while it is there")
+    # Vault keeps the roles that it has read for a login. One that is replaced
+    # in the same instant can stay in that memory and go on counting.
+    if vault.call("GET", "auth/cert/config")["data"].get("role_cache_size") != -1:
+        vault.call("POST", "auth/cert/config", {"role_cache_size": -1})
+        say("login method cert set to read a role anew for each login")
     vault.wait_for("secrets/config", 200, "Vault's engine for secrets is not ready")
+    found = vault.call("GET", "secrets/config")["data"]
+    if {key: found.get(key) for key in KEEPS_ONE_VALUE} != KEEPS_ONE_VALUE:
+        vault.call("POST", "secrets/config", KEEPS_ONE_VALUE)
+        say("secrets engine secrets set to keep one value of each secret")
     for table in ("sys/auth", "sys/mounts"):
         for name, found in vault.call("GET", table)["data"].items():
             shown = {key: [] for key in found["config"] if key.startswith("audit_non_hmac_")}
@@ -1303,21 +1378,21 @@ def add_signing_key(L: Layout, vault: Vault, service: Service, known: set[str]) 
     keys = look_at_signing_keys(L, vault, service, names)
     # Whoever came meanwhile could have put a key of their own there. As long as
     # the settings have only the note, nobody trusts it.
-    unknown = strangers(vault, known | {name})
+    unknown = strangers(L, vault, known | {name})
     if unknown:
         raise Failure(f"Vault holds something that this script did not make: {unknown[0]}. It came while the key {name} was made, "
                       "so the key can be somebody else's. The next configure deletes it")
     write_file(L, settings_file(L, service), settings_text(L, service, keys), 0o644)
     # Last, because it says that the key is finished: from here on the service
     # may sign with it, and no run deletes it any more.
-    ensure_policy(vault, service.name, policy_text(service, names))
+    ensure_policy(vault, policy_name(L, service), policy_text(service, names))
     say(f"{service.name} still signs with the key that its configuration names")
     return names
 
 
 def keys_it_may_use(vault: Vault, service: Service) -> list[str]:
-    """What the service may sign with, as its policy in Vault says it."""
-    return re.findall(r'"transit/sign/([^"]*)"', policy_in_vault(vault, service.name))
+    """What the service may sign with, as its policies in Vault say it."""
+    return [key for name in policies_of(vault, service) for key in re.findall(r'"transit/sign/([^"]*)"', policy_in_vault(vault, name))]
 
 
 def remove_unfinished_key(L: Layout, vault: Vault, service: Service) -> None:
@@ -1332,7 +1407,7 @@ def remove_unfinished_key(L: Layout, vault: Vault, service: Service) -> None:
     # that ended early leaves the policy that it wrote for the other keys of the
     # settings, letter by letter. Any other can let the service use the key.
     others = [key["name"] for key in recorded_keys(L, service) or []]
-    if not ours or not others or name in others or policy_in_vault(vault, service.name) != policy_text(service, others):
+    if not ours or not others or name in others or {policy_in_vault(vault, policy) for policy in policies_of(vault, service)} != {policy_text(service, others)}:
         return
     if vault.call("GET", f"transit/keys/{name}", missing_ok=True):
         vault.call("POST", f"transit/keys/{name}/config", {"deletion_allowed": True})
@@ -1375,17 +1450,21 @@ PUBLIC_KEY = re.compile(r"[0-9a-f]{64}", re.ASCII)
 ANOTHER_KEY = "Somebody changed one of them: see the runbook before you go on"
 
 
-def ensure_role(vault: Vault, service: Service, wanted: dict) -> None:
-    path = f"auth/cert/certs/{service.name}"
-    found = vault.call("GET", path, missing_ok=True).get("data", {})
-    # Vault 2.2 fills these in itself. Everything else that wanted does not
-    # name has to be empty.
-    wanted_back = {"display_name": service.name, "ocsp_max_retries": 4, **wanted}
-    if all((found.get(key) or None) == (wanted_back.get(key) or None) for key in found | wanted_back):
+def role_is_as_wanted(L: Layout, vault: Vault, service: Service) -> bool:
+    found = vault.call("GET", f"auth/cert/certs/{service.name}", missing_ok=True).get("data", {})
+    # Vault 2.2 fills these in itself. Everything else that role_document does
+    # not name has to be empty.
+    wanted = {"display_name": service.name, "ocsp_max_retries": 4, **role_document(L, service)}
+    return all((found.get(key) or None) == (wanted.get(key) or None) for key in found | wanted)
+
+
+def ensure_role(L: Layout, vault: Vault, service: Service) -> None:
+    if role_is_as_wanted(L, vault, service):
         return
     # Vault keeps what a second write does not mention, so an old role goes.
+    path = f"auth/cert/certs/{service.name}"
     vault.call("DELETE", path)
-    vault.call("POST", path, wanted)
+    vault.call("POST", path, role_document(L, service))
     say(f"role {service.name} written")
 
 
@@ -1393,12 +1472,69 @@ def ensure_login(L: Layout, vault: Vault, service: Service, account: pwd.struct_
     """The service's login certificate, role and policy. Returns the names of
     the service's signing keys."""
     files = login_files(L, service)
-    if ensure_certificate(L, files, f"secret store login {service.name}", "clientAuth", login_san(service), account.pw_gid):
+    if ensure_certificate(L, files, service.name, "clientAuth", login_san(service), account.pw_gid):
         advise_restart(service)
     names = choose_signing_keys(L, vault, service)
-    ensure_policy(vault, service.name, policy_text(service, names))
-    ensure_role(vault, service, role_document(service, (read_file(files[0]) or b"").decode("ascii")))
+    ensure_policy(vault, policy_name(L, service), policy_text(service, names))
+    ensure_role(L, vault, service)
+    for name in policies_of(vault, service):
+        if name != policy_name(L, service):
+            vault.call("DELETE", f"sys/policies/acl/{name}")
+            say(f"policy {name} deleted: no login from before has its rights any more")
     return names
+
+
+def addons(L: Layout, named: list[str], removed: list[str]) -> tuple[Service, ...]:
+    """The optional services: those named now, and those that have a file from
+    an earlier run, without the removed ones. Each reads the secrets in its
+    folder."""
+    taken = {"vault", NO_SERVICE, *FIXED_POLICIES, *VAULTS_POLICIES, *(service.name for service in SERVICES)}
+
+    def fits(name: str) -> bool:
+        # The files of x are x.pem, x-ca.pem, x-key.pem and x.json, so the
+        # name x-ca would make one of them too. A policy is called
+        # x-login- and 16 digits (policy_name), and could be one with that name.
+        return bool(STORE_NAME.fullmatch(name)) and name not in taken and not re.search(r"(-ca|-key|-login-[0-9a-f]{16})\Z", name)
+
+    for name in named:
+        if not fits(name):
+            raise ValueError(f"--addon {name}: take a name of 1 to 63 lower-case letters, digits and single hyphens that starts with a letter, "
+                             f"does not end in -ca, -key or -login-<16 hexadecimal digits>, and is none of {', '.join(sorted(taken))}")
+    # Any of the four files is enough: a login key that is left still opens
+    # Vault, and a run can end between two files.
+    files = re.compile(r"(.+?)(?:(?:-ca|-key)?\.pem|\.json)", re.ASCII)
+    here = {found[1] for name in entries(L.services_dir) if (found := files.fullmatch(name)) and fits(found[1])}
+    for name in removed:
+        if name not in here or name in named:
+            raise ValueError(f"--remove-addon {name}: this host has the add-ons {', '.join(sorted(here)) or '(none)'}")
+    return tuple(Service(name, signs=False, reads=True) for name in sorted({*named, *here}.difference(removed)))
+
+
+def secrets_below(vault: Vault, folder: str) -> list[str]:
+    """The secrets below folder, as a request names them. Somebody with a root
+    token can have made folders in it, and names that put-secret refuses."""
+    found = []
+    for name in vault.names(f"secrets/metadata/{folder}"):
+        path = f"{folder}/{urllib.parse.quote(name.removesuffix('/'), safe='')}"
+        found += secrets_below(vault, path) if name.endswith("/") else [path]
+    return found
+
+
+def remove_addon(L: Layout, vault: Vault, name: str) -> None:
+    """Take away the add-on's rights, its secrets and its files."""
+    service = Service(name, signs=False, reads=True)
+    vault.call("DELETE", f"auth/cert/certs/{name}")
+    for policy in policies_of(vault, service):
+        vault.call("DELETE", f"sys/policies/acl/{policy}")
+    for secret in secrets_below(vault, name):
+        vault.call("DELETE", f"secrets/metadata/{secret}")
+    left = secrets_below(vault, name)
+    if left:
+        raise Failure(f"Vault still holds secrets of the add-on {name}: {', '.join(left)}. Delete them with a root token, then run this again")
+    # While one of these is there, the next run knows the add-on.
+    for path in (settings_file(L, service), *login_files(L, service)):
+        remove_file(path)
+    say(f"the add-on {name} is gone, with its secrets")
 
 
 def settings_file(L: Layout, service: Service) -> str:
@@ -1425,13 +1561,39 @@ def settings_text(L: Layout, service: Service, keys: list[dict], unfinished: str
     return (json.dumps(settings, indent=2) + "\n").encode("ascii")
 
 
+def ask_about_tokens(vault: Vault, path: str, accessors: list[str]) -> tuple[list[dict], int]:
+    """Ask Vault's auth/token/<path> about each token. Returns the answers, and
+    how many tokens Vault still has without having answered for them. A token
+    can end, or be used up, before its turn comes: every user of the host can
+    have Vault make such tokens all the time. And an entry of Vault's list can
+    have no token behind it. Vault then refuses the question."""
+    answers = []
+    for attempt in range(5):
+        refused = []
+        for accessor in accessors:
+            status, document = vault.request("POST", f"auth/token/{path}", {"accessor": accessor})
+            if status // 100 == 2:
+                answers.append(document)
+            else:
+                refused.append(accessor)
+        # HTTP 403 says that there is no such token. Vault also gives it when
+        # the script's own token has gone, and then other_tokens fails.
+        there = {each for each in refused if vault.request("POST", "auth/token/lookup-accessor", {"accessor": each})[0] != 403}
+        accessors = sorted(there.intersection(other_tokens(vault))) if refused else []
+        if not accessors:
+            break
+        time.sleep(0.2)
+    return answers, len(accessors)
+
+
 def revoke_other_tokens(vault: Vault) -> None:
     """The services' tokens are not stored, so every other token that Vault
     knows is left from an earlier run or was made by someone else. Whoever has
     one with all rights can make more of them meanwhile: strangers looks again."""
     others = other_tokens(vault)
-    for accessor in others:
-        vault.call("POST", "auth/token/revoke-accessor", {"accessor": accessor})
+    left = ask_about_tokens(vault, "revoke-accessor", others)[1]
+    if left:
+        raise Failure(f"Vault still has {left} old token{'s' if left > 1 else ''} that it did not revoke: run this script's action configure")
     if others:
         say(f"old tokens revoked: {len(others)}")
 
@@ -1441,20 +1603,48 @@ def other_tokens(vault: Vault) -> list[str]:
     return [accessor for accessor in vault.names("auth/token/accessors") if accessor != own]
 
 
-def strangers(vault: Vault, keys: set[str]) -> list[str]:
+def new_tokens(vault: Vault) -> tuple[int, list[str], int]:
+    """How many tokens there are again after all were revoked, and apart from
+    them the paths whose answer somebody has had Vault wrap meanwhile. Every
+    user of the host can ask for that. The token for it opens that one answer.
+    It is revoked here, because the answer can be a secret that has gone. Last,
+    how many of these Vault did not revoke."""
+    answers, unknown = ask_about_tokens(vault, "lookup-accessor", other_tokens(vault))
+    wrapped = [token for token in (answer["data"] for answer in answers) if token["policies"] == ["response-wrapping"]]
+    left = ask_about_tokens(vault, "revoke-accessor", [token["accessor"] for token in wrapped])[1]
+    return len(answers) - len(wrapped) + unknown, [token["path"] for token in wrapped], left
+
+
+# What Vault answers to every user of the host, without a login. It holds
+# nothing secret.
+FOR_EVERYBODY = ("identity/oidc/", "sys/decode-token", "sys/internal/", "sys/replication/", "sys/storage/raft/bootstrap/")
+# What gives an answer another token. The answer can come from anywhere.
+MOVES_ANSWERS = ("cubbyhole/", "sys/wrapping/")
+
+
+def says_most(wrapped: list[str]) -> str:
+    """Of the paths whose answers were wrapped, one that says by itself that
+    somebody had a login or a token. Otherwise one that can hide that."""
+    return min(wrapped, key=lambda path: 2 if path.startswith(FOR_EVERYBODY) else 1 if path.startswith(MOVES_ANSWERS) else 0)
+
+
+def strangers(L: Layout, vault: Vault, keys: set[str]) -> list[str]:
     """What Vault holds besides what this script makes and what a new Vault
     2.2 has by itself. keys are the names of the services' signing keys."""
-    roles = {service.name for service in SERVICES}
+    roles = {service.name for service in L.services}
     found = [
         ("audit log", vault.call("GET", "sys/audit")["data"], {f"{AUDIT_DEVICE}/"}),
         ("login method", vault.call("GET", "sys/auth")["data"], {"token/", "cert/"}),
         ("secrets engine", vault.call("GET", "sys/mounts")["data"], {"cubbyhole/", "identity/", "sys/", "agent-registry/", "transit/", "secrets/"}),
         ("role", vault.names("auth/cert/certs"), roles),
-        ("policy", vault.names("sys/policies/acl"), {*VAULTS_POLICIES, "root"} | roles),
+        ("policy", vault.names("sys/policies/acl"), {*VAULTS_POLICIES, *FIXED_POLICIES, *(policy_name(L, service) for service in L.services)}),
         ("signing key", vault.names("transit/keys"), keys),
     ]
-    tokens = len(other_tokens(vault))  # all of them were revoked
+    tokens, wrapped, left = new_tokens(vault)
+    if wrapped:
+        say(f"answers of Vault that were wrapped during this run: {len(wrapped)}, one of them from {says_most(wrapped)}. Revoked: {len(wrapped) - left}")
     return [*([f"{tokens} new token{'s' if tokens > 1 else ''}"] if tokens else []),
+            *([f"{left} wrapped answer{'s' if left > 1 else ''} that Vault did not revoke"] if left else []),
             *(f"{kind} {name.rstrip('/')}" for kind, names, known in found for name in sorted(names) if name not in known)]
 
 
@@ -1477,8 +1667,8 @@ def try_service(L: Layout, service: Service, keys: dict[str, list[dict]]) -> dic
     if auth["token_type"] != "batch" or auth["lease_duration"] != ROLE_TOKEN_SECONDS:
         wrong.append(f"its login gives a {auth['token_type']} token for {auth['lease_duration']} seconds, not a batch token for {ROLE_TOKEN_SECONDS}")
     # Vault names every policy of the token here, whoever gave it.
-    if auth["policies"] != [service.name]:
-        wrong.append(f"its login gives the policies {', '.join(auth['policies'] or ['(none)'])}, not only {service.name}")
+    if auth["policies"] != [policy_name(L, service)]:
+        wrong.append(f"its login gives the policies {', '.join(auth['policies'] or ['(none)'])}, not only {policy_name(L, service)}")
 
     def expect(wanted: int, what: str, method: str, path: str, body: dict | None = None) -> dict:
         found, answer = vault.request(method, path, body, token=token)
@@ -1486,7 +1676,7 @@ def try_service(L: Layout, service: Service, keys: dict[str, list[dict]]) -> dic
             wrong.append(f"{what}: HTTP {found}, not {wanted}")
         return answer
 
-    for other in SERVICES:
+    for other in L.services:
         if other != service:
             found = vault.request("POST", "auth/cert/login", {"name": other.name}, login=login)[0]
             if found not in (400, 403):
@@ -1500,11 +1690,11 @@ def try_service(L: Layout, service: Service, keys: dict[str, list[dict]]) -> dic
             expect(403, f"export {key['name']}", "GET", f"transit/export/signing-key/{key['name']}")
             expect(403, f"back {key['name']} up", "GET", f"transit/backup/{key['name']}")
         # No secret has this name, so 404 says that the service may read here.
-        expect(404 if other == service and service.reads else 403, f"read a secret of {other.name}", "GET", f"secrets/data/{other.name}/no-such-secret")
-        expect(403, f"write a secret of {other.name}", "POST", f"secrets/data/{other.name}/no-such-secret", {})
-        expect(403, f"write the policy {other.name}", "PUT", f"sys/policies/acl/{other.name}", {})
+        expect(404 if other == service and service.reads else 403, f"read a secret of {other.name}", "GET", f"secrets/data/{other.name}/{NO_SECRET}")
+        expect(403, f"write a secret of {other.name}", "POST", f"secrets/data/{other.name}/{NO_SECRET}", {})
+        expect(403, f"write the policy of {other.name}", "PUT", f"sys/policies/acl/{policy_name(L, other)}", {})
         expect(403, f"write the role {other.name}", "POST", f"auth/cert/certs/{other.name}", {"certificate": "none"})
-    expect(403, "read a secret of nobody", "GET", "secrets/data/no-such-service/no-such-secret")
+    expect(403, "read a secret of nobody", "GET", f"secrets/data/{NO_SERVICE}/{NO_SECRET}")
     expect(403, "list the secrets", "GET", "secrets/metadata?list=true")
     expect(403, "list the audit logs", "GET", "sys/audit")
     expect(403, "look at its own token", "GET", "auth/token/lookup-self")
@@ -1573,17 +1763,18 @@ def check(L: Layout, accounts: dict[str, pwd.struct_passwd]) -> bool:
         return False
 
     keys = {}
-    for service in SERVICES:
+    for service in L.services:
         recorded = recorded_keys(L, service)
         if recorded is None or read_file(settings_file(L, service)) != settings_text(L, service, recorded):
-            report(f"{service.name}'s settings", f"{settings_file(L, service)} is missing or damaged: run configure")
+            report(f"{service.name}'s settings", f"{settings_file(L, service)} is missing or damaged: run configure"
+                   + ("" if service in SERVICES else f", with --remove-addon {service.name} if it was to go"))
             return False
         problem = public_files_problem(L, settings_file(L, service))
         if problem:
             report(f"{service.name}'s settings", for_configure(problem))
         keys[service.name] = recorded
     logins = []
-    for service in SERVICES:
+    for service in L.services:
         stop_if_asked()
         account = accounts[service.name]
         report(f"{service.name}'s login certificate", for_configure(
@@ -1623,9 +1814,11 @@ def open_with_key(vault: Vault, terminal: Terminal) -> tuple[str, str]:
     raise AssertionError("not reached")
 
 
-def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Terminal, key: str = "", new_keys: tuple[str, ...] = ()) -> bool:
+def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Terminal, key: str = "", new_keys: tuple[str, ...] = (),
+              removed: tuple[str, ...] = ()) -> bool:
     """key is given when init has just made this Vault and opened it. new_keys
-    names the services that get another signing key."""
+    names the services that get another signing key, removed the add-ons that
+    go."""
     unit, vault = read_unit_anew(L), Vault(L)
     data = current_data_folder(L)
     require_nothing_foreign(L, unit)
@@ -1650,24 +1843,26 @@ def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Termi
         revoke_other_tokens(vault)
         empty_vaults_policies(vault)
         ensure_engines(vault)
+        for name in removed:
+            remove_addon(L, vault, name)
         # First the rights of all services, so that a wrong key, which ends the
         # run, does not leave one of them with more than it should have.
-        for service in SERVICES:
+        for service in L.services:
             remove_unfinished_key(L, vault, service)
             names[service.name] = ensure_login(L, vault, service, accounts[service.name])
-        for service in SERVICES:
+        for service in L.services:
             require_newest_settings(L, service, names[service.name])
             keys = look_at_signing_keys(L, vault, service, names[service.name])
             path, text = settings_file(L, service), settings_text(L, service, keys)
             if read_file(path) != text:
                 advise_restart(service)
             write_file(L, path, text, 0o644)
-        unknown = strangers(vault, {name for of_service in names.values() for name in of_service})
+        unknown = strangers(L, vault, {name for of_service in names.values() for name in of_service})
         if new_keys and unknown:
             # Whoever made that could have a hand in the new key.
             say("[fail] no new signing key was made")
         elif new_keys:
-            for service in SERVICES:
+            for service in L.services:
                 if service.name in new_keys:
                     names[service.name] = add_signing_key(L, vault, service, {name for of_service in names.values() for name in of_service})
     for name in unknown:
@@ -1679,12 +1874,14 @@ def init(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Terminal) 
     unit, vault = read_unit_anew(L), Vault(L)
     require_nothing_foreign(L, unit)
     require_separate_accounts(L, unit, accounts)
-    terminal.write("This makes a new, empty Vault for AGS, EGS and ES on this host.\n\n"
+    names = [service.name for service in L.services[len(SERVICES):]]
+    terminal.write(f"This makes a new, empty Vault for {', '.join(['AGS', 'EGS', 'ES', *names])} on this host.\n\n"
                    "  - A Vault that runs here now is stopped. Its data is not deleted.\n"
                    "  - AGS and EGS get new signing keys. What the old keys signed has to be\n"
                    "    signed again.\n"
+                   "  - Secrets that you stored with put-secret have to be stored again.\n"
                    "  - You get one unseal key. Have your password manager open.\n\n")
-    if terminal.ask(f'Type "{CONFIRMATION}" to go on: ') != CONFIRMATION:
+    if terminal.ask(f'Type "{CONFIRMATION}" to go on: ').strip() != CONFIRMATION:
         raise Failure("nothing was changed")
     make_folder(L, L.data_parent)
     for folder in (L.server_dir, os.path.dirname(L.dropin)):
@@ -1715,7 +1912,7 @@ def init(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Terminal) 
                 say(f"the configuration of the Vault from before is in {kept_config}")
         raise
     # These name the keys of the Vault from before.
-    for service in SERVICES:
+    for service in L.services:
         remove_file(settings_file(L, service))
     # This token is revoked at once, and configure makes its own from the
     # unseal key: so the way that every later run takes is tried today.
@@ -1752,7 +1949,9 @@ def go_back(L: Layout, unit: Unit, before: dict[str, bytes | None], data: str, s
         say("the Vault from before was not stopped. check now asks for configure, because its files were written again")
 
 
-def unseal(L: Layout, terminal: Terminal) -> None:
+def vault_as_set_up(L: Layout) -> Vault:
+    """The Vault, once it is sure that whoever answers for it is the unit's and
+    has what this script gave it, as far as that goes without a restart."""
     data = current_data_folder(L)
     unit, vault = read_unit_anew(L), Vault(L)
     # Whoever can read Vault's private key can take its place and be given the
@@ -1765,6 +1964,11 @@ def unseal(L: Layout, terminal: Terminal) -> None:
         raise Failure(f"{problem}: run this script's action configure")
     if unit.command != wanted_command(L, unit):
         raise Failure(f"{L.unit} starts a Vault with another configuration: run this script's action configure")
+    return vault
+
+
+def unseal(L: Layout, terminal: Terminal) -> None:
+    vault = vault_as_set_up(L)
     if not (vault.is_the_units_own() and vault.answers()):
         restart_vault(L, vault)
     if vault.call("GET", "sys/seal-status")["sealed"]:
@@ -1778,26 +1982,114 @@ def unseal(L: Layout, terminal: Terminal) -> None:
                 say(str(exc))
 
 
-def parse_accounts(values: list[str]) -> dict[str, pwd.struct_passwd]:
-    names = {service.name: service.name for service in SERVICES}
+def change_secret(L: Layout, terminal: Terminal, name: str, store: bool) -> None:
+    """Store or delete the secret name, which is SERVICE/SECRET."""
+    service, value = next(each for each in L.services if each.name == name.partition("/")[0]), ""
+    # Some paste the secret before this asks for it. From here on that does not
+    # show, and nobody takes it.
+    with terminal.hidden():
+        vault = vault_as_set_up(L)
+        if not (vault.is_the_units_own() and vault.answers()) or vault.call("GET", "sys/seal-status")["sealed"]:
+            raise Failure("Vault is not open: run this script's action unseal")
+        if store:
+            # A run of configure that was cut off can have left files that do
+            # not belong together. Vault's role is compared with one of them
+            # below, which then says nothing about the others.
+            files = login_files(L, service)
+            problem = certificate_problem(L, files, login_san(service)) or rights_problem(L, files[2], PRIVATE_KEY_MODE, os.stat(files[2]).st_gid)
+            if problem:
+                raise Failure(f"{problem}: run this script's action configure")
+            # Before the root token, which then does not wait for somebody to type.
+            value = terminal.ask_secret(name)
+        key, token = open_with_key(vault, terminal)
+    with root_access(vault, token):
+        if value == key:
+            raise Failure("this secret is the unseal key of this Vault, so it was not stored: run this again with the secret")
+        # Vault's log can have shown tokens until now. So they end before this
+        # says what it held, also when it then stores nothing.
+        revoke_other_tokens(vault)
+        # Before the value is sent: with other settings Vault would write it
+        # into the log, or keep the value before it.
+        ensure_engines(vault)
+        logs = sorted(vault.call("GET", "sys/audit")["data"].keys() - {f"{AUDIT_DEVICE}/"})
+        # A run of configure that was cut off can have left the role from
+        # before, or the policy of the logins from before.
+        if store and (not role_is_as_wanted(L, vault, service) or policies_of(vault, service) != [policy_name(L, service)]):
+            raise Failure(f"Vault does not have the login of {service.name} that this host has, or not that one alone, and another one could read "
+                          "the secret, so it was not stored: run this script's action configure, then this again")
+        if store and logs:
+            raise Failure(f"Vault also writes to the audit log {logs[0].rstrip('/')}, which this script did not make and which could show the secret, "
+                          "so it was not stored: see the runbook")
+        there = vault.call("GET", f"secrets/metadata/{name}", missing_ok=True)
+        if store:
+            # Vault would keep the ten values before this one too. A secret's
+            # own settings go before those of the engine.
+            vault.call("POST", f"secrets/metadata/{name}", KEEPS_ONE_VALUE)
+            vault.call("POST", f"secrets/data/{name}", {"data": {"value": value}})
+            say(f"the secret {name} is stored, {len(value)} characters")
+            kept = vault.call("GET", f"secrets/metadata/{name}")["data"]["versions"]
+            if len(kept) != 1:
+                raise Failure(f"Vault still keeps {len(kept)} values of the secret {name}: run this again")
+        elif there:
+            vault.call("DELETE", f"secrets/metadata/{name}")
+            say(f"the secret {name} is deleted")
+        # A service can have had Vault wrap the value from before meanwhile, and
+        # a token for that outlives the value.
+        revoke_other_tokens(vault)
+        if store and there:
+            say("the value from before is deleted")
+        elif not store and not there:
+            raise Failure(f"there is no secret {name}")
+
+
+def parse_secret(L: Layout, name: str) -> str:
+    service, _, secret = name.partition("/")
+    readers = [each.name for each in L.services if each.reads]
+    if service not in readers or not STORE_NAME.fullmatch(secret) or secret == NO_SECRET:
+        raise ValueError(f"{name!r}: write it as SERVICE/SECRET, with one of the services {', '.join(readers)}, and a name of 1 to 63 "
+                         f"lower-case letters, digits and single hyphens that starts with a letter and is not {NO_SECRET}")
+    return name
+
+
+def parse_accounts(L: Layout, values: list[str]) -> dict[str, pwd.struct_passwd]:
+    names = {service.name: service.name for service in L.services}
     for value in values:
         service, separator, user = value.partition("=")
         if service not in names or not separator or not user:
             raise ValueError(f"--account {value}: write it as SERVICE=USER, with one of the services {', '.join(names)}")
         names[service] = user
-    return {service: find_account(user) for service, user in names.items()}
+    accounts = {}
+    for service, user in names.items():
+        try:
+            accounts[service] = find_account(user)
+        except Failure as exc:
+            if service in (each.name for each in SERVICES):
+                raise
+            raise Failure(f"{exc}: name the user of the add-on {service} with --account {service}=USER, "
+                          f"or take the add-on away with configure --remove-addon {service}") from None
+    return accounts
 
 
 def main(argv: list[str], L: Layout = Layout()) -> int:
     parser = argparse.ArgumentParser(prog="vault_setup.sh", description="Set up, open and check the Vault that keeps the services' secrets.")
-    parser.add_argument("action", choices=("init", "configure", "unseal", "check"))
+    parser.add_argument("action", choices=("init", "configure", "unseal", "check", "put-secret", "delete-secret"))
+    parser.add_argument("secret", nargs="?", metavar="SERVICE/SECRET", help="with put-secret and delete-secret: which one")
     parser.add_argument("--account", action="append", default=[], metavar="SERVICE=USER",
                         help="the user that a service runs as, when it is not named like the service")
     parser.add_argument("--new-signing-key", action="append", default=[], choices=[service.name for service in SERVICES if service.signs],
                         help="with configure: also make this service's next signing key")
+    parser.add_argument("--addon", action="append", default=[], metavar="NAME",
+                        help="with init or configure: also keep the secrets of this optional service. Later runs know it")
+    parser.add_argument("--remove-addon", action="append", default=[], metavar="NAME",
+                        help="with configure: take this optional service away again, with its secrets")
     arguments = parser.parse_args(argv)
     if arguments.new_signing_key and arguments.action != "configure":
         parser.error("--new-signing-key goes with configure only")
+    if arguments.addon and arguments.action not in ("init", "configure") or arguments.remove_addon and arguments.action != "configure":
+        parser.error("--addon goes with init and configure only, and --remove-addon with configure")
+    of_secrets = arguments.action in ("put-secret", "delete-secret")
+    if of_secrets != (arguments.secret is not None):
+        parser.error("put-secret and delete-secret need SERVICE/SECRET, and no other action takes it")
     if os.geteuid() != L.uid:
         say("vault setup: run this as root, with sudo", sys.stderr)
         return 1
@@ -1806,20 +2098,27 @@ def main(argv: list[str], L: Layout = Layout()) -> int:
     try:
         keep_memory_private()
         require_trusted_code(L)
-        try:
-            accounts = parse_accounts(arguments.account)
-        except ValueError as exc:
-            parser.error(str(exc))
-        if arguments.action == "check":
-            good = check(L, accounts)
-        else:
-            with only_one_run(L):
+        # check changes nothing, so it runs beside another run.
+        with contextlib.nullcontext() if arguments.action == "check" else only_one_run(L):
+            try:
+                L = dataclasses.replace(L, services=SERVICES + addons(L, arguments.addon, arguments.remove_addon))
+                secret = parse_secret(L, arguments.secret) if of_secrets else ""
+                # The others need nobody's user, and a missing one must not keep Vault shut.
+                accounts = parse_accounts(L, arguments.account) if arguments.action in ("init", "configure", "check") else {}
+            except ValueError as exc:
+                parser.error(str(exc))
+            if arguments.action == "check":
+                good = check(L, accounts)
+            else:
                 terminal = Terminal()
                 good = True
                 if arguments.action == "init":
                     good = init(L, accounts, terminal)
                 elif arguments.action == "configure":
-                    good = configure(L, accounts, terminal, new_keys=tuple(arguments.new_signing_key))
+                    good = configure(L, accounts, terminal, new_keys=tuple(arguments.new_signing_key), removed=tuple(arguments.remove_addon))
+                elif of_secrets:
+                    change_secret(L, terminal, secret, store=arguments.action == "put-secret")
+                    return 0
                 else:
                     unseal(L, terminal)
                     say("Vault is open. The action check says whether the services can use it")

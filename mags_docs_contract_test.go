@@ -1,7 +1,6 @@
 package executionsubstrate_test
 
 import (
-	"strings"
 	"testing"
 
 	"execution-substrate/internal/testutil"
@@ -41,9 +40,9 @@ var magsConfigurationText = []string{
 	"- Only one MAGS may use a `state.dir`. A second one does not start",
 	"### Vendor keys",
 	"- The key is an API key that starts with `sk-ant-api`. MAGS refuses the token of a subscription login.",
-	"- The operator puts it into the store. In Vault it is the field `value` of the secret `<role>/<key_name>` in the engine `secrets/`, such as `mags/agent-runs` ([secret_store.md](secret_store.md#6-vault)). MAGS's role may read that folder and nothing else. `scripts/vault_setup.sh` does not make this role yet.",
+	"- The operator puts it into the store. In Vault it is the field `value` of the secret `<role>/<key_name>` in the engine `secrets/`, such as `mags/agent-runs` ([secret_store.md](secret_store.md#6-vault)). MAGS's role may read that folder and nothing else. `scripts/vault_setup.sh configure --addon mags` makes this role, and `scripts/vault_setup.sh put-secret mags/agent-runs` asks for the key and stores it.",
 	"- To replace a key, store the new one under the same name. MAGS needs no restart: while the store answers, the new key serves every request that starts after that.",
-	"- To take a key away, delete the secret. Once the store has told MAGS that it is gone, MAGS refuses every request that needs it with `vendor_key_unavailable`, and says that it is not ready. While the store is unavailable, MAGS goes on with the key that it read last. So also end a key at the vendor.",
+	"- To take a key away, delete the secret, with `scripts/vault_setup.sh delete-secret mags/agent-runs`. Once the store has told MAGS that it is gone, MAGS refuses every request that needs it with `vendor_key_unavailable`, and says that it is not ready. While the store is unavailable, MAGS goes on with the key that it read last. So also end a key at the vendor.",
 	"- There is no file, variable or command that gives MAGS a key.",
 	"### How much memory MAGS needs",
 	"Give MAGS 2 GiB of memory for each scope. When the host ends MAGS because the memory is used up, each run with a request in progress loses its budget ([model_access_governance.md](model_access_governance.md#6-spending), \"Restart\").",
@@ -126,18 +125,4 @@ func TestTheServersOfMAGSLogTheirErrorsAsEveryService(t *testing.T) {
 		`observability.NewServerErrorLog("mags-scope-" + scope.Name + ": ")`,
 	)
 	testutil.ContainsNone(t, app, testutil.Read(t, app), "log.New(")
-}
-
-// The pages say that the setup of Vault makes no role for MAGS. The change that
-// gives it one has to change them.
-func TestTheMissingVaultRoleOfMAGSIsDocumentedWhileItIsMissing(t *testing.T) {
-	made := strings.Contains(strings.ToLower(mustRead(t, "scripts/internal/vault_setup.py")), "mags")
-	for doc, sentence := range map[string]string{
-		".docs/system_overview/configuration.md": "`scripts/vault_setup.sh` does not make this role yet.",
-		secretStoreDoc:                           "`scripts/vault_setup.sh` sets Vault up for this contract (section 7), but not yet for MAGS.",
-	} {
-		if says := strings.Contains(compactText(mustRead(t, doc)), sentence); says == made {
-			t.Errorf("%s says %q: %v, and scripts/internal/vault_setup.py names MAGS: %v", doc, sentence, says, made)
-		}
-	}
 }

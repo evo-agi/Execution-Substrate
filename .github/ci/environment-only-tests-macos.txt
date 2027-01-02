@@ -193,25 +193,43 @@ skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstr
 # start a real Vault through a stand-in for systemctl that finds the process
 # in /proc, which macOS does not have, so they skip themselves. go.yml runs
 # them, those whose names end with AsRoot as root.
+skips-itself execution-substrate/scripts TestVaultSetupAsksAgainAboutATokenThatVaultStillHas
+skips-itself execution-substrate/scripts TestVaultSetupAsksForNoSecretWithoutAGoodLogin
 skips-itself execution-substrate/scripts TestVaultSetupChecksOwnersAsRoot
+skips-itself execution-substrate/scripts TestVaultSetupEndsWhatADeletionLeft
 skips-itself execution-substrate/scripts TestVaultSetupFindsAndRepairs
 skips-itself execution-substrate/scripts TestVaultSetupFindsOtherRightsAndSettings
 skips-itself execution-substrate/scripts TestVaultSetupFromEmpty
-skips-itself execution-substrate/scripts TestVaultSetupGivesVaultItsDataFolderAsRoot
 skips-itself execution-substrate/scripts TestVaultSetupGivesTheKeyToNoOtherProgram
+skips-itself execution-substrate/scripts TestVaultSetupGivesVaultItsDataFolderAsRoot
+skips-itself execution-substrate/scripts TestVaultSetupGoesOnWhileOthersHaveAnswersWrapped
+skips-itself execution-substrate/scripts TestVaultSetupGoesOnWithAnEntryWithoutAToken
+skips-itself execution-substrate/scripts TestVaultSetupHidesASecretThatIsPastedEarly
 skips-itself execution-substrate/scripts TestVaultSetupInitGoesBack
+skips-itself execution-substrate/scripts TestVaultSetupKeepsTheSecretsOfAnAddOn
 skips-itself execution-substrate/scripts TestVaultSetupKeepsToItsSigningKeys
 skips-itself execution-substrate/scripts TestVaultSetupKnowsAVaultThatNoLongerListens
+skips-itself execution-substrate/scripts TestVaultSetupKnowsAnAddOnByEachOfItsFiles
+skips-itself execution-substrate/scripts TestVaultSetupKnowsWhatVaultAnswersToEverybody
 skips-itself execution-substrate/scripts TestVaultSetupMakesItsRootTokenUndisturbed
 skips-itself execution-substrate/scripts TestVaultSetupMakesTheNextSigningKey
+skips-itself execution-substrate/scripts TestVaultSetupNamesAnAnswerThatSomebodyMoved
 skips-itself execution-substrate/scripts TestVaultSetupNamesWhatElseStartsVault
 skips-itself execution-substrate/scripts TestVaultSetupNamesWhatIsNotItsOwn
+skips-itself execution-substrate/scripts TestVaultSetupOpensVaultWithoutTheUserOfAnAddOn
 skips-itself execution-substrate/scripts TestVaultSetupReadsNoHalfAnswer
 skips-itself execution-substrate/scripts TestVaultSetupRefusals
+skips-itself execution-substrate/scripts TestVaultSetupRefusesNamesForAddOnsAndSecrets
 skips-itself execution-substrate/scripts TestVaultSetupRefusesSharedAccountsAsRoot
+skips-itself execution-substrate/scripts TestVaultSetupRemovesEverySecretOfAnAddOn
 skips-itself execution-substrate/scripts TestVaultSetupRenewsCertificates
+skips-itself execution-substrate/scripts TestVaultSetupReplacesASecretForGood
+skips-itself execution-substrate/scripts TestVaultSetupSaysThatASecretIsStoredBeforeItFails
 skips-itself execution-substrate/scripts TestVaultSetupSeesThatVaultCannotReadItsFilesAsRoot
 skips-itself execution-substrate/scripts TestVaultSetupStopsWhileItWaits
+skips-itself execution-substrate/scripts TestVaultSetupStoresNothingWhenItIsStoppedAtTheSecret
+skips-itself execution-substrate/scripts TestVaultSetupTakesAStolenLoginKeyOfAnAddOnBack
+skips-itself execution-substrate/scripts TestVaultSetupTakesTwoAddOnsAtOnce
 
 # The ES upgrade against a real Nomad, which the test starts on the box's own
 # nomad.hcl. That config's client settings are Linux's, so the test skips

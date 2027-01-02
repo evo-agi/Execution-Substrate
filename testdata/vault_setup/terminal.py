@@ -72,14 +72,16 @@ def add_group_member(module):
 def cut_off(module):
     """CUT_OFF="before FUNCTION" or "after FUNCTION" kills the tool, as a loss
     of power does, when this function of it is called or has returned. With a
-    number behind it, that is the call with this number, else the first."""
-    when, name, *number = os.environ.get("CUT_OFF", " ").split(" ")
+    number behind it, that is the call with this number, with the end of a path
+    the one that gets this path, and else the first."""
+    when, name, *which = os.environ.get("CUT_OFF", " ").split(" ")
     if name:
         work, calls = getattr(module, name), []
 
         def counted(*arguments):
             calls.append(arguments)
-            its_turn = len(calls) == int(*number or [1])
+            its_turn = (any(str(argument).endswith(which[0]) for argument in arguments) if which and not which[0].isdecimal()
+                        else len(calls) == int(*which or [1]))
             if when == "before" and its_turn:
                 os.kill(os.getpid(), signal.SIGKILL)
             answer = work(*arguments)
@@ -88,6 +90,24 @@ def cut_off(module):
             return answer
 
         setattr(module, name, counted)
+
+
+def pause(module):
+    """PAUSE=FUNCTION prints "paused" and waits a second when this function of
+    the tool is called, so that a step can come in there. FUNCTION can be one of
+    a class of it, as in Vault.make_root_token."""
+    *owners, name = os.environ.get("PAUSE", "").split(".")
+    if name:
+        for owner in owners:
+            module = getattr(module, owner)
+        work = getattr(module, name)
+
+        def after_a_pause(*arguments):
+            print("paused", flush=True)
+            time.sleep(1)
+            return work(*arguments)
+
+        setattr(module, name, after_a_pause)
 
 
 def stranger(module):
@@ -129,6 +149,7 @@ def tool():
     watch_memory(module)
     add_group_member(module)
     cut_off(module)
+    pause(module)
     stranger(module)
     vanishing(module)
     return module.main(ARGUMENTS, module.Layout(**json.loads(LAYOUT)))
@@ -152,6 +173,9 @@ def child():
             if not termios.tcgetattr(0)[3] & termios.ECHO:
                 print("the terminal no longer shows what is typed")
                 code = 97
+            elif select.select([0], [], [], 0)[0]:
+                print("the next program at the terminal gets what was typed for the tool")
+                code = 96
             sys.stdout.flush()
             sys.stderr.flush()
         os._exit(code)
