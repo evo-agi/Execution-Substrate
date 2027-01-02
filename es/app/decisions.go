@@ -77,7 +77,7 @@ func trimRecord(ctx context.Context, database controlstate.Database, through int
 		return "", err
 	}
 	after, err := database.TrimDecisions(ctx, through, hash)
-	if errors.Is(err, controlstate.ErrStoredElsewhere) {
+	if errors.Is(err, controlstate.ErrStoredUnconfirmed) {
 		return "", fmt.Errorf("trim the record: %w; find out what changed at that path, then run es decisions export to see which entries the record has", err)
 	}
 	if errors.Is(err, controlstate.ErrCommitUnknown) {

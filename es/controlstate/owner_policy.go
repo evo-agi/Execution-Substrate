@@ -2,6 +2,7 @@ package controlstate
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -34,8 +35,8 @@ type OwnerPolicies interface {
 	// current one in the same transaction, and an older ES then refuses it.
 	// The caller has checked the revision's signatures.
 	// ErrCommitUnknown says that the revision may be stored all the same, and
-	// ErrStoredElsewhere that it is stored, and that what is at the path of the
-	// database may lack it.
+	// ErrStoredUnconfirmed that it was stored, and that what is at the path of
+	// the database may lack it.
 	AddOwnerPolicy(ctx context.Context, next OwnerPolicyRevision, digest [32]byte) error
 	// OwnerPolicyRevisions calls visit for each revision, oldest first.
 	OwnerPolicyRevisions(ctx context.Context, visit func(OwnerPolicyRevision) error) error
@@ -91,9 +92,10 @@ func OwnerPolicyToStart(chain *ownerpolicy.Chain, floor Floor, stateDir string) 
 }
 
 const (
-	addOwnerPolicySQL   = `INSERT INTO es_owner_policy (revision, document, signatures) VALUES (?, ?, ?)`
-	listOwnerPolicySQL  = `SELECT revision, document, signatures FROM es_owner_policy ORDER BY revision`
-	raiseOwnerPolicySQL = `UPDATE es_floor SET value = ?, digest = ?, revision = revision + 1,
+	addOwnerPolicySQL    = `INSERT INTO es_owner_policy (revision, document, signatures) VALUES (?, ?, ?)`
+	listOwnerPolicySQL   = `SELECT revision, document, signatures FROM es_owner_policy ORDER BY revision`
+	newestOwnerPolicySQL = listOwnerPolicySQL + ` DESC LIMIT 1`
+	raiseOwnerPolicySQL  = `UPDATE es_floor SET value = ?, digest = ?, revision = revision + 1,
     epoch = (SELECT epoch FROM es_installation) WHERE name = 'owner_policy_revision' AND value < ?`
 	ownerPolicyDocumentSQL = `SELECT document FROM es_owner_policy WHERE revision = ?`
 )
@@ -104,7 +106,7 @@ func (s *sqliteStore) AddOwnerPolicy(ctx context.Context, next OwnerPolicyRevisi
 	if s.closed {
 		return ErrClosed
 	}
-	return s.commandWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	_, err := s.commandWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if err := raiseFormat(ctx, tx); err != nil {
 			return err
 		}
@@ -114,6 +116,24 @@ func (s *sqliteStore) AddOwnerPolicy(ctx context.Context, next OwnerPolicyRevisi
 		_, err := tx.ExecContext(ctx, raiseOwnerPolicySQL, next.Revision, digest[:], next.Revision)
 		return err
 	})
+	return err
+}
+
+// loadNewestOwnerPolicy returns the number of the newest revision and a digest of
+// its document and signatures, and zeros when there is none.
+func loadNewestOwnerPolicy(ctx context.Context, q queryer) (int64, [32]byte, error) {
+	if format, err := loadFormat(ctx, q); err != nil || format < ownerPolicyFormat {
+		return 0, [32]byte{}, err
+	}
+	var stored OwnerPolicyRevision
+	switch err := q.QueryRowContext(ctx, newestOwnerPolicySQL).Scan(&stored.Revision, &stored.Document, &stored.Signatures); {
+	case errors.Is(err, sql.ErrNoRows):
+		return 0, [32]byte{}, nil
+	case err != nil:
+		return 0, [32]byte{}, mapError(err)
+	}
+	document, signatures := sha256.Sum256(stored.Document), sha256.Sum256(stored.Signatures)
+	return stored.Revision, sha256.Sum256(append(document[:], signatures[:]...)), nil
 }
 
 func (s *sqliteStore) OwnerPolicyRevisions(ctx context.Context, visit func(OwnerPolicyRevision) error) (err error) {

@@ -1031,11 +1031,12 @@ func failingStoreAt(t *testing.T, dir string) (*sqliteStore, *failures) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	file, err := os.Lstat(filepath.Join(dir, FileName))
+	path := filepath.Join(dir, FileName)
+	info, err := os.Lstat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := &sqliteStore{dir: dir, file: file, db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
+	store := &sqliteStore{dir: dir, file: databaseFile{path, info}, db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
 	t.Cleanup(func() { _ = store.Close() })
 	if err := store.verify(ctx); err != nil {
 		t.Fatal(err)
@@ -1586,7 +1587,7 @@ func TestADamagedDatabaseOfFormatOneIsRefusedUnchanged(t *testing.T) {
 // A record that ES cannot read or write takes no entry, and says so: an error
 // that is passed over here would admit a request that nothing records, or
 // report a trim that removed nothing. Each case breaks one step on the open
-// database.
+// database. A trim also reads the database again, and is done only in a whole one.
 func TestARecordThatCannotBeReadOrWrittenTakesNoEntry(t *testing.T) {
 	ctx := context.Background()
 	const view = `ALTER TABLE es_decision RENAME TO kept; CREATE VIEW es_decision AS SELECT `
@@ -1596,14 +1597,14 @@ func TestARecordThatCannotBeReadOrWrittenTakesNoEntry(t *testing.T) {
 		// works names the calls that do not need the broken step.
 		works string
 	}{
-		{"no installation", `ALTER TABLE es_installation RENAME TO gone`, "range trim"},
+		{"no installation", `ALTER TABLE es_installation RENAME TO gone`, "range"},
 		{"no record", `ALTER TABLE es_decision RENAME TO gone`, ""},
 		{"a newest entry that cannot be read", view + `sequence, CASE sequence WHEN 3 THEN abs(-9223372036854775807 - 1) ELSE entry END AS entry FROM kept`, "range"},
 		{"a sequence that is not a number", view + `CASE sequence WHEN 3 THEN 'x' ELSE sequence END AS sequence, entry FROM kept`, ""},
 		{"a sequence that is not a number once entries were removed", `CREATE TABLE removed (x INTEGER); ` +
 			view + `CASE WHEN sequence = 3 AND EXISTS (SELECT 1 FROM removed) THEN 'x' ELSE sequence END AS sequence, entry FROM kept;
 CREATE TRIGGER removal INSTEAD OF DELETE ON es_decision BEGIN INSERT INTO removed VALUES (1); END`, "read range"},
-		{"an entry that cannot be added", `CREATE TRIGGER refused BEFORE INSERT ON es_decision BEGIN SELECT RAISE(ABORT, 'refused'); END`, "read range trim"},
+		{"an entry that cannot be added", `CREATE TRIGGER refused BEFORE INSERT ON es_decision BEGIN SELECT RAISE(ABORT, 'refused'); END`, "read range"},
 		{"entries that cannot be removed", `CREATE TRIGGER refused BEFORE DELETE ON es_decision BEGIN SELECT RAISE(ABORT, 'refused'); END`, "append read range"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

@@ -262,7 +262,7 @@ type DecisionRecord interface {
 	Decisions(ctx context.Context, after int64, visit func(StoredDecision) error) error
 	// TrimDecisions removes every entry up to and including through, only if
 	// the entry with that sequence has that hash, and never the newest entry.
-	// It returns the range that is left. After ErrStoredElsewhere what is at the
+	// It returns the range that is left. After ErrStoredUnconfirmed what is at the
 	// path of the database may still have the entries.
 	TrimDecisions(ctx context.Context, through int64, hash [32]byte) (DecisionRange, error)
 }
@@ -513,11 +513,10 @@ func (s *sqliteStore) TrimDecisions(ctx context.Context, through int64, hash [32
 	if s.closed {
 		return DecisionRange{}, ErrClosed
 	}
-	var held DecisionRange
 	var removed map[string]int64
-	err := s.commandWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		var err error
-		if held, err = loadDecisionRange(ctx, tx); err != nil {
+	written, err := s.commandWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		held, err := loadDecisionRange(ctx, tx)
+		if err != nil {
 			return err
 		}
 		if through < max(held.First, 1) || through > held.Last {
@@ -536,10 +535,7 @@ func (s *sqliteStore) TrimDecisions(ctx context.Context, through int64, hash [32
 		if removed, err = countOldDecisions(ctx, tx, through); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, trimDecisionsSQL, through); err != nil {
-			return err
-		}
-		held, err = loadDecisionRange(ctx, tx)
+		_, err = tx.ExecContext(ctx, trimDecisionsSQL, through)
 		return err
 	})
 	if err != nil {
@@ -548,7 +544,7 @@ func (s *sqliteStore) TrimDecisions(ctx context.Context, through int64, hash [32
 	for caller, entries := range removed {
 		s.entriesOf[caller] -= entries
 	}
-	return held, nil
+	return written.decisions, nil
 }
 
 // countOldDecisions says how many of the entries up to number through each

@@ -7,14 +7,15 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
 )
 
-// movingContext moves the folder of the installation database away when the
-// code asks it for the nth time whether it has ended.
+// movingContext changes the folder of the installation database when the code asks
+// it for the nth time whether it has ended.
 type movingContext struct {
 	context.Context
 	left *int
@@ -37,9 +38,22 @@ func (c movingContext) Err() error {
 	return c.Context.Err()
 }
 
-// A command whose database is moved away meanwhile never says that it is done.
-// It says where the write is, and what to do next.
-func TestAStateCommandSaysWhenItsDatabaseWasMovedAway(t *testing.T) {
+// A command whose database is moved away or overwritten meanwhile never says that
+// it is done. It says whether the write was stored, and what to do next.
+func TestAStateCommandSaysWhenItsDatabaseWasReplaced(t *testing.T) {
+	makeDatabase := func(trustFloor int64) []byte {
+		dir := filepath.Join(t.TempDir(), "es-state")
+		StartRulesMkdir(t, dir, 0o700)
+		if _, _, err := controlstate.Init(context.Background(), dir, trustFloor); err != nil {
+			t.Fatal(err)
+		}
+		database, err := os.ReadFile(filepath.Join(dir, controlstate.FileName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return database
+	}
+	database, older := makeDatabase(5), makeDatabase(4)
 	for name, command := range map[string]struct {
 		made       bool
 		run        func(context.Context, esconfig.Config) (string, error)
@@ -51,27 +65,35 @@ func TestAStateCommandSaysWhenItsDatabaseWasMovedAway(t *testing.T) {
 			return esapp.MarkStateRestored(ctx, cfg, 9, 0, [32]byte{})
 		}, "mark the installation database in %s as restored: ", "; fix this and run es state mark-restored again before you start ES"},
 	} {
-		for _, way := range []string{"nothing", "a file", "another database"} {
-			t.Run(name+", "+way+" in place of the folder", func(t *testing.T) {
+		for _, way := range []string{"nothing", "a file", "another database", "an older copy"} {
+			t.Run(name+", "+way+" in place of the database", func(t *testing.T) {
+				t.Parallel()
 				stored, notStored := 0, 0
 				for ask := 1; ; ask++ {
 					dir := filepath.Join(t.TempDir(), "es-state")
 					StartRulesMkdir(t, dir, 0o700)
+					path := filepath.Join(dir, controlstate.FileName)
 					if command.made {
-						if _, _, err := controlstate.Init(context.Background(), dir, 5); err != nil {
+						// The older copy is not written at the same moment.
+						made := time.Now().Add(-time.Hour)
+						if err := errors.Join(os.WriteFile(path, database, 0o600), os.Chtimes(path, made, made)); err != nil {
 							t.Fatal(err)
 						}
 					}
 					left := ask
 					ctx := movingContext{Context: context.Background(), left: &left, move: func() {
+						if way == "an older copy" {
+							if err := os.WriteFile(path, older, 0o600); err != nil {
+								t.Fatal(err)
+							}
+							return
+						}
 						err := os.Rename(dir, dir+"-moved")
 						switch way {
 						case "a file":
 							err = errors.Join(err, os.WriteFile(dir, nil, 0o600))
 						case "another database":
-							err = errors.Join(err, os.Mkdir(dir, 0o700))
-							_, _, initErr := controlstate.Init(context.Background(), dir, 5)
-							err = errors.Join(err, initErr)
+							err = errors.Join(err, os.Mkdir(dir, 0o700), os.WriteFile(path, older, 0o600))
 						}
 						if err != nil {
 							t.Fatal(err)
@@ -85,22 +107,35 @@ func TestAStateCommandSaysWhenItsDatabaseWasMovedAway(t *testing.T) {
 						break
 					}
 					if line != "" || err == nil {
-						t.Fatalf("the database was moved away at question %d, and the command says %q, %v", ask, line, err)
+						// The command can also open the copy, or store its write in it.
+						if way == "an older copy" && command.made && trustFloorAt(t, dir) == 9 {
+							continue
+						}
+						t.Fatalf("the database was replaced at question %d, and the command says %q, %v", ask, line, err)
 					}
-					path := filepath.Join(dir, controlstate.FileName)
 					what := "the installation database was replaced or removed while it was open: nothing is at " + path + " now"
 					switch way {
 					case "a file":
 						what = "the installation database could not be read or written: ES cannot see whether it is still at its path: lstat " + path + ": not a directory"
 					case "another database":
 						what = "the installation database was replaced or removed while it was open: something else is at " + path + " now"
+					case "an older copy":
+						what = "the installation database was replaced or removed while it was open: something else wrote to " + path
 					}
 					switch {
-					case errors.Is(err, controlstate.ErrStoredElsewhere):
+					case errors.Is(err, controlstate.ErrStoredUnconfirmed):
 						stored++
-						what = "the write is stored, but " + what
-					case errors.Is(err, controlstate.ErrReplaced):
+						what = "the write was stored, but " + what
+					case errors.Is(err, controlstate.ErrReplaced) && command.made:
 						notStored++
+					case errors.Is(err, controlstate.ErrExists) && !command.made:
+						notStored++
+						want := fmt.Sprintf(command.start, dir) + "the installation database already exists: " + path +
+							": ES uses it as it is, and es state mark-restored applies the restore rule to it"
+						if err.Error() != want {
+							t.Fatalf("got  %v\nwant %s", err, want)
+						}
+						continue
 					default:
 						continue
 					}
@@ -109,12 +144,26 @@ func TestAStateCommandSaysWhenItsDatabaseWasMovedAway(t *testing.T) {
 						t.Fatalf("got  %v\nwant %s", err, want)
 					}
 				}
-				if stored == 0 || way == "another database" && notStored == 0 {
-					t.Fatalf("the database was moved away %d times after the write, and %d times before it with an answer of its own", stored, notStored)
+				if stored == 0 || (way == "another database" || way == "an older copy") && notStored == 0 {
+					t.Fatalf("the database was replaced %d times after the write, and %d times before it with an answer of its own", stored, notStored)
 				}
 			})
 		}
 	}
+}
+
+func trustFloorAt(t *testing.T, dir string) int64 {
+	t.Helper()
+	database, err := controlstate.Open(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	floor, err := database.Floor(context.Background(), controlstate.FloorTrustSequence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return floor.Value
 }
 
 // movedDatabase is a database whose trim ends with an error.
@@ -139,7 +188,7 @@ func TestTrimSaysWhatBecameOfTheEntries(t *testing.T) {
 	}
 	defer database.Close()
 	gone := fmt.Errorf("%w: nothing is there now", controlstate.ErrReplaced)
-	elsewhere := fmt.Errorf("%w, but %w", controlstate.ErrStoredElsewhere, gone)
+	elsewhere := fmt.Errorf("%w, but %w", controlstate.ErrStoredUnconfirmed, gone)
 	for want, failure := range map[string]error{
 		"trim the record: " + gone.Error() + "; nothing was removed":                                                                                       gone,
 		"trim the record: " + elsewhere.Error() + "; find out what changed at that path, then run es decisions export to see which entries the record has": elsewhere,

@@ -1492,9 +1492,9 @@ func TestRunRecordFunctionsAfterCloseAndOnAnEndedContext(t *testing.T) {
 	}
 }
 
-// A trim of the record of decisions does not look at or change the runs, and
-// a run's record goes on naming an entry that was trimmed.
-func TestTrimDecisionsDoesNotLookAtRunRecords(t *testing.T) {
+// A trim of the record of decisions does not change the runs, and a run's record
+// goes on naming an entry that was trimmed.
+func TestTrimDecisionsLeavesTheRunRecords(t *testing.T) {
 	ctx := context.Background()
 	t.Run("a run's record names a trimmed entry", func(t *testing.T) {
 		dir := newFolder(t)
@@ -1519,7 +1519,7 @@ func TestTrimDecisionsDoesNotLookAtRunRecords(t *testing.T) {
 		reopened := openAt(t, dir)
 		requireSameRunRecord(t, runRecordOf(t, reopened, admit.Run.ID), before)
 	})
-	t.Run("a trim does not look at the runs", func(t *testing.T) {
+	t.Run("a trim is not done in a database without its runs", func(t *testing.T) {
 		dir := newFolder(t)
 		initAt(t, dir, 0)
 		store := openAt(t, dir).(*sqliteStore)
@@ -1529,8 +1529,9 @@ func TestTrimDecisionsDoesNotLookAtRunRecords(t *testing.T) {
 		if _, err := store.conn.ExecContext(ctx, `ALTER TABLE es_run RENAME TO gone`); err != nil {
 			t.Fatal(err)
 		}
+		store.file.note()
 		held, err := store.TrimDecisions(ctx, 1, first.Hash)
-		if err != nil || held != (DecisionRange{First: 2, Last: 2}) {
+		if !errors.Is(err, ErrStoredUnconfirmed) || !errors.Is(err, ErrCorrupt) || held != (DecisionRange{}) {
 			t.Fatalf("trim without the run table: %+v %v", held, err)
 		}
 	})

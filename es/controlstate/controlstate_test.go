@@ -1334,7 +1334,7 @@ func TestControlStateChildProcess(t *testing.T) {
 // "policy" opens dir, writes "start" and installs revision 1 of the owner's
 // policy, which brings a database of format 1 to the current format. "init"
 // writes "start" and makes the installation database in dir with the trust
-// floor at 7. "read" opens the database file with SQLite itself, as another
+// floor at 7. "open" writes "start" and opens and closes dir. "read" opens the database file with SQLite itself, as another
 // program would, reads the floor in a transaction it keeps open, writes
 // "start", and holds that read until it is killed.
 func runChild(mode, dir string) int {
@@ -1430,6 +1430,16 @@ func runChild(mode, dir string) int {
 		_ = store.Close()
 		fmt.Println("ok 1")
 		return 0
+	case "open":
+		fmt.Println("start")
+		store, err := Open(ctx, dir)
+		if err != nil {
+			fmt.Printf("open: %v\n", err)
+			return 3
+		}
+		_ = store.Close()
+		fmt.Println("done")
+		return 0
 	case "init":
 		fmt.Println("start")
 		if _, _, err := Init(ctx, dir, 7); err != nil {
@@ -1492,6 +1502,12 @@ func startChild(t *testing.T, mode, dir string) *child {
 func (c *child) kill(t *testing.T) (last int64, lines []string) {
 	t.Helper()
 	_ = c.cmd.Process.Signal(syscall.SIGKILL)
+	return c.wait(t)
+}
+
+// wait returns the same once the child has ended by itself.
+func (c *child) wait(t *testing.T) (last int64, lines []string) {
+	t.Helper()
 	last = -1
 	for line := range c.lines {
 		lines = append(lines, line)
@@ -1581,41 +1597,50 @@ func TestAConfirmKilledAtAnyMomentLeavesTheFloorItConfirmed(t *testing.T) {
 	}
 }
 
-// RT160-6. es state init killed at a random moment leaves nothing, a
-// complete database, or a file that holds no installation. Open of that
-// file says how to go on.
-func TestAnInterruptedInitLeavesADatabaseOrARefusalThatNamesTheNextAction(t *testing.T) {
+// RT160-6. es state init killed at a random moment leaves the whole database
+// or none, and nothing else that has the name of one of its files. After that
+// es state init runs again.
+func TestAnInterruptedInitLeavesTheWholeDatabaseOrNone(t *testing.T) {
 	ctx := context.Background()
 	rng := rand.New(rand.NewSource(1606))
 	seen := map[string]int{}
-	for round := 0; round < 30; round++ {
+	for round := 0; round < 60; round++ {
 		dir := newFolder(t)
 		running := startChild(t, "init", dir)
-		time.Sleep(time.Duration(rng.Intn(6_000)) * time.Microsecond)
+		time.Sleep(time.Duration(rng.Intn(30_000)) * time.Microsecond)
 		_, lines := running.kill(t)
+		names, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range names {
+			if name.Name() != FileName && !strings.HasPrefix(name.Name(), FileName+".init-") {
+				t.Fatalf("round %d: an interrupted init left %s", round, name.Name())
+			}
+		}
 		store, err := Open(ctx, dir)
 		switch {
 		case err == nil:
-			if floor := floorOf(t, store); floor.Value != 7 {
-				t.Fatalf("round %d: a database an interrupted init left holds floor %d", round, floor.Value)
-			}
-			_ = store.Close()
-			seen["complete"]++
+			seen["the whole database"]++
 		case errors.Is(err, ErrNotFound):
-			seen["nothing"]++
-		case errors.Is(err, ErrUnsupported) && strings.Contains(err.Error(), interruptedInitAdvice):
-			seen["no installation"]++
+			seen[fmt.Sprintf("none, and %t that files are left", len(names) > 0)]++
+			initAt(t, dir, 7)
+			store = openAt(t, dir)
 		default:
 			t.Fatalf("round %d: open after an interrupted init: %v (child: %v)", round, err, lines)
 		}
+		if floor := floorOf(t, store); floor.Value != 7 {
+			t.Fatalf("round %d: the database holds floor %d", round, floor.Value)
+		}
+		_ = store.Close()
 	}
 	t.Logf("what an interrupted init left: %v", seen)
 }
 
-const interruptedInitAdvice = "as an interrupted es state init leaves it: remove the files in the state folder and run es state init again"
+const interruptedInitAdvice = "as an interrupted es state init of an older ES leaves it: remove the files in the state folder and run es state init again"
 
 // RT160-6. Open and Restore of a file with no installation in it, what an
-// interrupted es state init leaves, say what to do next; a database of
+// interrupted es state init of an older ES left, say what to do next; a database of
 // another kind is refused as such.
 func TestOpenOfAFileWithNoInstallationNamesTheNextAction(t *testing.T) {
 	ctx := context.Background()
@@ -2127,7 +2152,7 @@ func TestMapErrorGivesEachFailureItsKind(t *testing.T) {
 		t.Fatalf("mapError(nil) = %v, want nil", got)
 	}
 	for _, own := range []error{ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown,
-		ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed, ErrReplaced, ErrStoredElsewhere} {
+		ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed, ErrReplaced, ErrStoredUnconfirmed} {
 		if got := mapError(fmt.Errorf("wrapped: %w", own)); !errors.Is(got, own) {
 			t.Errorf("mapError of %v = %v, want its kind kept", own, got)
 		}

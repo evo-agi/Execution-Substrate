@@ -101,12 +101,12 @@ var (
 	// (not ES's own, open to other users, a link, or another kind of file).
 	ErrUnsafe = errors.New("the installation database's folder or file is not safe to use")
 	// ErrReplaced: the path of the database no longer names the file that was
-	// opened: something else or nothing is there now.
+	// opened, or something else wrote to that file.
 	ErrReplaced = errors.New("the installation database was replaced or removed while it was open")
-	// ErrStoredElsewhere: the write is stored in the database that was opened,
-	// and afterwards that one was not at its path, or ES could not see whether
-	// it was. So the next start of ES may open one without the write.
-	ErrStoredElsewhere = errors.New("the write is stored")
+	// ErrStoredUnconfirmed: the write was stored in the database that was opened,
+	// and ES then did not find it, or could not look for it, in the database at
+	// the path. So the next start of ES may open one without the write.
+	ErrStoredUnconfirmed = errors.New("the write was stored")
 	// ErrUnsupported: the database is not an installation database of a
 	// format this ES reads, a newer one among them.
 	ErrUnsupported = errors.New("the installation database has a format this ES does not read")

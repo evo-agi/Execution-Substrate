@@ -665,7 +665,7 @@ func TestInstallSaysWhenARevisionWasNotStored(t *testing.T) {
 	for want, failing := range map[string]failingDatabase{
 		"disk I/O error": {floor: disk},
 		"store revision 2: " + gone.Error() + "; nothing was installed": {add: gone},
-		"store revision 2: the write is stored, but " + gone.Error() + "; find out what changed at that path, then run es policy show to see which revision ES starts under": {add: fmt.Errorf("%w, but %w", controlstate.ErrStoredElsewhere, gone)},
+		"store revision 2: the write was stored, but " + gone.Error() + "; find out what changed at that path, then run es policy show to see which revision ES starts under": {add: fmt.Errorf("%w, but %w", controlstate.ErrStoredUnconfirmed, gone)},
 		"store revision 2: disk I/O error; nothing was installed":                                                                {add: disk},
 		"store revision 2: " + controlstate.ErrCommitUnknown.Error() + ": run es policy show to see which revision is installed": {add: controlstate.ErrCommitUnknown},
 	} {

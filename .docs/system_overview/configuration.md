@@ -959,15 +959,17 @@ installation is to join this database rather than a second store.
   holds what the next open needs to undo a write that a crash cut short. Copy
   or move the folder only while ES is stopped, and after a crash leave
   `es-state.sqlite3-journal` where it is.
-- Move nothing either while `es policy install`, `es state init`, `es state
-  mark-restored` or `es decisions trim` runs. Each looks right before its write
-  and after it whether the database that it opened is still at its path, and
-  ends with an error when it is not, or when ES cannot see whether it is. When
-  that error says `the write is stored`, the change is in the database that the
-  command opened, and the next start of ES has it only if that database is at the
-  path then. Find out what changed there, put the right database back, and run
-  the command again when the change is not in it. A command cannot see what is
-  moved after its last look.
+- Move nothing either, and copy nothing onto these files, while `es policy
+  install`, `es state init`, `es state mark-restored` or `es decisions trim`
+  runs. After its write, each reads the whole database at its path again, and
+  says that it is done only when the change is there. Those that change a
+  database also look right before the write whether the one that they opened is
+  still at its path and nothing else wrote to it. Otherwise a command ends with an
+  error. When that error says `the write was stored`, the database at the path may
+  not have the change, or not any more: find out what changed there, put the
+  right database back, and run the command again when the change is not in it. A
+  command may miss what is moved or copied there while it reads the database
+  again, and cannot see what comes later.
 - When ES cannot tell whether a new floor reached the disk, as after a disk
   error at the last sync of a write, it refuses every EGS answer under the
   floor it then reads back until it has stored a higher one: check the disk
@@ -1049,15 +1051,20 @@ installation is to join this database rather than a second store.
 - No tool lowers the floor. When `es state init` or `es state mark-restored`
   was given too high a value, raise EGS's `publication.update_revision` above
   it, or stop ES, remove the files in `state.dir` and run `es state init` with
-  the right value, which makes a new installation. An `es state init` stopped
-  part-way can leave a file that ES and `es state init` both refuse; remove the
-  files in `state.dir` and run `es state init` again. Removing them removes the
+  the right value, which makes a new installation. Removing them removes the
   owner policy and the record of admission decisions too: export the record
   first, as below. It also removes the run records, and then a run's Nomad job
   and its kept result say who submitted it, as long as they are there. When
   `-highest-policy-revision` was too high or `-policy-digest` was wrong, ES does
   not start: put the same copy in place again and run `es state mark-restored`
   with the right ones.
+- `es state init` makes the database under a name of its own,
+  `es-state.sqlite3.init-` and 32 hexadecimal digits, and names it
+  `es-state.sqlite3` once it is complete, and only while nothing has that name.
+  So it never changes or removes a database that is there or comes there
+  meanwhile. Stopped part-way, it leaves the whole database or none. Files whose
+  names begin with `es-state.sqlite3.init-` are what it did not finish: remove
+  them when no `es state init` runs.
 - Read the record of admission decisions with ES stopped, as the user ES runs
   as: `es decisions export -config <es.json> > <file>`. It writes the entries
   to standard output as they are stored, the oldest first, one JSON object on

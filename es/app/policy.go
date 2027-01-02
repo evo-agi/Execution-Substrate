@@ -290,7 +290,7 @@ func installPolicy(ctx context.Context, database controlstate.Database, stateDir
 		return "", ownerpolicy.Document{}, err
 	}
 	err = database.AddOwnerPolicy(ctx, controlstate.OwnerPolicyRevision{Revision: installed.Revision, Document: document, Signatures: stored}, digest)
-	if errors.Is(err, controlstate.ErrStoredElsewhere) {
+	if errors.Is(err, controlstate.ErrStoredUnconfirmed) {
 		return "", ownerpolicy.Document{}, fmt.Errorf("store revision %d: %w; find out what changed at that path, then run es policy show to see which revision ES starts under", installed.Revision, err)
 	}
 	if errors.Is(err, controlstate.ErrCommitUnknown) {
