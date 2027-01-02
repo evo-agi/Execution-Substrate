@@ -267,7 +267,6 @@ The script ends with exit status 0 when everything is as it should be, 1 when so
 | `vault.service does not start as … says: this systemd has other values for …`<br>`systemd does not say which files it has read for vault.service` | this systemd does not know these settings. It was tried with systemd 255 |
 | `what ended the run: …` | the first thing that went wrong. Put that right, then do step 8, which also revokes the root token that is left |
 | `Vault has a <kind> <name> of another kind: …` | someone made a part of Vault with the name that this script uses. Find out who needs it before you remove it, then step 8 |
-| `Vault makes no root token, because it was started with another configuration. …` | the line says it: `sudo systemctl stop vault.service`, then step 8 |
 | `systemctl start failed: …` | `journalctl -u vault` on the host says why. If it says `address already in use`, `sudo ss -tlnp 'sport = :8200'` names the program that has Vault's port. Stop it, find out who started it, and do not type the unseal key anywhere before it is gone. Then remove `/etc/execution-substrate/vault-server/server.pem` and run step 8, because the program may have Vault's private key |
 | `Vault does not accept this unseal key` | you have three tries for each run. Look for the entry with the right date: each `init` makes a new key |
 | `Vault does not answer at https://127.0.0.1:8200: …` | `journalctl -u vault` on the host says why |
