@@ -1268,7 +1268,9 @@ func TestRemoteAlphaHostFirewallRollbackScript(t *testing.T) {
 	scriptPath := filepath.Join(runDir, "rollback.sh")
 	want := strings.Join([]string{
 		"#!/bin/sh",
-		"# Restores the state from before es-host-firewall --apply.",
+		"# Restores the state from before es-host-firewall --apply, unless that was",
+		"# confirmed or undone already. Run it only with the lock turn.lock.",
+		"[ -e '" + marker + "' ] || exit 0",
 		"# A copy of the old rules refuses what they refuse while the tables are made anew.",
 		"'" + nftPath + "' -f '" + filepath.Join(runDir, "rollback-copy.nft") + "'",
 		"'" + nftPath + "' -f '" + filepath.Join(runDir, "rollback.nft") + "'",
@@ -1537,6 +1539,20 @@ func TestRemoteAlphaHostFirewallArgumentsAndRoot(t *testing.T) {
 	}
 }
 
+// hostFirewallFakeFlock waits as long as it takes.
+const hostFirewallFakeFlock = `#!/usr/bin/env python3
+# flock -w SECONDS DESCRIPTOR, and flock FILE COMMAND, which macOS does not have.
+import fcntl, os, subprocess, sys
+if os.environ.get("FAKE_FLOCK_FAIL"):
+    sys.exit(1)
+if sys.argv[1] == "-w":
+    fcntl.flock(int(sys.argv[3]), fcntl.LOCK_EX)
+    sys.exit(0)
+lock = os.open(sys.argv[1], os.O_RDONLY)
+fcntl.flock(lock, fcntl.LOCK_EX)
+sys.exit(subprocess.call(sys.argv[2:]))
+`
+
 // hostFirewallFakes installs fake root-only commands that record every call.
 // The fake nft keeps a "loaded" copy of the last ruleset it loaded and lists
 // it in place of the kernel; the fake systemd-run records the rollback
@@ -1562,9 +1578,28 @@ func hostFirewallFakes(t *testing.T, ssEstablished string) (string, string) {
 	// FAKE_CHOWN_FAIL makes chown fail, as for a file system that refuses it.
 	writeExecutable(t, fakeBin, "chown", "#!/bin/sh\n[ -n \"${FAKE_CHOWN_FAIL:-}\" ] && { echo \"chown: Operation not permitted\" >&2; exit 1; }\nexit 0\n")
 	writeExecutable(t, fakeBin, "sshd", hostFirewallFakeSSHD)
+	// The timer runs out at the first call that is FAKE_TIMER_RUNS_OUT_AT once an
+	// --apply has armed it: its undo step goes on beside the caller, which waits
+	// only until that has begun. Its nft needs a second for the old rules.
+	writeExecutable(t, fakeBin, "timer-runs-out", fmt.Sprintf(`#!/bin/bash
+state=%q
+[[ -f "$state/rollback-command" && "$*" == "${FAKE_TIMER_RUNS_OUT_AT:-}" ]] && mkdir "$state/undo" 2>/dev/null || exit 0
+echo elapsed >"$state/timer"
+(FAKE_TIMER_RUNS_OUT_AT="" FAKE_SLOW_UNDO=1 /bin/bash "$state/rollback-command" >"$state/undo/output" 2>&1; echo "$?" >"$state/undo/ended") </dev/null >/dev/null 2>&1 9<&- &
+for _ in {1..20}; do [[ -e "$state/undo/begun" || -e "$state/undo/ended" ]] && break; sleep 0.05; done
+if [[ -n "${FAKE_CALLER_WAITS:-}" ]]; then while [[ ! -e "$state/undo/ended" ]]; do sleep 0.05; done; fi
+`, state))
+	writeExecutable(t, fakeBin, "flock", hostFirewallFakeFlock)
 	writeExecutable(t, fakeBin, "nft", fmt.Sprintf(`#!/bin/bash
 state=%q
 echo "nft $*" >>%q
+timer-runs-out nft "$@"
+if [[ -n "${FAKE_SLOW_UNDO:-}" && "$2" == */rollback.nft ]]; then
+  cp "$2" "$state/undo/rules"
+  touch "$state/undo/begun"
+  sleep 1
+  set -- -f "$state/undo/rules"
+fi
 if [[ "$1" == "-c" ]]; then
   [[ -n "${FAKE_NFT_CHECK_FAIL:-}" && "$3" == *"/$FAKE_NFT_CHECK_FAIL" ]] && { echo "check failed" >&2; exit 1; }
   [[ -n "${FAKE_NFT_REFUSE_ALONE:-}" && -n "${FAKE_NAMESPACE:-}" && "$3" == *"/$FAKE_NFT_REFUSE_ALONE" ]] && exit 1
@@ -1607,6 +1642,8 @@ echo waiting >%q/timer
 	writeExecutable(t, fakeBin, "systemctl", fmt.Sprintf(`#!/bin/bash
 state=%q
 echo "systemctl $*" >>%q
+timer-runs-out systemctl "$@"
+[[ "$1" == "reload" && -n "${FAKE_SSHD_RELOAD_FAIL:-}" ]] && exit 1
 case "$1" in
   show)
     case "$3" in
@@ -1911,7 +1948,7 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 	if _, stderr, code := runHostFirewall(t, append(append([]string{}, env...), "REMOTE_ALPHA_HOST_FIREWALL_CONFIRM_WITHOUT_NEW_SSH=0"), "--confirm"); code != 1 || !strings.Contains(stderr, "SSH connection opened after --apply") {
 		t.Fatalf("confirm with CONFIRM_WITHOUT_NEW_SSH=0: exit %d: %s", code, stderr)
 	}
-	recordModes := map[string]os.FileMode{"candidate.nft": 0o600, "candidate-sshd.conf": 0o600, "rollback.nft": 0o600, "applied.listing": 0o644, "ssh-peers-at-apply": 0o644, "rollback.sh": 0o700}
+	recordModes := map[string]os.FileMode{"candidate.nft": 0o600, "candidate-sshd.conf": 0o600, "rollback.nft": 0o600, "applied.listing": 0o644, "ssh-peers-at-apply": 0o644, "rollback.sh": 0o700, "turn.lock": 0o644}
 	savedRecords := map[string]string{}
 	for name := range recordModes {
 		savedRecords[name] = mustRead(t, filepath.Join(runDir, name))
@@ -1943,7 +1980,7 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 		writeFile(t, filepath.Join(state, "timer"), []byte("waiting\n"), 0o644)
 	}
 	for _, tc := range []struct{ name, envExtra, want string }{
-		{"tables", "", "the loaded tables changed since --apply (or the rollback already ran); restored the state from before --apply. Nothing was installed"},
+		{"tables", "", "the loaded tables changed since --apply; restored the state from before --apply. Nothing was installed"},
 		{"dropin", "", "the sshd drop-in changed since --apply or sshd no longer does what it says; restored the state from before --apply. Nothing was installed"},
 		{"sshd", "FAKE_SSHD_WRONG_FOR=" + sshdConfig, "the sshd drop-in changed since --apply or sshd no longer does what it says; restored the state from before --apply. Nothing was installed"},
 	} {
@@ -2557,6 +2594,115 @@ func TestRemoteAlphaHostFirewallRollbackStopsTheRollbackTimer(t *testing.T) {
 		"systemctl stop es-host-firewall-rollback.timer")
 	if got := strings.TrimSpace(readIfExists(filepath.Join(state, "timer"))); got != "dead" {
 		t.Fatalf("--rollback must stop the rollback timer, got %q", got)
+	}
+}
+
+// The timer can run out at the very moment when --confirm, an --apply that undoes
+// itself or --rollback works on the same rules and files. One of the two goes
+// first, and the other finds nothing left to do.
+func TestRemoteAlphaHostFirewallEndsAnApplyOnce(t *testing.T) {
+	t.Parallel()
+	const stop, listing = "systemctl stop es-host-firewall-rollback.timer", "nft -s list table inet es_host_firewall"
+	for _, tc := range []struct {
+		name, mode, at, extra string
+		code                  int
+		said, left            string
+		undone                int
+	}{
+		{"the undo step goes before --confirm", "--confirm", stop, "", 1,
+			"error: the rollback timer has just undone --apply, or another run of this script has ended it; nothing was installed. Run --status\n", "earlier", 1},
+		{"--confirm goes first", "--confirm", "systemctl daemon-reload", "", 0, "RESULT: confirmed\n", "new", 0},
+		{"--rollback goes second", "--rollback", stop, "", 0, "RESULT: removed (", "nothing", 1},
+		{"an --apply that fails finds itself undone", "--apply", stop, "FAKE_SSHD_RELOAD_FAIL=1", 1,
+			"error: sshd did not reload; restored the state from before --apply\n", "earlier", 1},
+		{"the timer runs out within --apply", "--apply", listing, "FAKE_CALLER_WAITS=1", 1,
+			"error: the rollback timer ran out before --apply ended; restored the state from before --apply. Run --apply again\n", "earlier", 2},
+		{"it takes the first tables away while --apply reads them", "first --apply", listing, "FAKE_CALLER_WAITS=1", 1,
+			"error: the loaded tables went away before --apply ended, as when the rollback timer runs out; restored the state from before --apply. Run --apply again\n", "nothing", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			earlier, state, ruleset, _ := confirmedHostFirewallFakes(t)
+			env := hostFirewallEnvWith(earlier, "REMOTE_ALPHA_HOST_FIREWALL_SERVICE_CALLERS=10.0.0.31/32", "REMOTE_ALPHA_HOST_FIREWALL_SSH_PASSWORD_SOURCES=10.0.0.29/32")
+			mode, first := strings.CutPrefix(tc.mode, "first ")
+			if first {
+				hostFirewallRun(t, env, "--rollback")
+				if err := os.MkdirAll(hostFirewallEnvValue(t, env, "REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR"), 0o700); err != nil { // the stand-in for install makes none
+					t.Fatal(err)
+				}
+			}
+			if mode == "--apply" {
+				// Only the timer of the --apply below may run out.
+				if err := os.Remove(filepath.Join(state, "rollback-command")); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				hostFirewallRun(t, env, "--apply")
+				writeFile(t, filepath.Join(state, "established"), []byte("0 0 10.0.0.10:22 10.0.0.30:50000\n0 0 10.0.0.10:22 10.0.0.30:50010\n0 0 10.0.0.10:22 10.0.0.30:50020\n"), 0o644)
+			}
+			before := readCalls(t, state)
+			now := hostFirewallEnvWith(env, "FAKE_TIMER_RUNS_OUT_AT="+tc.at)
+			if tc.extra != "" {
+				now = hostFirewallEnvWith(now, tc.extra)
+			}
+			stdout, stderr, code := runHostFirewall(t, now, mode)
+			if code != tc.code || !strings.Contains(stdout+stderr, tc.said) {
+				t.Errorf("%s: exit %d\n%s%s", tc.mode, code, stdout, stderr)
+			}
+			for ended := time.Now().Add(30 * time.Second); readIfExists(filepath.Join(state, "undo", "ended")) == "<missing>"; time.Sleep(20 * time.Millisecond) {
+				if time.Now().After(ended) {
+					t.Fatalf("the undo step did not end:\n%s", readIfExists(filepath.Join(state, "undo", "output")))
+				}
+			}
+			if got := strings.Count(strings.TrimPrefix(readCalls(t, state), before), "nft -f "+filepath.Join(hostFirewallEnvValue(t, env, "REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR"), "rollback.nft")+"\n"); got != tc.undone {
+				t.Errorf("the earlier rules were loaded %d times, want %d", got, tc.undone)
+			}
+			if tc.left == "nothing" {
+				for _, path := range []string{filepath.Join(state, "loaded"), ruleset, hostFirewallEnvValue(t, env, "REMOTE_ALPHA_HOST_FIREWALL_SSHD_DROP_IN"), hostFirewallEnvValue(t, env, "FAKE_UNIT_PATH")} {
+					if _, err := os.Stat(path); !os.IsNotExist(err) {
+						t.Errorf("%s is there again: %v", path, err)
+					}
+				}
+				return
+			}
+			settings := map[string][]string{"earlier": earlier, "new": env}[tc.left]
+			if stdout, stderr, code := runHostFirewall(t, settings, "--status"); code != 0 || !strings.Contains(stdout, "current settings: render the installed ruleset\n") {
+				t.Errorf("--status with the %s settings: exit %d\n%s%s", tc.left, code, stdout, stderr)
+			}
+		})
+	}
+}
+
+// Without the lock or the marker the undo step would do nothing, so --apply loads
+// no rules then. And nobody goes on beside another one who does not end.
+func TestRemoteAlphaHostFirewallChangesNothingOutOfTurn(t *testing.T) {
+	t.Parallel()
+	env, state, _, _ := appliedHostFirewallFakes(t)
+	runDir := hostFirewallEnvValue(t, env, "REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR")
+	late := " has not ended after 60 seconds (see systemctl status es-host-firewall-rollback.service); nothing was "
+	for _, tc := range []struct{ mode, said string }{{"--confirm", late + "installed\n"}, {"--rollback", late + "removed\n"}} {
+		before := readCalls(t, state)
+		stdout, stderr, code := runHostFirewall(t, hostFirewallEnvWith(env, "FAKE_FLOCK_FAIL=1"), tc.mode)
+		if code != 1 || !strings.HasSuffix(stderr, tc.said) {
+			t.Errorf("%s: exit %d\n%s%s", tc.mode, code, stdout, stderr)
+		}
+		assertContainsNone(t, tc.mode, strings.TrimPrefix(readCalls(t, state), before), "nft -f", "systemctl restart", "systemctl disable", "systemctl daemon-reload", "install -d")
+		writeFile(t, filepath.Join(state, "timer"), []byte("waiting\n"), 0o644)
+	}
+	hostFirewallRun(t, env, "--rollback")
+	for _, name := range []string{"turn.lock", "unconfirmed"} {
+		if err := os.MkdirAll(filepath.Join(runDir, name, "taken"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		before := readCalls(t, state)
+		stdout, stderr, code := runHostFirewall(t, env, "--apply")
+		if code == 0 || name == "turn.lock" && !strings.HasSuffix(stderr, "error: could not write under "+runDir+"; nothing was changed\n") {
+			t.Errorf("--apply with a folder in the place of %s: exit %d\n%s%s", name, code, stdout, stderr)
+		}
+		assertContainsNone(t, "--apply that cannot be undone", strings.TrimPrefix(readCalls(t, state), before), "nft -f", "systemd-run")
+		if err := os.RemoveAll(runDir); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -3957,10 +4103,10 @@ func TestRemoteAlphaHostFirewallRealKernelLoads(t *testing.T) {
 	for _, round := range []struct{ name, script string }{
 		{"the rules were loaded", `nft -f "$1"`},
 		{"the rules were loaded, with another program's chains between", `nft -f "$1" && nft -f "$2"`},
-		{"the undo step brought the rules of an earlier version back", `nft -f "$1" && nft -f "$2" && sh "$3"`},
+		{"the undo step brought the rules of an earlier version back", `nft -f "$1" && nft -f "$2" && : >"$4" && sh "$3"`}, // with its marker, or it does nothing
 	} {
 		script := `end=$(($(date +%s) + 4)); while [ $(date +%s) -lt $end ]; do ` + round.script + ` || exit; done`
-		for i, n := range arrived("5", script, filepath.Join(root, "run", "rollback.sh")) {
+		for i, n := range arrived("5", script, filepath.Join(root, "run", "rollback.sh"), filepath.Join(root, "run", "unconfirmed")) {
 			if n != 0 {
 				t.Errorf("%d packets went from %s while %s", n, paths[i].name, round.name)
 			}
@@ -4198,13 +4344,13 @@ func TestRemoteAlphaHostFirewallDocsContract(t *testing.T) {
 		"A connection to the box that opens in that time goes on afterwards, until one side ends it. So does one into a container from a public address. What one from a private address sends still arrives there, but no answer gets back to it",
 		"the rules stay away after a restart of `nftables.service` while this unit is not active (somebody stopped it, or its last start failed), while it is one that an earlier version installed, while the installed ruleset is missing, empty or one that nft refuses, and before the first `--confirm`. They also stay away after a stop of that service, and after a start of it while it does not run when its file begins with `flush ruleset`. `--status` names each of these and the next step, and does not exit with 0",
 		"they can stay away, too, when `nftables.service` is reloaded while this unit is still loading them, for example right after a restart or another reload: systemd may then not pass the reload on. Then the tables are missing until `systemctl restart es-host-firewall.service`. `--status` says so afterwards, not before.",
-		"the undo timer can run out at the very moment of `--confirm`. When the box is slow just then, the undo step goes on beside it, and `--confirm` can say `RESULT: confirmed` although the tables or the sshd drop-in are gone, or although a copy of the earlier rules is left, which goes on refusing what they refuse. So confirm well before the time that `--apply` names, and run `--status` afterwards: it does not exit with 0 in any of these cases",
 		"`--status` and `--plan` judge the next start of this unit by what systemd has loaded of it and by whether nft accepts the installed file now on a host without tables (they ask in a network namespace of its own). They do not see a change to the unit, in its file or beside it, that changes what it runs or when, or a unit file that systemd has not read yet. Nor do they compare the rules in the file with the loaded ones: one that somebody edited into other rules that nft accepts shows only as \"current settings: do not render the installed ruleset\", which a change of the settings and a newer version of this script cause too, and the next start loads it",
 		"one loads the rules again and again while the LAN and a container send what the firewall refuses, of which nothing may arrive, also with another program's chains at the same place and when the undo step brings lists back",
 		"input, default drop, at priority `filter - 10`",
 		"from container interfaces (`CONTAINER_INTERFACES`, default `docker0 br-* nomad`): only `VAULT_ADDRESS:VAULT_PORT` (default `172.17.0.1:8200`)",
 		"no new connection into a container is forwarded, published ports (Docker DNAT) included",
 		"containers cannot reach each other at layer 2, whatever the `br_netfilter` state: no frame passes from one bridge port to another (IPv4 whatever its addresses, IPv6, VLAN-tagged frames, ARP)",
+		"Only one at a time ends or undoes an `--apply`: `--confirm`, the undo step of the timer, an `--apply` that fails, or `--rollback`. Each holds the lock `turn.lock` beside the records until it has ended, and whoever comes second waits for it. So when the timer runs out at the very moment of `--confirm`, either everything is confirmed and the undo step does nothing, or `--apply` is undone, `--confirm` installs nothing and does not exit with 0. After a wait of 60 seconds `--confirm` and `--rollback` give up and change nothing. An `--apply` that takes so long that its own timer runs out undoes everything and says so.",
 		"`--apply` refuses while a bridge exists that is not a container interface",
 		"which loads the installed ruleset at boot and then fails unless both tables exist (`nft -f` succeeds on an empty file and loads nothing)",
 		"is written to a temporary file, flushed to disk, renamed into place, and its directory flushed, so a crash or power cut leaves the old file or the new one, never an empty one.",

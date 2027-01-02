@@ -388,7 +388,7 @@ remote_alpha_host_firewall_live_listing() {
   local table=${1:-${remote_alpha_host_firewall_table}} family
   for family in inet bridge; do
     if nft list table "${family}" "${table}" >/dev/null 2>&1; then
-      nft -s list table "${family}" "${table}"
+      nft -s list table "${family}" "${table}" || return 1
     fi
   done
 }
@@ -793,7 +793,9 @@ remote_alpha_host_firewall_write_rollback_script() {
   service="${REMOTE_ALPHA_HOST_FIREWALL_SSHD_SERVICE}"
   {
     printf '#!/bin/sh\n'
-    printf '# Restores the state from before es-host-firewall --apply.\n'
+    printf '# Restores the state from before es-host-firewall --apply, unless that was\n'
+    printf '# confirmed or undone already. Run it only with the lock turn.lock.\n'
+    printf "[ -e '%s' ] || exit 0\n" "$(remote_alpha_host_firewall_unconfirmed_marker)"
     printf '# A copy of the old rules refuses what they refuse while the tables are made anew.\n'
     printf "'%s' -f '%s'\n" "${nft_path}" "${run_dir}/rollback-copy.nft"
     printf "'%s' -f '%s'\n" "${nft_path}" "${run_dir}/rollback.nft"
@@ -809,10 +811,23 @@ remote_alpha_host_firewall_write_rollback_script() {
   chmod 0700 "${run_dir}/rollback.sh"
 }
 
+# Waits for the one that now ends or undoes an --apply, and holds the lock until
+# this program ends. Whoever comes second finds the marker gone.
+remote_alpha_host_firewall_take_turn() {
+  exec 9<"${REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR}/turn.lock" && flock -w 60 9
+}
+
+# Undoes an --apply that fails, unless the undo step of its timer did it.
+remote_alpha_host_firewall_undo_apply() {
+  systemctl stop "${remote_alpha_host_firewall_rollback_unit}.timer" >/dev/null 2>&1 || true
+  remote_alpha_host_firewall_take_turn || true
+  /bin/sh "${REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR}/rollback.sh" || true
+}
+
 remote_alpha_host_firewall_apply() {
   local run_dir candidate rollback applied peers at work sshd_candidate
   remote_alpha_host_firewall_require_root || return 1
-  remote_alpha_host_firewall_require_commands nft ip ss systemctl systemd-run python3 sha256sum install sshd sync unshare || return 1
+  remote_alpha_host_firewall_require_commands nft ip ss systemctl systemd-run python3 sha256sum install sshd sync unshare flock || return 1
   run_dir="${REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR}"
   candidate="${run_dir}/candidate.nft"
   sshd_candidate="${run_dir}/candidate-sshd.conf"
@@ -862,15 +877,19 @@ remote_alpha_host_firewall_apply() {
   remote_alpha_host_firewall_ssh_connections | remote_alpha_host_firewall_py ssh-peer-list >"${peers}"
 
   # The marker outlives a reboot that also ends the timer (see
-  # remote_alpha_host_firewall_unconfirmed_leftover).
-  date -u +%Y-%m-%dT%H:%M:%SZ >"$(remote_alpha_host_firewall_unconfirmed_marker)"
+  # remote_alpha_host_firewall_unconfirmed_leftover). Without it or the lock the
+  # undo step would do nothing.
+  if ! { : >"${run_dir}/turn.lock" && date -u +%Y-%m-%dT%H:%M:%SZ >"$(remote_alpha_host_firewall_unconfirmed_marker)"; }; then
+    remote_alpha_host_firewall_die "could not write under ${run_dir}; nothing was changed"
+    return 1
+  fi
   # Arm the rollback before loading, so a lockout can never outlive the timer.
   systemctl reset-failed "${remote_alpha_host_firewall_rollback_unit}.service" "${remote_alpha_host_firewall_rollback_unit}.timer" >/dev/null 2>&1 || true
   if ! systemd-run --quiet --collect --unit="${remote_alpha_host_firewall_rollback_unit}" \
     --description="Roll back an unconfirmed es-host-firewall apply" \
     --on-active="${REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS}s" \
     --timer-property=AccuracySec=1s \
-    /bin/sh "${run_dir}/rollback.sh"; then
+    "$(command -v flock)" "${run_dir}/turn.lock" /bin/sh "${run_dir}/rollback.sh"; then
     rm -f "$(remote_alpha_host_firewall_unconfirmed_marker)"
     remote_alpha_host_firewall_die "could not arm the rollback timer; nothing was changed"
     return 1
@@ -887,30 +906,40 @@ remote_alpha_host_firewall_apply() {
     remote_alpha_host_firewall_die "nft refused the ruleset; the transaction changed nothing"
     return 1
   fi
-  remote_alpha_host_firewall_live_listing >"${applied}"
+  # The timer can run out between two looks at the tables.
+  if ! remote_alpha_host_firewall_live_listing >"${applied}"; then
+    remote_alpha_host_firewall_undo_apply
+    remote_alpha_host_firewall_die "the loaded tables went away before --apply ended, as when the rollback timer runs out; restored the state from before --apply. Run --apply again"
+    return 1
+  fi
 
   # The sshd drop-in: install, check what sshd would now do, then reload.
   # Existing SSH sessions are not affected by a reload.
   if ! remote_alpha_host_firewall_install_file "${sshd_candidate}" "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_DROP_IN}"; then
-    systemctl stop "${remote_alpha_host_firewall_rollback_unit}.timer" >/dev/null 2>&1 || true
-    /bin/sh "${run_dir}/rollback.sh" || true
+    remote_alpha_host_firewall_undo_apply
     remote_alpha_host_firewall_die "could not install the sshd drop-in; restored the state from before --apply"
     return 1
   fi
   printf 'sshd with the drop-in installed:\n'
   if ! remote_alpha_host_firewall_sshd_check "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_CONFIG}" >"${run_dir}/sshd-check.out"; then
     sed 's/^/  /' "${run_dir}/sshd-check.out"
-    systemctl stop "${remote_alpha_host_firewall_rollback_unit}.timer" >/dev/null 2>&1 || true
-    /bin/sh "${run_dir}/rollback.sh" || true
+    remote_alpha_host_firewall_undo_apply
     remote_alpha_host_firewall_die "sshd does not do what the drop-in says; restored the state from before --apply"
     return 1
   fi
   sed 's/^/  /' "${run_dir}/sshd-check.out"
   rm -f "${run_dir}/sshd-check.out"
   if ! remote_alpha_host_firewall_sshd_reload; then
-    systemctl stop "${remote_alpha_host_firewall_rollback_unit}.timer" >/dev/null 2>&1 || true
-    /bin/sh "${run_dir}/rollback.sh" || true
+    remote_alpha_host_firewall_undo_apply
     remote_alpha_host_firewall_die "sshd did not reload; restored the state from before --apply"
+    return 1
+  fi
+  if ! remote_alpha_host_firewall_rollback_pending; then
+    # The undo step came before the last changes: undo those, too.
+    remote_alpha_host_firewall_take_turn || true
+    date -u +%Y-%m-%dT%H:%M:%SZ >"$(remote_alpha_host_firewall_unconfirmed_marker)"
+    remote_alpha_host_firewall_undo_apply
+    remote_alpha_host_firewall_die "the rollback timer ran out before --apply ended; restored the state from before --apply. Run --apply again"
     return 1
   fi
   at=$(date -u -d "+${REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS} seconds" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "in ${REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS} s")
@@ -944,7 +973,7 @@ remote_alpha_host_firewall_install_file() {
 remote_alpha_host_firewall_confirm() {
   local run_dir candidate rollback applied peers rendered work ruleset_path listing_path backup_dir nft_path sshd_candidate
   remote_alpha_host_firewall_require_root || return 1
-  remote_alpha_host_firewall_require_commands nft ss systemctl python3 install sshd sync || return 1
+  remote_alpha_host_firewall_require_commands nft ss systemctl python3 install sshd sync flock || return 1
   run_dir="${REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR}"
   candidate="${run_dir}/candidate.nft"
   sshd_candidate="${run_dir}/candidate-sshd.conf"
@@ -960,7 +989,7 @@ remote_alpha_host_firewall_confirm() {
     return 1
   fi
   if [[ ! -f "${candidate}" || ! -f "${rollback}" || ! -f "${applied}" || ! -f "${peers}" \
-    || ! -f "${sshd_candidate}" || ! -f "${run_dir}/rollback.sh" ]]; then
+    || ! -f "${sshd_candidate}" || ! -f "${run_dir}/rollback.sh" || ! -f "${run_dir}/turn.lock" ]]; then
     remote_alpha_host_firewall_die "the apply records under ${run_dir} are missing; nothing was changed"
     return 1
   fi
@@ -980,18 +1009,29 @@ remote_alpha_host_firewall_confirm() {
     return 1
   fi
 
-  # Stop the timer first, so it cannot fire half way through the install.
-  # From here on a failure restores the previous rules itself.
+  # Stop the timer first, so it cannot fire half way through the install. Its
+  # undo step may have started just before: then wait for it, and nothing is left
+  # to confirm. From here on a failure restores the previous rules itself.
   systemctl stop "${remote_alpha_host_firewall_rollback_unit}.timer" >/dev/null 2>&1 || true
   if remote_alpha_host_firewall_rollback_pending; then
     rm -rf "${work}"
     remote_alpha_host_firewall_die "could not stop the rollback timer; it will restore the previous rules. Nothing was installed"
     return 1
   fi
+  if ! remote_alpha_host_firewall_take_turn; then
+    rm -rf "${work}"
+    remote_alpha_host_firewall_die "the undo step of --apply or another run of this script has not ended after 60 seconds (see systemctl status ${remote_alpha_host_firewall_rollback_unit}.service); nothing was installed"
+    return 1
+  fi
+  if [[ ! -f "$(remote_alpha_host_firewall_unconfirmed_marker)" ]]; then
+    rm -rf "${work}"
+    remote_alpha_host_firewall_die "the rollback timer has just undone --apply, or another run of this script has ended it; nothing was installed. Run --status"
+    return 1
+  fi
   if ! remote_alpha_host_firewall_live_listing | cmp -s - "${applied}"; then
     /bin/sh "${run_dir}/rollback.sh" || true
     rm -rf "${work}"
-    remote_alpha_host_firewall_die "the loaded tables changed since --apply (or the rollback already ran); restored the state from before --apply. Nothing was installed"
+    remote_alpha_host_firewall_die "the loaded tables changed since --apply; restored the state from before --apply. Nothing was installed"
     return 1
   fi
   if ! cmp -s "${sshd_candidate}" "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_DROP_IN}" \
@@ -1183,11 +1223,15 @@ remote_alpha_host_firewall_status() {
 remote_alpha_host_firewall_rollback() {
   local ruleset_path listing_path work
   remote_alpha_host_firewall_require_root || return 1
-  remote_alpha_host_firewall_require_commands nft systemctl || return 1
+  remote_alpha_host_firewall_require_commands nft systemctl flock || return 1
   ruleset_path=$(remote_alpha_host_firewall_ruleset_path)
   listing_path=$(remote_alpha_host_firewall_listing_path)
   printf 'Remote Alpha host firewall: rollback (remove)\n'
   systemctl stop "${remote_alpha_host_firewall_rollback_unit}.timer" >/dev/null 2>&1 || true
+  if [[ -f "${REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR}/turn.lock" ]] && ! remote_alpha_host_firewall_take_turn; then
+    remote_alpha_host_firewall_die "the undo step of --apply or another run of this script has not ended after 60 seconds (see systemctl status ${remote_alpha_host_firewall_rollback_unit}.service); nothing was removed"
+    return 1
+  fi
   if [[ -f "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}" ]]; then
     systemctl disable --quiet "${remote_alpha_host_firewall_unit}" >/dev/null 2>&1 || true
     rm -f "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}"
