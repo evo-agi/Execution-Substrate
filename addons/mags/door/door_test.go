@@ -1049,6 +1049,8 @@ func TestACheckThatPanicsKeepsNoPlace(t *testing.T) {
 			t.Fatal("no panic")
 		}
 	}
+	f.doors.checks.mu.Lock()
+	defer f.doors.checks.mu.Unlock()
 	if got, runs := len(f.doors.checks.all), len(f.doors.checks.runs); got != 0 || runs != 0 {
 		t.Errorf("%d places are taken, by %d runs", got, runs)
 	}
