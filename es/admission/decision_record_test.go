@@ -201,11 +201,12 @@ func (f *decisionFixture) entry(operation string, known int) controlstate.Decisi
 	}
 	if known >= knowsProfile {
 		// What a run gets whose request names no limits.
-		entry.RuntimeProfile = runtimeProfileDefaultStaticScript
-		entry.Limits = &controlstate.DecisionLimits{CPUMHz: 10, MemoryMB: 128}
+		limits := agentTestProfileConfig()
+		entry.RuntimeProfile = runtimeProfileAgent
+		entry.Limits = &controlstate.DecisionLimits{CPUMHz: limits.MaxCPU, MemoryMB: limits.MaxMemoryMB, TimeoutSeconds: limits.MaxTimeoutSeconds}
 	}
 	if known >= knowsLane {
-		entry.EgressLane = "unrestricted"
+		entry.EgressLane = testLane
 	}
 	return entry
 }
@@ -313,6 +314,16 @@ func TestEveryRefusalIsRecordedWithWhatESKnewWhenItStopped(t *testing.T) {
 		{"a staging folder ES cannot use", submit, func(f *decisionFixture) {
 			f.service.cfg.Execution.StagingRootDir = filepath.Join(f.stagingRoot, "missing")
 		}, knowsMountPublisher, "execution", http.StatusInternalServerError, codeSubmissionFailed, "derive execution platform state owner failed"},
+		{"a lane that is not in place", submit, func(f *decisionFixture) {
+			f.service.laneState = &testLaneState{err: errors.New("the host's own words")}
+		}, knowsMountPublisher, "execution", http.StatusServiceUnavailable, codeEgressLaneUnavailable, "egress lane example-lane is not in place"},
+		{"an add-on that is not ready", submit, func(f *decisionFixture) {
+			server := newTestAddonServer(f.t)
+			server.ready.Store(false)
+			lane := testAddonLaneConfig()
+			lane.Name = testLane
+			useLanes(f.t, f.service, testLane, []esconfig.EgressLaneConfig{lane}, server.settings)
+		}, knowsMountPublisher, "execution", http.StatusServiceUnavailable, codeAddonUnavailable, "add-on example is not ready"},
 		{"a Nomad that does not know ES's token", submit, func(f *decisionFixture) {
 			f.onNomad("/v1/acl/token/self", func(request *http.Request, _ http.RoundTripper) (*http.Response, error) {
 				return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{}, Body: http.NoBody, Request: request}, nil
@@ -1079,15 +1090,15 @@ func TestNoArtifactTypeKeepsADecisionOutOfTheRecord(t *testing.T) {
 				f := newDecisionFixture(t)
 				artifact, signed := signedStaticScriptFixture(t)
 				artifact.publicKey, artifact.privateKey = f.artifact.publicKey, f.artifact.privateKey
-				f.artifact = artifact.withType(t, artifactType)
+				f.artifact = artifact.withNetworkAccess(t).withType(t, artifactType)
 				f.service.arsClient = newResolvedPlanDependencyClient(t, newSignedPayloadHandler(t, f.artifact, signed))
 				f.request = f.artifact.prepareRequest()
 				f.request.Mode = ExecutionModeAsync
 				_, refusal := f.run(operation)
-				// No workload grant names the other type, and the artifact asks
-				// for network access.
-				assertAdmissionError(t, refusal, http.StatusForbidden, codeNetworkAccessNotGranted)
-				want := refusedAt(f.entry(operation, knowsProfile), "network_grant", refusal.Status, refusal.Code, refusal.Message)
+				// The artifact asks for the network, and the agent profile, the
+				// only one that may have it, takes no other type.
+				assertAdmissionError(t, refusal, http.StatusBadRequest, codeUnsupportedRuntimeProfile)
+				want := refusedAt(f.entry(operation, knowsMounts), "network_grant", refusal.Status, refusal.Code, refusal.Message)
 				want.Artifact.Type = recorded
 				requireEntries(t, f.record, want)
 			}
@@ -1224,7 +1235,7 @@ func longestSignerKeyID(t *testing.T) string {
 			SignerKeyID:        keyID,
 			ArtifactType:       "static-script",
 			RuntimeProfile:     esconfig.WorkloadGrantRuntimeProfileDefault,
-		}}}.Validate("grants")
+		}}}.Validate("grants", nil)
 	}
 	longest := strings.Repeat("k", 256)
 	if err := validate(longest); err != nil {

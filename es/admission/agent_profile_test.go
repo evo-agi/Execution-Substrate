@@ -131,10 +131,6 @@ func TestAgentProfileIsRefusedWhereItDoesNotApply(t *testing.T) {
 			&Error{Status: http.StatusBadRequest, Code: "unsupported_runtime_profile", Message: "runtime profile agent/v1 is not enabled"}},
 		{"another artifact type", enabled, preparedArtifact{manifest: Manifest{ArtifactType: "workspace-archive"}}, 0,
 			&Error{Status: http.StatusBadRequest, Code: "unsupported_runtime_profile", Message: "runtime profile agent/v1 requires static-script artifacts"}},
-		{"a signed request for the network", enabled, preparedArtifact{manifest: Manifest{ArtifactType: "static-script"}, networkAccess: true}, 0,
-			&Error{Status: http.StatusForbidden, Code: "network_access_not_granted", Message: "network access not granted by admission policy"}},
-		{"a signed request for the network, and too much time", enabled, preparedArtifact{manifest: Manifest{ArtifactType: "static-script"}, networkAccess: true}, 901,
-			&Error{Status: http.StatusForbidden, Code: "network_access_not_granted", Message: "network access not granted by admission policy"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := esconfig.ExecutionConfig{BaseImage: "alpine:3.20"}
@@ -167,8 +163,9 @@ func newAgentRun(t *testing.T, networkAccess bool) *agentRun {
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
 	fixture = fixture.withPayload(t, payload)
-	fixture.evidence.Claims.Admission.Execution.Access.NetworkAccess = networkAccess
-	resignPreparedArtifactFixture(t, &fixture)
+	if networkAccess {
+		fixture = fixture.withNetworkAccess(t)
+	}
 	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
 	service.cfg.Execution.RuntimeProfiles.Agent = agentTestProfileConfig()
 
@@ -476,18 +473,7 @@ func TestAgentProfileRefusalsOnPrepareAndSubmit(t *testing.T) {
 		{"over the time limit", false, func(run *agentRun) { run.request.TimeoutSeconds = 901 }, http.StatusForbidden, "resource_limit_exceeded"},
 		{"over the memory limit", false, func(run *agentRun) { run.request.Resources = &ExecutionResources{CPU: 100, MemoryMB: 2049} }, http.StatusForbidden, "resource_limit_exceeded"},
 		{"not enabled", false, func(run *agentRun) { run.service.cfg.Execution.RuntimeProfiles.Agent.Enabled = false }, http.StatusBadRequest, "unsupported_runtime_profile"},
-		{"a network without a grant", true, func(*agentRun) {}, http.StatusForbidden, "network_access_not_granted"},
-		// ES startup refuses such a rule (es/config). The run must be refused
-		// even in a configuration that got past it.
-		{"a network with a grant", true, func(run *agentRun) {
-			grants := *run.service.cfg.AdmissionPolicy.WorkloadGrants
-			rule := grants.Rules[0]
-			rule.ID, rule.RuntimeProfile = "agent-network", runtimeProfileAgent
-			grants.Rules = append(slices.Clone(grants.Rules), rule)
-			policy := *run.service.cfg.AdmissionPolicy
-			policy.WorkloadGrants = &grants
-			run.service.cfg.AdmissionPolicy = &policy
-		}, http.StatusForbidden, "network_access_not_granted"},
+		{"a network without a grant", true, func(run *agentRun) { run.service.cfg.AdmissionPolicy = nil }, http.StatusForbidden, "network_access_not_granted"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			run := newAgentRun(t, test.networkAccess)
@@ -503,26 +489,6 @@ func TestAgentProfileRefusalsOnPrepareAndSubmit(t *testing.T) {
 			}
 			assertDirectoryEmpty(t, run.stagingRoot)
 		})
-	}
-}
-
-// The network mode of a run without an identity does not depend on the
-// checks before it: the projection itself keeps such a run off the network.
-func TestRunWithoutAnIdentityIsNeverProjectedOntoANetwork(t *testing.T) {
-	for _, withoutIdentity := range []bool{true, false} {
-		plan := newResolvedExecutionPlan(resolvedPlanFacts{
-			networkAccess: true,
-			authority:     resolvedAuthorityPlan{withoutIdentity: withoutIdentity},
-			jobEnvelope:   defaultResolvedJobEnvelope(),
-		})
-		locator, err := resolveExecutionLocator("run-0123456789abcdef")
-		if err != nil {
-			t.Fatal(err)
-		}
-		run := newResolvedRunProjection(plan, hostMaterializationContext{}, grantCaller(testGrantCaller), locator)
-		if want := map[bool]string{true: "none", false: "bridge"}[withoutIdentity]; run.networkMode != want {
-			t.Errorf("without an identity = %t: network mode %q, want %q", withoutIdentity, run.networkMode, want)
-		}
 	}
 }
 

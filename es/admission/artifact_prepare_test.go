@@ -242,9 +242,6 @@ func newPreparedArtifactFixture(t *testing.T) preparedArtifactFixture {
 					Workload: evidence.ExecutionWorkload{
 						TargetPlatform: "docker",
 					},
-					Access: evidence.ExecutionAccess{
-						NetworkAccess: true,
-					},
 				},
 			},
 		},
@@ -321,6 +318,20 @@ func (f preparedArtifactFixture) resealed(t *testing.T) preparedArtifactFixture 
 	return f
 }
 
+// withNetworkAccess returns a copy of the fixture whose signed evidence asks for
+// the network. Only a run on the agent profile may have one, so the request of
+// such a fixture (prepareRequest) names that profile, and its test service
+// (newAdmissionTestService) has the profile and puts the run on testLane.
+func (f preparedArtifactFixture) withNetworkAccess(t *testing.T) preparedArtifactFixture {
+	t.Helper()
+	f.evidence.Claims.Admission.Execution.Access.NetworkAccess = true
+	return f.resealed(t)
+}
+
+func (f preparedArtifactFixture) wantsNetwork() bool {
+	return f.evidence.Claims.Admission.Execution.Access.NetworkAccess
+}
+
 func (f preparedArtifactFixture) service() Service {
 	return Service{
 		provenanceVerifier: &ed25519Verifier{
@@ -332,6 +343,10 @@ func (f preparedArtifactFixture) service() Service {
 }
 
 func (f preparedArtifactFixture) prepareRequest() PrepareRequest {
+	var annotations map[string]string
+	if f.wantsNetwork() {
+		annotations = agentProfileAnnotation()
+	}
 	return PrepareRequest{
 		SchemaVersion: "v1",
 		Invocation: ArtifactInvocation{
@@ -342,6 +357,7 @@ func (f preparedArtifactFixture) prepareRequest() PrepareRequest {
 			Env: map[string]string{
 				"APP_MODE": "test",
 			},
+			Annotations: annotations,
 		},
 	}
 }

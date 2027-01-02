@@ -722,7 +722,7 @@ func TestResolvedSubmitLegacyEquivalenceDefaultProfileJob(t *testing.T) {
 		runtimeCommand: newResolvedRuntimeCommand([]string{"--flag"}, 17),
 		runtimeImage:   "alpine:3.20",
 		environment:    map[string]string{"EXEC_RUN_ID": "run-0123456789abcdef"},
-		networkMode:    "bridge",
+		networkMode:    "example-network",
 		resources:      resolvedTaskResources{cpu: defaultSubmitCPU, memoryMB: defaultSubmitMemoryMB},
 		runtimeMountInputs: resolvedRuntimeMountInputs{
 			identityTmpfsSize: cfg.Execution.EffectiveRuntimeIdentityTmpfsSize(),
@@ -769,7 +769,7 @@ func TestResolvedSubmitLegacyEquivalenceDefaultProfileJob(t *testing.T) {
 	if !ok {
 		t.Fatal("expected task config map")
 	}
-	if config["network_mode"] != "bridge" {
+	if config["network_mode"] != "example-network" {
 		t.Fatal("expected network access to select bridge mode")
 	}
 	if config["command"] != executionRuntimeSupportPath {
@@ -808,7 +808,7 @@ func TestResolvedSubmitLegacyEquivalenceUsesSelectedRuntimeProfileImage(t *testi
 		runtimeCommand: newResolvedRuntimeCommand(nil, 0),
 		runtimeImage:   "example.internal/selected-profile:test",
 		environment:    map[string]string{"SELECTED": "yes"},
-		networkMode:    "bridge",
+		networkMode:    "example-network",
 		resources:      resolvedTaskResources{cpu: defaultSubmitCPU, memoryMB: defaultSubmitMemoryMB},
 		runtimeMountInputs: resolvedRuntimeMountInputs{
 			identityTmpfsSize: cfg.Execution.EffectiveRuntimeIdentityTmpfsSize(),
@@ -832,7 +832,7 @@ func TestResolvedSubmitLegacyEquivalenceUsesSelectedRuntimeProfileImage(t *testi
 	if metadata[executionAuthorityMetadataRuntimeProfileKey] != "selected-profile/v1" || config["image"] != "example.internal/selected-profile:test" {
 		t.Fatal("job fixture lost the selected profile or image")
 	}
-	if task["Driver"] != "docker" || task["User"] != "0:0" || config["command"] != executionRuntimeSupportPath || config["privileged"] != false || config["network_mode"] != "bridge" {
+	if task["Driver"] != "docker" || task["User"] != "0:0" || config["command"] != executionRuntimeSupportPath || config["privileged"] != false || config["network_mode"] != "example-network" {
 		t.Fatal("job fixture changed runtime or security selection")
 	}
 	securityOptions := config["security_opt"].([]string)
@@ -882,7 +882,7 @@ func TestResolvedSubmitLegacyEquivalenceKeepsRawSPIREPathHelperPrivate(t *testin
 		runtimeCommand: newResolvedRuntimeCommand(nil, 0),
 		runtimeImage:   "alpine:3.20",
 		environment:    copyStringMap(env),
-		networkMode:    "bridge",
+		networkMode:    "example-network",
 		resources:      resolvedTaskResources{cpu: defaultSubmitCPU, memoryMB: defaultSubmitMemoryMB},
 		runtimeMountInputs: resolvedRuntimeMountInputs{
 			identityTmpfsSize: cfg.Execution.EffectiveRuntimeIdentityTmpfsSize(),

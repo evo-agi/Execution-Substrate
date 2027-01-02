@@ -518,10 +518,7 @@ func TestCallerMountNeedsATargetTheArtifactDeclares(t *testing.T) {
 // and the caller mounted.
 func TestCallerCannotPutItsOwnCodeIntoAGrantedNetworkRun(t *testing.T) {
 	base, payload := signedStaticScriptFixture(t)
-	fixture := base.withEnvironmentVariables(t, []string{})
-	if !fixture.evidence.Claims.Admission.Execution.Access.NetworkAccess {
-		t.Fatal("the attacked artifact must request the network")
-	}
+	fixture := base.withEnvironmentVariables(t, []string{}).withNetworkAccess(t)
 	mount, archive := callerDeclarationMount(t, fixture, "spiffe://execution.internal/user/mallory")
 	harness := callerDeclarationHarness{t: t, fixture: fixture, payload: payload, mount: &mount, archive: archive}
 	attack := map[string]string{

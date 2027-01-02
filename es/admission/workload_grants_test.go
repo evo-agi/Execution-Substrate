@@ -31,14 +31,14 @@ func testWorkloadGrantFacts() workloadGrantFacts {
 		},
 		caller:         grantCaller(testGrantCaller),
 		artifactType:   "static-script",
-		runtimeProfile: runtimeProfileDefaultStaticScript,
+		runtimeProfile: runtimeProfileAgent,
 		networkAccess:  true,
 	}
 }
 
 func testWorkloadGrants(egressLane string) workloadGrants {
 	return workloadGrants{rules: []workloadGrantRule{
-		{id: "other", match: [5]string{"spiffe://execution.internal/service/release-bot", "spiffe://execution.internal/service/release-bot", "ags-artifact-signer", "static-script", runtimeProfileDefaultStaticScript}, egressLane: esconfig.WorkloadEgressLaneUnrestricted},
+		{id: "other", match: [5]string{"spiffe://execution.internal/service/release-bot", "spiffe://execution.internal/service/release-bot", "ags-artifact-signer", "static-script", runtimeProfileAgent}, egressLane: testLane},
 		{id: "operator-default", match: testWorkloadGrantFacts().matchKey(), egressLane: egressLane},
 	}}
 }
@@ -55,18 +55,16 @@ func TestWorkloadGrantDecisionFollowsTheNetworkGrantPolicy(t *testing.T) {
 	if networkGrantPolicyID != "execution-substrate.admission.network-grant/v1" || codeNetworkAccessNotGranted != "network_access_not_granted" {
 		t.Fatalf("policy ID %q and reason code %q differ from the contract", networkGrantPolicyID, codeNetworkAccessNotGranted)
 	}
-	unrestricted := esconfig.WorkloadEgressLaneUnrestricted
-
 	t.Run("a matching rule with a lane gives the network", func(t *testing.T) {
-		decision, err := testWorkloadGrants(unrestricted).decide(testWorkloadGrantFacts())
-		if err != nil || decision != (workloadGrantDecision{ruleID: "operator-default", egressLane: unrestricted}) {
+		decision, err := testWorkloadGrants(testLane).decide(testWorkloadGrantFacts())
+		if err != nil || decision != (workloadGrantDecision{ruleID: "operator-default", egressLane: testLane}) {
 			t.Fatalf("decision = %+v, %+v", decision, err)
 		}
 	})
 	t.Run("a run that requests no network gets none, with or without a rule", func(t *testing.T) {
 		facts := testWorkloadGrantFacts()
 		facts.networkAccess = false
-		decision, err := testWorkloadGrants(unrestricted).decide(facts)
+		decision, err := testWorkloadGrants(testLane).decide(facts)
 		if err != nil || decision != (workloadGrantDecision{ruleID: "operator-default"}) {
 			t.Fatalf("decision with a rule = %+v, %+v", decision, err)
 		}
@@ -119,7 +117,7 @@ func TestWorkloadGrantDecisionFollowsTheNetworkGrantPolicy(t *testing.T) {
 		} {
 			facts := testWorkloadGrantFacts()
 			change(&facts)
-			if _, err := testWorkloadGrants(unrestricted).decide(facts); err == nil || err.Code != codeNetworkAccessNotGranted {
+			if _, err := testWorkloadGrants(testLane).decide(facts); err == nil || err.Code != codeNetworkAccessNotGranted {
 				t.Errorf("%s: decide = %+v, want a refusal", name, err)
 			}
 		}
@@ -138,11 +136,11 @@ func TestWorkloadGrantRuleKeysAgreeWithRunFacts(t *testing.T) {
 		SignerKeyID:        facts.evidence.signerKeyID,
 		ArtifactType:       facts.artifactType,
 		RuntimeProfile:     facts.runtimeProfile,
-		EgressLane:         esconfig.WorkloadEgressLaneUnrestricted,
+		EgressLane:         testLane,
 	}
 	cfg := &esconfig.AdmissionPolicyConfig{WorkloadGrants: &esconfig.WorkloadGrantsConfig{Rules: []esconfig.WorkloadGrantRuleConfig{rule}}}
 	decision, err := workloadGrantsFromConfig(cfg).decide(facts)
-	if err != nil || decision.ruleID != "operator-default" || decision.egressLane != esconfig.WorkloadEgressLaneUnrestricted {
+	if err != nil || decision.ruleID != "operator-default" || decision.egressLane != testLane {
 		t.Fatalf("decision = %+v, %+v", decision, err)
 	}
 	swapped := rule
@@ -241,13 +239,8 @@ func TestEveryRuntimeProfileTheGateResolvesHasAGrantDecision(t *testing.T) {
 					resolved, resolveErr := resolveExecutionRuntimeProfile(execution, req, artifact)
 					if resolveErr != nil {
 						// The gate refuses: no grant decision, and the
-						// grant step returns the gate's own answer. It is a 400,
-						// except for an agent run that asks for the network.
-						want := codeUnsupportedRuntimeProfile
-						if agentEnabled && network && artifactType == "static-script" && strings.TrimSpace(candidate) == runtimeProfileAgent {
-							want = codeNetworkAccessNotGranted
-						}
-						if grantErr == nil || *grantErr != *resolveErr || decision != (workloadGrantDecision{}) || resolveErr.Code != want {
+						// grant step returns the gate's own answer.
+						if grantErr == nil || *grantErr != *resolveErr || decision != (workloadGrantDecision{}) || resolveErr.Code != codeUnsupportedRuntimeProfile {
 							t.Errorf("profile %q (agent enabled=%t, %s, network=%t): grant decision %+v, %+v; gate %+v",
 								candidate, agentEnabled, artifactType, network, decision, grantErr, resolveErr)
 						}
@@ -270,7 +263,7 @@ func TestEveryRuntimeProfileTheGateResolvesHasAGrantDecision(t *testing.T) {
 					granted := &Service{cfg: esconfig.Config{Execution: execution}}
 					grantNetworkTo(&granted.cfg, publisher, signer, artifactType)
 					granted.cfg.AdmissionPolicy.WorkloadGrants.Rules[0].RuntimeProfile = resolved.name
-					if decision, err := granted.decideWorkloadGrants(testCallerContext(), req, artifact); err != nil || decision.egressLane != esconfig.WorkloadEgressLaneUnrestricted {
+					if decision, err := granted.decideWorkloadGrants(testCallerContext(), req, artifact); err != nil || decision.egressLane != testLane {
 						t.Errorf("profile %q: a grant on the resolved name %q gave %+v, %+v", candidate, resolved.name, decision, err)
 					}
 				}
@@ -291,6 +284,7 @@ func TestEveryRuntimeProfileTheGateResolvesHasAGrantDecision(t *testing.T) {
 // profile selection ES refuses (audit 10, F5).
 func TestARequestTheRuntimeProfileGateRefusesGetsItsRefusalNotAGrantDenial(t *testing.T) {
 	fixture, payload := signedStaticScriptFixture(t)
+	fixture = fixture.withNetworkAccess(t)
 	granted := esconfig.Config{}
 	grantFixtureNetwork(&granted, fixture)
 	for name, grants := range map[string]*esconfig.WorkloadGrantsConfig{
@@ -347,20 +341,17 @@ func workloadGrantsTestService(t *testing.T, fixture preparedArtifactFixture, gr
 // does not serve another caller of the same artifact.
 func TestNetworkRunWithoutAGrantIsRefusedOnPrepareAndSubmitBeforeAnyEffect(t *testing.T) {
 	fixture, payload := signedStaticScriptFixture(t)
-	if !fixture.evidence.Claims.Admission.Execution.Access.NetworkAccess {
-		t.Fatal("the fixture's signed evidence does not request the network")
-	}
+	fixture = fixture.withNetworkAccess(t)
 	publisher := fixture.evidence.Claims.Package.Publication.Invoker.Principal
-	reaches := true
 	noLane := &esconfig.WorkloadGrantsConfig{
-		EgressLanes: []esconfig.WorkloadEgressLaneConfig{{Name: esconfig.WorkloadEgressLaneUnrestricted, ReachesWorkloadVault: &reaches}},
+		EgressLanes: []esconfig.EgressLaneConfig{testLaneConfig()},
 		Rules: []esconfig.WorkloadGrantRuleConfig{{
 			ID:                 "no-network",
 			PublisherPrincipal: publisher,
 			CallerPrincipal:    testGrantCaller,
 			SignerKeyID:        fixture.keyID,
 			ArtifactType:       "static-script",
-			RuntimeProfile:     runtimeProfileDefaultStaticScript,
+			RuntimeProfile:     runtimeProfileAgent,
 		}},
 	}
 	otherPublisher := esconfig.Config{}
@@ -425,6 +416,7 @@ func TestNetworkRunWithoutAGrantIsRefusedOnPrepareAndSubmitBeforeAnyEffect(t *te
 
 func TestNetworkRunWithAGrantIsAdmittedOnPrepareAndSubmit(t *testing.T) {
 	fixture, payload := signedStaticScriptFixture(t)
+	fixture = fixture.withNetworkAccess(t)
 	granted := esconfig.Config{}
 	grantFixtureNetwork(&granted, fixture)
 	service, stagingRoot, _ := workloadGrantsTestService(t, fixture, granted.AdmissionPolicy.WorkloadGrants)
@@ -458,7 +450,6 @@ func TestNetworkRunWithAGrantIsAdmittedOnPrepareAndSubmit(t *testing.T) {
 
 func TestRunWithoutNetworkNeedsNoGrant(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	fixture.evidence.Claims.Admission.Execution.Access.NetworkAccess = false
 	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
 		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
 	})
@@ -532,6 +523,7 @@ func TestWorkloadGrantCodeNamesNoSchedulerOrContainerTerm(t *testing.T) {
 // and EGS serves that list trimmed.
 func TestPaddedPublisherPrincipalAndSealKeyMatchTheGrantForTheTrimmedValues(t *testing.T) {
 	fixture, payload := signedStaticScriptFixture(t)
+	fixture = fixture.withNetworkAccess(t)
 	granted := esconfig.Config{}
 	grantFixtureNetwork(&granted, fixture)
 	principal := fixture.evidence.Claims.Package.Publication.Invoker.Principal
@@ -578,6 +570,7 @@ func TestPaddedPublisherPrincipalAndSealKeyMatchTheGrantForTheTrimmedValues(t *t
 func TestPublisherPrincipalReachesNoOutputOfARun(t *testing.T) {
 	const canary = "canary-7f3a9d"
 	fixture, payload := signedStaticScriptFixture(t)
+	fixture = fixture.withNetworkAccess(t)
 	fixture = fixture.withPublisher(t, "spiffe://execution.internal/operator/"+canary).resealed(t)
 	granted := esconfig.Config{}
 	grantFixtureNetwork(&granted, fixture)
@@ -677,18 +670,13 @@ func TestPrivateDeliveryMatchesGrantsOnTheCallerItIsBoundTo(t *testing.T) {
 		}
 	}
 
-	// End to end: the fixture's run requests the network and its grant names
-	// testGrantCaller. A synthetic replay bound to that caller is admitted; one
-	// bound to another caller is not, though its context names testGrantCaller.
-	for _, test := range []struct {
-		bound    string
-		admitted bool
-	}{
-		{testGrantCaller, true},
-		{releaseBot, false},
-	} {
+	// End to end: what admission decides about a synthetic replay, it decides for
+	// the bound caller, though the context names testGrantCaller.
+	for _, bound := range []string{testGrantCaller, releaseBot} {
 		service, raw, _, keys, image := privateReplayServiceFixture(t)
-		caller, err := newSyntheticCallerFact(test.bound)
+		seen := &callerRecordingPolicy{}
+		service.admissionPolicyEvaluator = seen
+		caller, err := newSyntheticCallerFact(bound)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -699,13 +687,29 @@ func TestPrivateDeliveryMatchesGrantsOnTheCallerItIsBoundTo(t *testing.T) {
 		custody, _ := openPrivateReplayTestCustody(t)
 		_, err = service.admitPrivateSyntheticReplay(testCallerContext(), custody, raw, caller, catalog, image)
 		_ = custody.Close()
-		if test.admitted && err != nil {
-			t.Fatalf("delivery bound to %s: %v", test.bound, err)
+		if err != nil {
+			t.Fatalf("delivery bound to %s: %v", bound, err)
 		}
-		if !test.admitted && err == nil {
-			t.Fatalf("delivery bound to %s got the network from a grant for %s", test.bound, testGrantCaller)
+		if len(seen.callers) == 0 {
+			t.Fatal("control: the replay met no admission policy")
+		}
+		for _, got := range seen.callers {
+			if got != bound {
+				t.Errorf("a delivery bound to %s was admitted as %q", bound, got)
+			}
 		}
 	}
+}
+
+// callerRecordingPolicy admits every run and notes for which caller.
+type callerRecordingPolicy struct {
+	payloadBlindAdmissionPolicy
+	callers []string
+}
+
+func (p *callerRecordingPolicy) Evaluate(ctx context.Context, facts AdmissionPolicyContext) AdmissionPolicyDecision {
+	p.callers = append(p.callers, AuthenticatedCallerPrincipal(ctx))
+	return p.payloadBlindAdmissionPolicy.Evaluate(ctx, facts)
 }
 
 // Section 5B: the grant policies run before the content policies, so a
@@ -719,9 +723,7 @@ func TestPrivateDeliveryMatchesGrantsOnTheCallerItIsBoundTo(t *testing.T) {
 func TestARunNoGrantNamesReachesNoContentPolicyWhateverItsRuntimeProfile(t *testing.T) {
 	const ungranted = "spiffe://execution.internal/user/mallory"
 	fixture, payload := signedStaticScriptFixture(t)
-	if !fixture.evidence.Claims.Admission.Execution.Access.NetworkAccess {
-		t.Fatal("control: the fixture no longer requests the network")
-	}
+	fixture = fixture.withNetworkAccess(t)
 	granted := esconfig.Config{}
 	grantFixtureNetwork(&granted, fixture) // names testGrantCaller only
 	const literal = "policy-fixture-ok"    // a text the fixture payload holds

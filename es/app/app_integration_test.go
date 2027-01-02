@@ -296,29 +296,13 @@ func TestPrepareAppliesConfiguredNamespaceIssuers(t *testing.T) {
 // when the one grant names only one of them.
 func TestPrepareGivesTheNetworkOnlyToTheCallerItsGrantNames(t *testing.T) {
 	const operator, other = "operator/local", "user/alice"
-	grantTo := func(caller string) func(string) *esconfig.AdmissionPolicyConfig {
-		return func(keyID string) *esconfig.AdmissionPolicyConfig {
-			reaches := true
-			return &esconfig.AdmissionPolicyConfig{WorkloadGrants: &esconfig.WorkloadGrantsConfig{
-				EgressLanes: []esconfig.WorkloadEgressLaneConfig{{Name: esconfig.WorkloadEgressLaneUnrestricted, ReachesWorkloadVault: &reaches}},
-				Rules: []esconfig.WorkloadGrantRuleConfig{{
-					ID:                 "one-caller",
-					PublisherPrincipal: "spiffe://execution.internal/" + operator,
-					CallerPrincipal:    "spiffe://execution.internal/" + caller,
-					SignerKeyID:        keyID,
-					ArtifactType:       "static-service",
-					RuntimeProfile:     esconfig.WorkloadGrantRuntimeProfileDefault,
-					EgressLane:         esconfig.WorkloadEgressLaneUnrestricted,
-				}},
-			}}
-		}
-	}
+
 	for _, granted := range []string{operator, other} {
 		t.Run("grant names "+granted, func(t *testing.T) {
 			stack := startStack(t, stackOptions{
 				AllowedExecutionCallerPrefixes: []string{operator, other},
 				NetworkAccess:                  true,
-				AdmissionPolicy:                grantTo(granted),
+				AdmissionPolicy:                laneGrant(granted),
 			})
 			for _, caller := range []string{operator, other} {
 				response := doJSONRequest(t, stack.es.Addr(), http.MethodPost, "/v1/executions:prepare", stack.fixture.clientTLSConfig(t, caller, false), buildPrepareRequestBody(t, stack))
@@ -352,29 +336,13 @@ func TestPrepareGivesTheNetworkOnlyToTheCallerItsGrantNames(t *testing.T) {
 func TestPrepareMatchesTheGrantOnTheCallersOwnIdentityNotTheAllowlistEntryThatAdmittedIt(t *testing.T) {
 	const entry = "operator/local"
 	callers := []string{entry, entry + "/x", entry + "/x/y"}
-	grantTo := func(caller string) func(string) *esconfig.AdmissionPolicyConfig {
-		return func(keyID string) *esconfig.AdmissionPolicyConfig {
-			reaches := true
-			return &esconfig.AdmissionPolicyConfig{WorkloadGrants: &esconfig.WorkloadGrantsConfig{
-				EgressLanes: []esconfig.WorkloadEgressLaneConfig{{Name: esconfig.WorkloadEgressLaneUnrestricted, ReachesWorkloadVault: &reaches}},
-				Rules: []esconfig.WorkloadGrantRuleConfig{{
-					ID:                 "one-caller",
-					PublisherPrincipal: "spiffe://execution.internal/" + entry,
-					CallerPrincipal:    "spiffe://execution.internal/" + caller,
-					SignerKeyID:        keyID,
-					ArtifactType:       "static-service",
-					RuntimeProfile:     esconfig.WorkloadGrantRuntimeProfileDefault,
-					EgressLane:         esconfig.WorkloadEgressLaneUnrestricted,
-				}},
-			}}
-		}
-	}
+
 	for _, granted := range callers {
 		t.Run("grant names "+granted, func(t *testing.T) {
 			stack := startStack(t, stackOptions{
 				AllowedExecutionCallerPrefixes: []string{entry},
 				NetworkAccess:                  true,
-				AdmissionPolicy:                grantTo(granted),
+				AdmissionPolicy:                laneGrant(granted),
 			})
 			for _, caller := range callers {
 				response := doJSONRequest(t, stack.es.Addr(), http.MethodPost, "/v1/executions:prepare", stack.fixture.clientTLSConfig(t, caller, false), buildPrepareRequestBody(t, stack))
@@ -493,9 +461,11 @@ type stackOptions struct {
 	// NamespaceIssuers, when set, returns security.namespace_issuers for
 	// the stack's TLS fixture.
 	NamespaceIssuers func(*tlsFixture) []callerauth.NamespaceIssuerConfig
-	// NetworkAccess makes the signed evidence request the network.
+	// NetworkAccess makes the signed evidence request the network. The
+	// artifact is then a static script, ES has the agent profile, and the
+	// request of buildPrepareRequestBody names it.
 	NetworkAccess bool
-	// AdmissionPolicy, when set, replaces today's workload grants; it gets
+	// AdmissionPolicy, when set, returns ES's admission policy; it gets
 	// the key ID the fixture signs artifact evidence with.
 	AdmissionPolicy func(signerKeyID string) *esconfig.AdmissionPolicyConfig
 	// ReadTimeoutSeconds and WriteTimeoutSeconds, when positive, replace
@@ -528,10 +498,36 @@ type testStack struct {
 	// stateDir holds the stack's installation database, which every ES of
 	// the stack opens in turn.
 	stateDir string
+	network  bool
 
 	artifactDigest          string
 	intentDigest            string
 	workloadZoneVaultDigest string
+}
+
+// configureAgentRuns gives ES the agent profile. An ES with that profile needs
+// everything that it submits with, so there is a stand-in for each part. No
+// test of this stack submits.
+func configureAgentRuns(t *testing.T, stack *testStack, cfg *esconfig.Config) {
+	t.Helper()
+	rootDir := newExecutionWorkspaceTempDir(t, "agent-runs-")
+	nomadTLS, err := issueNomadTLSMaterial(filepath.Join(rootDir, "nomad-tls"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nomad, err := nomadTLS.startTLSServer(lockedFakeNomadHandler(unexpectedNomadDependencyHandler()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nomad.Close)
+	cfg.Nomad = nomadTLS.esNomadConfig(nomad.URL, writeFakeNomadTokenFile(t, rootDir))
+	stagingRoot, resultsRoot := prepareSubmitStackExecutionRoots(t, rootDir)
+	cfg.Execution = esconfig.ExecutionConfig{
+		StagingRootDir: stagingRoot, ResultsRootDir: resultsRoot, RetainedResultAuth: newSubmitStackSyntheticRetainedResultAuth(t, rootDir),
+		BaseImage: "alpine:3.20", RuntimeSupportBinary: buildRuntimeSupportBinary(t, rootDir),
+		SPIREWorkloadAPISocketPath: startMockWorkloadAPIServer(t, rootDir, mockWorkloadAPIServerOptions{jwtTTL: 20 * time.Second}).socketPath,
+		RuntimeProfiles:            esconfig.RuntimeProfilesConfig{Agent: agentProfileForTests()},
+	}
 }
 
 func startStack(t *testing.T, opts stackOptions) *testStack {
@@ -544,7 +540,9 @@ func startStack(t *testing.T, opts stackOptions) *testStack {
 		}
 		if len(opts.AllowedExecutionCallerPrefixes) > 0 {
 			cfg.Authorization.AllowedSPIFFEPathPrefixes = append([]string(nil), opts.AllowedExecutionCallerPrefixes...)
-			cfg.AdmissionPolicy = todaysWorkloadGrants(cfg.Authorization.AllowedSPIFFEPathPrefixes, stack.fixture.agsKeyID)
+		}
+		if opts.NetworkAccess {
+			configureAgentRuns(t, stack, cfg)
 		}
 		if opts.AdmissionPolicy != nil {
 			cfg.AdmissionPolicy = opts.AdmissionPolicy(stack.fixture.agsKeyID)
@@ -593,13 +591,17 @@ func startDependencyStack(t *testing.T, opts stackOptions) *testStack {
 	stack := &testStack{
 		stateDir: newESStateFolder(t),
 		fixture:  fixture,
+		network:  opts.NetworkAccess,
+	}
+	artifactType, payloadBytes := "static-service", []byte("artifact payload bytes")
+	if opts.NetworkAccess {
+		artifactType, payloadBytes = "static-script", buildStaticScriptArchive(t)
 	}
 
 	intentDigest := labeledDigest("bb")
 	derivationSpecDigest := labeledDigest("cc")
-	payloadBytes := []byte("artifact payload bytes")
 	payloadDigest := arsstore.DigestBytes(payloadBytes)
-	identity, err := evidence.NewArtifactIdentity(payloadDigest, "static-service", intentDigest, "spiffe://execution.internal/operator/local")
+	identity, err := evidence.NewArtifactIdentity(payloadDigest, artifactType, intentDigest, "spiffe://execution.internal/operator/local")
 	if err != nil {
 		t.Fatalf("derive artifact identity: %v", err)
 	}
@@ -607,7 +609,7 @@ func startDependencyStack(t *testing.T, opts stackOptions) *testStack {
 
 	manifestBytes := mustMarshalJSON(t, map[string]any{
 		"artifact_digest": artifactDigest,
-		"artifact_type":   "static-service",
+		"artifact_type":   artifactType,
 		"intent_digest":   intentDigest,
 		"runtime_interface": map[string]any{
 			"environment_variables": []string{"APP_MODE"},
@@ -617,11 +619,11 @@ func startDependencyStack(t *testing.T, opts stackOptions) *testStack {
 	manifestDigest := writeBlobBytes(t, rootDir, manifestBytes)
 
 	writeBlobBytes(t, rootDir, payloadBytes)
-	evidenceBytes := signedArtifactEvidenceJSON(t, fixture, artifactDigest, payloadDigest, intentDigest, derivationSpecDigest, opts.NetworkAccess)
+	evidenceBytes := signedArtifactEvidenceJSON(t, fixture, artifactDigest, payloadDigest, intentDigest, derivationSpecDigest, artifactType, opts.NetworkAccess)
 	evidenceDigest := writeBlobBytes(t, rootDir, evidenceBytes)
-	discoveryBytes := artifactDiscoveryJSON(t, artifactDigest, "static-service", intentDigest, evidenceDigest, payloadDigest)
+	discoveryBytes := artifactDiscoveryJSON(t, artifactDigest, artifactType, intentDigest, evidenceDigest, payloadDigest)
 	discoveryDigest := writeBlobBytes(t, rootDir, discoveryBytes)
-	descriptorBytes := artifactDescriptorJSON(t, artifactDigest, "static-service", intentDigest, evidenceDigest, payloadDigest, manifestDigest)
+	descriptorBytes := artifactDescriptorJSON(t, artifactDigest, artifactType, intentDigest, evidenceDigest, payloadDigest, manifestDigest)
 	descriptorDigest := writeBlobBytes(t, rootDir, descriptorBytes)
 
 	workloadZoneVaultBytes := mustMarshalJSON(t, map[string]any{
@@ -803,7 +805,6 @@ func buildESConfig(stack *testStack, mutate func(*esconfig.Config)) esconfig.Con
 		Authorization: esconfig.AuthorizationConfig{
 			AllowedSPIFFEPathPrefixes: []string{"operator/local"},
 		},
-		AdmissionPolicy: todaysWorkloadGrants([]string{"operator/local"}, stack.fixture.agsKeyID),
 		Dependencies: esconfig.DependenciesConfig{
 			ArtifactRegistry: esconfig.DependencyConfig{
 				BaseURL:        "https://" + stack.ars.Addr(),
@@ -863,6 +864,9 @@ func buildESConfig(stack *testStack, mutate func(*esconfig.Config)) esconfig.Con
 
 func buildPrepareRequestBody(t *testing.T, stack *testStack) []byte {
 	t.Helper()
+	if stack.network {
+		return buildPrepareRequest(t, stack, onAgentProfile)
+	}
 	return buildPrepareRequest(t, stack, nil)
 }
 
@@ -1313,6 +1317,7 @@ func signedArtifactEvidenceJSON(
 	payloadDigest string,
 	intentDigest string,
 	derivationSpecDigest string,
+	artifactType string,
 	networkAccess bool,
 ) []byte {
 	t.Helper()
@@ -1324,7 +1329,7 @@ func signedArtifactEvidenceJSON(
 				Identity: evidence.ArtifactIdentity{
 					ArtifactDigest:     artifactDigest,
 					PayloadDigest:      payloadDigest,
-					ArtifactType:       "static-service",
+					ArtifactType:       artifactType,
 					IntentDigest:       intentDigest,
 					PublisherPrincipal: "spiffe://execution.internal/operator/local",
 				},

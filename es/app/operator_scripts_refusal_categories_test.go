@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"execution-substrate/es/admission"
-	esconfig "execution-substrate/es/config"
 )
 
 // Box run 60 (2026-12-06): ES refused a run that asked for the network,
@@ -27,21 +26,7 @@ func TestPrepareScriptCategorizesANetworkRefusalAsAnAdmissionPolicyRefusal(t *te
 		NetworkAccess:                  true,
 		// The only grant names another ES caller, so operator/local's
 		// network run is refused.
-		AdmissionPolicy: func(keyID string) *esconfig.AdmissionPolicyConfig {
-			reaches := true
-			return &esconfig.AdmissionPolicyConfig{WorkloadGrants: &esconfig.WorkloadGrantsConfig{
-				EgressLanes: []esconfig.WorkloadEgressLaneConfig{{Name: esconfig.WorkloadEgressLaneUnrestricted, ReachesWorkloadVault: &reaches}},
-				Rules: []esconfig.WorkloadGrantRuleConfig{{
-					ID:                 "other-caller-only",
-					PublisherPrincipal: "spiffe://execution.internal/" + operator,
-					CallerPrincipal:    "spiffe://execution.internal/" + other,
-					SignerKeyID:        keyID,
-					ArtifactType:       "static-service",
-					RuntimeProfile:     esconfig.WorkloadGrantRuntimeProfileDefault,
-					EgressLane:         esconfig.WorkloadEgressLaneUnrestricted,
-				}},
-			}}
-		},
+		AdmissionPolicy: laneGrant(other),
 	})
 
 	repoRoot := executionPlatformRepoRoot(t)

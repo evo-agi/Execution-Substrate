@@ -1,91 +1,47 @@
 package app_test
 
 import (
-	"go/ast"
-	"go/parser"
-	"go/token"
-	"os"
-	"path/filepath"
 	"strings"
-	"testing"
 
+	"execution-substrate/es/admission"
 	esconfig "execution-substrate/es/config"
 )
 
-// todaysWorkloadGrants is the admission policy that keeps today's flows: the
-// workload grants scripts/72_supported_local_setup.sh, the example
-// configurations and the Remote Alpha upgrade write
-// (.docs/system_overview/configuration.md). For each <prefix> in
-// esAllowedPrefixes, ES's caller allowlist, the principal
-// spiffe://execution.internal/<prefix> gets the lane unrestricted for the
-// static-script runs it published and calls itself, signed with
-// signerKeyID, the key ES verifies artifact evidence with. ES admits a run that requests the network only with a grant that
-// names its publisher and its caller.
-func todaysWorkloadGrants(esAllowedPrefixes []string, signerKeyID string) *esconfig.AdmissionPolicyConfig {
-	reaches := true
-	grants := &esconfig.WorkloadGrantsConfig{
-		EgressLanes: []esconfig.WorkloadEgressLaneConfig{{Name: esconfig.WorkloadEgressLaneUnrestricted, ReachesWorkloadVault: &reaches}},
+// laneGrant returns an admission policy with one grant: a run on the agent
+// profile gets the lane example-lane when ES's caller <callerPath> asks for it
+// and operator/local published its artifact, signed with signerKeyID. ES admits a
+// run that requests the network only with such a grant.
+func laneGrant(callerPath string) func(signerKeyID string) *esconfig.AdmissionPolicyConfig {
+	return func(signerKeyID string) *esconfig.AdmissionPolicyConfig {
+		kind, address := "service", "10.77.0.1:8080"
+		return &esconfig.AdmissionPolicyConfig{WorkloadGrants: &esconfig.WorkloadGrantsConfig{
+			EgressLanes: []esconfig.EgressLaneConfig{{
+				Name:      "example-lane",
+				Endpoints: []esconfig.LaneEndpointConfig{{Type: &kind, Address: &address}},
+			}},
+			Rules: []esconfig.WorkloadGrantRuleConfig{{
+				ID:                 "one-caller",
+				PublisherPrincipal: "spiffe://execution.internal/operator/local",
+				CallerPrincipal:    "spiffe://execution.internal/" + callerPath,
+				SignerKeyID:        signerKeyID,
+				ArtifactType:       "static-script",
+				RuntimeProfile:     esconfig.WorkloadGrantRuntimeProfileAgent,
+				EgressLane:         "example-lane",
+			}},
+		}}
 	}
-	for _, prefix := range esAllowedPrefixes {
-		grants.Rules = append(grants.Rules, esconfig.WorkloadGrantRuleConfig{
-			ID:                 strings.ReplaceAll(prefix, "/", "-") + "-default",
-			PublisherPrincipal: "spiffe://execution.internal/" + prefix,
-			CallerPrincipal:    "spiffe://execution.internal/" + prefix,
-			SignerKeyID:        signerKeyID,
-			ArtifactType:       "static-script",
-			RuntimeProfile:     esconfig.WorkloadGrantRuntimeProfileDefault,
-			EgressLane:         esconfig.WorkloadEgressLaneUnrestricted,
-		})
-	}
-	return &esconfig.AdmissionPolicyConfig{WorkloadGrants: grants}
 }
 
-// Every ES configuration an es/app test builds names its admission policy,
-// so no fixture can leave out the workload grants by accident: without them
-// ES refuses every run that requests the network, and a fixture that forgot
-// them fails only where Docker and Nomad run.
-func TestEveryESConfigFixtureNamesItsAdmissionPolicy(t *testing.T) {
-	files, err := filepath.Glob("*_test.go")
-	if err != nil {
-		t.Fatal(err)
+// agentProfileForTests is an agent profile for tests that start no run on it.
+func agentProfileForTests() esconfig.AgentRuntimeProfileConfig {
+	return esconfig.AgentRuntimeProfileConfig{
+		Enabled: true, Image: "registry.example/agent@sha256:" + strings.Repeat("a", 64),
+		MaxTimeoutSeconds: 60, MaxCPU: 500, MaxMemoryMB: 256, MaxProcesses: 64,
 	}
-	fset := token.NewFileSet()
-	literals := 0
-	for _, name := range files {
-		source, err := os.ReadFile(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		file, err := parser.ParseFile(fset, name, source, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ast.Inspect(file, func(node ast.Node) bool {
-			literal, ok := node.(*ast.CompositeLit)
-			if !ok {
-				return true
-			}
-			selector, ok := literal.Type.(*ast.SelectorExpr)
-			if !ok || selector.Sel.Name != "Config" {
-				return true
-			}
-			pkg, ok := selector.X.(*ast.Ident)
-			if !ok || pkg.Name != "esconfig" {
-				return true
-			}
-			literals++
-			for _, element := range literal.Elts {
-				if field, ok := element.(*ast.KeyValueExpr); ok {
-					if key, ok := field.Key.(*ast.Ident); ok && key.Name == "AdmissionPolicy" {
-						return true
-					}
-				}
-			}
-			t.Errorf("%s: an ES configuration without AdmissionPolicy; use todaysWorkloadGrants or name the policy the test needs", fset.PositionFor(literal.Pos(), false))
-			return true
-		})
-	}
-	if literals < 4 {
-		t.Fatalf("found %d esconfig.Config literals in es/app tests: the scan no longer sees the fixtures", literals)
-	}
+}
+
+// onAgentProfile makes a request ask for the agent profile, the only one on
+// which a run may have a network.
+func onAgentProfile(request *admission.PrepareRequest) {
+	request.Invocation.Annotations = map[string]string{"execution_substrate.runtime_profile": esconfig.WorkloadGrantRuntimeProfileAgent}
 }

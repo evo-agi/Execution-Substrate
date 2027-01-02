@@ -211,7 +211,7 @@ func TestReadinessLineReportsTheLanesESReads(t *testing.T) {
 			esGrants := false
 			if cfg.AdmissionPolicy != nil && cfg.AdmissionPolicy.WorkloadGrants != nil {
 				for _, rule := range cfg.AdmissionPolicy.WorkloadGrants.Rules {
-					esGrants = esGrants || rule.EgressLane == esconfig.WorkloadEgressLaneUnrestricted
+					esGrants = esGrants || rule.EgressLane == "unrestricted"
 				}
 			}
 			lineGrants := strings.HasPrefix(output, "workload_egress_unrestricted=true")

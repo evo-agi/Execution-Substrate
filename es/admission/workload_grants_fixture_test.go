@@ -3,6 +3,8 @@ package admission
 import (
 	"context"
 	"fmt"
+	"net/netip"
+	"slices"
 	"sync"
 
 	"execution-substrate/es/admission/internal/grantcaller"
@@ -55,12 +57,49 @@ func testCallerContext() context.Context {
 	return callerContext(context.Background(), testGrantCaller)
 }
 
-// grantNetworkTo adds the workload grants that give the network, on both
-// runtime profiles, to runs of artifactType artifacts that publisher
-// published and keyID sealed, called by testGrantCaller. ES admits a run that
-// requests the network only with such a grant
-// (.docs/execution_lifecycle/contracts.md, section 5B), so every test fixture
-// whose evidence requests the network needs one.
+// testLane is the lane of every run with a network in the tests: one service of
+// the owner at testLaneEndpoint, and testLaneNetwork is the network that the host
+// has for it.
+const (
+	testLane         = "example-lane"
+	testLaneEndpoint = "10.77.0.1:8080"
+	testLaneNetwork  = "example-lane-network"
+)
+
+func testLaneConfig() esconfig.EgressLaneConfig {
+	kind, address := "service", testLaneEndpoint
+	return esconfig.EgressLaneConfig{Name: testLane, Endpoints: []esconfig.LaneEndpointConfig{{Type: &kind, Address: &address}}}
+}
+
+// testLaneState answers for the host in tests. It notes each address that ES
+// asks about. Without an error, each lane is in place.
+type testLaneState struct {
+	mu    sync.Mutex
+	asked []string
+	err   error
+}
+
+func (s *testLaneState) Network(_ context.Context, endpoint netip.AddrPort) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.asked = append(s.asked, endpoint.String())
+	if s.err != nil {
+		return "", s.err
+	}
+	return testLaneNetwork, nil
+}
+
+func (s *testLaneState) askedFor() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.asked)
+}
+
+// grantNetworkTo adds the workload grant that puts runs on testLane: runs on the
+// agent profile, of artifactType artifacts that publisher published and keyID
+// sealed, called by testGrantCaller. ES admits a run that requests the network
+// only with such a grant (.docs/execution_lifecycle/contracts.md, section 5B),
+// so every test fixture whose evidence requests the network needs one.
 func grantNetworkTo(cfg *esconfig.Config, publisher string, keyID string, artifactType string) {
 	grantNetworkToCaller(cfg, publisher, testGrantCaller, keyID, artifactType)
 }
@@ -79,8 +118,7 @@ func grantNetworkToCaller(cfg *esconfig.Config, publisher string, caller string,
 		grants.Rules = append(grants.Rules, cfg.AdmissionPolicy.WorkloadGrants.Rules...)
 	}
 	if len(grants.EgressLanes) == 0 {
-		reaches := true
-		grants.EgressLanes = []esconfig.WorkloadEgressLaneConfig{{Name: esconfig.WorkloadEgressLaneUnrestricted, ReachesWorkloadVault: &reaches}}
+		grants.EgressLanes = []esconfig.EgressLaneConfig{testLaneConfig()}
 	}
 	rule := esconfig.WorkloadGrantRuleConfig{
 		ID:                 fmt.Sprintf("test-grant-%d", len(grants.Rules)+1),
@@ -88,8 +126,8 @@ func grantNetworkToCaller(cfg *esconfig.Config, publisher string, caller string,
 		CallerPrincipal:    caller,
 		SignerKeyID:        keyID,
 		ArtifactType:       artifactType,
-		RuntimeProfile:     runtimeProfileDefaultStaticScript,
-		EgressLane:         esconfig.WorkloadEgressLaneUnrestricted,
+		RuntimeProfile:     runtimeProfileAgent,
+		EgressLane:         testLane,
 	}
 	present := false
 	for _, existing := range grants.Rules {

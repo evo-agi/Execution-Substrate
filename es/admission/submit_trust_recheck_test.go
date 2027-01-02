@@ -162,7 +162,7 @@ func newTrustRecheckFixtureWithMountArchives(t *testing.T, archives [][]byte, ta
 	t.Helper()
 	count := len(archives)
 	artifact, signed := signedStaticScriptFixture(t)
-	artifact = artifact.withMountTargets(t, targets...)
+	artifact = artifact.withMountTargets(t, targets...).withNetworkAccess(t)
 	var mounts []preparedArtifactFixture
 	for _, archive := range archives {
 		mount := artifact.withPayload(t, archive)

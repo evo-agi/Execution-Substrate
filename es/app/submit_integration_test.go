@@ -232,53 +232,6 @@ func TestExecutionWorkspaceTempDirUsesDotOut(t *testing.T) {
 	}
 }
 
-func TestSubmitFlowUsesBridgeNetworkWhenNetworkAccessEnabled(t *testing.T) {
-	stack := startRuntimeIdentitySubmitStackWithNetworkAccess(t, true)
-
-	response := doJSONRequest(
-		t,
-		stack.es.Addr(),
-		http.MethodPost,
-		"/v1/executions:submit",
-		stack.fixture.clientTLSConfigForServer(t, stack.fixture.esServerName, "operator/local", false),
-		buildSubmitRequestBody(t, stack),
-	)
-	defer response.Body.Close()
-
-	if response.StatusCode != http.StatusAccepted {
-		t.Fatalf("expected 202, got %d body=%s", response.StatusCode, strings.TrimSpace(string(mustReadBody(t, response.Body))))
-	}
-
-	var payload admission.SubmitResult
-	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
-		t.Fatalf("decode submit response: %v", err)
-	}
-	if !payload.Success || !payload.Submitted {
-		t.Fatalf("expected successful submission, got %+v", payload)
-	}
-
-	jobID := stack.nomad.waitForExecutionJob(t, payload.RunID)
-	job := stack.nomad.fetchJobDetail(t, jobID)
-	if networkMode := job.taskConfig(t)["network_mode"]; networkMode != "bridge" {
-		t.Fatalf("expected network_mode=bridge for network_access=true, got %#v", networkMode)
-	}
-
-	alloc := stack.nomad.waitForTerminalAllocation(t, jobID)
-	if alloc.ClientStatus != "complete" {
-		t.Fatalf("expected complete allocation, got %q", alloc.ClientStatus)
-	}
-	task, ok := alloc.TaskStates["task"]
-	if !ok {
-		t.Fatalf("expected task state for task")
-	}
-	if task.Failed {
-		t.Fatalf("expected successful task, got failed task state: %+v", task)
-	}
-	if exitCode := task.exitCode(); exitCode != 0 {
-		t.Fatalf("expected exit code 0, got %d", exitCode)
-	}
-}
-
 func TestSubmitReturns403WhenCallerIsDisallowed(t *testing.T) {
 	stack := startSubmitStackWithoutNomad(t)
 
@@ -1447,10 +1400,6 @@ func startSubmitStack(t *testing.T) *submitStack {
 	return startSubmitStackWithOptions(t, submitStackOptions{})
 }
 
-func startSubmitStackWithNetworkAccess(t *testing.T, networkAccess bool) *submitStack {
-	return startSubmitStackWithOptions(t, submitStackOptions{networkAccess: networkAccess})
-}
-
 func startSubmitStackWithoutNomad(t *testing.T) *submitStack {
 	t.Helper()
 	return startSubmitStackWithOptionsWithoutNomad(t, submitStackOptions{})
@@ -1827,7 +1776,6 @@ func startSubmitStackWithOptions(t *testing.T, opts submitStackOptions) *submitS
 		Authorization: esconfig.AuthorizationConfig{
 			AllowedSPIFFEPathPrefixes: allowedExecutionCallerPrefixes,
 		},
-		AdmissionPolicy: todaysWorkloadGrants(allowedExecutionCallerPrefixes, fixture.agsKeyID),
 		Dependencies: esconfig.DependenciesConfig{
 			ArtifactRegistry: esconfig.DependencyConfig{
 				BaseURL:        "https://" + stack.ars.Addr(),
@@ -1932,12 +1880,6 @@ func startRuntimeIdentitySubmitStackWithOptions(t *testing.T, opts submitStackOp
 	t.Helper()
 	requireRuntimeIdentityCapabilities(t)
 	return startSubmitStackWithOptions(t, opts)
-}
-
-func startRuntimeIdentitySubmitStackWithNetworkAccess(t *testing.T, networkAccess bool) *submitStack {
-	t.Helper()
-	requireRuntimeIdentityCapabilities(t)
-	return startSubmitStackWithNetworkAccess(t, networkAccess)
 }
 
 func requireHealthyDockerDaemon(t *testing.T) {

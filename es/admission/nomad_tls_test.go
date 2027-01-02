@@ -72,6 +72,7 @@ type testNomadServerCertOptions struct {
 	dnsNames  []string
 	notAfter  time.Time
 	selfIssue bool
+	uris      []*url.URL
 }
 
 // serverCert issues a server certificate (a new key unless one is given) for
@@ -103,6 +104,7 @@ func (p *testNomadPKI) serverCert(t *testing.T, opts testNomadServerCertOptions)
 		NotBefore:             time.Now().Add(-2 * time.Hour),
 		NotAfter:              notAfter,
 		DNSNames:              dnsNames,
+		URIs:                  opts.uris,
 		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},

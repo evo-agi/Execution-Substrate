@@ -12423,7 +12423,16 @@ func newAdmissionTestService(t *testing.T, fixture preparedArtifactFixture) (*Se
 			SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
 		},
 	}
+	if fixture.wantsNetwork() {
+		service.cfg.Execution.RuntimeProfiles.Agent = agentTestProfileConfig()
+	}
 	grantFixtureNetwork(&service.cfg, fixture)
+	lanes, err := service.cfg.EgressLanes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.egressLanes = lanes
+	service.laneState = &testLaneState{}
 	service.workloadZoneVaultConfigRef = service.cfg.RuntimeConfig.WorkloadZoneVaultConfigRef
 	// Each admission asks EGS for the trust model; this synthetic EGS serves
 	// the fixture's. The Service holds it as startup would have accepted it.
