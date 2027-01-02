@@ -40,6 +40,10 @@ if places.pop("open", False):
     tool.network_options = lambda L, endpoint: {
         "com.docker.network.bridge.name": tool.bridge_name(L, endpoint), "com.docker.network.bridge.gateway_mode_ipv4": "nat-unprotected"}
     tool.run = lambda argv, **more: run([part for part in argv if part != "--internal"], **more)
+# What is wrong with every lane, and with the network of an address.
+if wrong := places.pop("wrong", None):
+    tool.shared_problems = lambda L, services: wrong["every"]
+    tool.network_problem = lambda L, endpoint: wrong.get(str(endpoint.address), "")
 L = tool.Layout(**places)
 if sys.argv[3] != "render":
     sys.exit(tool.main(sys.argv[3:], L))
@@ -349,6 +353,22 @@ func TestEgressLanesSeeWhatOthersMakeOfTheUnits(t *testing.T) {
 	}
 	said("nothing changed", "")
 
+	// The files that this tool writes, and the program behind the socket.
+	for _, name := range []string{lanes, ask, answer, host + ".d/" + filepath.Base(addition)} {
+		file, text := filepath.Join(folder, name), texts[filepath.Base(name)]
+		put(file, text+"# more\n")
+		said("one more line in "+name, name+" differs from what this tool writes")
+		gone(file)
+		said("without "+name, name+" is missing")
+		put(file, text)
+	}
+	copied := places["tool"].(string)
+	put(copied, string(tool)+"# more\n")
+	said("another version of the tool", copied+" is another version of this tool")
+	gone(copied)
+	said("without the tool", copied+" does not exist")
+	put(copied, string(tool))
+
 	// Files of others, whether systemd has read them or not.
 	for name, unit := range map[string]string{
 		host + ".d/more.conf": host, "service.d/more.conf": host, "before/" + host + ".d/more.conf": host,
@@ -631,6 +651,40 @@ func TestEgressLanesAreCheckedAtOnceAndChangedAlone(t *testing.T) {
 		}
 		if _, stderr, code := egressLanes(t, places, "", "check"); code != 1 || stderr != "egress_lanes: another account could hold "+lock+"; delete it once no other run of this tool is going\n" {
 			t.Errorf("a lock with the rights %o: exit %d, %s", mode, code, stderr)
+		}
+	}
+}
+
+// A fault of one network closes only its own endpoint. A fault of the host
+// closes all of them, and each one says all that is wrong with the host.
+func TestEgressLanesTellESWhichEndpointsAreReady(t *testing.T) {
+	t.Parallel()
+	folder := t.TempDir()
+	settings := filepath.Join(folder, "settings.json")
+	writeFile(t, settings, []byte(egressLanesSettings), 0o600)
+	for _, test := range []struct {
+		name  string
+		wrong map[string]any
+		want  [3]string
+	}{
+		{"nothing is wrong", map[string]any{"every": []string{}}, [3]string{}},
+		{"one network", map[string]any{"every": []string{}, "10.231.1.1": "this network is missing"}, [3]string{"", "this network is missing", ""}},
+		{"two networks", map[string]any{"every": []string{}, "10.231.0.1": "first", "10.231.2.1": "third"}, [3]string{"first", "", "third"}},
+		{"the host", map[string]any{"every": []string{"no rules", "no unit"}}, [3]string{"no rules; no unit", "no rules; no unit", "no rules; no unit"}},
+		{"the host and a network", map[string]any{"every": []string{"no rules"}, "10.231.1.1": "missing"}, [3]string{"no rules", "no rules", "no rules"}},
+	} {
+		stdout, stderr, code := egressLanes(t, map[string]any{"uid": os.Getuid(), "lock": filepath.Join(folder, "lock"), "settings": settings, "wrong": test.wrong}, "", "check", "--json")
+		endpoints, wantCode := []string{}, 0
+		for i, address := range []string{"10.231.0.1:8080", "10.231.1.1:8081", "10.231.2.1:8082"} {
+			network, _, _ := strings.Cut(address, ":")
+			endpoints = append(endpoints, fmt.Sprintf(`{"address": %q, "network": "egress-lane-%s", "ready": %t, "problem": %q}`, address, network, test.want[i] == "", test.want[i]))
+			if test.want[i] != "" {
+				wantCode = 1
+			}
+		}
+		want := `{"schema": {"name": "execution-substrate.egress-lanes-state", "version": "v1"}, "endpoints": [` + strings.Join(endpoints, ", ") + `], "problem": ""}` + "\n"
+		if code != wantCode || stdout != want || stderr != "" {
+			t.Errorf("%s: exit %d, %s%s, want %d, %s", test.name, code, stdout, stderr, wantCode, want)
 		}
 	}
 }
