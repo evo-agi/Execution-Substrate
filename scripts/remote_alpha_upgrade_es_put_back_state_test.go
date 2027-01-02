@@ -560,18 +560,20 @@ if how == "as root":
     up.ONLY_ES_USER = "import os, sys; os.execv(sys.argv[3], sys.argv[3:])"
 if how == for_es + ", and setpriv changes nothing":
     os.chown = lambda *args, **options: None
-if how.startswith(for_es + ", and the kernel only says yes to "):
+for kind, options in {"inheritable": [], "ambient": ["--ambient-caps=+dac_override"]}.items():
+    # Start again with a capability, and with no_setuid_fixup: a change of the user alone takes nothing away.
+    if f"an {kind} capability" in how and "AGAIN" not in os.environ:
+        os.environ["AGAIN"] = "yes"
+        os.execvp("setpriv", ["setpriv", "--securebits=+no_setuid_fixup", "--inh-caps=+dac_override", *options, *sys.orig_argv])
+if "the kernel only says yes to " in how:
     # A filter (seccomp) that answers 0 to one call, without making it.
     os.setgroups([0, 65534])
-    call = {"x86_64": {"setgroups": 116, "setresuid": 117, "setresgid": 119}, "aarch64": {"setgroups": 159, "setresuid": 147, "setresgid": 149}}[os.uname().machine][how.split()[-1]]
+    call = {"x86_64": {"setgroups": 116, "setresuid": 117, "setresgid": 119, "capset": 126}, "aarch64": {"setgroups": 159, "setresuid": 147, "setresgid": 149, "capset": 91}}[os.uname().machine][how.split()[-1]]
     program = b"".join(struct.pack("HBBI", *line) for line in ((0x20, 0, 0, 0), (0x15, 0, 1, call), (0x06, 0, 0, 0x00050000), (0x06, 0, 0, 0x7FFF0000)))
     held = ctypes.create_string_buffer(program)
     PR_SET_SECCOMP, SECCOMP_MODE_FILTER = 22, 2
     if ctypes.CDLL(None).prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, struct.pack("HP", 4, ctypes.addressof(held))) != 0:
         sys.exit("no filter")
-if how == for_es + ", and a capability stays" and "STAYS" not in os.environ:
-    os.environ["STAYS"] = "yes"
-    os.execvp("setpriv", ["setpriv", "--securebits=+no_setuid_fixup", "--inh-caps=+dac_override", "--ambient-caps=+dac_override", *sys.orig_argv])
 if how == "no new keyring":
     up.IN_NEW_SESSION_KEYRING = up.IN_NEW_SESSION_KEYRING.replace("JOIN_SESSION_KEYRING = 1", "JOIN_SESSION_KEYRING = -1")
 if how == "a kernel that refuses":
@@ -800,7 +802,7 @@ func TestRemoteAlphaUpgradeESPutBackStateExchange(t *testing.T) {
 		if out, code := drivePutBackState(t, h, "as root"); code != 0 {
 			t.Fatalf("exit %d: %s", code, out)
 		}
-		const account = "--reuid=65533 --regid=65534 --init-groups -- "
+		const account = "--reuid=65533 --regid=65534 --init-groups --inh-caps=-all -- "
 		const check = `\S*python\S* -I -c import os, sys; \S+ sys\.argv\[3:\]\) 65533 65534 `
 		want := regexp.MustCompile(`(?s)^` + account + check + `\S*python\S* -I -c \nimport contextlib, sqlite3, sys\n.*/in-use/es-state\.sqlite3\n` +
 			account + check + regexp.QuoteMeta(h.path(putBackStateESBinary)) + ` state restore -config \S+ -trust-floor 12\n$`)

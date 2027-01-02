@@ -150,8 +150,8 @@ func TestRemoteAlphaUpgradeESPutBackStateLooksAtTheAccount(t *testing.T) {
 	assertRestored(t, before, h.snapshot())
 }
 
-// The same with the real setpriv, while the kernel doesn't do what it says, or
-// leaves something of root's as the one who started the command wants it.
+// The same with the real setpriv, while the kernel doesn't do what it says. And
+// a capability that the command was started with doesn't go along.
 func TestRemoteAlphaUpgradeESPutBackStateLooksAtTheAccountAsRoot(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("only root can run a program as another account")
@@ -159,16 +159,19 @@ func TestRemoteAlphaUpgradeESPutBackStateLooksAtTheAccountAsRoot(t *testing.T) {
 	h := newLookingHost(t)
 	before := h.snapshot()
 	for how, has := range map[string]string{
-		"the kernel only says yes to setresuid": "Uid: 0",
-		"the kernel only says yes to setresgid": "Gid: 0",
-		"the kernel only says yes to setgroups": "Groups: 0 65534",
-		"a capability stays":                    "CapPrm: 0000000000000002",
+		"the kernel only says yes to setresuid":                             "Uid: 0",
+		"the kernel only says yes to setresgid":                             "Gid: 0",
+		"the kernel only says yes to setgroups":                             "Groups: 0 65534",
+		"an inheritable capability, and the kernel only says yes to capset": "CapInh: 0000000000000002",
+		"an ambient capability, and the kernel only says yes to capset":     "CapInh: 0000000000000002, CapPrm: 0000000000000002, CapEff: 0000000000000002, CapAmb: 0000000000000002",
 	} {
 		h.requireNotESsUser(how, has)
 		assertRestored(t, before, h.snapshot())
 	}
-	if out, code := drivePutBackState(t, h, "with an account for ES"); code != 0 || !strings.Contains(out, `"es": "as 65534 without root's key"`) {
-		t.Errorf("with nothing in the way: exit %d: %s", code, out)
+	for _, how := range []string{"an inheritable capability", "an ambient capability"} {
+		if out, code := drivePutBackState(t, h, "with an account for ES, and "+how); code != 0 || !strings.Contains(out, `"es": "as 65534 without root's key"`) {
+			t.Errorf("%s: exit %d: %s", how, code, out)
+		}
 	}
 }
 

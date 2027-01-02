@@ -2502,11 +2502,12 @@ ONLY_ES_USER = """
 import os, pwd, sys
 uid, gid = int(sys.argv[1]), int(sys.argv[2])
 groups = os.getgrouplist(pwd.getpwuid(uid).pw_name, gid)
+want = {"Uid:": {str(uid)}, "Gid:": {str(gid)}, "Groups:": set(map(str, groups)),
+        **dict.fromkeys(("CapInh:", "CapPrm:", "CapEff:", "CapAmb:"), {"0" * 16})}
 with open("/proc/self/status") as status:
-    has = {name: set(values) for name, *values in map(str.split, status)}
-for name, want in ("Uid:", {str(uid)}), ("Gid:", {str(gid)}), ("Groups:", set(map(str, groups))), ("CapPrm:", {"0" * 16}):
-    if has[name] != want:
-        sys.exit(f"not exactly ES's user, but {name} {' '.join(sorted(has[name]))}")
+    has = {name: set(values) for name, *values in map(str.split, status) if name in want}
+if has != want:
+    sys.exit("not exactly ES's user, but " + ", ".join(" ".join([name, *sorted(has[name])]) for name in want if has[name] != want[name]))
 os.execv(sys.argv[3], sys.argv[3:])
 """
 
@@ -2515,7 +2516,7 @@ def run_as_es(uid, gid, step, args, timeout):
     """Run a program as ES's user. What it says can come out of a file that
     this user wrote: show it with !r or as JSON. step names it in a refusal."""
     account = [] if test_mode() else [sys.executable, "-I", "-c", IN_NEW_SESSION_KEYRING, shutil.which("setpriv") or "setpriv",
-                                      f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--",
+                                      f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--inh-caps=-all", "--",
                                       sys.executable, "-I", "-c", ONLY_ES_USER, str(uid), str(gid)]
     try:
         return run([*account, *args], env=ES_USER_ENVIRONMENT, cwd="/", timeout=timeout, errors="backslashreplace")
