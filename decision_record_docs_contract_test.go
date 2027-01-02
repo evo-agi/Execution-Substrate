@@ -329,6 +329,8 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 			"An old ES that uses the database is stopped for that and refuses the database after it, so leave `es.service` stopped and run check-only and apply again: apply installs the new ES and starts it. "+
 			"A stopped `es.service` is a blocker otherwise. "+
 			"It is only a warning when nothing else is wrong with the unit, there is something to install, and the payload's `es policy show`, which the check then runs as the user `es`, names a policy that the new ES takes. "+
+			"That program starts in a new, empty session keyring, so it gets no key of root's, and only once the process has the rights of `es` and no others. "+
+			"When one of the two fails, the check is a blocker. "+
 			"An ES that uses the database holds it while it runs, and nothing else can read the policy then. "+
 			"The check then passes only when the unit's main process has this database open, in a format that holds the owner policy, because an ES does not run on such a database without a policy. "+
 			"It does not tell whether the new ES takes the rules. "+

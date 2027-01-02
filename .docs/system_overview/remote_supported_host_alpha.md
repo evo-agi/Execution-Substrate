@@ -6733,7 +6733,9 @@ The required operator flow for this binary-deployment surface is:
    is a blocker otherwise. It is only a warning when nothing else is wrong with
    the unit, there is something to install, and the payload's `es policy show`,
    which the check then runs as the user `es`, names a policy that the new ES
-   takes.
+   takes. That program starts in a new, empty session keyring, so it gets no key
+   of root's, and only once the process has the rights of `es` and no others.
+   When one of the two fails, the check is a blocker.
 
    An ES that uses the database holds it while it runs, and nothing else can
    read the policy then. The check then passes only when the unit's main process

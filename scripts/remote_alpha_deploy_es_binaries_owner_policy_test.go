@@ -64,16 +64,45 @@ func fakeSetpriv(t *testing.T, f esBinaryDeploymentFixture, script string) {
 // terminal, which the standard input and the session would give it.
 const setprivSaw = ` | {'LC_ALL': 'C', 'PATH': '/usr/bin:/bin'} in / with /dev/null, a session of its own` + "\n"
 
+// The look at the account and the path of Python are long, so it names them.
 const setprivSees = `import os, stat, sys
+words = ["python" if word == sys.executable else "(the look)" if "/proc/self/status" in word else word for word in sys.argv[1:]]
 own = {name: value for name, value in os.environ.items() if name in ("PATH", "LC_ALL") or name.startswith("REMOTE_ALPHA")}
 null = stat.S_ISCHR(os.fstat(0).st_mode) and os.fstat(0).st_rdev == os.stat("/dev/null").st_rdev
-print(" ".join(sys.argv[1:]), "|", dict(sorted(own.items())), "in", os.getcwd(), "with", "/dev/null," if null else "another input,",
+print(" ".join(words), "|", dict(sorted(own.items())), "in", os.getcwd(), "with", "/dev/null," if null else "another input,",
       "a session of its own" if os.getsid(0) == os.getppid() else "the session of the check")
+`
+
+// fakeESUser makes the account that runs the test the host's account es, for the
+// deployment's own Python. On a kernel without session keyrings (macOS, and the
+// closed room in which a change is tried before its review) that Python gets a
+// step that only becomes its arguments.
+const fakeESUser = `#!%[1]s -I
+import grp, os, pwd, sys
+if sys.argv[1:3] != ["-I", "-"]:
+    os.execv(%[1]q, [%[1]q, *sys.argv[1:]])
+def no_keyrings():
+    if sys.platform != "linux":
+        return True
+    import ctypes, errno
+    number, get_id, of_this_session = {"x86_64": 250, "aarch64": 219}[os.uname().machine], 0, -3
+    libc = ctypes.CDLL(None, use_errno=True)
+    return libc.syscall(*map(ctypes.c_long, (number, get_id, of_this_session, 0))) < 0 and ctypes.get_errno() == errno.ENOSYS
+source = sys.stdin.read()
+if "IN_NEW_SESSION_KEYRING = " in source and no_keyrings():
+    before, step = source.split('IN_NEW_SESSION_KEYRING = ', 1)
+    _, step, after = step.split('"""', 2)
+    source = before + 'IN_NEW_SESSION_KEYRING = "import os, sys; os.execvp(sys.argv[1], sys.argv[1:])"' + after
+user, group, named_user, named_group = pwd.getpwuid(%[2]d), grp.getgrgid(%[3]d), pwd.getpwnam, grp.getgrnam
+pwd.getpwnam = lambda name: user if name == "es" else named_user(name)
+grp.getgrnam = lambda name: group if name == "es" else named_group(name)
+sys.argv = sys.argv[2:]
+exec(compile(source, "<stdin>", "exec"), {"__name__": "__main__"})
 `
 
 // prepare puts the payload's es and es.json in place. The fake setpriv keeps
 // its arguments and what it sees in the file that prepare returns, and runs the
-// command as this user.
+// command as this user, without the look at the account.
 func (h ownerPolicyHost) prepare(t *testing.T, f esBinaryDeploymentFixture) (setprivLog string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(f.PayloadDir, "es"), h.esBinary, 0o755); err != nil {
@@ -92,6 +121,7 @@ func (h ownerPolicyHost) prepare(t *testing.T, f esBinaryDeploymentFixture) (set
 	if err != nil {
 		t.Fatal(err)
 	}
+	writeExecutable(t, filepath.Join(filepath.Dir(f.StateDir), "bin"), "python3", fmt.Sprintf(fakeESUser, python, os.Getuid(), os.Getgid()))
 	sees := filepath.Join(filepath.Dir(f.StateDir), "setpriv.py")
 	if err := os.WriteFile(sees, []byte(setprivSees), 0o600); err != nil {
 		t.Fatal(err)
@@ -99,7 +129,7 @@ func (h ownerPolicyHost) prepare(t *testing.T, f esBinaryDeploymentFixture) (set
 	fakeSetpriv(t, f, fmt.Sprintf(`#!/bin/sh
 %q -I %q "$@" >> %q
 while [ "$1" != "--" ]; do shift; done
-shift
+shift 7
 exec "$@"
 `, python, sees, setprivLog))
 	return setprivLog
@@ -375,7 +405,11 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 			summary: "...: install a revision that this ES takes with es policy install", blockers: "service_posture owner_policy", asked: true},
 		"es policy show cannot run": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
 			fakeSetpriv(t, f, "#!/bin/sh\necho \"setpriv: $2 refused\" >&2\nexit 127\n")
-		}, state: "inactive/dead", classification: "blocker", summary: "the new ES would not start, so nothing is installed: setpriv: --regid=es refused",
+		}, state: "inactive/dead", classification: "blocker", summary: fmt.Sprintf("the new es policy show could not run, so nothing is installed: setpriv: --regid=%d refused", os.Getgid()),
+			blockers: "service_posture owner_policy"},
+		"setpriv says too much": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
+			fakeSetpriv(t, f, "#!/bin/sh\nprintf 'setpriv: cut%0600d' 1 >&2\nexit 127\n")
+		}, state: "inactive/dead", classification: "blocker", summary: "the new es policy show could not run, so nothing is installed: " + strings.Repeat("0", 599) + "1",
 			blockers: "service_posture owner_policy"},
 		"es policy show says nothing": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
 			fakeSetpriv(t, f, "#!/bin/sh\nexit 0\n")
@@ -391,7 +425,12 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 			blockers: "service_posture owner_policy"},
 		"setpriv cannot be started": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
 			fakeSetpriv(t, f, "no program")
-		}, state: "inactive/dead", classification: "blocker", summary: "the new es policy show could not run, so nothing is installed: ",
+		}, state: "inactive/dead", classification: "blocker", summary: "the new es policy show could not run, so nothing is installed: OSError: [Errno 8] Exec format error",
+			blockers: "service_posture owner_policy"},
+		"no account es": {host: func(t *testing.T, f esBinaryDeploymentFixture) {
+			bin := filepath.Join(filepath.Dir(f.StateDir), "bin", "python3")
+			writeExecutable(t, filepath.Dir(bin), "python3", strings.Replace(mustRead(t, bin), `user if name == "es"`, `named_user("no-such-account") if name == "es"`, 1))
+		}, state: "inactive/dead", classification: "blocker", summary: `the new es policy show could not run, so nothing is installed: "getpwnam(): name not found: 'no-such-account'"`,
 			blockers: "service_posture owner_policy"},
 		// systemd is about to start ES again, which would then hold its database.
 		"an ES between two starts": {state: "activating/auto-restart", classification: "not_observed",
@@ -457,7 +496,7 @@ func TestRemoteAlphaESBinaryDeploymentNamesAMissingOwnerPolicy(t *testing.T) {
 			}
 			wantAsked := "<missing>"
 			if tc.asked {
-				wantAsked = "--reuid=es --regid=es --init-groups --no-new-privs -- " + filepath.Join(fixture.PayloadDir, "es") + " policy show -config " + fixture.ConfigPath + setprivSaw
+				wantAsked = fmt.Sprintf("--reuid=%[1]d --regid=%[2]d --init-groups --inh-caps=-all --no-new-privs -- python -I -c (the look) %[1]d %[2]d ", os.Getuid(), os.Getgid()) + filepath.Join(fixture.PayloadDir, "es") + " policy show -config " + fixture.ConfigPath + setprivSaw
 			}
 			if got := readIfExists(setprivLog); got != wantAsked {
 				t.Fatalf("setpriv ran as %q, want %q", got, wantAsked)

@@ -342,10 +342,12 @@ remote_alpha_deploy_es_binaries_python() {
     "${REPO_ROOT}" \
     "$((10#${remote_alpha_deploy_es_binaries_health_wait_seconds}))" \
     "${remote_alpha_deploy_es_binaries_proc_root}" <<'PY'
+import grp
 import hashlib
 import json
 import os
 import pathlib
+import pwd
 import shutil
 import stat as statmod
 import subprocess
@@ -401,6 +403,36 @@ OWNER_POLICY_TAKEN = "; the newest one installed, and this ES takes it"
 # es policy show reads the whole record of admission decisions, which can take a
 # minute or more after a reboot of the host.
 OWNER_POLICY_TIMEOUT_SECONDS = 180
+# The two steps before a program that root starts as ES's user, as in
+# remote_alpha_upgrade_es.py, which says more about each. The first one joins a
+# new, empty session keyring while it is still root, because the old one goes
+# along to every program, with the keys in it. The second one looks whether the
+# process has that user's rights and no others. Each then becomes its arguments.
+IN_NEW_SESSION_KEYRING = """
+import ctypes, os, sys
+system = os.uname()
+KEYCTL = {("Linux", "x86_64"): 250, ("Linux", "aarch64"): 219}[system.sysname, system.machine]
+JOIN_SESSION_KEYRING = 1
+libc = ctypes.CDLL(None, use_errno=True)
+ring = libc.syscall(ctypes.c_long(KEYCTL), ctypes.c_long(JOIN_SESSION_KEYRING), None)
+if ring <= 0:
+    sys.exit("cannot join a new session keyring: " + (os.strerror(ctypes.get_errno()) if ring else "the answer is 0, which is no keyring's number"))
+os.execvp(sys.argv[1], sys.argv[1:])
+"""
+ONLY_ES_USER = """
+import os, pwd, sys
+uid, gid = int(sys.argv[1]), int(sys.argv[2])
+groups = os.getgrouplist(pwd.getpwuid(uid).pw_name, gid)
+want = {"Uid:": {str(uid)}, "Gid:": {str(gid)}, "Groups:": set(map(str, groups)),
+        **dict.fromkeys(("CapInh:", "CapPrm:", "CapEff:", "CapAmb:"), {"0" * 16})}
+with open("/proc/self/status") as status:
+    has = {name: set(values) for name, *values in map(str.split, status) if name in want}
+if has != want:
+    sys.exit("not exactly ES's user, but " + ", ".join(" ".join([name, *sorted(has[name])]) for name in want if has[name] != want[name]))
+os.execv(sys.argv[3], sys.argv[3:])
+"""
+# How the error output starts when a step before ES's program stops.
+NOT_AS_ES_USER = ("cannot join a new session keyring: ", "setpriv: ", "not exactly ES's user, but ", "Traceback ")
 # What to do on a host whose ES doesn't know the installation database.
 OLDER_ES = (
     "if the ES on this host is from before the installation database, leave es.json as that ES reads it, without state: "
@@ -939,7 +971,7 @@ def check_owner_policy(payload, service, state_database):
     That ES may not start again with this es.json, and one that has just started
     does not have the database open yet, so the blocker says to stop neither.
     While ES is stopped, the payload's es policy show says it, run as ES's user,
-    because root's own files are not in state.dir."""
+    because root's own files are not in state.dir. It gets nothing of root's."""
     advice = 'install the first owner policy as .docs/system_overview/configuration.md says, ES, "The owner policy"'
     if payload is None:
         return make_status("not_observed", "no payload, so the owner policy was not looked for")
@@ -967,15 +999,20 @@ def check_owner_policy(payload, service, state_database):
         return make_status("not_observed", "es.service neither runs nor is stopped, so the owner policy was not looked for")
     user, group = CURRENT_SUPPORTED_SERVICE_IDENTITY
     try:
-        proc = subprocess.run([shutil.which("setpriv") or "setpriv", f"--reuid={user}", f"--regid={group}", "--init-groups", "--no-new-privs",
-                               "--", os.fspath(payload["es_path"]), "policy", "show", "-config", CONFIG_PATH],
+        uid, gid = pwd.getpwnam(user).pw_uid, grp.getgrnam(group).gr_gid
+        proc = subprocess.run([sys.executable, "-I", "-c", IN_NEW_SESSION_KEYRING, shutil.which("setpriv") or "setpriv",
+                               f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--inh-caps=-all", "--no-new-privs", "--",
+                               sys.executable, "-I", "-c", ONLY_ES_USER, str(uid), str(gid),
+                               os.fspath(payload["es_path"]), "policy", "show", "-config", CONFIG_PATH],
                               capture_output=True, text=True, stdin=subprocess.DEVNULL, start_new_session=True, cwd="/",
                               env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, timeout=OWNER_POLICY_TIMEOUT_SECONDS, check=False)
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (KeyError, OSError, subprocess.SubprocessError) as exc:
         return make_status("blocker", f"the new es policy show could not run, so nothing is installed: {exc}")
     said = proc.stderr.strip()
     if proc.returncode == 0 and said.endswith(OWNER_POLICY_TAKEN):
         return make_status("pass", said)
+    if said.startswith(NOT_AS_ES_USER):
+        return make_status("blocker", f"the new es policy show could not run, so nothing is installed: {said.splitlines()[-1][-600:]}")
     return make_status("blocker", f"the new ES would not start, so nothing is installed: {said[-600:] or f'es policy show ended with {proc.returncode}'}")
 
 

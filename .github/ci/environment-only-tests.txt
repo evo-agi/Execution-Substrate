@@ -296,6 +296,13 @@ skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESPutBackStateAct
 skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESPutBackStateGivesESsUserNoKeyOfRootsAsRoot
 skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESPutBackStateLooksAtTheAccountAsRoot
 
+# Scripts package: what the ES binary deployment runs as ES's user has none of
+# root's keys and rights
+# (scripts/remote_alpha_deploy_es_binaries_es_user_linux_test.go). Running a
+# program as another account needs root, so the test skips itself in the step
+# "Test".
+skips-itself execution-substrate/scripts TestRemoteAlphaESBinaryDeploymentGivesPolicyShowNothingOfRootsAsRoot
+
 # Scripts package: the host updates refuse a host where one of Nomad's or the
 # update window's files or folders is not root's alone
 # (scripts/remote_alpha_host_updates_layout_test.go). Giving them to another
