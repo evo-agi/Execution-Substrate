@@ -510,6 +510,9 @@ type Service struct {
 	trustFloorRevision    int64
 	trustFloorStale       bool
 	trustFloorUnconfirmed bool
+	// trustFloorReplaced says that the floor is unconfirmed because the
+	// database's path named something else when ES started.
+	trustFloorReplaced bool
 	// Private operational authority is commissioned only by the unwired handoff.
 	// trustModelVerified and trustModelOwner say that this Service loaded and
 	// verified its trust model itself; Service.mu protects them.
@@ -758,6 +761,9 @@ func (s *Service) Initialize(ctx context.Context) error {
 	// start.
 	if err := s.acceptTrustModel(ctx, served, sequence); err != nil {
 		s.mu.Unlock()
+		if errors.Is(err, controlstate.ErrReplaced) {
+			return fmt.Errorf("%w; %s", err, endsAtStart)
+		}
 		return err
 	}
 	s.trustModelVerified = true

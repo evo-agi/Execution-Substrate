@@ -6,10 +6,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -36,6 +38,17 @@ const (
 	// SQLITE_IOERR_WRITE of SQLite.
 	sqliteFull        = 13
 	sqliteWriteFailed = 778
+	// sqliteReadOnly is SQLITE_READONLY: SQLite could open the database file for
+	// reading only. sqliteMoved is SQLITE_READONLY_DBMOVED: at the first write
+	// its name was not the one of the file that SQLite has open.
+	sqliteReadOnly = 8
+	sqliteMoved    = 1032
+	// hotJournal is how a journal of SQLite begins while it holds something to
+	// undo.
+	hotJournal = "\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
+	// keptJournalSize is how much of the -journal file, in bytes, SQLite keeps
+	// from one write to the next. A usual write needs less.
+	keptJournalSize = 1 << 20
 )
 
 // formatTwoSchema is format 2: the floors and the record of admission
@@ -127,6 +140,12 @@ type sqliteStore struct {
 	db     *sql.DB
 	conn   *sql.Conn
 	closed bool
+	// identity is the folder and the files that the path named when the store
+	// opened them. A write compares it with what the path names now.
+	identity pathIdentity
+	// closeRemoves says that SQLite would remove the -journal file by its name
+	// when it closes (firstRead).
+	closeRemoves bool
 	// decisionFailure is why the record did not take an entry, for a reason that
 	// also stops the next one: nil once it takes one, or once CheckDecisionRecord
 	// sees that a disk which refused a write takes one again. After
@@ -152,32 +171,75 @@ type sqliteStore struct {
 }
 
 // Open opens the installation database in dir, which must exist. It refuses
-// a folder or file that is not safe (checkFolder, checkFile), a database of
-// another kind or format, one that fails SQLite's quick check or this
-// package's rules, and one that another process holds. It brings a database
-// of format 1 or 2 to the current format, in one transaction; an ES that
-// reads only the older format refuses it from then on.
+// a folder or file that is not safe (checkFolderID, checkFileID), a folder or
+// file that changed while it opened it, a database of another kind or format,
+// one that fails SQLite's quick check or this package's rules, and one that
+// another process holds. It brings a database of format 1 or 2 to the current
+// format, in one transaction; an ES that reads only the older format refuses
+// it from then on.
 func Open(ctx context.Context, dir string) (Database, error) {
-	path, err := databasePath(dir)
+	path, folder, err := databaseTarget(dir)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkFile(path, true); err != nil {
-		return nil, err
-	}
-	store, err := openSQLite(ctx, path)
+	file, err := checkFileID(path, true)
 	if err != nil {
 		return nil, err
 	}
-	if err := store.upgrade(ctx); err != nil {
-		_ = store.Close()
+	content, err := contentOf(path)
+	if err != nil {
+		return nil, withNextStep(err, nextStepOfACommand)
+	}
+	if content.size == 0 {
+		// SQLite would remove the journal beside an empty file by its name.
+		return nil, errNoInstallation
+	}
+	journal, err := keepJournal(path, makeDatabaseFile)
+	if err != nil {
 		return nil, err
 	}
-	if err := store.verify(ctx, schemaVersion, schema); err != nil {
+	identity := pathIdentity{folder: folder, file: file, content: content, journal: journal}
+	store, err := openSQLiteWithIdentity(ctx, path, identity)
+	if err != nil {
+		return nil, err
+	}
+	err = store.upgrade(ctx)
+	if err == nil {
+		err = store.verify(ctx, schemaVersion, schema)
+	}
+	if err != nil {
+		if changed := store.checkPath(nextStepOfACommand); changed != nil {
+			err = changed
+		}
+	} else {
+		err = checkOpened(path, identity)
+	}
+	if err != nil {
 		_ = store.Close()
 		return nil, err
 	}
 	return store, nil
+}
+
+// keepJournal returns the identity of the file that SQLite keeps beside the
+// database at path, and makes an empty one when there is none. So the store
+// knows from before its opening which file holds what undoes a write, and
+// notices when that file is exchanged or gone (changedPath). On a disk that is
+// mounted read-only it makes none and returns no identity: nothing writes there,
+// so there is nothing to undo.
+func keepJournal(path string, create func(name string) (fileIdentity, error)) (fileIdentity, error) {
+	journal, err := lstatFile(path + "-journal")
+	if errors.Is(err, fs.ErrNotExist) {
+		journal, err = create(path + "-journal")
+		if errors.Is(err, syscall.EROFS) {
+			return fileIdentity{}, nil
+		}
+		return journal, err
+	}
+	if err != nil {
+		return fileIdentity{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	return journal, nil
 }
 
 // upgrade brings a database of format 1 or 2 to the current format: it checks
@@ -226,54 +288,130 @@ func (s *sqliteStore) upgrade(ctx context.Context) error {
 // from the operating system's random source, epoch 1, and the trust
 // sequence floor at trustFloor with no digest. It refuses when dir already
 // holds the database or one of its files.
+//
+// Init makes the database under a name of its own and gives it the database's
+// name once it is complete, in one step that fails when something has that
+// name. So it never replaces, changes or removes a database that something
+// else puts there meanwhile: whatever it removes has the name that it drew.
 func Init(ctx context.Context, dir string, trustFloor int64) (Installation, Floor, error) {
 	if err := checkTrustFloor(trustFloor); err != nil {
 		return Installation{}, Floor{}, err
 	}
-	path, err := databasePath(dir)
+	path, folder, err := databaseTarget(dir)
 	if err != nil {
 		return Installation{}, Floor{}, err
 	}
-	for _, name := range databaseFiles(path) {
-		if _, err := os.Lstat(name); err == nil {
-			return Installation{}, Floor{}, fmt.Errorf("%w: %s", ErrExists, name)
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return Installation{}, Floor{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
-		}
+	if err := requireNoDatabase(path, os.Lstat); err != nil {
+		return Installation{}, Floor{}, err
 	}
-	var id [32]byte
-	if _, err := rand.Read(id[:]); err != nil {
+	var drawn [48]byte
+	if _, err := rand.Read(drawn[:]); err != nil {
 		return Installation{}, Floor{}, fmt.Errorf("%w: draw the installation ID: %v", ErrUnavailable, err)
 	}
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	id, own := [32]byte(drawn[:32]), fmt.Sprintf("%s.init-%x", path, drawn[32:])
+	defer removeDatabaseFiles(own)
+	file, err := makeDatabaseFile(own)
 	if err != nil {
-		if errors.Is(err, fs.ErrExist) {
-			return Installation{}, Floor{}, fmt.Errorf("%w: %s", ErrExists, path)
-		}
-		return Installation{}, Floor{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
-	}
-	if err := file.Close(); err != nil {
-		removeDatabaseFiles(path)
-		return Installation{}, Floor{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
-	}
-	installation, floor, err := initSchema(ctx, path, id, trustFloor)
-	if err != nil {
-		removeDatabaseFiles(path)
 		return Installation{}, Floor{}, err
 	}
-	if err := syncFolder(dir); err != nil {
+	identity := pathIdentity{folder: folder, file: file}
+	installation, floor, err := initSchema(ctx, own, identity, id, trustFloor)
+	if err != nil {
+		return Installation{}, Floor{}, err
+	}
+	if err := nameNewDatabase(own, path, identity, func() {}); err != nil {
 		return Installation{}, Floor{}, err
 	}
 	return installation, floor, nil
 }
 
-func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64) (Installation, Floor, error) {
-	store, err := openSQLite(ctx, path)
+// nameNewDatabase gives the complete database at own, whose identity is
+// identity, the name path and syncs its folder. It refuses when something has
+// that name or is beside it, and when path names something else afterwards. A
+// -journal file that comes alone after the last look for one is not noticed.
+// between runs right before and right after the database gets its name: tests
+// put another one at path then.
+func nameNewDatabase(own, path string, identity pathIdentity, between func()) error {
+	dir := filepath.Dir(path)
+	if err := requireNoDatabase(path, os.Lstat); err != nil {
+		return err
+	}
+	between()
+	if err := renameToFreeName(own, path); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return fmt.Errorf("%w: %s", ErrExists, path)
+		}
+		if changed := changedFolder(dir, identity.folder); changed != nil {
+			return withNextStep(changed, nextStepOfACommand)
+		}
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	between()
+	if err := checkOpened(path, identity); err != nil {
+		return err
+	}
+	return syncFolder(dir)
+}
+
+// requireNoDatabase refuses when the database at path is there, or one of the
+// files that SQLite keeps beside it: SQLite applies such a file to whatever
+// database has the name. It looks for the database last, so that one which comes
+// with its files meanwhile is not taken for a leftover. lstat is os.Lstat; a test
+// puts a database there between two looks.
+func requireNoDatabase(path string, lstat func(name string) (fs.FileInfo, error)) error {
+	leftover := ""
+	for _, name := range append(databaseFiles(path)[1:], path) {
+		switch _, err := lstat(name); {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		case name == path:
+			return fmt.Errorf("%w: %s", ErrExists, name)
+		default:
+			leftover = name
+		}
+	}
+	if leftover != "" {
+		return fmt.Errorf("%w: %s; find that database, or move this file to another folder and run es state init again", ErrLeftover, leftover)
+	}
+	return nil
+}
+
+// makeDatabaseFile makes an empty file at path, which must be free, and
+// returns its identity, read from the open file, so that no exchange fits
+// between making it and noting its values.
+func makeDatabaseFile(path string) (fileIdentity, error) {
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return fileIdentity{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	info, err := file.Stat()
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fileIdentity{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	return fileIdentityOfInfo(path, info)
+}
+
+func initSchema(ctx context.Context, path string, identity pathIdentity, id [32]byte, trustFloor int64) (Installation, Floor, error) {
+	store, err := openSQLiteWithIdentity(ctx, path, identity)
 	if err != nil {
 		return Installation{}, Floor{}, err
 	}
-	defer store.Close()
-	err = store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	installation, floor, err := fillNewDatabase(ctx, store, id, trustFloor)
+	if closeErr := store.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return Installation{}, Floor{}, err
+	}
+	return installation, floor, nil
+}
+
+func fillNewDatabase(ctx context.Context, store *sqliteStore, id [32]byte, trustFloor int64) (Installation, Floor, error) {
+	err := store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		for _, object := range schema {
 			if _, err := tx.ExecContext(ctx, object.sql); err != nil {
 				return err
@@ -316,7 +454,9 @@ func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64)
 // so that only a higher value is accepted afterwards. A floor added later
 // brings its own value proven outside the restored state. It
 // returns the installation and the trust sequence floor as stored before
-// and after.
+// and after. It refuses before its write and after it when the path no longer
+// names the database that it opened, so its success speaks of the database
+// that the next start opens.
 func Restore(ctx context.Context, dir string, trustFloor int64) (before, after Floor, installation Installation, err error) {
 	if err := checkTrustFloor(trustFloor); err != nil {
 		return Floor{}, Floor{}, Installation{}, err
@@ -329,6 +469,9 @@ func Restore(ctx context.Context, dir string, trustFloor int64) (before, after F
 	defer store.Close()
 	before, err = store.Floor(ctx, FloorTrustSequence)
 	if err != nil {
+		return Floor{}, Floor{}, Installation{}, err
+	}
+	if err := store.checkPath(nextStepOfACommand); err != nil {
 		return Floor{}, Floor{}, Installation{}, err
 	}
 	err = store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -347,6 +490,9 @@ func Restore(ctx context.Context, dir string, trustFloor int64) (before, after F
 		return Floor{}, Floor{}, Installation{}, err
 	}
 	if after, err = store.Floor(ctx, FloorTrustSequence); err != nil {
+		return Floor{}, Floor{}, Installation{}, err
+	}
+	if err := store.checkPath(nextStepOfACommand); err != nil {
 		return Floor{}, Floor{}, Installation{}, err
 	}
 	return before, after, installation, nil
@@ -401,6 +547,9 @@ func (s *sqliteStore) RaiseFloor(ctx context.Context, name FloorName, expectedRe
 	if s.closed {
 		return Floor{}, ErrClosed
 	}
+	if err := s.checkPath(nextStepWhileESRuns); err != nil {
+		return Floor{}, err
+	}
 	ctx, err := uncancelable(ctx)
 	if err != nil {
 		return Floor{}, err
@@ -420,6 +569,8 @@ func (s *sqliteStore) RaiseFloor(ctx context.Context, name FloorName, expectedRe
 		return Floor{}, mapError(err)
 	}
 	if affected != 1 {
+		// Reading the row in this transaction distinguishes a missing floor
+		// from one that changed between statements.
 		stored, loadErr := loadFloorTx(ctx, tx, name)
 		_ = tx.Rollback()
 		switch {
@@ -454,6 +605,9 @@ func (s *sqliteStore) ConfirmFloor(ctx context.Context, name FloorName, expected
 	if s.closed {
 		return Floor{}, ErrClosed
 	}
+	if err := s.checkPath(nextStepWhileESRuns); err != nil {
+		return Floor{}, err
+	}
 	var stored Floor
 	err := s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, confirmFloorSQL, string(name), expectedRevision)
@@ -465,6 +619,11 @@ func (s *sqliteStore) ConfirmFloor(ctx context.Context, name FloorName, expected
 			return err
 		}
 		if affected != 1 {
+			// Reading the row in this transaction distinguishes a missing floor
+			// from one that changed between statements.
+			if _, err := loadFloorTx(ctx, tx, name); err != nil {
+				return err
+			}
 			return ErrStale
 		}
 		stored, err = loadFloorTx(ctx, tx, name)
@@ -476,6 +635,10 @@ func (s *sqliteStore) ConfirmFloor(ctx context.Context, name FloorName, expected
 	return stored, nil
 }
 
+// Close closes SQLite, which then removes no file by its name (dsn): another
+// database that took the path meanwhile keeps its journal. When the first read
+// of the database failed, closing would remove that file, so Close leaves SQLite
+// open: the lock ends with this process, which has no use for that database.
 func (s *sqliteStore) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -484,6 +647,9 @@ func (s *sqliteStore) Close() error {
 	}
 	s.closed = true
 	s.keepRuns(nil)
+	if s.closeRemoves {
+		return nil
+	}
 	connErr := s.conn.Close()
 	dbErr := s.db.Close()
 	if connErr != nil {
@@ -492,12 +658,17 @@ func (s *sqliteStore) Close() error {
 	return mapError(dbErr)
 }
 
-// openSQLite opens path on one connection, sets and checks the
-// connection's settings, and takes the database's lock, which the
-// connection keeps until Close.
-func openSQLite(ctx context.Context, path string) (*sqliteStore, error) {
+// openSQLiteWithIdentity opens path, where before is what the path named before
+// the open, and settles the connection, which then has the database's lock until
+// Close. It refuses when the path names something else by then.
+func openSQLiteWithIdentity(ctx context.Context, path string, before pathIdentity) (*sqliteStore, error) {
+	dir := filepath.Dir(path)
+	look := func() error { return changedPath(dir, path, before) }
 	db, err := sql.Open("sqlite", dsn(path))
 	if err != nil {
+		if changed := look(); changed != nil {
+			return nil, withNextStep(changed, nextStepOfACommand)
+		}
 		return nil, mapError(err)
 	}
 	db.SetMaxOpenConns(1)
@@ -507,16 +678,39 @@ func openSQLite(ctx context.Context, path string) (*sqliteStore, error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		_ = db.Close()
+		if changed := look(); changed != nil {
+			return nil, withNextStep(changed, nextStepOfACommand)
+		}
 		return nil, mapError(err)
 	}
-	store := &sqliteStore{dir: filepath.Dir(path), db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
-	if err := store.settle(ctx); err != nil {
+	store := &sqliteStore{dir: dir, db: db, conn: conn, identity: before,
+		maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
+	if err := store.settle(ctx, path, look); err != nil {
 		_ = store.Close()
 		return nil, err
 	}
 	return store, nil
 }
 
+// checkOpened compares the folder and file that path names now with what
+// before noted, checks them once more, and refuses when either differs.
+func checkOpened(path string, before pathIdentity) error {
+	dir := filepath.Dir(path)
+	if err := changedPath(dir, path, before); err != nil {
+		return withNextStep(err, nextStepOfACommand)
+	}
+	if _, err := checkFolderID(dir); err != nil {
+		return err
+	}
+	_, err := checkFileID(path, true)
+	return err
+}
+
+// dsn names the SQLite database at path for the driver. mode=rw makes SQLite
+// open only a file that is there: SQLite would otherwise make a missing file,
+// and a new file at the path of one that was removed could receive the same
+// inode number, so the identity comparison would not see the exchange. Init
+// makes the database file itself before SQLite opens it.
 func dsn(path string) string {
 	uri := url.URL{Scheme: "file", Path: path}
 	query := uri.Query()
@@ -525,33 +719,48 @@ func dsn(path string) string {
 	// every floor stored (a WAL holds them in the -wal file until a
 	// checkpoint). In exclusive locking mode the connection keeps the lock
 	// from its first transaction until it closes, and SQLite keeps the
-	// -journal file between transactions and deletes it at Close. The
-	// driver runs these pragmas in its own order; with a rollback journal
-	// the order does not matter. fullfsync and checkpoint_fullfsync make
+	// -journal file between transactions: it ends one by clearing the head of
+	// that file, which it has open. journal_mode PERSIST keeps the file after
+	// Close too. With DELETE, SQLite would remove it at Close by its name, and
+	// when another database has taken the path by then, that is the journal
+	// that undoes what a crash cut short in that one. journal_size_limit gives
+	// back the room that a large write, such as a trim, took in it. fullfsync
+	// and checkpoint_fullfsync make
 	// SQLite sync the database and its journal with F_FULLFSYNC on macOS,
 	// as ARS syncs its files (Go's File.Sync): a plain fsync there can leave
 	// a commit in the drive's cache, so a power loss could take away a floor
-	// ES already used. SQLite's one sync of the folder after it creates the
-	// journal stays a plain fsync. SQLite elsewhere ignores them and syncs
+	// ES already used. SQLite's one sync of the folder, with its first sync of
+	// the journal, stays a plain fsync. SQLite elsewhere ignores them and syncs
 	// with fsync.
+	//
+	// The driver runs the pragmas here, in its own order, while it opens the
+	// connection. None of them reads the database, so their order does not
+	// matter. journal_mode and synchronous do read it, so settle sets them,
+	// once it has looked at the path.
 	query.Add("_pragma", "locking_mode(EXCLUSIVE)")
-	query.Add("_pragma", "journal_mode(DELETE)")
-	query.Add("_pragma", "synchronous(FULL)")
+	query.Add("_pragma", fmt.Sprintf("journal_size_limit(%d)", keptJournalSize))
 	query.Add("_pragma", "fullfsync(ON)")
 	query.Add("_pragma", "checkpoint_fullfsync(ON)")
 	query.Add("_pragma", "trusted_schema(OFF)")
 	query.Add("_pragma", "busy_timeout(0)")
+	query.Set("mode", "rw")
 	query.Set("_txlock", "immediate")
 	uri.RawQuery = query.Encode()
 	return uri.String()
 }
 
-// durableSettings are the connection settings dsn asks for, as PRAGMA
-// reads them back; settle refuses a connection without any of them.
+// readingSettings are the settings of the connection that make SQLite read the
+// database when it takes them.
+var readingSettings = []string{"journal_mode = PERSIST", "synchronous = FULL"}
+
+// durableSettings are the connection settings that dsn and readingSettings ask
+// for, as PRAGMA reads them back; settle refuses a connection without any of
+// them.
 func durableSettings() map[string]string {
 	return map[string]string{
 		"locking_mode":         "exclusive",
-		"journal_mode":         "delete",
+		"journal_mode":         "persist",
+		"journal_size_limit":   strconv.Itoa(keptJournalSize),
 		"synchronous":          "2",
 		"fullfsync":            "1",
 		"checkpoint_fullfsync": "1",
@@ -559,10 +768,98 @@ func durableSettings() map[string]string {
 	}
 }
 
-// settle checks the connection's settings and takes the lock with an
-// immediate transaction; another process that holds the database, or only
-// reads it, makes it fail at once with ErrHeld.
-func (s *sqliteStore) settle(ctx context.Context) error {
+// settle runs SQLite's first transactions on the database at path, between
+// calls of look, which says what path and the names beside it name now.
+//
+// In them SQLite looks for the journal by its name for the last times: at the
+// first read it applies one that it finds there, such as the one of a crash, to
+// the file that it has open, and clears it; at the first write it opens it, and
+// keeps it open. A database that took the path since that file was opened fails
+// the first look and keeps its journal. One that comes later can lose it, and its
+// pages can get into the file that SQLite has open, so the refusal says that both
+// can be damaged. That one can be gone again at the next look, so settle also
+// asks what SQLite did: whether the journal that the store noted is applied, and
+// whether the files that the store noted are the ones that SQLite has open. When
+// one of its steps fails, the mix of two databases can be the reason, so settle
+// asks then too (usedAnother). settle waits for nothing between its looks.
+//
+// While init fills its database, path is a name that it drew itself. No other
+// database has it, so SQLite finds no journal of another one, and damages none.
+func (s *sqliteStore) settle(ctx context.Context, path string, look func() error) error {
+	ctx, ended := uncancelable(ctx)
+	if err := look(); err != nil {
+		return withNextStep(err, nextStepOfACommand)
+	}
+	if ended != nil {
+		return ended
+	}
+	next := nextStepAfterFirstUse
+	if filepath.Base(path) != FileName {
+		next = nextStepOfACommand
+	}
+	err := s.firstRead(ctx)
+	if changed := look(); changed != nil {
+		return withNextStep(changed, next)
+	}
+	if err == nil {
+		err = requireApplied(path+"-journal", s.identity.journal)
+	}
+	if err == nil {
+		err = s.firstWrite(ctx, path)
+	}
+	if changed := look(); changed != nil {
+		err = changed
+	} else if err != nil && next == nextStepAfterFirstUse {
+		if another := s.usedAnother(path, err); another != nil {
+			err = another
+		}
+	}
+	return withNextStep(err, next)
+}
+
+// usedAnother refuses when SQLite used a file of another database before a step
+// of settle failed with err: when the database file that the store noted is not
+// the one that SQLite has open, or when it was written into and the noted journal
+// is not the one that SQLite has open. SQLite writes into it only to apply a
+// journal, and keeps that one open. usedAnother returns nil when SQLite used none,
+// so that plain damage and a disk error are told as what they are, and when it
+// cannot tell, because ES cannot see which files it has open.
+//
+// While another process has the database, SQLite reads nothing and applies
+// nothing, and that process can write into it. A write in the last moment before
+// the store noted the file can have the same time as the journal's pages on a file
+// system that keeps coarse times; ES's own last write is older than that.
+func (s *sqliteStore) usedAnother(path string, err error) error {
+	if errors.Is(err, ErrReplaced) || errors.Is(err, ErrHeld) {
+		return nil
+	}
+	another := requireOpen(path, s.identity.file)
+	if another == nil {
+		var content fileContent
+		if content, another = contentOf(path); another == nil && content != s.identity.content {
+			another = requireOpen(path+"-journal", s.identity.journal)
+		}
+	}
+	if errors.Is(another, ErrReplaced) {
+		return another
+	}
+	return nil
+}
+
+// firstRead sets and checks the connection's settings and takes the lock with an
+// immediate transaction. Another process that holds the database, or only reads
+// it, makes it fail at once with ErrHeld.
+//
+// journal_mode needs SQLite's first read. When that one fails after it applied a
+// journal, the connection is still in mode DELETE, and SQLite would remove the
+// file at the journal's name when it closes.
+func (s *sqliteStore) firstRead(ctx context.Context) error {
+	s.closeRemoves = true
+	for _, setting := range readingSettings {
+		if _, err := s.conn.ExecContext(ctx, "PRAGMA "+setting); err != nil {
+			return mapError(err)
+		}
+	}
 	for name, want := range durableSettings() {
 		var got string
 		if err := s.conn.QueryRowContext(ctx, "PRAGMA "+name).Scan(&got); err != nil {
@@ -572,21 +869,116 @@ func (s *sqliteStore) settle(ctx context.Context) error {
 			return fmt.Errorf("%w: PRAGMA %s is %q, not %q", ErrUnavailable, name, got, want)
 		}
 	}
-	ctx, err := uncancelable(ctx)
-	if err != nil {
-		return err
-	}
+	s.closeRemoves = false
 	tx, err := s.conn.BeginTx(ctx, nil)
 	if err != nil {
 		return mapError(err)
 	}
-	// The transaction writes nothing, so a commit that fails has a known
+	// This transaction writes nothing, so a commit that fails has a known
 	// outcome: a busy one is the lock that a reader in another process
 	// holds, ErrHeld, not a write of unknown outcome.
-	if err := tx.Commit(); err != nil {
-		return mapError(err)
+	return mapError(tx.Commit())
+}
+
+// requireApplied refuses when the file that the store noted as its journal still
+// holds something to undo after SQLite's first read: something else, or nothing,
+// was at the name then, or the disk failed. Whether another database was used is
+// for usedAnother to say. Nothing locks the journal, so opening it here takes no
+// lock from SQLite, as closing the database file would.
+func requireApplied(name string, journal fileIdentity) error {
+	if journal == (fileIdentity{}) {
+		return nil
+	}
+	file, err := os.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return cannotSee(name, err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	now, err := fileIdentityOfInfo(name, info)
+	if err != nil {
+		return err
+	}
+	if now != journal {
+		return fmt.Errorf("%w: something else is at %s now", ErrReplaced, name)
+	}
+	head := make([]byte, len(hotJournal))
+	if _, err := io.ReadFull(file, head); err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	if string(head) == hotJournal {
+		return fmt.Errorf("%w: SQLite did not apply %s: something else, or nothing, was there for a moment, or the disk failed; "+
+			"try again, and when this stays, put a copy of the database there and follow the restore rule (.docs/system_overview/configuration.md, \"state\")", ErrUnavailable, name)
 	}
 	return nil
+}
+
+// firstWrite begins a write, so that SQLite opens its journal, and takes it back.
+// Then it refuses unless the files that SQLite has open are the ones that the
+// store noted.
+func (s *sqliteStore) firstWrite(ctx context.Context, path string) error {
+	tx, err := s.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return mapError(err)
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, "PRAGMA user_version = 0")
+	journal := s.identity.journal
+	switch {
+	case hasCode(err, sqliteMoved):
+		// SQLite asks this before it opens the journal, so it has written nothing.
+		return fmt.Errorf("%w: something else, or nothing, was at %s for a moment, or the disk failed; try again", ErrUnavailable, path)
+	case hasCode(err, sqliteReadOnly):
+		// On a disk that is mounted read-only SQLite opens no journal, and
+		// writes nothing into either file.
+		journal = fileIdentity{}
+	case err != nil && !writeRefused(err):
+		// A disk that refuses this write is no reason to refuse a database that
+		// it can still read: SQLite has opened the journal by then.
+		return mapError(err)
+	case journal == (fileIdentity{}) && filepath.Base(path) == FileName:
+		return fmt.Errorf("%w: the disk took no new file beside %s before, and takes writes now: try again", ErrUnavailable, path)
+	}
+	if err := requireOpen(path, s.identity.file); err != nil || journal == (fileIdentity{}) {
+		return err
+	}
+	return requireOpen(path+"-journal", journal)
+}
+
+// requireOpen refuses unless this process has file open, which the store noted
+// at name. ES itself keeps neither file of its database open, so it is SQLite
+// that does, and when it does not, SQLite found something else at name.
+func requireOpen(name string, file fileIdentity) error {
+	folder, err := os.Open(openFilesFolder)
+	if err != nil {
+		return fmt.Errorf("%w: ES cannot see which files it has open: %v", ErrUnavailable, err)
+	}
+	defer folder.Close()
+	numbers, err := folder.Readdirnames(-1)
+	if err != nil {
+		return fmt.Errorf("%w: ES cannot see which files it has open: %v", ErrUnavailable, err)
+	}
+	var unseen error
+	for _, text := range numbers {
+		number, err := strconv.Atoi(text)
+		if err != nil {
+			continue
+		}
+		var stat syscall.Stat_t
+		switch err := syscall.Fstat(number, &stat); {
+		case err == nil && uint64(stat.Dev) == file.dev && uint64(stat.Ino) == file.ino:
+			return nil
+		case err != nil && !errors.Is(err, syscall.EBADF): // closed since the list was read
+			unseen = err
+		}
+	}
+	if unseen != nil {
+		return fmt.Errorf("%w: ES cannot see which files it has open: %v", ErrUnavailable, unseen)
+	}
+	return fmt.Errorf("%w: something else was at %s for a moment", ErrReplaced, name)
 }
 
 // verify checks a whole database against a format and its schema: its kind
@@ -598,14 +990,18 @@ func (s *sqliteStore) verify(ctx context.Context, format int64, objects []schema
 	return s.verifyLocked(ctx, format, objects)
 }
 
+// errNoInstallation refuses a database without an application ID and an empty
+// file. An es state init of an older ES left such a file when it was stopped
+// before its end, but it can be a database of another program too.
+var errNoInstallation = fmt.Errorf("%w: it holds no installation (application ID 0), as an interrupted es state init of an older ES left it: move the files in the state folder to another folder and run es state init again", ErrUnsupported)
+
 func (s *sqliteStore) verifyLocked(ctx context.Context, format int64, objects []schemaObject) error {
 	var id, version int64
 	if err := s.conn.QueryRowContext(ctx, "PRAGMA application_id").Scan(&id); err != nil {
 		return mapError(err)
 	}
 	if id == 0 {
-		// An es state init that did not finish leaves such a file.
-		return fmt.Errorf("%w: it holds no installation (application ID 0), as an interrupted es state init leaves it: remove the files in the state folder and run es state init again", ErrUnsupported)
+		return errNoInstallation
 	}
 	if id != applicationID {
 		return fmt.Errorf("%w: it is not an installation database (application ID %d)", ErrUnsupported, id)
@@ -663,6 +1059,10 @@ func (s *sqliteStore) verifyLocked(ctx context.Context, format int64, objects []
 		return err
 	}
 	floor, err := loadFloor(ctx, s.conn, FloorTrustSequence)
+	if errors.Is(err, ErrNoFloor) {
+		return fmt.Errorf("%w: no %s floor: the database is damaged or was made by another program; "+
+			"follow the restore rule (.docs/system_overview/configuration.md, \"state\")", ErrCorrupt, FloorTrustSequence)
+	}
 	if err != nil {
 		return err
 	}
@@ -728,8 +1128,13 @@ var errWriteRefused = errors.New("the disk refused a write, so nothing was store
 // anything again. A sync that fails is no such case: every write was taken, and
 // nobody knows which of them the disk holds.
 func writeRefused(err error) bool {
+	return hasCode(err, sqliteFull) || hasCode(err, sqliteWriteFailed)
+}
+
+// hasCode says whether err is SQLite's, with the result code code.
+func hasCode(err error, code int) bool {
 	var failed interface{ Code() int }
-	return errors.As(err, &failed) && (failed.Code() == sqliteFull || failed.Code() == sqliteWriteFailed)
+	return errors.As(err, &failed) && failed.Code() == code
 }
 
 // tryWrite says whether the disk that holds dir takes size bytes now, at from
@@ -758,6 +1163,15 @@ func tryWrite(dir string, from int64, size int) error {
 		return fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	return nil
+}
+
+// contentOf returns the size of the file at path and the time of its last write.
+func contentOf(path string) (fileContent, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fileContent{}, cannotSee(path, err)
+	}
+	return fileContent{size: info.Size(), written: info.ModTime().UnixNano()}, nil
 }
 
 // fileSize is the size in bytes of the file at path.
@@ -815,7 +1229,7 @@ func loadFloor(ctx context.Context, q queryer, name FloorName) (Floor, error) {
 	var floor Floor
 	if err := q.QueryRowContext(ctx, loadFloorSQL, string(name)).Scan(&floor.Value, &digest, &floor.Revision, &floor.Epoch); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return Floor{}, fmt.Errorf("%w: no %s floor", ErrCorrupt, name)
+			return Floor{}, fmt.Errorf("%w: no %s floor", ErrNoFloor, name)
 		}
 		return Floor{}, mapError(err)
 	}
@@ -833,12 +1247,181 @@ func loadFloorTx(ctx context.Context, tx *sql.Tx, name FloorName) (Floor, error)
 	return loadFloor(ctx, tx, name)
 }
 
-// databasePath checks dir and names the database in it.
-func databasePath(dir string) (string, error) {
-	if err := checkFolder(dir); err != nil {
-		return "", err
+// databaseTarget checks dir, names the database in it, and returns the
+// identity of the folder from the same look that checked it.
+func databaseTarget(dir string) (string, folderIdentity, error) {
+	folder, err := checkFolderID(dir)
+	if err != nil {
+		return "", folderIdentity{}, err
 	}
-	return filepath.Join(dir, FileName), nil
+	return filepath.Join(dir, FileName), folder, nil
+}
+
+// fileIdentity is the device, inode and kind of the installation database
+// file. folderIdentity is the device and inode of its folder. pathIdentity is
+// what a store noted when it opened them, and compares with what their paths
+// name before each write.
+type fileIdentity struct {
+	dev, ino uint64
+	kind     fs.FileMode
+}
+
+type folderIdentity struct {
+	dev, ino uint64
+}
+
+// fileContent is what tells that a file was written into: its size and the time
+// of its last write, in nanoseconds.
+type fileContent struct {
+	size, written int64
+}
+
+// pathIdentity is what the path of a database named at one moment: the folder,
+// the database file and the -journal file beside it. journal is zero where it is
+// not compared: for a database of init, whose name nobody else knows, and on a
+// disk that is mounted read-only. content says what the database file held before
+// SQLite opened it; only settle compares it.
+type pathIdentity struct {
+	folder  folderIdentity
+	file    fileIdentity
+	content fileContent
+	journal fileIdentity
+}
+
+// deviceAndInode reads the device and inode of info. Its caller has already
+// checked that the file or folder passes its rules.
+func deviceAndInode(name string, info fs.FileInfo) (dev, ino uint64, err error) {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, fmt.Errorf("%w: cannot read the device and inode of %s", ErrUnsafe, name)
+	}
+	return uint64(stat.Dev), uint64(stat.Ino), nil
+}
+
+func folderIdentityOfInfo(name string, info fs.FileInfo) (folderIdentity, error) {
+	dev, ino, err := deviceAndInode(name, info)
+	if err != nil {
+		return folderIdentity{}, err
+	}
+	return folderIdentity{dev: dev, ino: ino}, nil
+}
+
+func fileIdentityOfInfo(name string, info fs.FileInfo) (fileIdentity, error) {
+	dev, ino, err := deviceAndInode(name, info)
+	if err != nil {
+		return fileIdentity{}, err
+	}
+	return fileIdentity{dev: dev, ino: ino, kind: info.Mode().Type()}, nil
+}
+
+func lstatFolder(name string) (folderIdentity, error) {
+	info, err := os.Lstat(name)
+	if err != nil {
+		return folderIdentity{}, err
+	}
+	return folderIdentityOfInfo(name, info)
+}
+
+func lstatFile(name string) (fileIdentity, error) {
+	info, err := os.Lstat(name)
+	if err != nil {
+		return fileIdentity{}, err
+	}
+	return fileIdentityOfInfo(name, info)
+}
+
+// nextStepWhileESRuns, nextStepOfACommand and nextStepAfterFirstUse end a
+// refusal with ErrReplaced.
+// A file that was removed or replaced has no name any more and is gone once
+// the last program that has it open ends, so a running ES must not be stopped
+// before the operator knows where its file is.
+const (
+	nextStepWhileESRuns = "ES stores nothing until the one it opened is back there; before ES ends, " +
+		"save the file that it has open, or it can be lost (.docs/system_overview/configuration.md, \"state\")"
+	nextStepOfACommand = "find out what replaced it before you go on"
+	// nextStepAfterFirstUse is for what settle finds after its first look.
+	nextStepAfterFirstUse = "this happened while the database was being opened, so both databases can be damaged, and the next start does not notice it: " +
+		"before that, move what is there to another folder, put a copy of the right one there and follow the restore rule (.docs/system_overview/configuration.md, \"state\")"
+)
+
+// withNextStep adds next to err when err says that the path names something
+// else now, and returns any other err as it is.
+func withNextStep(err error, next string) error {
+	if errors.Is(err, ErrReplaced) {
+		return fmt.Errorf("%w; %s", err, next)
+	}
+	return err
+}
+
+// changedPath refuses when the folder, the database file or its -journal file at
+// path is not what before noted, or when ES cannot look, and returns nil when
+// they are. The comparison rests on the device, the inode and, for the files,
+// the kind: as long as the store has a file open, its inode number cannot be
+// given to another file. A write needs its -journal file at its name: after a
+// crash, the next start undoes with the one that it finds there.
+//
+// What it cannot see:
+//   - Before SQLite has opened the two files, they are not held open, so their
+//     inode numbers can be given to new files at the path; a file that is
+//     exchanged in that moment for one with the same number is then the file
+//     that the store uses, as if it had been exchanged before the start.
+//   - It looks once. An exchange between the look and the end of a write is
+//     noticed by the next look only. Once the store is open, SQLite does not look
+//     at the path again, so it writes to the files that it has open. Before, a
+//     database that comes to the path after the first look of settle can be
+//     damaged, and the one that ES opens too.
+//   - It does not look for a -wal file, which SQLite reads whatever put it there.
+//   - In a container ES sees the folder that the container was given at its
+//     start, whatever takes that folder's path on the host.
+func changedPath(dir, path string, before pathIdentity) error {
+	if err := changedFolder(dir, before.folder); err != nil {
+		return err
+	}
+	file, err := lstatFile(path)
+	if err != nil {
+		return cannotSee(path, err)
+	}
+	if file != before.file {
+		return fmt.Errorf("%w: something else is at %s now", ErrReplaced, path)
+	}
+	if before.journal == (fileIdentity{}) {
+		return nil
+	}
+	journal, err := lstatFile(path + "-journal")
+	if err != nil {
+		return cannotSee(path+"-journal", err)
+	}
+	if journal != before.journal {
+		return fmt.Errorf("%w: something else is at %s-journal now", ErrReplaced, path)
+	}
+	return nil
+}
+
+func changedFolder(dir string, before folderIdentity) error {
+	folder, err := lstatFolder(dir)
+	if err != nil {
+		return cannotSee(dir, err)
+	}
+	if folder != before {
+		return fmt.Errorf("%w: something else is at %s now", ErrReplaced, dir)
+	}
+	return nil
+}
+
+// cannotSee is the refusal when a look at name failed with err: ErrReplaced
+// when nothing is there, and otherwise ErrUnavailable, because ES cannot tell.
+func cannotSee(name string, err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%w: nothing is at %s now", ErrReplaced, name)
+	}
+	return fmt.Errorf("%w: ES cannot see whether it is still there: %v", ErrUnavailable, err)
+}
+
+// checkPath refuses when the folder, the database file or the -journal file that
+// the store opened is not what its path names now, and ends with next. The
+// caller holds mu, or is the only one that has the store.
+func (s *sqliteStore) checkPath(next string) error {
+	return withNextStep(changedPath(s.dir, filepath.Join(s.dir, FileName), s.identity), next)
 }
 
 // databaseFiles are the database and the files SQLite may keep beside it.
@@ -852,31 +1435,35 @@ func removeDatabaseFiles(path string) {
 	}
 }
 
-// checkFolder accepts an absolute, clean path to a folder, not a link,
+// checkFolderID accepts an absolute, clean path to a folder, not a link,
 // owned by this process's effective user, that neither its group nor others
 // can read, write or enter, below folders that checkParents accepts, on a
-// file system that checkFileSystem accepts.
-func checkFolder(dir string) error {
+// file system that checkFileSystem accepts. It returns the identity of the
+// folder from the same look that checked it.
+func checkFolderID(dir string) (folderIdentity, error) {
 	if dir == "" || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
-		return fmt.Errorf("%w: %q is not an absolute, clean path", ErrUnsafe, dir)
+		return folderIdentity{}, fmt.Errorf("%w: %q is not an absolute, clean path", ErrUnsafe, dir)
 	}
 	info, parents := checkParents(dir)
 	if info == nil {
 		if parents == nil || errors.Is(parents, fs.ErrNotExist) {
-			return fmt.Errorf("%w: the folder %s does not exist", ErrUnsafe, dir)
+			return folderIdentity{}, fmt.Errorf("%w: the folder %s does not exist", ErrUnsafe, dir)
 		}
-		return parents
+		return folderIdentity{}, parents
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("%w: %s is not a folder", ErrUnsafe, dir)
+		return folderIdentity{}, fmt.Errorf("%w: %s is not a folder", ErrUnsafe, dir)
 	}
 	if err := checkOwnerAndMode(dir, info); err != nil {
-		return err
+		return folderIdentity{}, err
 	}
 	if parents != nil {
-		return parents
+		return folderIdentity{}, parents
 	}
-	return checkFileSystem(dir, "put state.dir on one of them")
+	if err := checkFileSystem(dir, "put state.dir on one of them"); err != nil {
+		return folderIdentity{}, err
+	}
+	return folderIdentityOfInfo(dir, info)
 }
 
 // checkParents holds the folders above dir to the parent-folder rule
@@ -894,38 +1481,45 @@ func checkParents(dir string) (info fs.FileInfo, err error) {
 	return info, fmt.Errorf("%w: %w", ErrUnavailable, err)
 }
 
-// checkFile accepts a regular file with one link, owned by this process's
+// checkFileID accepts a regular file with one link, owned by this process's
 // effective user, that neither its group nor others can read or write, on a
 // file system that checkFileSystem accepts. The files SQLite keeps beside
-// the database are held to the same rules when they exist.
-func checkFile(path string, required bool) error {
+// the database are held to the same rules when they exist. It returns the
+// identity of the database file from the same look that checked it.
+func checkFileID(path string, required bool) (fileIdentity, error) {
+	var id fileIdentity
 	for i, name := range databaseFiles(path) {
 		info, err := os.Lstat(name)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				if i == 0 && required {
-					return ErrNotFound
+					return fileIdentity{}, ErrNotFound
 				}
 				continue
 			}
-			return fmt.Errorf("%w: %v", ErrUnavailable, err)
+			return fileIdentity{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
 		}
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("%w: %s is not a regular file", ErrUnsafe, name)
+			return fileIdentity{}, fmt.Errorf("%w: %s is not a regular file", ErrUnsafe, name)
 		}
 		if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Nlink != 1 {
-			return fmt.Errorf("%w: %s has more than one name", ErrUnsafe, name)
+			return fileIdentity{}, fmt.Errorf("%w: %s has more than one name", ErrUnsafe, name)
 		}
 		if err := checkOwnerAndMode(name, info); err != nil {
-			return err
+			return fileIdentity{}, err
 		}
 		// A file mounted over its name in the folder is on its own file
 		// system, whatever the folder's is.
 		if err := checkFileSystem(name, "mount nothing over the files in state.dir"); err != nil {
-			return err
+			return fileIdentity{}, err
+		}
+		if i == 0 {
+			if id, err = fileIdentityOfInfo(name, info); err != nil {
+				return fileIdentity{}, err
+			}
 		}
 	}
-	return nil
+	return id, nil
 }
 
 func checkOwnerAndMode(name string, info fs.FileInfo) error {
@@ -960,8 +1554,8 @@ func syncFolder(dir string) error {
 
 func isOwnError(err error) bool {
 	for _, own := range []error{
-		ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown,
-		ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed,
+		ErrNotFound, ErrExists, ErrLeftover, ErrHeld, ErrNoFloor, ErrStale, ErrNotHigher, ErrCommitUnknown,
+		ErrUnsafe, ErrReplaced, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed,
 		ErrRecordFull, ErrCallerRoomUsed, ErrDecisionTooLong, ErrNotInRecord,
 		ErrNoRunRecord, ErrRunRecorded, ErrHandoffKnown,
 	} {

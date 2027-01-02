@@ -25,6 +25,12 @@ var (
 	errTrustFloorUnconfirmed = errors.New("the trust floor is not confirmed on disk")
 )
 
+// endsAtStart is what ES tells the operator when its installation database was
+// replaced or removed while it started. ES doesn't start then, and the files that
+// it had open end with it: nobody has the time to save one that was removed.
+const endsAtStart = "ES ends, because it was starting: put the file that it opened back there before you start ES again; " +
+	"when it was removed it is lost, so put a copy there and follow the restore rule (.docs/system_overview/configuration.md, \"state\")"
+
 // trustFloorRefusal is a refusal of the trust floor: its text is the one
 // line ES logs, and kind, when set, is what errors.Is matches.
 type trustFloorRefusal struct {
@@ -80,11 +86,33 @@ func (s *Service) confirmTrustFloor(ctx context.Context) {
 	if err != nil {
 		s.trustFloorStale = true
 		s.trustFloorUnconfirmed = true
+		// To restart ES is no step for either of these: a missing floor stays
+		// missing, and a file that was replaced is lost when ES ends.
+		if errors.Is(err, controlstate.ErrNoFloor) {
+			log.Printf("es state: ES could not write its trust floor, sequence %d, again at start: %v; %s",
+				s.trustSequence, err, missingTrustFloorAdvice(s.cfg.State.Dir))
+			return
+		}
+		if errors.Is(err, controlstate.ErrReplaced) {
+			s.trustFloorReplaced = true
+			log.Printf("es state: ES could not write its trust floor, sequence %d, again at start: %v; "+
+				"because ES is starting, it does not wait for that: it ends once EGS has answered, unless it can store a higher trust sequence by then", s.trustSequence, err)
+			return
+		}
 		log.Printf("es state: ES could not write its trust floor, sequence %d, again at start: %v; it accepts EGS trust only above sequence %d until it stores a higher one: check the disk under state.dir %s, then restart ES", s.trustSequence, err, s.trustSequence, s.cfg.State.Dir)
 		return
 	}
 	s.setTrustFloor(floor)
 	s.trustFloorUnconfirmed = false
+}
+
+// missingTrustFloorAdvice is what ES tells the operator when the installation
+// database has no row for its trust floor: the database is damaged or was
+// made by another program, so the operator follows the restore rule.
+func missingTrustFloorAdvice(dir string) string {
+	return fmt.Sprintf("the installation database in state.dir %s has no %s floor: it is missing, "+
+		"so the database is damaged or was made by another program; follow the restore rule "+
+		"(.docs/system_overview/configuration.md, \"state\")", dir, controlstate.FloorTrustSequence)
 }
 
 // setTrustFloor makes floor the Service's copy of the stored trust floor.
@@ -135,6 +163,9 @@ func (s *Service) holdTrustFloor(ctx context.Context, sequence int64, lists [32]
 	if s.trustFloorStale {
 		floor, err := s.trustFloor.Floor(ctx, controlstate.FloorTrustSequence)
 		if err != nil {
+			if errors.Is(err, controlstate.ErrNoFloor) {
+				return trustFloorRefusal{errTrustFloorUnreadable, fmt.Sprintf("%s: %v", missingTrustFloorAdvice(s.cfg.State.Dir), err)}
+			}
 			return trustFloorRefusal{errTrustFloorUnreadable, fmt.Sprintf("read ES's trust floor again after a failed write: %v; if this line repeats, restart ES", err)}
 		}
 		s.setTrustFloor(floor)
@@ -147,6 +178,10 @@ func (s *Service) holdTrustFloor(ctx context.Context, sequence int64, lists [32]
 		return trustFloorRefusal{errTrustOlderThanFloor, fmt.Sprintf("EGS served trust sequence %d, older than sequence %d, ES's trust floor; "+
 			"if this line repeats, EGS runs an older egs.json: put its newest lists back, set update_revision above %d and restart EGS", sequence, s.trustSequence, s.trustSequence)}
 	case sequence == s.trustSequence && s.trustFloorUnconfirmed:
+		if s.trustFloorReplaced {
+			return trustFloorRefusal{errTrustFloorUnconfirmed, fmt.Sprintf("ES's trust floor, sequence %d, is not confirmed on disk, because the installation database in state.dir %s was replaced or removed; %s",
+				sequence, s.cfg.State.Dir, endsAtStart)}
+		}
 		return trustFloorRefusal{errTrustFloorUnconfirmed, fmt.Sprintf("ES's trust floor, sequence %d, is not confirmed on disk since a write to the installation database in state.dir %s failed or ended with an unknown outcome; "+
 			"check that disk, then restart ES", sequence, s.cfg.State.Dir)}
 	case sequence == s.trustSequence && !s.trustListsKnown:
@@ -165,8 +200,12 @@ func (s *Service) holdTrustFloor(ctx context.Context, sequence int64, lists [32]
 			s.trustFloorStale = true
 			if errors.Is(err, controlstate.ErrCommitUnknown) {
 				s.trustFloorUnconfirmed = true
+				s.trustFloorReplaced = false
 				return fmt.Errorf("store trust sequence %d as ES's trust floor: %w; the disk under state.dir %s may not have stored it: "+
 					"check that disk, then restart ES", sequence, err, s.cfg.State.Dir)
+			}
+			if errors.Is(err, controlstate.ErrNoFloor) {
+				return fmt.Errorf("store trust sequence %d as ES's trust floor: %w; %s", sequence, err, missingTrustFloorAdvice(s.cfg.State.Dir))
 			}
 			return fmt.Errorf("store trust sequence %d as ES's trust floor: %w", sequence, err)
 		}

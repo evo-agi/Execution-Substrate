@@ -985,7 +985,69 @@ installation is to join this database rather than a second store.
   macOS with `F_FULLFSYNC` as ARS does, before it uses it; while it writes, `es-state.sqlite3-journal`
   holds what the next open needs to undo a write that a crash cut short. Copy
   or move the folder only while ES is stopped, and after a crash leave
-  `es-state.sqlite3-journal` where it is.
+  `es-state.sqlite3-journal` where it is. That file stays when ES stops. When
+  the last write went through, it holds nothing to undo; after a disk error it
+  can, so always copy or move the two files together.
+- When ES refuses a write with `something else is at <path> now` or
+  `nothing is at <path> now`, the database file, its `-journal` file or their
+  folder was replaced or removed while ES was running. ES then stores nothing,
+  and so admits nothing, until what it opened is back, both files at their
+  paths; after that an ES that was running goes on by itself. Do not stop ES
+  before you know where its files are: a file that was removed, or whose name
+  another file took, is gone for good once ES ends, and it holds the newest
+  trust floor, decisions and runs. An ES that is still starting does not wait
+  for you: it ends once EGS has answered, unless it can store a higher trust
+  sequence by then, and a removed file is gone with it. Before you start ES
+  again, put the files back that were moved, or put a copy there and follow the
+  restore rule below.
+  1. When you moved the files or the folder, first move what is there now to
+     another folder, its `-journal`, `-wal` and `-shm` files too, and then move
+     both files or the folder back. The next start uses the `-journal` or
+     `-wal` file that it finds: one of another database can lower the trust
+     floor. A file that comes back from another file system is another one to
+     ES, and ES goes on refusing: then go on with step 2.
+  2. Otherwise save the files while ES still runs. On Linux, as root,
+     `ls -l /proc/<pid>/fd | grep es-state.sqlite3` shows `es-state.sqlite3` and
+     `es-state.sqlite3-journal`, each behind a number, and
+     `cp /proc/<pid>/fd/<number> <other folder>/<name>` saves each under its own
+     name. `<pid>` is ES's process on the host; for ES in a container,
+     `docker inspect -f '{{.State.Pid}}' <container>` prints it. On macOS an
+     open file without a name cannot be saved: treat it as lost.
+  3. Then stop ES, move what is in `state.dir` to another folder, and put the
+     right database there with its own `-journal` file, if it has one, both with
+     ES's user as the owner and mode `0600`. When that is the database you
+     saved, start ES.
+  4. When it is another one, or the file that ES had open is lost, follow the
+     restore rule below before you start ES: the other one can hold an older
+     trust floor.
+- When ES or an `es state` command opens the database, SQLite looks for the
+  `-journal` file by its name: it applies what it finds there to the database
+  file that it has open, and clears it. So another database that comes to the
+  path in that moment can be damaged, and the one that was being opened too. ES
+  refuses when the other one is still there, or when SQLite used its database
+  file or its `-journal` file, and says `this happened while the database was
+  being opened`. The next start does not notice it, and can read a trust floor
+  that is too low from a damaged database. So before you start ES again, move
+  what is there to another folder, put a copy of the right database there, made
+  before, and follow the restore rule below. `es state init` damages no other
+  database: it fills its new one under a name of its own.
+- ES does not notice a `-wal` file of another database beside its own. ES never
+  makes such a file, but SQLite reads it as part of the database, writes what
+  it holds into the database file and removes it, so the trust floor can then
+  be an older one. Before you start ES on files that were moved or copied, look
+  for one, and move it to another folder.
+- ES does not notice when something writes into its files where they are, as
+  `cp` onto `es-state.sqlite3` does while ES runs: the next start reads what
+  was written there, and that can be an older trust floor.
+- On a disk that is mounted read-only, as Linux leaves one after an error,
+  `es state decisions` still prints the record, unless the `-journal` file
+  holds something to undo or the database still has the format of an older ES.
+  Copy both files to a disk that takes writes then.
+- ES in a container notices another file in `state.dir`, but not another folder
+  or volume that takes the path of `state.dir` on the host: it goes on writing
+  into the folder that the container was given at its start, and the next start
+  reads the other one. So stop ES before you replace that folder or mount a
+  volume there.
 - When ES cannot tell whether a new floor reached the disk, as after a disk
   error at the last sync of a write, it refuses every EGS answer under the
   floor it then reads back until it has stored a higher one: check the disk
@@ -995,6 +1057,10 @@ installation is to join this database rather than a second store.
   a crash right after such a write. When that write fails, ES logs
   `ES could not write its trust floor, sequence <n>, again at start` and
   refuses the same.
+- When the installation database has no row for its trust floor, the database
+  is damaged or was made by another program: ES names the missing floor and
+  points to the restore rule below, not to reading the floor again or
+  restarting ES.
 - ES never creates the database itself: a database made again after a loss
   would start at the lowest floor and accept trust ES had already left
   behind. On a new host, run once, before ES first starts:
@@ -1045,18 +1111,23 @@ installation is to join this database rather than a second store.
   copy's newest entry; what ES recorded after the copy was made is only in the
   database you replaced and in what you printed. A run that ES admitted after
   the copy was made has no run record then: its Nomad job and its kept result
-  say who submitted it, as long as they are there. When the database is lost
-  with no copy, run `es state init` with `<n>` instead, and raise EGS the same
-  way.
+  say who submitted it, as long as they are there. When the database is lost or
+  damaged and there is no copy, move what is left in `state.dir` to another
+  folder and run `es state init` with `<n>` instead, and raise EGS the same way.
 - No tool lowers the floor. When `es state init` or `es state restore` was
   given too high a value, raise EGS's `publication.update_revision` above
   it, or stop ES, remove the files in `state.dir` and run `es state init`
-  with the right value, which makes a new installation. An `es state init`
-  stopped part-way can leave a file that ES and `es state init` both
-  refuse; remove the files in `state.dir` and run `es state init` again.
+  with the right value, which makes a new installation.
   Removing them removes the record of admission decisions too: print it first,
   as below. It also removes the run records, and then a run's Nomad job and its
   kept result say who submitted it, as long as they are there.
+- `es state init` gives the database its name once it is complete, and never
+  replaces, changes or removes a database that is there already or comes there
+  meanwhile. When it is stopped part-way, it leaves the whole database or none;
+  files whose names begin with `es-state.sqlite3.init-` are what it did not
+  finish, and nothing uses them: remove them. When the folder holds a file such
+  as `es-state.sqlite3-journal` without its database, `es state init` refuses,
+  because SQLite would apply that file to the new database.
 - Read the record of admission decisions with ES stopped, as the user ES runs
   as: `es state decisions -config <es.json> > <file>`. It writes the entries to
   standard output as they are stored, the oldest first, one JSON object on each
@@ -1107,7 +1178,9 @@ installation is to join this database rather than a second store.
   says that the disk refused a write, make room on the disk that holds
   `state.dir`, or raise the quota there: ES goes on by itself. When it says that
   the outcome of an earlier write is unknown, or names another error of the disk,
-  check that disk, then restart ES. After a refused write, later lines can name
+  check that disk, then restart ES. When it says that the database was replaced
+  or removed, do not stop ES, and go by what "state" says about it above. After a
+  refused write, later lines can name
   another error: go by the first one.
 - `GET /health` says that ES is not ready, with `"decision_record":
   "unavailable"`, once ES knows that the record takes no entry from any caller,

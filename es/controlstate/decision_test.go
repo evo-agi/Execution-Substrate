@@ -1018,9 +1018,24 @@ func failingStore(t *testing.T) (*sqliteStore, *failures) {
 	}
 	store := &sqliteStore{dir: dir, db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
 	t.Cleanup(func() { _ = store.Close() })
+	path := filepath.Join(dir, FileName)
+	if store.identity, err = pathIdentityOf(path); err != nil {
+		t.Fatal(err)
+	}
+	if store.identity.journal, err = keepJournal(path, makeDatabaseFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.settle(ctx, path, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.verify(ctx, schemaVersion, schema); err != nil {
 		t.Fatal(err)
 	}
+	identity, err := pathIdentityOf(filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.identity = identity
 	return store, fail
 }
 
@@ -1249,9 +1264,9 @@ func TestAFailureAfterTheRoomCameBackIsItsOwn(t *testing.T) {
 	requireTakesEntries(t, store)
 }
 
-// Without a folder that takes a new file the try fails, and so does one without
-// the database, or with less room past the end of the database than the longest
-// entry and what goes with it need.
+// Without a folder that takes a new file the try fails, and so does one whose
+// folder no longer names the database, or with less room past the end of the
+// database than the longest entry and what goes with it need.
 func TestTheTryNeedsAFileAndTheRoomOfAnEntry(t *testing.T) {
 	if !inOwnProcess(t) {
 		return
@@ -1273,9 +1288,13 @@ func TestTheTryNeedsAFileAndTheRoomOfAnEntry(t *testing.T) {
 	if err := tryWrite(filepath.Join(dir, "missing"), 0, 1); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("a try without a folder: %v", err)
 	}
-	store.dir = t.TempDir()
-	if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("a check in a folder without the database: %v", err)
+	missingDir := t.TempDir()
+	store.dir = missingDir
+	err = store.CheckDecisionRecord(ctx)
+	t.Logf("a check in a folder without the database: %v", err)
+	want := replacementRefusal("something else", missingDir)
+	if !errors.Is(err, ErrReplaced) || err.Error() != want {
+		t.Fatalf("a check in a folder without the database: %v, want %q", err, want)
 	}
 	store.dir = dir
 	limitFileSize(t, size+2*MaxDecisionBytes)
@@ -1357,9 +1376,10 @@ func TestTheRecordGoesOnOnceTheDiskTakesWritesAgain(t *testing.T) {
 			if err := store.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if names, err := os.ReadDir(dir); err != nil || len(names) != 1 || names[0].Name() != FileName {
+			if names, err := os.ReadDir(dir); err != nil || len(names) != 2 || names[0].Name() != FileName || names[1].Name() != FileName+"-journal" {
 				t.Fatalf("the folder holds %v (%v)", names, err)
 			}
+			requireNothingToUndo(t, dir)
 			if held := decisionsOf(t, openAt(t, dir), 0); int64(len(held)) != next.Sequence || held[len(held)-1].Hash != next.Hash {
 				t.Fatalf("the record holds %d entries, want %d", len(held), next.Sequence)
 			}

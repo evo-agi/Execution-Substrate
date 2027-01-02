@@ -1,6 +1,13 @@
 package controlstate
 
-import "syscall"
+import (
+	"syscall"
+
+	"golang.org/x/sys/unix"
+)
+
+// openFilesFolder lists the files that this process has open, by their numbers.
+const openFilesFolder = "/dev/fd"
 
 // fileSystemOf reads the file system that holds path with statfs.
 func fileSystemOf(path string) (fileSystem, error) {
@@ -16,4 +23,10 @@ func fileSystemOf(path string) (fileSystem, error) {
 		name = append(name, byte(c))
 	}
 	return darwinFileSystem(string(name)), nil
+}
+
+// renameToFreeName renames from to the name to, and fails with fs.ErrExist
+// when something has that name.
+func renameToFreeName(from, to string) error {
+	return unix.RenameatxNp(unix.AT_FDCWD, from, unix.AT_FDCWD, to, unix.RENAME_EXCL)
 }

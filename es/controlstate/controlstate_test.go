@@ -2,10 +2,12 @@ package controlstate
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"math/rand"
@@ -16,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -313,8 +316,10 @@ func TestInitRefusesAFolderThatHoldsADatabaseOrOneOfItsFiles(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, FileName+suffix), nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := Init(ctx, dir, 0); !errors.Is(err, ErrExists) {
-				t.Fatalf("init beside a left %s file: %v", suffix, err)
+			want := "the folder holds a file of an installation database that is not there: " + filepath.Join(dir, FileName+suffix) +
+				"; find that database, or move this file to another folder and run es state init again"
+			if _, _, err := Init(ctx, dir, 0); !errors.Is(err, ErrLeftover) || errors.Is(err, ErrExists) || err.Error() != want {
+				t.Fatalf("init beside a left %s file: %v, want %q", suffix, err, want)
 			}
 			if _, err := os.Lstat(filepath.Join(dir, FileName)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("a refused init left a database")
@@ -378,7 +383,7 @@ func TestSyncFolderReportsAFolderItCannotOpen(t *testing.T) {
 
 // The connection Open gives runs with the settings the floor's rules rest
 // on, read here from outside the code that sets them: an exclusive lock, so
-// one ES at a time; a rollback journal (DELETE) with synchronous FULL, so a
+// one ES at a time; a rollback journal (PERSIST) with synchronous FULL, so a
 // floor stored before use is in the database file itself and survives a
 // power loss; fullfsync and checkpoint_fullfsync, so that on macOS each
 // sync is F_FULLFSYNC (RT5-2, red-team 05 of ES #160); and no trusted
@@ -387,7 +392,7 @@ func TestOpenRunsWithTheDurableExclusiveSettings(t *testing.T) {
 	dir := newFolder(t)
 	initAt(t, dir, 0)
 	store := openAt(t, dir).(*sqliteStore)
-	for name, want := range map[string]string{"locking_mode": "exclusive", "journal_mode": "delete", "synchronous": "2",
+	for name, want := range map[string]string{"locking_mode": "exclusive", "journal_mode": "persist", "journal_size_limit": "1048576", "synchronous": "2",
 		"fullfsync": "1", "checkpoint_fullfsync": "1", "trusted_schema": "0", "busy_timeout": "0"} {
 		var got string
 		if err := store.conn.QueryRowContext(context.Background(), "PRAGMA "+name).Scan(&got); err != nil {
@@ -400,33 +405,44 @@ func TestOpenRunsWithTheDurableExclusiveSettings(t *testing.T) {
 }
 
 // RT5-2: settle refuses a connection that lacks any one of those settings,
-// so a driver that drops one of dsn's pragmas cannot open the database.
-// Each case opens the database with dsn's pragmas but one of them set the
-// other way, and settle must answer ErrUnavailable naming that setting.
+// so a driver that drops one of dsn's pragmas cannot open the database, nor can
+// a database that does not take one of readingSettings. Each case opens the
+// database with the same settings but one of them set the other way, and settle
+// must answer ErrUnavailable naming that setting.
 func TestSettleRefusesAConnectionWithoutADurableSetting(t *testing.T) {
 	for _, test := range []struct{ pragma, other, refusal string }{
 		{"locking_mode(EXCLUSIVE)", "locking_mode(NORMAL)", `PRAGMA locking_mode is "normal", not "exclusive"`},
-		{"journal_mode(DELETE)", "journal_mode(TRUNCATE)", `PRAGMA journal_mode is "truncate", not "delete"`},
-		{"synchronous(FULL)", "synchronous(NORMAL)", `PRAGMA synchronous is "1", not "2"`},
+		{"journal_mode = PERSIST", "journal_mode = DELETE", `PRAGMA journal_mode is "delete", not "persist"`},
+		{"journal_size_limit(1048576)", "journal_size_limit(-1)", `PRAGMA journal_size_limit is "-1", not "1048576"`},
+		{"synchronous = FULL", "synchronous = NORMAL", `PRAGMA synchronous is "1", not "2"`},
 		{"fullfsync(ON)", "fullfsync(OFF)", `PRAGMA fullfsync is "0", not "1"`},
 		{"checkpoint_fullfsync(ON)", "checkpoint_fullfsync(OFF)", `PRAGMA checkpoint_fullfsync is "0", not "1"`},
 		{"trusted_schema(OFF)", "trusted_schema(ON)", `PRAGMA trusted_schema is "1", not "0"`},
 	} {
 		t.Run(test.pragma, func(t *testing.T) {
 			ctx := context.Background()
-			uri, err := url.Parse(dsn(filepath.Join(newFolder(t), FileName)))
+			dir := newFolder(t)
+			initAt(t, dir, 0)
+			uri, err := url.Parse(dsn(filepath.Join(dir, FileName)))
 			if err != nil {
 				t.Fatal(err)
 			}
 			query := uri.Query()
-			pragmas, found := query["_pragma"], false
-			for i, pragma := range pragmas {
-				if pragma == test.pragma {
-					pragmas[i], found = test.other, true
+			settings := append([]string(nil), readingSettings...)
+			before := readingSettings
+			readingSettings = settings
+			defer func() { readingSettings = before }()
+			found := 0
+			for _, list := range [][]string{query["_pragma"], settings} {
+				for i, pragma := range list {
+					if pragma == test.pragma {
+						list[i] = test.other
+						found++
+					}
 				}
 			}
-			if !found {
-				t.Fatalf("dsn has no pragma %s: %v", test.pragma, pragmas)
+			if found != 1 {
+				t.Fatalf("%d settings are %s: %v and %v", found, test.pragma, query["_pragma"], settings)
 			}
 			uri.RawQuery = query.Encode()
 			db, err := sql.Open("sqlite", uri.String())
@@ -437,9 +453,13 @@ func TestSettleRefusesAConnectionWithoutADurableSetting(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			store := &sqliteStore{db: db, conn: conn}
+			identity, err := pathIdentityOf(filepath.Join(dir, FileName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := &sqliteStore{db: db, conn: conn, identity: identity}
 			defer store.Close()
-			if err := store.settle(ctx); !errors.Is(err, ErrUnavailable) || !strings.HasSuffix(err.Error(), ": "+test.refusal) {
+			if err := store.settle(ctx, filepath.Join(dir, FileName), func() error { return nil }); !errors.Is(err, ErrUnavailable) || !strings.HasSuffix(err.Error(), ": "+test.refusal) {
 				t.Fatalf("settle with %s: %v, want ErrUnavailable with %q", test.other, err, test.refusal)
 			}
 		})
@@ -461,14 +481,22 @@ func TestASettleWhoseBeginFailsReportsTheDatabaseHeld(t *testing.T) {
 	store := &sqliteStore{db: db, conn: conn}
 	defer store.Close()
 	openAt(t, dir)
-	if err := store.settle(ctx); !errors.Is(err, ErrHeld) {
+	if err := store.settle(ctx, filepath.Join(dir, FileName), func() error { return nil }); !errors.Is(err, ErrHeld) {
 		t.Fatalf("settle beside an open store: %v, want ErrHeld", err)
 	}
 }
 
 func TestOpenRefusesAMissingDatabase(t *testing.T) {
-	if _, err := Open(context.Background(), newFolder(t)); !errors.Is(err, ErrNotFound) {
+	dir := newFolder(t)
+	if _, err := Open(context.Background(), dir); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("open of an empty folder: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("open of an empty folder left %d files in it", len(entries))
 	}
 }
 
@@ -1065,8 +1093,13 @@ func TestOpenRefusesADatabaseOfAnotherKindFormatOrSchema(t *testing.T) {
 		if err := rawExec(t, dir, `DROP TRIGGER es_floor_kept; DELETE FROM es_floor; `+kept); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Open(ctx, dir); !errors.Is(err, ErrCorrupt) {
-			t.Fatalf("open with no floor row: %v, want ErrCorrupt", err)
+		_, err := Open(ctx, dir)
+		t.Logf("open with no floor row: %v", err)
+		if !errors.Is(err, ErrCorrupt) || errors.Is(err, ErrNoFloor) ||
+			!strings.Contains(err.Error(), "no "+string(FloorTrustSequence)+" floor") ||
+			!strings.Contains(err.Error(), "damaged or was made by another program") ||
+			!strings.Contains(err.Error(), "restore rule") {
+			t.Fatalf("open with no floor row: %v, want ErrCorrupt naming the missing floor and the restore rule", err)
 		}
 	})
 	t.Run("a failed open releases the database", func(t *testing.T) {
@@ -1173,14 +1206,1359 @@ func TestAFloorOfAnotherNameIsNotReadOrChanged(t *testing.T) {
 	initAt(t, dir, 0)
 	store := openAt(t, dir)
 	const other FloorName = "other"
-	if got, err := store.Floor(ctx, other); !errors.Is(err, ErrCorrupt) || got != (Floor{}) {
-		t.Fatalf("Floor of another name: %+v, %v, want zero floor and ErrCorrupt", got, err)
-	}
-	if got, err := store.RaiseFloor(ctx, other, 1, 5, digestOf(5)); !errors.Is(err, ErrCorrupt) || got != (Floor{}) {
-		t.Fatalf("RaiseFloor of another name: %+v, %v, want zero floor and ErrCorrupt", got, err)
+	for _, test := range []struct {
+		name string
+		call func() (Floor, error)
+	}{
+		{"Floor", func() (Floor, error) { return store.Floor(ctx, other) }},
+		{"RaiseFloor", func() (Floor, error) { return store.RaiseFloor(ctx, other, 1, 5, digestOf(5)) }},
+		{"ConfirmFloor", func() (Floor, error) { return store.ConfirmFloor(ctx, other, 1) }},
+	} {
+		got, err := test.call()
+		t.Logf("%s of another name: %+v, %v", test.name, got, err)
+		if got != (Floor{}) || !errors.Is(err, ErrNoFloor) || errors.Is(err, ErrStale) ||
+			err.Error() != ErrNoFloor.Error()+": no other floor" {
+			t.Fatalf("%s of another name: %+v, %v, want zero floor and ErrNoFloor naming the missing floor", test.name, got, err)
+		}
 	}
 	if got := floorOf(t, store); got != (Floor{Revision: 1, Epoch: 1}) {
 		t.Fatalf("writes to another floor name left the trust floor %+v", got)
+	}
+}
+
+// A floor with another revision than the caller expects is stale, not
+// missing: RaiseFloor and ConfirmFloor answer ErrStale and never ErrNoFloor.
+func TestAFloorWithAnotherRevisionIsStaleNotMissing(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	store := openAt(t, dir)
+	digest := digestOf(5)
+	if _, err := store.RaiseFloor(ctx, FloorTrustSequence, 1, 5, digest); err != nil {
+		t.Fatal(err)
+	}
+	want := Floor{Value: 5, Digest: digest, DigestKnown: true, Revision: 2, Epoch: 1}
+	for _, test := range []struct {
+		name      string
+		call      func() (Floor, error)
+		wantFloor Floor
+	}{
+		{"RaiseFloor", func() (Floor, error) {
+			return store.RaiseFloor(ctx, FloorTrustSequence, 1, 9, digestOf(9))
+		}, want},
+		{"ConfirmFloor", func() (Floor, error) {
+			return store.ConfirmFloor(ctx, FloorTrustSequence, 1)
+		}, Floor{}},
+	} {
+		got, err := test.call()
+		t.Logf("%s at another revision: %+v, %v", test.name, got, err)
+		if got != test.wantFloor || !errors.Is(err, ErrStale) || errors.Is(err, ErrNoFloor) {
+			t.Fatalf("%s at another revision: %+v, %v, want %+v and ErrStale only", test.name, got, err, test.wantFloor)
+		}
+	}
+	if got := floorOf(t, store); got != want {
+		t.Fatalf("a stale write left the floor %+v, want %+v", got, want)
+	}
+}
+
+// openUnlockedStore opens the database in dir on one connection without
+// SQLite's exclusive locking mode, so that a second connection can remove a
+// row after the store read it.
+func openUnlockedStore(t *testing.T, dir string) *sqliteStore {
+	t.Helper()
+	ctx := context.Background()
+	path := filepath.Join(dir, FileName)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	identity, err := pathIdentityOf(path)
+	if err != nil {
+		_ = conn.Close()
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	store := &sqliteStore{dir: dir, db: db, conn: conn, identity: identity}
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
+// A floor removed by a second connection after the store read it is missing,
+// not changed: Floor, RaiseFloor and ConfirmFloor all answer ErrNoFloor, and
+// none answers ErrStale or ErrCorrupt.
+func TestAFloorRemovedAfterTheStoreReadItIsMissing(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	store := openUnlockedStore(t, dir)
+	read, err := store.Floor(ctx, FloorTrustSequence)
+	if err != nil || read != (Floor{Revision: 1, Epoch: 1}) {
+		t.Fatalf("the floor before its removal: %+v, %v, want revision 1 at epoch 1", read, err)
+	}
+	second, err := sql.Open("sqlite", filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const dropKept = `DROP TRIGGER es_floor_kept`
+	if _, err := second.Exec(dropKept); err != nil {
+		_ = second.Close()
+		t.Fatal(err)
+	}
+	if _, err := second.Exec(`DELETE FROM es_floor`); err != nil {
+		_ = second.Close()
+		t.Fatal(err)
+	}
+	if _, err := second.Exec(schemaSQL(t, "es_floor_kept")); err != nil {
+		_ = second.Close()
+		t.Fatal(err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name string
+		call func() (Floor, error)
+	}{
+		{"Floor", func() (Floor, error) { return store.Floor(ctx, FloorTrustSequence) }},
+		{"RaiseFloor", func() (Floor, error) {
+			return store.RaiseFloor(ctx, FloorTrustSequence, 1, 5, digestOf(5))
+		}},
+		{"ConfirmFloor", func() (Floor, error) { return store.ConfirmFloor(ctx, FloorTrustSequence, 1) }},
+	} {
+		got, err := test.call()
+		t.Logf("%s after the row was removed: %+v, %v", test.name, got, err)
+		if got != (Floor{}) || !errors.Is(err, ErrNoFloor) || errors.Is(err, ErrStale) || errors.Is(err, ErrCorrupt) {
+			t.Fatalf("%s after the row was removed: %+v, %v, want zero floor and ErrNoFloor only", test.name, got, err)
+		}
+	}
+}
+
+// TestIdentityReadsDeviceInodeAndKind checks what a path identity compares:
+// the device and inode of a folder, and the device, inode and kind of a file.
+func TestIdentityReadsDeviceInodeAndKind(t *testing.T) {
+	regular := statInfo{mode: 0o600, sys: &syscall.Stat_t{Dev: 4, Ino: 9}}
+	folder := statInfo{mode: fs.ModeDir | 0o700, sys: &syscall.Stat_t{Dev: 4, Ino: 9}}
+	fileID, err := fileIdentityOfInfo("file", regular)
+	if err != nil || fileID != (fileIdentity{dev: 4, ino: 9}) {
+		t.Fatalf("the regular file's identity: %+v, %v", fileID, err)
+	}
+	folderID, err := folderIdentityOfInfo("folder", folder)
+	if err != nil || folderID != (folderIdentity{dev: 4, ino: 9}) {
+		t.Fatalf("the folder's identity: %+v, %v", folderID, err)
+	}
+	dirAsFile, err := fileIdentityOfInfo("folder", folder)
+	if err != nil || dirAsFile == fileID {
+		t.Fatalf("a folder and a regular file with one device and inode have identities %+v and %+v", dirAsFile, fileID)
+	}
+	bad := statInfo{mode: 0o600, sys: "not a Stat_t"}
+	for name, read := range map[string]func() (any, error){
+		"file":   func() (any, error) { return fileIdentityOfInfo("file", bad) },
+		"folder": func() (any, error) { return folderIdentityOfInfo("folder", bad) },
+	} {
+		_, err := read()
+		t.Logf("%s identity without a Stat_t: %v", name, err)
+		if !errors.Is(err, ErrUnsafe) || !strings.Contains(err.Error(), "cannot read the device and inode") {
+			t.Fatalf("%s identity without a Stat_t: %v, want ErrUnsafe naming the device and inode", name, err)
+		}
+	}
+}
+
+// pathIdentityOf is what path and its folder name now.
+func pathIdentityOf(path string) (pathIdentity, error) {
+	folder, err := lstatFolder(filepath.Dir(path))
+	if err != nil {
+		return pathIdentity{}, err
+	}
+	file, err := lstatFile(path)
+	if err != nil {
+		return pathIdentity{}, err
+	}
+	content, err := contentOf(path)
+	return pathIdentity{folder: folder, file: file, content: content}, err
+}
+
+// openSQLite opens what path names now with openSQLiteWithIdentity.
+func openSQLite(ctx context.Context, path string) (*sqliteStore, error) {
+	identity, err := pathIdentityOf(path)
+	if err != nil {
+		return nil, err
+	}
+	if identity.journal, err = keepJournal(path, makeDatabaseFile); err != nil {
+		return nil, err
+	}
+	return openSQLiteWithIdentity(ctx, path, identity)
+}
+
+// An opening whose context has ended, or ends at a question, is refused as
+// ErrUnavailable.
+func TestOpenSQLiteRefusesAnEndedContext(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	store, err := openSQLite(ended, filepath.Join(dir, FileName))
+	t.Logf("openSQLite on an ended context: %v", err)
+	if store != nil || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("openSQLite on an ended context: %v, %v, want ErrUnavailable", store, err)
+	}
+	left := &atomic.Int64{}
+	left.Store(1)
+	stop := questionError{Context: ctx, left: left, act: func() {}}
+	store, err = openSQLite(stop, filepath.Join(dir, FileName))
+	t.Logf("openSQLite when a question returns context.Canceled: %v", err)
+	if store != nil || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("openSQLite when a question returns context.Canceled: %v, %v, want ErrUnavailable", store, err)
+	}
+}
+
+// TestCheckHelpersKeepTheirRefusals checks that checkFolderID, checkFileID and
+// databaseTarget pass a valid path and refuse another mode or a missing file.
+func TestCheckHelpersKeepTheirRefusals(t *testing.T) {
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	path := filepath.Join(dir, FileName)
+	if _, err := checkFolderID(dir); err != nil {
+		t.Fatalf("checkFolderID of a valid folder: %v", err)
+	}
+	if _, err := checkFileID(path, true); err != nil {
+		t.Fatalf("checkFileID of a valid file: %v", err)
+	}
+	if got, _, err := databaseTarget(dir); err != nil || got != path {
+		t.Fatalf("databaseTarget of a valid folder: %q, %v, want %q", got, err, path)
+	}
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	_, err := checkFileID(path, true)
+	t.Logf("checkFileID of a file others can read: %v", err)
+	if !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("checkFileID of a file others can read: %v, want ErrUnsafe", err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	_, err = checkFolderID(dir)
+	t.Logf("checkFolderID of a folder others can enter: %v", err)
+	if !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("checkFolderID of a folder others can enter: %v, want ErrUnsafe", err)
+	}
+	_, _, err = databaseTarget(dir)
+	t.Logf("databaseTarget of a folder others can enter: %v", err)
+	if !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("databaseTarget of a folder others can enter: %v, want ErrUnsafe", err)
+	}
+	err = os.Chmod(dir, 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(newFolder(t), FileName)
+	_, err = checkFileID(missing, true)
+	t.Logf("checkFileID of a missing file: %v", err)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("checkFileID of a missing file: %v, want ErrNotFound", err)
+	}
+}
+
+// replacementCall is one write of the installation database whose refusal
+// after an exchange of the database path is tested.
+type replacementCall struct {
+	name         string
+	prepare      func(t *testing.T, store Database) (write func(context.Context) error, verify func(t *testing.T, store Database))
+	afterRefusal func(t *testing.T, store Database)
+}
+
+// replacementRefusal is the refusal of a write of a running ES after what
+// stands at path was exchanged for what, "something else" or "nothing".
+func replacementRefusal(what, path string) string {
+	return "the installation database was replaced or removed while it was open: " + what + " is at " + path +
+		" now; ES stores nothing until the one it opened is back there; before ES ends, save the file that it has open, or it can be lost" +
+		" (.docs/system_overview/configuration.md, \"state\")"
+}
+
+// openRefusal is the same refusal of Open, Init and Restore.
+func openRefusal(what, path string) string {
+	return "the installation database was replaced or removed while it was open: " + what + " is at " + path +
+		" now; find out what replaced it before you go on"
+}
+
+func readUsedFile(t *testing.T, file *os.File) []byte {
+	t.Helper()
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// TestWritesRefuseWhenAnotherFileTakesTheDatabasePath checks each write of an
+// open database: once another file, link or folder takes the path of the
+// database or of its -journal file, or the folder is reached through a new link,
+// the write is refused with ErrReplaced and neither the old file nor the copy is
+// changed. The lock stays on the old file, and putting the old path back lets the
+// next write work again.
+func TestWritesRefuseWhenAnotherFileTakesTheDatabasePath(t *testing.T) {
+	ctx := context.Background()
+	const admitRunID = "run-0123456789abcdef"
+	calls := []replacementCall{
+		{
+			name: "RaiseFloor",
+			prepare: func(t *testing.T, store Database) (func(context.Context) error, func(*testing.T, Database)) {
+				floor := floorOf(t, store)
+				write := func(ctx context.Context) error {
+					_, err := store.RaiseFloor(ctx, FloorTrustSequence, floor.Revision, floor.Value+1, digestOf(floor.Value+1))
+					return err
+				}
+				verify := func(t *testing.T, store Database) {
+					got := floorOf(t, store)
+					if got.Value != floor.Value+1 || got.Revision != floor.Revision+1 || !got.DigestKnown {
+						t.Fatalf("after the restored raise the floor is %+v", got)
+					}
+				}
+				return write, verify
+			},
+		},
+		{
+			name: "ConfirmFloor",
+			prepare: func(t *testing.T, store Database) (func(context.Context) error, func(*testing.T, Database)) {
+				floor := floorOf(t, store)
+				write := func(ctx context.Context) error {
+					_, err := store.ConfirmFloor(ctx, FloorTrustSequence, floor.Revision)
+					return err
+				}
+				verify := func(t *testing.T, store Database) {
+					got := floorOf(t, store)
+					if got.Revision != floor.Revision+1 || got.Value != floor.Value || got.Digest != floor.Digest {
+						t.Fatalf("after the restored confirm the floor is %+v", got)
+					}
+				}
+				return write, verify
+			},
+		},
+		{
+			name: "AppendDecision",
+			prepare: func(t *testing.T, store Database) (func(context.Context) error, func(*testing.T, Database)) {
+				before, err := store.DecisionRange(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				write := func(ctx context.Context) error {
+					_, _, err := store.AppendDecision(ctx, refused("replaced_path"))
+					return err
+				}
+				verify := func(t *testing.T, store Database) {
+					held, err := store.DecisionRange(ctx)
+					if err != nil || held.Last != before.Last+1 {
+						t.Fatalf("after the restored append the record is %+v, %v", held, err)
+					}
+				}
+				return write, verify
+			},
+		},
+		{
+			name: "TrimDecisions",
+			prepare: func(t *testing.T, store Database) (func(context.Context) error, func(*testing.T, Database)) {
+				first := appendTo(t, store, refused("oldest"))
+				appendTo(t, store, refused("newest"))
+				write := func(ctx context.Context) error {
+					_, err := store.TrimDecisions(ctx, 1, first.Hash)
+					return err
+				}
+				verify := func(t *testing.T, store Database) {
+					held, err := store.DecisionRange(ctx)
+					if err != nil || held != (DecisionRange{First: 2, Last: 2}) {
+						t.Fatalf("after the restored trim the record is %+v, %v", held, err)
+					}
+				}
+				return write, verify
+			},
+		},
+		{
+			name: "AdmitRun",
+			prepare: func(t *testing.T, store Database) (func(context.Context) error, func(*testing.T, Database)) {
+				admit := admitted(admitRunID)
+				opening := runOpening(admit)
+				write := func(ctx context.Context) error {
+					_, _, err := store.AdmitRun(ctx, admit, opening)
+					return err
+				}
+				verify := func(t *testing.T, store Database) {
+					record := runRecordOf(t, store, opening.RunID)
+					if record.Handoff != HandoffNotConfirmed || record.Submitter != opening.Submitter {
+						t.Fatalf("after the restored admit the run record is %+v", record)
+					}
+				}
+				return write, verify
+			},
+			afterRefusal: func(t *testing.T, store Database) {
+				requireRunAbsent(t, store, admitRunID)
+			},
+		},
+		{
+			name: "SetHandoff",
+			prepare: func(t *testing.T, store Database) (func(context.Context) error, func(*testing.T, Database)) {
+				admit := admitted(admitRunID)
+				opening := runOpening(admit)
+				admitRunTo(t, store, admit, opening)
+				write := func(ctx context.Context) error {
+					return store.SetHandoff(ctx, opening.RunID, HandoffConfirmed)
+				}
+				verify := func(t *testing.T, store Database) {
+					record := runRecordOf(t, store, opening.RunID)
+					if record.Handoff != HandoffConfirmed || record.HandoffAt.IsZero() {
+						t.Fatalf("after the restored set handoff the run record is %+v", record)
+					}
+				}
+				return write, verify
+			},
+			afterRefusal: func(t *testing.T, store Database) {
+				record := runRecordOf(t, store, admitRunID)
+				if record.Handoff != HandoffNotConfirmed || !record.HandoffAt.IsZero() {
+					t.Fatalf("after the refused set handoff the run record is %+v", record)
+				}
+			},
+		},
+	}
+	for _, call := range calls {
+		for _, scenario := range []string{
+			"file replaced by a copy",
+			"file removed",
+			"file replaced by a link to the old file",
+			"folder replaced by another one with a copy",
+			"folder removed",
+			"folder reached through a new link",
+			"journal replaced by another one",
+			"journal removed",
+			"journal replaced by a link to the old one",
+		} {
+			t.Run(call.name+"/"+scenario, func(t *testing.T) {
+				dir := newFolder(t)
+				initAt(t, dir, 0)
+				dbPath := filepath.Join(dir, FileName)
+				parent := filepath.Dir(dir)
+				oldFile, err := os.Open(dbPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = oldFile.Close() })
+				store := openAt(t, dir)
+				// SQLite itself refuses the first write of a connection whose file
+				// was moved. ES writes once at each start, and after that only its
+				// own look stands between it and the old file.
+				if _, err := store.ConfirmFloor(ctx, FloorTrustSequence, floorOf(t, store).Revision); err != nil {
+					t.Fatal(err)
+				}
+				write, verify := call.prepare(t, store)
+				oldBytes := readUsedFile(t, oldFile)
+				var newFile *os.File
+				var newBytes []byte
+				var changedPath string
+				var restore func(t *testing.T)
+				var checkExchange func(t *testing.T)
+				switch scenario {
+				case "file replaced by a copy":
+					backup := filepath.Join(parent, "old-database")
+					copyPath := filepath.Join(parent, "copy-database")
+					if err := os.WriteFile(copyPath, oldBytes, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(copyPath, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					newFile, err = os.Open(copyPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = newFile.Close() })
+					newBytes = oldBytes
+					if err := os.Rename(dbPath, backup); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Rename(copyPath, dbPath); err != nil {
+						t.Fatal(err)
+					}
+					changedPath = dbPath
+					checkExchange = func(t *testing.T) {
+						info, err := os.Lstat(dbPath)
+						if err != nil || !info.Mode().IsRegular() {
+							t.Fatalf("the copy at the database path: %v, %v", info, err)
+						}
+					}
+					restore = func(t *testing.T) {
+						if err := os.Rename(backup, dbPath); err != nil {
+							t.Fatal(err)
+						}
+					}
+				case "file removed":
+					backup := filepath.Join(parent, "old-database")
+					if err := os.Rename(dbPath, backup); err != nil {
+						t.Fatal(err)
+					}
+					changedPath = dbPath
+					checkExchange = func(t *testing.T) {
+						if _, err := os.Lstat(dbPath); !errors.Is(err, fs.ErrNotExist) {
+							t.Fatalf("the database path after removal: %v", err)
+						}
+					}
+					restore = func(t *testing.T) {
+						if err := os.Rename(backup, dbPath); err != nil {
+							t.Fatal(err)
+						}
+					}
+				case "file replaced by a link to the old file":
+					backup := filepath.Join(parent, "old-database")
+					if err := os.Rename(dbPath, backup); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(backup, dbPath); err != nil {
+						t.Fatal(err)
+					}
+					changedPath = dbPath
+					checkExchange = func(t *testing.T) {
+						info, err := os.Lstat(dbPath)
+						if err != nil || info.Mode().Type() != fs.ModeSymlink {
+							t.Fatalf("the link at the database path: %v, %v", info, err)
+						}
+					}
+					restore = func(t *testing.T) {
+						if err := os.Remove(dbPath); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Rename(backup, dbPath); err != nil {
+							t.Fatal(err)
+						}
+					}
+				case "folder replaced by another one with a copy":
+					newDir := filepath.Join(parent, "new-state")
+					if err := os.Mkdir(newDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(newDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					copyPath := filepath.Join(newDir, FileName)
+					if err := os.WriteFile(copyPath, oldBytes, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(copyPath, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					newFile, err = os.Open(copyPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = newFile.Close() })
+					newBytes = oldBytes
+					backup := filepath.Join(parent, "old-state")
+					if err := os.Rename(dir, backup); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Rename(newDir, dir); err != nil {
+						t.Fatal(err)
+					}
+					changedPath = dir
+					checkExchange = func(t *testing.T) {
+						info, err := os.Lstat(dir)
+						if err != nil || !info.IsDir() {
+							t.Fatalf("the new folder at the database folder's path: %v, %v", info, err)
+						}
+					}
+					restore = func(t *testing.T) {
+						discard := filepath.Join(parent, "discarded-state")
+						if err := os.Rename(dir, discard); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Rename(backup, dir); err != nil {
+							t.Fatal(err)
+						}
+					}
+				case "folder removed":
+					moved := filepath.Join(parent, "old-state")
+					if err := os.Rename(dir, moved); err != nil {
+						t.Fatal(err)
+					}
+					changedPath = dir
+					checkExchange = func(t *testing.T) {
+						if _, err := os.Lstat(dir); !errors.Is(err, fs.ErrNotExist) {
+							t.Fatalf("the database folder after removal: %v", err)
+						}
+					}
+					restore = func(t *testing.T) {
+						if err := os.Rename(moved, dir); err != nil {
+							t.Fatal(err)
+						}
+					}
+				case "folder reached through a new link":
+					moved := filepath.Join(parent, "moved-state")
+					if err := os.Rename(dir, moved); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(moved, dir); err != nil {
+						t.Fatal(err)
+					}
+					changedPath = dir
+					checkExchange = func(t *testing.T) {
+						info, err := os.Lstat(dir)
+						if err != nil || info.Mode().Type() != fs.ModeSymlink {
+							t.Fatalf("the link at the database folder's path: %v, %v", info, err)
+						}
+					}
+					restore = func(t *testing.T) {
+						if err := os.Remove(dir); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Rename(moved, dir); err != nil {
+							t.Fatal(err)
+						}
+					}
+				default:
+					journal := dbPath + "-journal"
+					backup := filepath.Join(parent, "old-journal")
+					changedPath = journal
+					mustDo(t, os.Rename(journal, backup))
+					there := fs.FileMode(0)
+					switch scenario {
+					case "journal replaced by another one":
+						mustDo(t, os.Rename(filepath.Join(crashedDatabase(t), FileName+"-journal"), journal))
+					case "journal replaced by a link to the old one":
+						mustDo(t, os.Symlink(backup, journal))
+						there = fs.ModeSymlink
+					}
+					checkExchange = func(t *testing.T) {
+						info, err := os.Lstat(journal)
+						if scenario == "journal removed" {
+							if !errors.Is(err, fs.ErrNotExist) {
+								t.Fatalf("the journal's path after removal: %v", err)
+							}
+						} else if err != nil || info.Mode().Type() != there {
+							t.Fatalf("what took the journal's path: %v, %v", info, err)
+						}
+					}
+					restore = func(t *testing.T) { mustDo(t, os.Rename(backup, journal)) }
+				}
+				err = write(ctx)
+				t.Logf("%s after %s: %v", call.name, scenario, err)
+				what := "something else"
+				if strings.HasSuffix(scenario, "removed") {
+					what = "nothing"
+				}
+				want := replacementRefusal(what, changedPath)
+				if call.name == "TrimDecisions" {
+					want = openRefusal(what, changedPath)
+				}
+				if err == nil || !errors.Is(err, ErrReplaced) || err.Error() != want {
+					t.Fatalf("%s after %s: %v, want %q", call.name, scenario, err, want)
+				}
+				if call.afterRefusal != nil {
+					call.afterRefusal(t, store)
+				}
+				checkErr := store.CheckDecisionRecord(ctx)
+				t.Logf("CheckDecisionRecord after %s: %v", scenario, checkErr)
+				want = replacementRefusal(what, changedPath)
+				if checkErr == nil || !errors.Is(checkErr, ErrReplaced) || checkErr.Error() != want {
+					t.Fatalf("CheckDecisionRecord after %s: %v, want %q", scenario, checkErr, want)
+				}
+				if _, err := store.Floor(ctx, FloorTrustSequence); err != nil {
+					t.Fatalf("a floor read after %s: %v", scenario, err)
+				}
+				if _, err := store.DecisionRange(ctx); err != nil {
+					t.Fatalf("a record read after %s: %v", scenario, err)
+				}
+				if got := readUsedFile(t, oldFile); !bytes.Equal(got, oldBytes) {
+					t.Fatalf("after %s ES changed the old database file: %d bytes, want %d", scenario, len(got), len(oldBytes))
+				}
+				if newFile != nil {
+					if got := readUsedFile(t, newFile); !bytes.Equal(got, newBytes) {
+						t.Fatalf("after %s ES changed the copy: %d bytes, want %d", scenario, len(got), len(newBytes))
+					}
+				}
+				checkExchange(t)
+				restore(t)
+				if got := probeDatabaseLock(t, dir); got != "held" {
+					t.Fatalf("the lock probe after %s: %q, want held", scenario, got)
+				}
+				if err := write(ctx); err != nil {
+					t.Fatalf("the %s after the old path was put back: %v", call.name, err)
+				}
+				verify(t, store)
+			})
+		}
+	}
+}
+
+// TestOpenRefusesWhenThePathChangesDuringAnUpgrade swaps a copy of a format
+// 1 database over the path while Open asks its context questions, at every
+// question in turn, including those during and after the upgrade. Open refuses
+// with ErrReplaced and returns no store.
+func TestOpenRefusesWhenThePathChangesDuringAnUpgrade(t *testing.T) {
+	baseline := formatOne(t)
+	raw, err := os.ReadFile(filepath.Join(baseline, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := 0
+	for ask := int64(1); ; ask++ {
+		dir := newFolder(t)
+		dbPath := filepath.Join(dir, FileName)
+		if err := os.WriteFile(dbPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dbPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		copyPath := filepath.Join(filepath.Dir(dir), "new-database")
+		if err := os.WriteFile(copyPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(copyPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		swapped := false
+		act := func() {
+			swapped = os.Rename(copyPath, dbPath) == nil
+		}
+		left := &atomic.Int64{}
+		left.Store(ask)
+		openCtx := questionAct{Context: context.Background(), left: left, act: act}
+		store, err := Open(openCtx, dir)
+		if err != nil {
+			if !swapped {
+				t.Fatalf("after question %d: %v, and nothing was exchanged", ask, err)
+			}
+			t.Logf("after question %d: %v", ask, err)
+			want := openRefusal("something else", dbPath)
+			if store != nil || !errors.Is(err, ErrReplaced) || err.Error() != want {
+				t.Fatalf("after question %d: %v, want %q", ask, err, want)
+			}
+			refused++
+			continue
+		}
+		if swapped {
+			_ = store.Close()
+			t.Fatalf("after question %d: Open returned a store after the exchange", ask)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if refused == 0 {
+			t.Fatalf("no exchange at any of the %d questions", ask)
+		}
+		t.Logf("%d exchanges during open refused", refused)
+		return
+	}
+}
+
+// TestOpenSQLiteRefusesWhenThePathChangesWhileItOpens swaps a copy of the
+// database over its path while openSQLite asks its context questions, at every
+// question in turn. openSQLite refuses with ErrReplaced and returns no store.
+func TestOpenSQLiteRefusesWhenThePathChangesWhileItOpens(t *testing.T) {
+	baseline := newFolder(t)
+	initAt(t, baseline, 0)
+	raw, err := os.ReadFile(filepath.Join(baseline, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := 0
+	for ask := int64(1); ; ask++ {
+		dir := newFolder(t)
+		dbPath := filepath.Join(dir, FileName)
+		if err := os.WriteFile(dbPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dbPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		copyPath := filepath.Join(filepath.Dir(dir), "new-database")
+		if err := os.WriteFile(copyPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(copyPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		swapped := false
+		act := func() {
+			swapped = os.Rename(copyPath, dbPath) == nil
+		}
+		left := &atomic.Int64{}
+		left.Store(ask)
+		openCtx := questionAct{Context: context.Background(), left: left, act: act}
+		store, err := openSQLite(openCtx, dbPath)
+		if err != nil {
+			if !swapped {
+				t.Fatalf("after question %d: %v, and nothing was exchanged", ask, err)
+			}
+			t.Logf("after question %d: %v", ask, err)
+			want := openRefusal("something else", dbPath)
+			if store != nil || !errors.Is(err, ErrReplaced) || err.Error() != want {
+				t.Fatalf("after question %d: %v, want %q", ask, err, want)
+			}
+			refused++
+			continue
+		}
+		if swapped {
+			_ = store.Close()
+			t.Fatalf("after question %d: openSQLite returned a store after the exchange", ask)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if refused == 0 {
+			t.Fatalf("no exchange at any of the %d questions", ask)
+		}
+		t.Logf("%d exchanges during openSQLite refused", refused)
+		return
+	}
+}
+
+// TestOpenReportsAReplacedPathWhenVerifyFails swaps a copy of a damaged
+// database over its path while Open asks its context questions during the
+// check, at every question in turn. Once the path changed, Open refuses with
+// ErrReplaced rather than reporting the damage alone.
+func TestOpenReportsAReplacedPathWhenVerifyFails(t *testing.T) {
+	baseline := newFolder(t)
+	initAt(t, baseline, 7)
+	damagedPath := filepath.Join(baseline, FileName)
+	db, err := sql.Open("sqlite", damagedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pageSize, root int64
+	if err := db.QueryRow(`PRAGMA page_size`).Scan(&pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT rootpage FROM sqlite_schema WHERE name = 'es_floor'`).Scan(&root); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.OpenFile(damagedPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteAt([]byte{9}, (root-1)*pageSize+7); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(damagedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := 0
+	for ask := int64(1); ; ask++ {
+		dir := newFolder(t)
+		dbPath := filepath.Join(dir, FileName)
+		if err := os.WriteFile(dbPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dbPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		copyPath := filepath.Join(filepath.Dir(dir), "new-database")
+		if err := os.WriteFile(copyPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(copyPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		swapped := false
+		act := func() {
+			swapped = os.Rename(copyPath, dbPath) == nil
+		}
+		left := &atomic.Int64{}
+		left.Store(ask)
+		openCtx := questionAct{Context: context.Background(), left: left, act: act}
+		store, err := Open(openCtx, dir)
+		if err != nil {
+			if !swapped {
+				t.Logf("without exchange after question %d: %v", ask, err)
+				want := "the installation database is damaged: quick check: "
+				if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), want) {
+					t.Fatalf("without exchange after question %d: %v, want ErrCorrupt from the quick check", ask, err)
+				}
+				if refused == 0 {
+					t.Fatalf("no exchange at any of the %d questions", ask)
+				}
+				t.Logf("%d exchanges during a damaged check refused", refused)
+				return
+			}
+			t.Logf("after question %d: %v", ask, err)
+			want := openRefusal("something else", dbPath)
+			if store != nil || !errors.Is(err, ErrReplaced) || err.Error() != want {
+				t.Fatalf("after question %d: %v, want %q", ask, err, want)
+			}
+			refused++
+			continue
+		}
+		if swapped {
+			_ = store.Close()
+			t.Fatalf("after question %d: Open returned a store after the exchange", ask)
+		}
+		_ = store.Close()
+		t.Fatalf("without exchange after question %d: Open accepted a damaged database", ask)
+	}
+}
+
+// questionError is a context whose Err answers context.Canceled, and calls
+// act, when the code asks it for the nth time.
+type questionError struct {
+	context.Context
+	left *atomic.Int64
+	act  func()
+}
+
+func (c questionError) Err() error {
+	if c.left.Add(-1) == 0 {
+		c.act()
+		return context.Canceled
+	}
+	return c.Context.Err()
+}
+
+// TestOpenRefusesWhenContextEndsAndThePathChangesWhileItOpens swaps a copy of
+// the database over its path at the same moment an Err question ends the
+// context, at every Err question in turn. Open refuses with ErrReplaced and
+// returns no store.
+func TestOpenRefusesWhenContextEndsAndThePathChangesWhileItOpens(t *testing.T) {
+	baseline := newFolder(t)
+	initAt(t, baseline, 0)
+	raw, err := os.ReadFile(filepath.Join(baseline, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := 0
+	for ask := int64(1); ; ask++ {
+		dir := newFolder(t)
+		dbPath := filepath.Join(dir, FileName)
+		if err := os.WriteFile(dbPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dbPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		copyPath := filepath.Join(filepath.Dir(dir), "new-database")
+		if err := os.WriteFile(copyPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(copyPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		swapped := false
+		act := func() {
+			swapped = os.Rename(copyPath, dbPath) == nil
+		}
+		left := &atomic.Int64{}
+		left.Store(ask)
+		openCtx := questionError{Context: context.Background(), left: left, act: act}
+		store, err := Open(openCtx, dir)
+		if err != nil {
+			if !swapped {
+				t.Fatalf("after Err question %d: %v, and nothing was exchanged", ask, err)
+			}
+			t.Logf("after Err question %d: %v", ask, err)
+			want := openRefusal("something else", dbPath)
+			if store != nil || !errors.Is(err, ErrReplaced) || err.Error() != want {
+				t.Fatalf("after Err question %d: %v, want %q", ask, err, want)
+			}
+			refused++
+			continue
+		}
+		if swapped {
+			_ = store.Close()
+			t.Fatalf("after Err question %d: Open returned a store after the exchange", ask)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if refused == 0 {
+			t.Fatalf("no exchange at any of the %d Err questions", ask)
+		}
+		t.Logf("%d exchanges at Err questions during open refused", refused)
+		return
+	}
+}
+
+// TestThePathCheckComparesTheFileKind checks that a database file or -journal
+// file whose noted kind differs from the file at the path is refused even when
+// device and inode agree.
+func TestThePathCheckComparesTheFileKind(t *testing.T) {
+	ctx := context.Background()
+	for _, suffix := range []string{"", "-journal"} {
+		dir := newFolder(t)
+		initAt(t, dir, 0)
+		store := openAt(t, dir).(*sqliteStore)
+		if suffix == "" {
+			store.identity.file.kind = fs.ModeDir
+		} else {
+			store.identity.journal.kind = fs.ModeDir
+		}
+		_, err := store.RaiseFloor(ctx, FloorTrustSequence, 1, 1, digestOf(1))
+		t.Logf("RaiseFloor with another noted kind: %v", err)
+		want := replacementRefusal("something else", filepath.Join(dir, FileName+suffix))
+		if !errors.Is(err, ErrReplaced) || err.Error() != want {
+			t.Fatalf("RaiseFloor with another noted kind: %v, want %q", err, want)
+		}
+	}
+}
+
+// TestThePathCheckComparesTheDevice checks that a database file, -journal file
+// or folder on another device than the noted one is refused even when the inode
+// number agrees.
+func TestThePathCheckComparesTheDevice(t *testing.T) {
+	ctx := context.Background()
+	for _, other := range []string{"file", "journal", "folder"} {
+		t.Run(other, func(t *testing.T) {
+			dir := newFolder(t)
+			initAt(t, dir, 0)
+			store := openAt(t, dir).(*sqliteStore)
+			changed := dir
+			if other == "file" {
+				changed = filepath.Join(dir, FileName)
+				store.identity.file.dev++
+			} else if other == "journal" {
+				changed = filepath.Join(dir, FileName+"-journal")
+				store.identity.journal.dev++
+			} else {
+				store.identity.folder.dev++
+			}
+			_, err := store.RaiseFloor(ctx, FloorTrustSequence, 1, 1, digestOf(1))
+			want := replacementRefusal("something else", changed)
+			if !errors.Is(err, ErrReplaced) || err.Error() != want {
+				t.Fatalf("RaiseFloor with another noted device of the %s: %v, want %q", other, err, want)
+			}
+		})
+	}
+}
+
+// probeDatabaseLock starts a child process that tries to read the installation
+// database in dir. It returns "held" when another process holds the database's
+// lock, and "free" when the child could read it.
+func probeDatabaseLock(t *testing.T, dir string) string {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, self, "-test.run=^TestControlStateChildProcess$")
+	cmd.Env = append(os.Environ(), childModeEnv+"=probe", childDirEnv+"="+dir)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("the lock probe child: %v\n%s", err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// questionAct is a context that calls act when the code asks it for the nth
+// time whether it has ended.
+type questionAct struct {
+	context.Context
+	left *atomic.Int64
+	act  func()
+}
+
+func (c questionAct) asked() {
+	if c.left.Add(-1) == 0 {
+		c.act()
+	}
+}
+
+func (c questionAct) Done() <-chan struct{} {
+	c.asked()
+	return c.Context.Done()
+}
+
+func (c questionAct) Err() error {
+	c.asked()
+	return c.Context.Err()
+}
+
+// TestOpenRefusesWhenTheDatabaseChangesWhileItOpens swaps or removes the
+// database file or folder, or changes its mode, while Open asks its context
+// questions, at every question in turn. Open refuses and does
+// not return an open store after any change.
+func TestOpenRefusesWhenTheDatabaseChangesWhileItOpens(t *testing.T) {
+	baseline := newFolder(t)
+	initAt(t, baseline, 0)
+	raw, err := os.ReadFile(filepath.Join(baseline, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"file copy", "file removed", "folder copy", "folder removed", "file mode", "folder mode"} {
+		t.Run(mode, func(t *testing.T) {
+			refused := 0
+			for ask := int64(1); ; ask++ {
+				dir := newFolder(t)
+				dbPath := filepath.Join(dir, FileName)
+				if err := os.WriteFile(dbPath, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dbPath, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				parent := filepath.Dir(dir)
+				saved := filepath.Join(parent, "saved-state")
+				otherFile := filepath.Join(parent, "other-database")
+				newDir := filepath.Join(parent, "new-state")
+				switch mode {
+				case "file copy":
+					if err := os.WriteFile(otherFile, raw, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(otherFile, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				case "folder copy":
+					if err := os.Mkdir(newDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(newDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					copyPath := filepath.Join(newDir, FileName)
+					if err := os.WriteFile(copyPath, raw, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(copyPath, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				swapped := false
+				act := func() {
+					switch mode {
+					case "file copy":
+						swapped = os.Rename(otherFile, dbPath) == nil
+					case "file removed":
+						swapped = os.Remove(dbPath) == nil
+					case "folder copy":
+						swapped = os.Rename(dir, saved) == nil && os.Rename(newDir, dir) == nil
+					case "folder removed":
+						swapped = os.Rename(dir, saved) == nil
+					case "file mode":
+						swapped = os.Chmod(dbPath, 0o640) == nil
+					case "folder mode":
+						swapped = os.Chmod(dir, 0o755) == nil
+					}
+				}
+				left := &atomic.Int64{}
+				left.Store(ask)
+				openCtx := questionAct{Context: context.Background(), left: left, act: act}
+				store, err := Open(openCtx, dir)
+				if err != nil {
+					if !swapped {
+						t.Fatalf("%s after question %d: %v, and nothing was exchanged", mode, ask, err)
+					}
+					changed := dbPath
+					if strings.HasPrefix(mode, "folder") {
+						changed = dir
+					}
+					what, kind := "something else", ErrReplaced
+					if strings.HasSuffix(mode, "removed") {
+						what = "nothing"
+					}
+					want := openRefusal(what, changed)
+					if strings.HasSuffix(mode, "mode") {
+						kind = ErrUnsafe
+					}
+					switch mode {
+					case "file mode":
+						want = "the installation database's folder or file is not safe to use: " + dbPath +
+							" has mode 0640; its group and others must have no access"
+					case "folder mode":
+						want = "the installation database's folder or file is not safe to use: " + dir +
+							" has mode 0755; its group and others must have no access"
+					}
+					t.Logf("%s after question %d: %v", mode, ask, err)
+					if store != nil || !errors.Is(err, kind) || err.Error() != want {
+						t.Fatalf("%s after question %d: %v, want %q", mode, ask, err, want)
+					}
+					if mode == "file removed" {
+						entries, err := os.ReadDir(dir)
+						if err != nil {
+							t.Fatalf("%s after question %d: read the folder: %v", mode, ask, err)
+						}
+						// ES makes the -journal file before SQLite opens the database.
+						if len(entries) != 1 || entries[0].Name() != FileName+"-journal" {
+							t.Fatalf("%s after question %d left %v in the folder", mode, ask, entries)
+						}
+					}
+					refused++
+					continue
+				}
+				if swapped {
+					_ = store.Close()
+					t.Fatalf("%s after question %d: Open returned a store after the exchange", mode, ask)
+				}
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if refused == 0 {
+					t.Fatalf("%s: no exchange at any of the %d questions", mode, ask)
+				}
+				t.Logf("%s: %d exchanges during open refused", mode, refused)
+				return
+			}
+		})
+	}
+}
+
+// TestOpenWithANewFileAtTheReusedInode removes the database file and makes a
+// new database file at its path, with another floor and mode 0600, at every
+// question Open asks, until the new file has the inode number of the one it
+// replaced, at most 1,000 tries. Open either refuses with the replaced-path
+// refusal, or opens, checks and locks the new file as its own and reads and
+// writes the new file's floor.
+func TestOpenWithANewFileAtTheReusedInode(t *testing.T) {
+	ctx := context.Background()
+	baseline := newFolder(t)
+	initAt(t, baseline, 0)
+	oldRaw, err := os.ReadFile(filepath.Join(baseline, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextBaseline := newFolder(t)
+	const newFloor int64 = 5
+	initAt(t, nextBaseline, newFloor)
+	newRaw, err := os.ReadFile(filepath.Join(nextBaseline, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused, reused := 0, 0
+	exchangedTotal := 0
+	for ask := int64(1); ; ask++ {
+		dir := newFolder(t)
+		dbPath := filepath.Join(dir, FileName)
+		if err := os.WriteFile(dbPath, oldRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dbPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wasExchanged, oldInode, reuse := false, uint64(0), false
+		var actErr error
+		act := func() {
+			wasExchanged = true
+			info, err := os.Lstat(dbPath)
+			if err != nil {
+				actErr = fmt.Errorf("stat the database: %w", err)
+				return
+			}
+			oldID, err := fileIdentityOfInfo(dbPath, info)
+			if err != nil {
+				actErr = err
+				return
+			}
+			oldInode = oldID.ino
+			for try := 0; try < 1000; try++ {
+				if err := os.Remove(dbPath); err != nil {
+					actErr = fmt.Errorf("remove try %d: %w", try, err)
+					return
+				}
+				if err := os.WriteFile(dbPath, newRaw, 0o600); err != nil {
+					actErr = fmt.Errorf("write try %d: %w", try, err)
+					return
+				}
+				if err := os.Chmod(dbPath, 0o600); err != nil {
+					actErr = fmt.Errorf("chmod try %d: %w", try, err)
+					return
+				}
+				info, err := os.Lstat(dbPath)
+				if err != nil {
+					actErr = fmt.Errorf("stat the new file try %d: %w", try, err)
+					return
+				}
+				id, err := fileIdentityOfInfo(dbPath, info)
+				if err != nil {
+					actErr = err
+					return
+				}
+				if id == oldID {
+					reuse = true
+					return
+				}
+			}
+		}
+		left := &atomic.Int64{}
+		left.Store(ask)
+		openCtx := questionAct{Context: context.Background(), left: left, act: act}
+		store, err := Open(openCtx, dir)
+		if actErr != nil {
+			if store != nil {
+				_ = store.Close()
+			}
+			t.Fatalf("question %d: %v", ask, actErr)
+		}
+		if !wasExchanged {
+			if err != nil {
+				t.Fatalf("open without an exchange after %d questions: %v", ask-1, err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if refused == 0 && reused == 0 {
+				t.Fatalf("no exchange at any of the %d questions", ask)
+			}
+			t.Logf("%d exchanges: %d refused, %d accepted with a reused inode", exchangedTotal, refused, reused)
+			return
+		}
+		exchangedTotal++
+		if err != nil {
+			t.Logf("after question %d: %v", ask, err)
+			want := openRefusal("something else", dbPath)
+			if !errors.Is(err, ErrReplaced) || err.Error() != want {
+				t.Fatalf("after question %d: %v, want %q", ask, err, want)
+			}
+			if reuse {
+				t.Logf("after question %d the new file reused inode %d and Open refused", ask, oldInode)
+			} else {
+				t.Logf("after question %d no new file got inode %d in 1,000 tries; checked only the refusal", ask, oldInode)
+			}
+			refused++
+			continue
+		}
+		if !reuse {
+			_ = store.Close()
+			t.Fatalf("after question %d: Open returned a store on a new file with another inode", ask)
+		}
+		got := floorOf(t, store)
+		if got.Value != newFloor || got.Revision != 1 {
+			_ = store.Close()
+			t.Fatalf("after question %d the store reads floor %+v, want value %d at revision 1", ask, got, newFloor)
+		}
+		raised, err := store.RaiseFloor(ctx, FloorTrustSequence, got.Revision, newFloor+1, digestOf(newFloor+1))
+		if err != nil {
+			_ = store.Close()
+			t.Fatalf("after question %d a write to the new file: %v", ask, err)
+		}
+		if raised.Value != newFloor+1 || raised.Revision != 2 {
+			_ = store.Close()
+			t.Fatalf("after question %d the write returned %+v", ask, raised)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		onDisk, _ := fileAlone(t, dir)
+		if onDisk.Value != newFloor+1 || onDisk.Revision != 2 {
+			t.Fatalf("after question %d the new file holds floor %+v, want value %d at revision 2", ask, onDisk, newFloor+1)
+		}
+		t.Logf("after question %d the new file reused inode %d and Open used it", ask, oldInode)
+		reused++
 	}
 }
 
@@ -1238,7 +2616,7 @@ func requireAbsent(t *testing.T, dir string, suffixes ...string) {
 // with every check, at the floor stored last, while the database is open
 // and after it is closed. While it is open the folder holds no write-ahead
 // log and no shared-memory file; the -journal file that SQLite keeps
-// between transactions in exclusive mode is gone after Close.
+// between transactions in exclusive mode stays after Close.
 func TestTheDatabaseFileAloneHoldsEveryStoredFloor(t *testing.T) {
 	ctx := context.Background()
 	dir := newFolder(t)
@@ -1261,7 +2639,8 @@ func TestTheDatabaseFileAloneHoldsEveryStoredFloor(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	requireAbsent(t, dir, "-wal", "-shm", "-journal")
+	requireAbsent(t, dir, "-wal", "-shm")
+	requireNothingToUndo(t, dir)
 	_, after, restored, err := Restore(ctx, dir, 45)
 	if err != nil {
 		t.Fatal(err)
@@ -1301,9 +2680,35 @@ func TestControlStateChildProcess(t *testing.T) {
 // with the trust floor at 7. "read" opens the database file with SQLite
 // itself, as another program would, reads the floor in a transaction it
 // keeps open, writes "start", and holds that read until it is killed.
+// "no room" opens dir while the system refuses each write into a file, as a
+// full disk does, writes "start", what it reads and what a raise answers, and
+// keeps the database open until it is killed.
+// "probe" opens the database file with SQLite itself, tries to read the
+// floor in a transaction, and writes "held" when that fails and "free" when
+// it reads the floor.
 func runChild(mode, dir string) int {
 	ctx := context.Background()
 	switch mode {
+	case "probe":
+		db, err := sql.Open("sqlite", filepath.Join(dir, FileName))
+		if err != nil {
+			fmt.Printf("error %v\n", err)
+			return 0
+		}
+		defer db.Close()
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			fmt.Println("held")
+			return 0
+		}
+		defer tx.Rollback()
+		var value int64
+		if err := tx.QueryRowContext(ctx, "SELECT value FROM es_floor").Scan(&value); err != nil {
+			fmt.Println("held")
+			return 0
+		}
+		fmt.Println("free")
+		return 0
 	case "read":
 		db, err := sql.Open("sqlite", filepath.Join(dir, FileName))
 		if err != nil {
@@ -1343,6 +2748,24 @@ func runChild(mode, dir string) int {
 				return 4
 			}
 			fmt.Printf("ok %d\n", floor.Value)
+		}
+	case "no room":
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{}); err != nil {
+			fmt.Printf("set the limit: %v\n", err)
+			return 3
+		}
+		store, err := Open(ctx, dir)
+		if err != nil {
+			fmt.Printf("open: %v\n", err)
+			return 3
+		}
+		fmt.Println("start")
+		floor, err := store.Floor(ctx, FloorTrustSequence)
+		fmt.Printf("floor %d (%v)\n", floor.Value, err)
+		_, err = store.RaiseFloor(ctx, FloorTrustSequence, floor.Revision, floor.Value+1, digestOf(1))
+		fmt.Printf("raise refused by the disk: %t\n", errors.Is(err, errWriteRefused))
+		for {
+			time.Sleep(time.Hour)
 		}
 	case "confirm":
 		store, err := Open(ctx, dir)
@@ -1540,38 +2963,47 @@ func TestAConfirmKilledAtAnyMomentLeavesTheFloorItConfirmed(t *testing.T) {
 	}
 }
 
-// RT160-6. es state init killed at a random moment leaves nothing, a
-// complete database, or a file that holds no installation. Open of that
-// file says how to go on.
-func TestAnInterruptedInitLeavesADatabaseOrARefusalThatNamesTheNextAction(t *testing.T) {
+// RT160-6. es state init killed at a random moment leaves nothing under the
+// database's name or a complete database, and when it left nothing, the next
+// es state init makes one.
+func TestAnInterruptedInitLeavesTheWholeDatabaseOrNone(t *testing.T) {
 	ctx := context.Background()
 	rng := rand.New(rand.NewSource(1606))
 	seen := map[string]int{}
-	for round := 0; round < 30; round++ {
+	for round := 0; round < 60; round++ {
 		dir := newFolder(t)
 		running := startChild(t, "init", dir)
-		time.Sleep(time.Duration(rng.Intn(6_000)) * time.Microsecond)
+		time.Sleep(time.Duration(rng.Intn(12_000)) * time.Microsecond)
 		_, lines := running.kill(t)
+		names, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range names {
+			if name.Name() != FileName && !strings.HasPrefix(name.Name(), FileName+".init-") {
+				t.Fatalf("round %d: an interrupted init left %s", round, name.Name())
+			}
+		}
 		store, err := Open(ctx, dir)
 		switch {
 		case err == nil:
-			if floor := floorOf(t, store); floor.Value != 7 {
-				t.Fatalf("round %d: a database an interrupted init left holds floor %d", round, floor.Value)
-			}
-			_ = store.Close()
-			seen["complete"]++
+			seen["the whole database"]++
 		case errors.Is(err, ErrNotFound):
-			seen["nothing"]++
-		case errors.Is(err, ErrUnsupported) && strings.Contains(err.Error(), interruptedInitAdvice):
-			seen["no installation"]++
+			seen[fmt.Sprintf("none, and %t that files are left", len(names) > 0)]++
+			initAt(t, dir, 7)
+			store = openAt(t, dir)
 		default:
 			t.Fatalf("round %d: open after an interrupted init: %v (child: %v)", round, err, lines)
 		}
+		if floor := floorOf(t, store); floor.Value != 7 {
+			t.Fatalf("round %d: the database holds floor %d", round, floor.Value)
+		}
+		_ = store.Close()
 	}
 	t.Logf("what an interrupted init left: %v", seen)
 }
 
-const interruptedInitAdvice = "as an interrupted es state init leaves it: remove the files in the state folder and run es state init again"
+const interruptedInitAdvice = "as an interrupted es state init of an older ES left it: move the files in the state folder to another folder and run es state init again"
 
 // RT160-6. Open and Restore of a file with no installation in it, what an
 // interrupted es state init leaves, say what to do next; a database of
@@ -2085,8 +3517,8 @@ func TestMapErrorGivesEachFailureItsKind(t *testing.T) {
 	if got := mapError(nil); got != nil {
 		t.Fatalf("mapError(nil) = %v, want nil", got)
 	}
-	for _, own := range []error{ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown,
-		ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed} {
+	for _, own := range []error{ErrNotFound, ErrExists, ErrLeftover, ErrHeld, ErrNoFloor, ErrStale, ErrNotHigher, ErrCommitUnknown,
+		ErrUnsafe, ErrReplaced, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed} {
 		if got := mapError(fmt.Errorf("wrapped: %w", own)); !errors.Is(got, own) {
 			t.Errorf("mapError of %v = %v, want its kind kept", own, got)
 		}

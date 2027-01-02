@@ -1306,7 +1306,17 @@ func assertNoSQLiteOutsideReliableSubmitPackage(t *testing.T, repoRoot string) {
 			// to join (.docs/standing_rules/workstream_decisions.md,
 			// "Durable trust floor"): only its SQLite backend and that
 			// backend's tests open SQLite there.
-			if rel == "es/controlstate/sqlite.go" || rel == "es/controlstate/controlstate_test.go" || rel == "es/controlstate/decision_test.go" {
+			if rel == "es/controlstate/sqlite.go" || rel == "es/controlstate/controlstate_test.go" ||
+				rel == "es/controlstate/decision_test.go" || rel == "es/controlstate/decision_rules_test.go" ||
+				rel == "es/controlstate/replaced_path_test.go" {
+				return nil
+			}
+			// One test of ES's start takes the trust floor's row out of a
+			// temporary installation database.
+			if rel == "es/admission/trust_floor_test.go" &&
+				!importsModernCSQLite(t, path, data) &&
+				strings.Count(source, `sql.Open("sqlite", filepath.Join(dir, controlstate.FileName))`) == 1 &&
+				strings.Count(source, `sql.Open("sqlite"`) == 1 {
 				return nil
 			}
 			if !strings.HasPrefix(rel, "es/admission/internal/reliablesubmit/") {

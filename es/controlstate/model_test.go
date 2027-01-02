@@ -56,7 +56,9 @@ var modelErrors = []struct {
 }{
 	{"ErrNotFound", ErrNotFound},
 	{"ErrExists", ErrExists},
+	{"ErrLeftover", ErrLeftover},
 	{"ErrHeld", ErrHeld},
+	{"ErrNoFloor", ErrNoFloor},
 	{"ErrStale", ErrStale},
 	{"ErrNotHigher", ErrNotHigher},
 	{"ErrCommitUnknown", ErrCommitUnknown},
@@ -127,8 +129,8 @@ type stateModel struct {
 // floor that Init or Restore may set: from 0 to maxTrustFloor. Its refusal
 // has none of this package's kinds: the caller gave a value out of range,
 // and no database is damaged."
-// controlstate.go, ErrExists: "Init found an installation database, or a
-// file of one, in the folder."
+// controlstate.go, ErrExists: "Init found an installation database in the
+// folder."
 // controlstate.go, ErrUnavailable: "the database could not be read or
 // written."
 func (m *stateModel) init(trustFloor int64, ended bool) (Installation, Floor, error) {
@@ -245,7 +247,7 @@ func (m *stateModel) installation(ended bool) (Installation, error) {
 // floor says what Store.Floor promises.
 //
 // controlstate.go, Store.Floor: "Floor returns the stored floor of that
-// name."
+// name, or ErrNoFloor when the database has no floor of that name."
 func (m *stateModel) floor(name FloorName, ended bool) (Floor, error) {
 	if !m.isOpen {
 		return Floor{}, ErrClosed
@@ -253,7 +255,11 @@ func (m *stateModel) floor(name FloorName, ended bool) (Floor, error) {
 	if ended {
 		return Floor{}, ErrUnavailable
 	}
-	return m.floors[name], nil
+	floor, ok := m.floors[name]
+	if !ok {
+		return Floor{}, ErrNoFloor
+	}
+	return floor, nil
 }
 
 // raiseFloor says what Store.RaiseFloor promises.
@@ -261,9 +267,9 @@ func (m *stateModel) floor(name FloorName, ended bool) (Floor, error) {
 // controlstate.go, Store.RaiseFloor: "RaiseFloor stores value and digest as
 // the floor of that name, only if the floor's revision is still
 // expectedRevision and value is higher than the stored value. It returns
-// the floor as stored. ErrStale says the revision moved, ErrNotHigher that
-// the value is not higher, and ErrCommitUnknown that the write may or may
-// not have been stored".
+// the floor as stored. ErrNoFloor says the name has no floor, ErrStale that
+// the revision moved, ErrNotHigher that the value is not higher, and
+// ErrCommitUnknown that the write may or may not have been stored".
 // controlstate.go, Floor: "Digest names what the value was raised with; ...
 // Revision rises by one with each write ... Epoch is the epoch of the write
 // that set the floor."
@@ -274,7 +280,10 @@ func (m *stateModel) raiseFloor(name FloorName, expectedRevision, value int64, d
 	if ended {
 		return Floor{}, ErrUnavailable
 	}
-	stored := m.floors[name]
+	stored, ok := m.floors[name]
+	if !ok {
+		return Floor{}, ErrNoFloor
+	}
 	if stored.Revision != expectedRevision {
 		return stored, ErrStale
 	}
@@ -297,7 +306,8 @@ func (m *stateModel) raiseFloor(name FloorName, expectedRevision, value int64, d
 // controlstate.go, Store.ConfirmFloor: "ConfirmFloor writes the stored
 // floor of that name again, with its value and digest unchanged and its
 // revision one higher, only if the revision is still expectedRevision, and
-// returns the floor as stored. ... ErrStale says the revision moved".
+// returns the floor as stored. ... ErrNoFloor says the name has no floor,
+// ErrStale that the revision moved".
 func (m *stateModel) confirmFloor(name FloorName, expectedRevision int64, ended bool) (Floor, error) {
 	if !m.isOpen {
 		return Floor{}, ErrClosed
@@ -305,7 +315,10 @@ func (m *stateModel) confirmFloor(name FloorName, expectedRevision int64, ended 
 	if ended {
 		return Floor{}, ErrUnavailable
 	}
-	stored := m.floors[name]
+	stored, ok := m.floors[name]
+	if !ok {
+		return Floor{}, ErrNoFloor
+	}
 	if stored.Revision != expectedRevision {
 		return Floor{}, ErrStale
 	}
@@ -322,6 +335,25 @@ func (m *stateModel) confirmFloor(name FloorName, expectedRevision int64, ended 
 func (m *stateModel) close() error {
 	m.isOpen = false
 	return nil
+}
+
+func TestStateModelReportsAMissingFloor(t *testing.T) {
+	m := &stateModel{present: true, epoch: 1, floors: map[FloorName]Floor{}, isOpen: true}
+	const missing FloorName = "missing"
+	for _, test := range []struct {
+		name string
+		call func() (Floor, error)
+	}{
+		{"Floor", func() (Floor, error) { return m.floor(missing, false) }},
+		{"RaiseFloor", func() (Floor, error) { return m.raiseFloor(missing, 1, 1, [32]byte{}, false) }},
+		{"ConfirmFloor", func() (Floor, error) { return m.confirmFloor(missing, 1, false) }},
+	} {
+		got, err := test.call()
+		t.Logf("%s of a missing floor: %+v, %v", test.name, got, err)
+		if got != (Floor{}) || !errors.Is(err, ErrNoFloor) || errors.Is(err, ErrStale) {
+			t.Fatalf("%s of a missing floor: %+v, %v, want zero floor and ErrNoFloor", test.name, got, err)
+		}
+	}
 }
 
 // modelTemplate is the installation used to start most orders with a

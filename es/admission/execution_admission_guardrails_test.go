@@ -2716,7 +2716,7 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			fieldName:  "trustSequence",
 			want: map[string]int{
 				"es/admission/service.go:NewService|zero-initializer":   1,
-				"es/admission/trust_floor.go:Service.confirmTrustFloor": 2,
+				"es/admission/trust_floor.go:Service.confirmTrustFloor": 4,
 				"es/admission/trust_floor.go:Service.holdTrustFloor":    7,
 				"es/admission/trust_floor.go:Service.setTrustFloor":     1,
 			},
@@ -2779,6 +2779,18 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 				"es/admission/service.go:NewService":                    1,
 				"es/admission/trust_floor.go:Service.confirmTrustFloor": 2,
 				"es/admission/trust_floor.go:Service.holdTrustFloor":    3,
+			},
+		},
+		{
+			// It only chooses between two refusals of an unconfirmed floor.
+			label:      "admission protected trust floor replaced",
+			importPath: "execution-substrate/es/admission",
+			typeName:   "Service",
+			fieldName:  "trustFloorReplaced",
+			want: map[string]int{
+				"es/admission/service.go:NewService|zero-initializer":   1,
+				"es/admission/trust_floor.go:Service.confirmTrustFloor": 1,
+				"es/admission/trust_floor.go:Service.holdTrustFloor":    2,
 			},
 		},
 		{
