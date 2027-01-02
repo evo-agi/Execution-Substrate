@@ -1140,16 +1140,19 @@ def as_account(account: pwd.struct_passwd, task):
     if child == 0:
         with contextlib.suppress(BaseException), open(write_end, "w", encoding="ascii") as pipe:
             try:
-                if os.geteuid() == 0:
+                changes = os.geteuid() == 0
+                if changes:
                     join_new_session_keyring()
                     drop_inheritable_capabilities()
                     os.initgroups(account.pw_name, account.pw_gid)
                     os.setgid(account.pw_gid)
                     os.setuid(account.pw_uid)
-                    require_only_this_account(account.pw_uid, account.pw_gid, os.getgrouplist(account.pw_name, account.pw_gid))
                 # The other user must not find the unseal key in the copy of
-                # the memory. A change of the user can undo this setting.
+                # the memory. A change of the user can undo this setting, so
+                # this comes right after it.
                 keep_memory_private()
+                if changes:
+                    require_only_this_account(account.pw_uid, account.pw_gid, os.getgrouplist(account.pw_name, account.pw_gid))
                 answer = {"returned": task()}
             except Failure as exc:
                 answer = {"failed": str(exc)}

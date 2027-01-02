@@ -475,6 +475,23 @@ class OutputTooLarge(CommandError):
     pass
 
 
+def how_it_ended(returncode: int) -> str:
+    if returncode >= 0:
+        return f"exited {returncode}"
+    return f"was ended by signal {-returncode} ({signal.strsignal(-returncode)})"
+
+
+def end_process(proc: subprocess.Popen) -> None:
+    """Kill a started process and wait for its end. One that leads a group of
+    its own is killed together with what it started."""
+    if proc.returncode is None:
+        # Without such a group this finds none and kills nothing.
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    proc.kill()
+    proc.wait()
+
+
 def collect_output(proc: subprocess.Popen, stdin: bytes | None, limit: int, timeout: float) -> tuple[bytes, bytes]:
     """Feed stdin to a started process and read its stdout and stderr until
     it exits. A process that prints more than limit bytes on either, or runs
@@ -521,8 +538,7 @@ def collect_output(proc: subprocess.Popen, stdin: bytes | None, limit: int, time
         proc.wait(timeout=max(deadline - time.monotonic(), 0.001))
         return bytes(bufs[proc.stdout]), bytes(bufs[proc.stderr])
     except BaseException:
-        proc.kill()
-        proc.wait()
+        end_process(proc)
         raise
     finally:
         sel.close()
@@ -615,28 +631,43 @@ class Runner:
         full = self.as_spire(argv) if spire else list(argv)
         name = f"{os.path.basename(argv[0])} {' '.join(argv[1:3])}"
         limit = max_output if max_output is not None else self.L.command_output_max_bytes
+        child = None
         try:
-            child = subprocess.Popen(
-                full,
-                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=self.env(),
-                cwd="/",
-            )
-        except OSError as exc:
-            raise CommandError(f"cannot run {argv[0]}: {exc.strerror}") from None
-        try:
+            # As in attest_once: a stop signal waits until child is set, and the
+            # program starts with the normal mask.
+            with signals_deferred() as mask:
+                child = subprocess.Popen(
+                    full,
+                    stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=self.env(),
+                    cwd="/",
+                    # What runs as the SPIRE account gets a session of its own,
+                    # without the operator's terminal. Ctrl-C doesn't reach that
+                    # session, so a stop ends its group. What the SPIRE data check
+                    # starts stays in the session of the check.
+                    start_new_session=spire and not _IN_SPIRE_VIEW,
+                    preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, mask),
+                )
             out, err = collect_output(child, stdin, limit, timeout if timeout is not None else self.L.command_timeout_seconds)
-        except subprocess.TimeoutExpired:
-            raise CommandError(f"{name} timed out") from None
-        except OutputTooLarge:
-            raise OutputTooLarge(f"{name} printed more than {limit} bytes; it was stopped") from None
+        except BaseException as exc:
+            if child is None:
+                if isinstance(exc, OSError):
+                    raise CommandError(f"cannot run {argv[0]}: {exc.strerror}") from None
+                raise
+            # collect_output has done this, unless a stop came before it.
+            end_process(child)
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise CommandError(f"{name} timed out") from None
+            if isinstance(exc, OutputTooLarge):
+                raise OutputTooLarge(f"{name} printed more than {limit} bytes; it was stopped") from None
+            raise
         proc = subprocess.CompletedProcess(full, child.returncode, out, err)
         if check and proc.returncode != 0:
             output = (proc.stderr or b"").decode("utf-8", "replace").strip() or (proc.stdout or b"").decode("utf-8", "replace").strip()
             raise CommandError(
-                f"{os.path.basename(argv[0])} {' '.join(argv[1:3])} exited {proc.returncode}: {output[-600:]}",
+                f"{name} {how_it_ended(proc.returncode)}: {output[-600:]}",
                 proc.returncode,
                 output,
             )
@@ -745,7 +776,7 @@ def spire_view(r: Runner, request: dict, max_output: int) -> dict:
         raise CommandError(f"{what}: {exc}") from None
     if proc.returncode != 0:
         tail = printable((proc.stderr or b"").decode("utf-8", "replace").strip()[-600:], 600)
-        raise CommandError(f"{what} exited {proc.returncode}: {tail}")
+        raise CommandError(f"{what} {how_it_ended(proc.returncode)}: {tail}")
     try:
         reply = json.loads(proc.stdout)
     except (ValueError, RecursionError):

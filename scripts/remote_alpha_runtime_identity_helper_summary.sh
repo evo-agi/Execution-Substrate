@@ -268,12 +268,13 @@ os.execv(sys.argv[3], sys.argv[3:])
 
 
 def run_command(args, *, timeout=10, discard_stdout=False, sanitize_stdout=True, before=None):
-    """Run a command. before: what its process does first."""
+    """Run a command without input. before: what its process does first."""
     try:
         proc = subprocess.run(
             args,
             check=False,
             text=True,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL if discard_stdout else subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=timeout,
@@ -508,7 +509,7 @@ def spire_fetch_smoke():
     }
 
 
-def can_connect_socket_as(uid, gid):
+def can_connect_socket_as(uid, gid, groups):
     if os.geteuid() != 0:
         return "unknown"
     pid = os.fork()
@@ -516,10 +517,10 @@ def can_connect_socket_as(uid, gid):
         try:
             join_new_session_keyring()
             drop_inheritable_capabilities()
-            os.setgroups([])
+            os.setgroups(groups)
             os.setgid(gid)
             os.setuid(uid)
-            require_only_this_account(uid, gid, [])
+            require_only_this_account(uid, gid, groups)
         except Exception:
             os._exit(12)
         try:
@@ -545,7 +546,7 @@ def direct_socket_access_for_user(name):
         record = pwd.getpwnam(name)
     except KeyError:
         return "unknown"
-    return can_connect_socket_as(record.pw_uid, record.pw_gid)
+    return can_connect_socket_as(record.pw_uid, record.pw_gid, os.getgrouplist(record.pw_name, record.pw_gid))
 
 
 def docker_group_members():
@@ -574,19 +575,20 @@ def passwordless_sudo_for_ds():
     try:
         record = pwd.getpwnam("ds")
         proc = run_command(["sudo", "-u", "ds", "-H", sys.executable, "-I", "-c", ONLY_THIS_ACCOUNT, str(record.pw_uid), str(record.pw_gid),
-                            "/bin/sh", "-lc", "sudo -n true >/dev/null 2>&1 || exit 3"], timeout=5,
+                            "/bin/sh", "-lc", 'sudo -n true >/dev/null 2>&1 || { grep -q "^NoNewPrivs:.0" /proc/self/status && exit 3; exit 4; }'], timeout=5,
                            before=lambda: (join_new_session_keyring(), drop_inheritable_capabilities()))
     except (KeyError, subprocess.SubprocessError):
         # There is no ds, or without a new session keyring sudo did not run.
         return "unknown"
-    # Every other number means that the last program did not run to its end.
+    # Under no_new_privs no sudo works, which says nothing about ds: 4. Every
+    # other number means that the last program did not run to its end.
     return {0: "true", 3: "false"}.get(proc["returncode"], "unknown")
 
 
 def exposure_checks():
     uid_10000_access = "unknown"
     if os.geteuid() == 0:
-        uid_10000_access = can_connect_socket_as(10000, 10000)
+        uid_10000_access = can_connect_socket_as(10000, 10000, [])
     return {
         "ds_in_docker_group": ds_in_docker_group(),
         "docker_group_members": docker_group_members(),

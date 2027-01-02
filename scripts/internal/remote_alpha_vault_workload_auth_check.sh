@@ -1259,7 +1259,7 @@ if os.geteuid() != 0:
     raise SystemExit(0)
 
 record = pwd.getpwnam(target_user)
-uid, gid, groups = record.pw_uid, record.pw_gid, []
+uid, gid, groups = record.pw_uid, record.pw_gid, os.getgrouplist(record.pw_name, record.pw_gid)
 try:
     os.setgroups(groups)
     os.setgid(gid)
@@ -1364,8 +1364,9 @@ remote_alpha_vault_passwordless_sudo_for_ds() {
     return 0
   fi
   remote_alpha_in_new_session_keyring sudo -u ds -H python3 -I -c "$(remote_alpha_only_this_account)" "${uid}" "${gid}" \
-    /bin/sh -lc 'sudo -n true >/dev/null 2>&1 || exit 3' >/dev/null || answer=$?
-  # Every other number means that the last program did not run to its end.
+    /bin/sh -lc 'sudo -n true >/dev/null 2>&1 || { grep -q "^NoNewPrivs:.0" /proc/self/status && exit 3; exit 4; }' </dev/null >/dev/null || answer=$?
+  # Under no_new_privs no sudo works, which says nothing about ds: 4. Every
+  # other number means that the last program did not run to its end.
   case "${answer}" in
     0) printf 'true' ;;
     3) printf 'false' ;;

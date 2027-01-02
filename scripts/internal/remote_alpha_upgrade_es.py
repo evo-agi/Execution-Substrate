@@ -2519,7 +2519,10 @@ def run_as_es(uid, gid, step, args, timeout):
                                       f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--inh-caps=-all", "--",
                                       sys.executable, "-I", "-c", ONLY_ES_USER, str(uid), str(gid)]
     try:
-        return run([*account, *args], env=ES_USER_ENVIRONMENT, cwd="/", timeout=timeout, errors="backslashreplace")
+        done = run([*account, *args], env=ES_USER_ENVIRONMENT, cwd="/", timeout=timeout, errors="backslashreplace")
+        if done.returncode < 0:
+            raise Refusal(f"it was ended by signal {-done.returncode} ({signal.strsignal(-done.returncode)})")
+        return done
     except Refusal as exc:
         raise Refusal(f"{step}: {exc}; nothing was changed")
 

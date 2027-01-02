@@ -856,6 +856,10 @@ def run(args, timeout=60, env=None, cwd=None, account=None, umask=-1):
     except BaseException:
         kill_group(proc)
         raise
+    if as_account and proc.returncode < 0:
+        # A system-call filter ends a step like this, and then the program
+        # never ran. Nor is it an answer of a program that did.
+        raise Refusal(f"cannot run {args[0]}: it was ended by signal {-proc.returncode} ({signal.strsignal(-proc.returncode)})")
     if as_account and proc.returncode != 0 and err.startswith((b"cannot join a new session keyring: ", b"setpriv: ", b"not exactly the account ", b"Traceback ")):
         raise Refusal(f"cannot run {args[0]}: {err.decode(errors='replace').strip().splitlines()[-1][:300]}")
     return subprocess.CompletedProcess(args, proc.returncode, out, err)

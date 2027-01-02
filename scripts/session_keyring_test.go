@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-// What a script starts as another account starts in a new, empty session
+// What a script starts as another account than root starts in a new, empty session
 // keyring. A session keyring goes along to every program that a process starts,
 // also past a change of the account, and who has it can use the keys in it. So
 // each script joins a new one while it is still root, and changes the account
@@ -19,8 +19,8 @@ import (
 // of that account.
 //
 // The check is on the text. accountChangeShape finds every place in a file
-// under scripts/, other than a Go test file, that names a way to change the
-// account. Each must lie in a block of accountChangesAfterTheStep, or be a line
+// under scripts/, other than a Go test or compiled Python, that names one of the
+// ways it knows to change the account. Each must lie in a block of accountChangesAfterTheStep, or be a line
 // of accountChangeMentions. Everything else fails, so a new place needs the
 // step, a line here, and a row in accountChanges, whose tests run the scripts.
 //
@@ -61,6 +61,11 @@ var accountChangesAfterTheStep = map[string][]string{
                     os.initgroups(account.pw_name, account.pw_gid)
                     os.setgid(account.pw_gid)
                     os.setuid(account.pw_uid)
+                # The other user must not find the unseal key in the copy of
+                # the memory. A change of the user can undo this setting, so
+                # this comes right after it.
+                keep_memory_private()
+                if changes:
                     require_only_this_account(account.pw_uid, account.pw_gid, os.getgrouplist(account.pw_name, account.pw_gid))
 `,
 	},
@@ -68,16 +73,16 @@ var accountChangesAfterTheStep = map[string][]string{
 		`        try:
             join_new_session_keyring()
             drop_inheritable_capabilities()
-            os.setgroups([])
+            os.setgroups(groups)
             os.setgid(gid)
             os.setuid(uid)
-            require_only_this_account(uid, gid, [])
+            require_only_this_account(uid, gid, groups)
         except Exception:
             os._exit(12)
 `,
 		// run_command does before in the new process, ahead of sudo.
 		`        proc = run_command(["sudo", "-u", "ds", "-H", sys.executable, "-I", "-c", ONLY_THIS_ACCOUNT, str(record.pw_uid), str(record.pw_gid),
-                            "/bin/sh", "-lc", "sudo -n true >/dev/null 2>&1 || exit 3"], timeout=5,
+                            "/bin/sh", "-lc", 'sudo -n true >/dev/null 2>&1 || { grep -q "^NoNewPrivs:.0" /proc/self/status && exit 3; exit 4; }'], timeout=5,
                            before=lambda: (join_new_session_keyring(), drop_inheritable_capabilities()))
 `,
 	},
@@ -101,7 +106,7 @@ if os.geteuid() != 0:
     raise SystemExit(0)
 
 record = pwd.getpwnam(target_user)
-uid, gid, groups = record.pw_uid, record.pw_gid, []
+uid, gid, groups = record.pw_uid, record.pw_gid, os.getgrouplist(record.pw_name, record.pw_gid)
 try:
     os.setgroups(groups)
     os.setgid(gid)
@@ -142,7 +147,7 @@ try:
 }
 
 const sudoAfterTheStep = `  remote_alpha_in_new_session_keyring sudo -u ds -H python3 -I -c "$(remote_alpha_only_this_account)" "${uid}" "${gid}" \
-    /bin/sh -lc 'sudo -n true >/dev/null 2>&1 || exit 3' >/dev/null || answer=$?
+    /bin/sh -lc 'sudo -n true >/dev/null 2>&1 || { grep -q "^NoNewPrivs:.0" /proc/self/status && exit 3; exit 4; }' </dev/null >/dev/null || answer=$?
 `
 
 // accountChangeMentions lists, by file, exact lines (without leading and
@@ -171,6 +176,12 @@ var accountChangeMentions = map[string][]string{
 		`is set. The capability bounding set keeps only what setpriv needs to run`,
 		`"CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH\n"`,
 	},
+	"scripts/remote_alpha_operator.sh": {
+		// sudo -v only asks for the password and starts nothing.
+		`sudo -v -p "Remote Alpha OS sudo password for summary path preparation: " || die_prepare "summary_path_sudo_authorization_failed"`,
+		`sudo -v -p "Remote Alpha OS sudo password for config readability preparation: " || die_prepare "config_readability_sudo_authorization_failed"`,
+		`sudo -v -p "Remote Alpha OS sudo password for SPIRE bundle-read preparation: " || die_prepare "spire_bundle_read_sudo_authorization_failed"`,
+	},
 	"scripts/internal/remote_alpha_upgrade_service.py": {
 		// The path of the program, and its own errors.
 		`SETPRIV = "/usr/bin/setpriv"`,
@@ -183,28 +194,44 @@ var accountChangeMentions = map[string][]string{
 const dropsInheritableCapabilities = `python3 -I -c "${step}" setpriv --inh-caps=-all -- "$@"`
 
 // accountChangeShape matches the ways to change the account that the check
-// knows. What stands between two words can be a space, a line that goes on, or
-// the quotes and commas of a list. TestAccountChangeCheckFindsEachForm has a
-// line for each, and the ways that the check doesn't see.
+// knows. TestAccountChangeCheckFindsEachForm has a line for each, and says what
+// the check doesn't see. No pattern can know every spelling, so for sudo it
+// knows the harmless options, and every other one counts.
 var accountChangeShape = func() *regexp.Regexp {
-	const between = `[\s\\,"'\[\](){}]+`
+	const (
+		comment = `#[^\n]*\n`
+		// What can stand between two words: a space, a line that goes on, the
+		// quotes, commas and brackets of a list, or two lists.
+		between = `(?:[\s\\,"'\[\]+]|` + comment + `)+`
+		// The rest of a command, also on the lines that it goes on to.
+		onward = `(?:[^\n]|[\\,]\n)*?`
+		// A variable for the program, in the shell and in a list.
+		assignment = `\w+=(?:"[^"]*"|'[^']*'|\S*)|"\w+=[^"]*|'\w+=[^']*`
+	)
 	return regexp.MustCompile(strings.Join([]string{
 		// setpriv in any spelling, also in the name of a variable.
 		`(?i:setpriv)`,
 		// Programs that start another one as another account.
 		`(?:^|[^\w.-])(?:runuser|su|sg|newgrp|pkexec|doas|gosu|su-exec|chpst|setuidgid|s6-setuidgid|start-stop-daemon|capsh)(?:$|[^\w-])`,
-		`--(?:userspec|chuid)\b`,
-		`\bnsenter` + between + `(?:[^\n]*` + between + `)?-S\b`,
-		// sudo with -u or --user after any other options.
-		`(?:^|[^\w.-])sudo(?:` + between + `(?:-[A-Za-z]*[CDRTUcghprt]` + between + `[^\s"',]+|-[\w=-]+))*?` + between + `(?:-[A-Za-tv-z]*u|--user\b)`,
+		`--userspec\b`,
+		`\bchroot\b` + onward + `--[ug]`,
+		`\b(?:nsenter|unshare)\b` + onward + `[\s"']-\w*[GS]`,
+		// sudo with any option but the harmless ones, or with a list of them
+		// from elsewhere. -u, -g and --user are among the others, also behind
+		// one that the check doesn't know.
+		`(?:^|[^\w.-])sudo(?:` + between + `(?:-[EHKSknv]+|` + assignment + `))*` + between + `(?:-\w*[^\WEHKSknv]|--[a-z]|\*\w)`,
 		// A scope of systemd-run is the script's own child.
-		`\bsystemd-run(?:` + between + `-[^\s"',]+)*?` + between + `--scope\b`,
+		`\bsystemd-run\b` + onward + `--sc`,
 		// The system calls, in Python, Go and C, and as an option.
 		`(?i:(?:^|[^a-z])(?:set(?:res|re|e|fs)?[ug]id|setgroups|initgroups)(?:$|[^a-z]))`,
 		// The arguments of Python's subprocess, and what Go calls them.
 		`\bextra_groups\b`,
-		`[(,]\s*(?:user|group)=(?:$|[^=])`,
+		// With a space before the sign it is only an argument after a bracket or
+		// on a line of its own: "user, group = names" gives names to two values.
+		`[(,](?:\s|` + comment + `)*(?:user|group)=[^=]`,
+		`(?:\([^\n]*,|\(|, *(?:\n|` + comment + `))\s*(?:user|group)\s+=[^=]`,
 		`\*\*\{[^}]*["'](?:user|group)["']\s*:`,
+		`(?:kwargs|options)\[["'](?:user|group)["']\]\s*=[^=]`,
 		`\bCredential\b`,
 	}, "|"))
 }()
@@ -378,6 +405,7 @@ func TestAccountChangeCheckFindsEachForm(t *testing.T) {
 		`/usr/sbin/runuser -l es`,
 		`su es -c 'id -u'`,
 		`su - es`,
+		`exec su`,
 		`if ! su -s /bin/sh es -c true; then`,
 		`subprocess.run(["su", "es", "-c", "true"])`,
 		`sg docker -c id`,
@@ -393,12 +421,35 @@ func TestAccountChangeCheckFindsEachForm(t *testing.T) {
 		`start-stop-daemon --start -c es --exec /bin/true`,
 		`capsh --user=es -- -c true`,
 		`chroot --userspec=es:es / true`,
+		`"${CHROOT}" --userspec=es:es / true`,
+		`chroot --users=es / true`,
+		`chroot --groups=docker / true`,
 		`nsenter -t "${pid}" -S 1000 true`,
+		`nsenter -t "${pid}" -S1000 true`,
+		`nsenter -t "${pid}" -G 1000 true`,
+		"run([\n    \"nsenter\",\n    \"-t\", pid,\n    \"-S\", \"1000\",\n])",
+		`unshare -S 1000 true`,
+		`unshare -mS1000 true`,
+		`run(['unshare', '-S', '1000', 'true'])`,
+		"unshare -m \\\n  -G 1000 true",
 		`sudo -u ds true`,
 		`sudo -n -u ds true`,
 		`sudo -nu ds true`,
 		`sudo -uds true`,
 		`sudo -g docker -u ds true`,
+		`sudo -g docker true`,
+		`sudo --group es --user es true`,
+		`sudo --us es true`,
+		`sudo --chdir /tmp -u es true`,
+		`sudo -p "Password for %u: " -u es true`,
+		`sudo LC_ALL=C -u es true`,
+		`sudo -n LC_ALL=C LANG="a b" X='a b' -u es true`,
+		`run(["sudo", "LC_ALL=a b", "-u", "es", "true"])`,
+		`run(['sudo', 'LC_ALL=a b', '-u', 'es', 'true'])`,
+		`run(["sudo"] + ["-u", "es", "true"])`,
+		`run(["sudo", *flags, "-u", "es", "true"])`,
+		`run(["sudo", "-n", *flags, "true"])`,
+		"run([\"sudo\",  # as the service\n     \"-u\", \"es\"])",
 		`sudo -H --preserve-env=PATH --user ds true`,
 		`sudo --user=ds true`,
 		`/usr/bin/sudo -u ds true`,
@@ -407,24 +458,37 @@ func TestAccountChangeCheckFindsEachForm(t *testing.T) {
 		`run(["sudo", "-n", "-u", "ds", "true"])`,
 		"run([\n    \"sudo\",\n    \"-u\",\n    \"ds\",\n])",
 		`systemd-run --quiet --scope --uid=es true`,
+		`systemd-run --uid es --scope true`,
+		`systemd-run --uid es --sco true`,
 		`os.setuid(uid)`,
 		`os.setgid(gid)`,
 		`os.setreuid(uid, uid)`,
 		`os.setresuid(uid, uid, uid)`,
 		`os.seteuid(uid)`,
+		`libc.setfsuid(uid)`,
 		`os.setegid(gid)`,
 		`os.setgroups([])`,
 		`os.initgroups("es", gid)`,
 		`libc.setresgid(gid, gid, gid)`,
 		`change = getattr(os, "setuid")`,
+		`setuid`,
 		`syscall.Setuid(uid)`,
 		`unix.Setresuid(uid, uid, uid)`,
 		`unshare --setuid 1000 true`,
 		`subprocess.Popen(argv, user=uid, group=gid, extra_groups=[])`,
 		"subprocess.run(\n    argv,\n    user=uid,\n)",
+		"subprocess.run(argv,  # as the service\n    user=uid)",
+		`subprocess.run(argv, user = uid)`,
+		"subprocess.run(\n    argv,\n    user = uid,\n)",
+		"subprocess.run(argv,  # as the service\n    group = gid)",
+		`subprocess.Popen(user = uid, args=argv)`,
+		`kwargs["user"] = uid`,
+		`options['group']=gid`,
 		`subprocess.run(argv, group="es")`,
+		`subprocess.Popen(user=uid, args=argv)`,
 		`as_account = {"user": uid, "group": gid, "extra_groups": []}`,
 		`subprocess.run(argv, **{"user": uid})`,
+		`subprocess.run(argv, **{"cwd": "/", 'group' : gid})`,
 		`cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 1}}`,
 	} {
 		if problems, _ := accountChangeProblems(text, nil, nil); len(problems) != 1 {
@@ -432,9 +496,12 @@ func TestAccountChangeCheckFindsEachForm(t *testing.T) {
 		}
 	}
 	for _, text := range []string{
-		// These change no account.
+		// These start as the same account, or as root. Root can read every key
+		// anyway.
 		`sudo systemctl restart es`,
 		`sudo -n true`,
+		`sudo LC_ALL=C python3 -u "${script}"`,
+		`run(["sudo", "-n", "env", *variables, "true"])`,
 		`sudo -n id -u`,
 		`sudo -n sort -u "${list}"`,
 		`[[ "$(id -u)" == "0" ]]`,
@@ -442,22 +509,52 @@ func TestAccountChangeCheckFindsEachForm(t *testing.T) {
 		`user="$(systemctl_property User)"`,
 		`{"user": meta["user"], "group": meta["group"]}`,
 		`if user == "root" and group == "root":`,
+		`same(user == owner, group == owners)`,
+		`user, group = owner_names(st)`,
+		`kwargs["user"] == "root"`,
 		`os.chown(path, uid, gid)`,
 		`st.st_mode & stat.S_ISUID`,
 		`nsenter -t "${pid}" -n python3 -I probe.py`,
 		`# the result, and such; see sudo(8) and issue 12`,
+		`visu tools.su no-su su-fix true`,
+		`visudo -c; tools.sudo -c; no-sudo --check`,
 		// What these start is a child of systemd or of Docker.
 		`systemd-run --quiet --collect --uid=es --unit=x true`,
 		`docker run --user 1000:1000 image`,
-		// The check does not see these: a name that is put together, options
-		// that are in a variable, a dictionary from elsewhere, other languages.
+		// The check does not see these: a name that is put together, a number in
+		// its place, options that are in a variable, a dictionary from elsewhere,
+		// an unusual order, other languages.
 		`getattr(os, "set" + "uid")(uid)`,
+		`libc.syscall(105, uid)`,
 		`sudo "${options[@]}" true`,
+		`sudo 2>/dev/null -u es true`,
 		`subprocess.run(argv, **as_account)`,
+		`as_account["user"] = uid`,
 		`perl -e '$> = 1000; exec "true"'`,
 	} {
 		if problems, _ := accountChangeProblems(text, nil, nil); len(problems) != 0 {
 			t.Errorf("the check says %q, want nothing for %q", problems, text)
+		}
+	}
+	// Every option of sudo counts but the harmless ones, also one that sudo gets
+	// later.
+	const harmless = "EHKSknv"
+	for option := 'A'; option <= 'z'; option++ {
+		if option > 'Z' && option < 'a' {
+			continue
+		}
+		want := 1
+		if strings.ContainsRune(harmless, option) {
+			want = 0
+		}
+		for _, text := range []string{"sudo -%c true", "sudo -n%c true", "sudo -%cn true", "sudo -%c -n true"} {
+			text = fmt.Sprintf(text, option)
+			if problems, _ := accountChangeProblems(text, nil, nil); len(problems) != want {
+				t.Errorf("the check says %q, want %d problem(s) for %q", problems, want, text)
+			}
+			if problems, _ := accountChangeProblems(strings.Replace(text, " true", " -u es", 1), nil, nil); len(problems) != 1 {
+				t.Errorf("the check says %q, want one problem for %q with -u es", problems, text)
+			}
 		}
 	}
 }
@@ -556,7 +653,9 @@ func TestSessionKeyringStepIsTheSameEverywhere(t *testing.T) {
 		if got := copies(text, steps); got != want || strings.Count(text, "keyctl") != 0 || strings.Count(text, "KEYCTL = ") != want {
 			t.Errorf("%s has the step %d time(s) word for word, and the line KEYCTL = %d time(s), want %d", path, got, strings.Count(text, "KEYCTL = "), want)
 		}
-		if got, all := copies(text, looks), strings.Count(text, "/proc/self/status"); got != all || min(got, 1) != want {
+		// The sudo probes read one more line there.
+		others := strings.Count(text, `grep -q "^NoNewPrivs:.0" /proc/self/status`)
+		if got, all := copies(text, looks), strings.Count(text, "/proc/self/status")-others; got != all || min(got, 1) != want {
 			t.Errorf("%s has the look %d time(s) word for word, and names /proc/self/status %d time(s)", path, got, all)
 		}
 	}
@@ -566,21 +665,31 @@ func TestSessionKeyringStepIsTheSameEverywhere(t *testing.T) {
 func TestOtherAccountsInTheScriptsDocs(t *testing.T) {
 	doc := mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")
 	assertContainsAll(t, "Other Accounts In The Scripts docs", compactDocSection(t, doc, "## Other Accounts In The Scripts", "## Non-Goals"),
-		"What a script under `scripts/` starts as another account, a program or a process of its own, starts in a new, empty session keyring.",
+		"What a script under `scripts/` starts as another account than root, a program or a process of its own, starts in a new, empty session keyring.",
 		"A session keyring goes along to every program that a process starts, also past a change of the account, and who has it can use the keys in it.",
 		"So the script joins a new one while it is still root, and changes the account after that.",
 		"It also drops the inheritable capabilities, which a change of the account leaves.",
-		"The process then looks in `/proc/self/status` whether it has exactly that account's user, group and groups, and no capability, before it does anything else.",
+		"The process then looks in `/proc/self/status` whether it has exactly that account's user, group and groups, and no capability, before it starts a program or goes on.",
+		"The config checker of the service upgrade and the socket probe for the uid 10000 run with one group, which the script names, and no others.",
 		"Where the kernel or a unit refuses a new keyring, or the look finds something else, nothing runs as the other account: a tool stops with `cannot join a new session keyring` or `not exactly the account` and the reason, and a check that only looks answers `unknown`.",
 		"That holds for every failure, also when the kernel says that it has no such call (`ENOSYS`): a system-call filter can say so too.",
 		"An answer that is no keyring's number is a failure as well.",
 		"In general a script can't notice a filter that reports success for a call that was not made. Only whoever starts the script can set one.",
-		"`TestScriptsChangeTheAccountOnlyAfterANewSessionKeyring` fails on every line under `scripts/` that names a way to change the account, such as `setpriv`, `runuser`, `sudo -u`, `os.setuid` or the `user=` of Python's `subprocess`, and that is not in its list of places.",
+		"Where a filter ends the process in place of an answer, a tool stops and says that, and a check that only looks answers `unknown`.",
+		"A program that a tool starts as such an account has a session of its own, without the terminal of whoever runs the tool.",
+		"A process that runs only the script's own code keeps it.",
+		"The probes whether `ds` can become root are different: `ds`'s login shell gets no input from the terminal, but it can open it.",
+		"Under `no_new_privs`, where no `sudo` works for `ds`, they answer `unknown`.",
+		"`TestScriptsChangeTheAccountOnlyAfterANewSessionKeyring` reads every file under `scripts/` but the Go tests and compiled Python.",
+		"It fails on a line that names one of the ways it knows to change the account, such as `setpriv`, `runuser`, `sudo -u`, `os.setuid` or the `user=` of Python's `subprocess`, and that is not in its list of places.",
 		"It lists the exact text from the step to the look at the account, and each line that only names one of them, with the reason.",
 		"Other tests run each place with a key in the keyring of the one who starts the script, and with an account that is not exactly the right one.",
+		"The test reads the text only, and can't know every way to write a change of the account. The rows of `TestAccountChangeCheckFindsEachForm` are the ones that it knows.",
+		"Some that it doesn't see stand there too: a name that is put together while the script runs, a system call's number in place of its name, options that are in a variable, a dictionary that is filled elsewhere, and other languages.",
 		"A program that systemd or Docker starts is not the script's child and gets no keyring from it, so the test does not look for those.",
-		"It reads the text only: a name that is put together while the script runs, it does not see.",
 	)
 	assertContainsAll(t, "SPIRE data check docs", compactDocSection(t, doc, "## Remote SPIRE Agent Bootstrap Trust And Recovery Helper", "## Remote Alpha Host Firewall"),
-		"Like every command that the helper runs as `spire`, it starts in a new, empty session keyring; where the kernel or the refresh unit refuses one, the command does not run.")
+		"Like every command that the helper runs as `spire`, it starts in a new, empty session keyring; where the kernel or the refresh unit refuses one, the command does not run.",
+		"What root starts as `spire` also has a session of its own, without the operator's terminal.",
+		"When the check takes too long or prints too much, or a stop signal such as Ctrl-C comes, the helper ends its whole process group.")
 }

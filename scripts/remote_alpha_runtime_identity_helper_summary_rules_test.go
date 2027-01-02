@@ -262,6 +262,7 @@ def log_call(cmd, kwargs):
     record = {"args": argv, "timeout": kwargs.get("timeout")}
     if "stdout" in kwargs:
         record["stdout_devnull"] = kwargs["stdout"] == subprocess.DEVNULL
+    record["stdin_devnull"] = kwargs.get("stdin") == subprocess.DEVNULL
     with open(calls_path, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(record) + "\n")
 
@@ -353,6 +354,7 @@ if "identity" in cfg:
             if not ident.get("ds_present", True):
                 raise KeyError(name)
             return type("SimPasswd", (), {
+                "pw_name": name,
                 "pw_uid": int(ident.get("ds_uid", 501)),
                 "pw_gid": int(ident.get("ds_gid", 20)),
             })()
@@ -382,6 +384,10 @@ if "identity" in cfg:
                 return sim_group(item)
         raise KeyError(name)
 
+    def sim_getgrouplist(name, gid):
+        return [gid] + [int(item["gid"]) for item in groups if name in item.get("members", [])]
+
+    os.getgrouplist = sim_getgrouplist
     grp.getgrall = sim_getgrall
     grp.getgrgid = sim_getgrgid
     grp.getgrnam = sim_getgrnam
@@ -428,7 +434,7 @@ if "socket_access" in cfg:
 
         def connect(self, path):
             note("connect", path)
-            if not access.get(sim_state["uid"], False):
+            if not access.get(sim_state["uid"], False) and str(cfg.get("socket_group")) not in sim_state["groups"].split():
                 raise OSError("simulated socket access denied")
 
         def close(self):
@@ -458,6 +464,7 @@ type remoteAlphaIdentityHelperRulesSubprocessCall struct {
 	Args          []string `json:"args"`
 	Timeout       *float64 `json:"timeout"`
 	StdoutDevnull bool     `json:"stdout_devnull"`
+	StdinDevnull  bool     `json:"stdin_devnull"`
 }
 
 type remoteAlphaIdentityHelperRulesResult struct {
@@ -2538,7 +2545,9 @@ func TestRemoteAlphaRuntimeIdentityHelperRules(t *testing.T) {
 					map[string]any{"name": "docker", "gid": 999, "members": []any{"zoe", "ds", "alice"}},
 				},
 			},
-			"socket_access": map[string]any{"501": true, "10000": false},
+			// Only a group of ds opens the socket, not ds itself.
+			"socket_access": map[string]any{"501": false, "10000": false},
+			"socket_group":  999,
 			"sudo_paths":    []any{"/usr/bin/sudo"},
 			"sudo_exit":     0,
 		}
@@ -2573,7 +2582,7 @@ func TestRemoteAlphaRuntimeIdentityHelperRules(t *testing.T) {
 			"sudo",
 			"new session keyring",
 			"capset [1, 2, 0, 4, 5, 0]",
-			"setgroups []",
+			"setgroups [20, 999]",
 			"setgid 20",
 			"setuid 501",
 			"look at the account",
@@ -2588,11 +2597,11 @@ func TestRemoteAlphaRuntimeIdentityHelperRules(t *testing.T) {
 		for _, call := range exposure.subCalls {
 			if len(call.Args) > 0 && strings.HasSuffix(call.Args[0], "sudo") {
 				foundSudo = true
-				wantSudo := []string{"sudo", "-u", "ds", "-H", "PYTHON", "-I", "-c", onlyThisAccount, "501", "20", "/bin/sh", "-lc", "sudo -n true >/dev/null 2>&1 || exit 3"}
+				wantSudo := []string{"sudo", "-u", "ds", "-H", "PYTHON", "-I", "-c", onlyThisAccount, "501", "20", "/bin/sh", "-lc", `sudo -n true >/dev/null 2>&1 || { grep -q "^NoNewPrivs:.0" /proc/self/status && exit 3; exit 4; }`}
 				if len(call.Args) > 4 && filepath.IsAbs(call.Args[4]) {
 					call.Args[4] = "PYTHON"
 				}
-				if !slices.Equal(call.Args, wantSudo) || call.Timeout == nil || *call.Timeout != 5 {
+				if !slices.Equal(call.Args, wantSudo) || call.Timeout == nil || *call.Timeout != 5 || !call.StdinDevnull {
 					t.Fatalf("sudo subprocess call = %+v", call)
 				}
 			}
@@ -2600,18 +2609,23 @@ func TestRemoteAlphaRuntimeIdentityHelperRules(t *testing.T) {
 		if !foundSudo {
 			t.Fatalf("no sudo probe recorded: %v", exposure.subCalls)
 		}
-		// The program of ds ends with 0 or 3. Every other number is of a program
-		// that didn't get that far.
-		for exit, want := range map[int]string{3: "false", 1: "unknown", 127: "unknown"} {
+		// The program of ds ends with 0 or 3 when it knows the answer. Every other
+		// number is of a program that didn't get that far, and -1 stands for one
+		// that took too long.
+		for exit, want := range map[int]string{3: "false", 1: "unknown", 4: "unknown", 127: "unknown", -1: "unknown"} {
+			sim := map[string]any{
+				"euid":          0,
+				"identity":      exposurePassSim["identity"],
+				"socket_access": map[string]any{"501": false, "10000": false},
+				"sudo_paths":    []any{"/usr/bin/sudo"},
+				"sudo_exit":     exit,
+			}
+			if exit == -1 {
+				sim["timeout_commands"] = []any{"sudo"}
+			}
 			sudoFail := runRemoteAlphaIdentityHelperRules(t, fixture,
 				remoteAlphaIdentityHelperRulesArgs(fixture, filepath.Join(t.TempDir(), "sudo-fail.json"), "--dry-run"),
-				map[string]string{}, map[string]any{
-					"euid":          0,
-					"identity":      exposurePassSim["identity"],
-					"socket_access": map[string]any{"501": false, "10000": false},
-					"sudo_paths":    []any{"/usr/bin/sudo"},
-					"sudo_exit":     exit,
-				})
+				map[string]string{}, sim)
 			if sudoFail.exitCode != 0 {
 				t.Fatalf("sudo fail dry-run failed: %d\n%s%s", sudoFail.exitCode, sudoFail.stdout, sudoFail.stderr)
 			}

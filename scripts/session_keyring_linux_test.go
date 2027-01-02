@@ -3,6 +3,7 @@ package scripts_test
 import (
 	"bytes"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"os/user"
@@ -38,6 +39,12 @@ type sessionKey struct {
 	// sudo is "" when ds may not become root, and else "may", "refuses" when
 	// sudo itself doesn't start anything, or "no ds".
 	sudo string
+	// noNewPrivs is true when the test itself is under no_new_privs.
+	noNewPrivs bool
+	// preamble is more Python text for the end of accountPython.
+	preamble string
+	// terminal is the terminal of what run starts, and its input.
+	terminal *os.File
 }
 
 // sessionKeyName is the name of the key.
@@ -165,7 +172,7 @@ func (k *sessionKey) accountPython(uid int, real bool) string {
 	}
 	return fmt.Sprintf(`import os, pathlib, pwd, socket, subprocess
 LOOK = %q
-account, run, exists = pwd.getpwuid(%d), subprocess.run, pathlib.Path.exists
+account, run, exists, RealSocket = pwd.getpwuid(%d), subprocess.run, pathlib.Path.exists, socket.socket
 pwd.getpwnam = lambda name: account
 pathlib.Path.exists = lambda self: str(self) == "/usr/bin/sudo" or exists(self)
 class Socket:
@@ -176,7 +183,7 @@ class Socket:
         raise OSError("nothing listens")
     settimeout = close = lambda *_: None
 socket.socket = Socket
-`, k.look, uid) + k.standIn() + end
+`, k.look, uid) + k.standIn() + end + k.preamble
 }
 
 // fakes returns a folder with programs that stand in for the host's. Its sudo
@@ -225,6 +232,12 @@ assert sys.argv[1:4] == ["-u", "ds", "-H"], sys.argv
 command = ["-c" if word == "-lc" else word for word in sys.argv[4:]]
 `, k.look, setpriv, k.sudo)+fmt.Sprintf(`os.execv(SETPRIV, ["setpriv", "--reuid=%s", "--regid=%s", %s, "--", *command])
 `, account.Uid, account.Gid, options))
+	// Where the tests run, every program can be under no_new_privs already.
+	if set, err := unix.PrctlRetInt(unix.PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0); err != nil {
+		k.t.Fatal(err)
+	} else if set != 0 && !k.noNewPrivs {
+		k.program("bin/grep", "#!/bin/sh\n[ \"$*\" = '-q ^NoNewPrivs:.0 /proc/self/status' ]\n")
+	}
 	ds := fmt.Sprintf(`-u\ ds) echo %s ;; -g\ ds) echo %s ;;`, account.Uid, account.Gid)
 	if k.sudo == "no ds" {
 		ds = `*\ ds) exit 1 ;;`
@@ -247,6 +260,9 @@ func (k *sessionKey) run(env []string, args ...string) string {
 	command := exec.Command(args[0], args[1:]...)
 	command.Dir = k.dir
 	command.Env = append(os.Environ(), env...)
+	if k.terminal != nil {
+		command.Stdin, command.SysProcAttr = k.terminal, &unix.SysProcAttr{Setsid: true, Setctty: true}
+	}
 	var stderr bytes.Buffer
 	command.Stderr = &stderr
 	out, err := command.Output()
@@ -285,6 +301,13 @@ func always(answer string) func(string) string {
 	return func(string) string { return answer }
 }
 
+// says is what a tool says of a step that a system-call filter ends.
+func says(before, after string) func(*sessionKey) string {
+	return func(*sessionKey) string { return before + "was ended by signal 31 (Bad system call)" + after }
+}
+
+func unknown(*sessionKey) string { return "unknown" }
+
 // accountChange is a script that starts a program, or a process, as another
 // account. start runs the script's own code for that and returns its answer.
 // Without real, which needs root, something stands in for the change of the
@@ -298,9 +321,23 @@ type accountChange struct {
 	// What start returns when the step stops for reason. Nothing may run as the
 	// other account then.
 	refused func(reason string) string
+	// What start returns when a signal ends the step.
+	killed func(k *sessionKey) string
 	// What start returns when it is this that sudo lets ds do.
 	sudo func(answer string) string
+	// What a program of the other account has of the terminal of the one who
+	// starts the script. It is "" where only the script's own code runs as that
+	// account. TestRemoteAlphaRuntimeIdentityHelperRules has the sudo probe of
+	// the identity summary.
+	terminal string
 }
+
+const (
+	noTerminal = "nothing"
+	// The program of ds can open the terminal, but doesn't get it as its input.
+	// ds is the operator.
+	noInput = "/dev/tty"
+)
 
 var accountChanges = []accountChange{
 	{
@@ -319,8 +356,8 @@ except mod.CommandError as exc:
     print(exc)
 `, nil, strconv.Itoa(uid), setpriv)
 		},
-		answer: "0", as: []int{0},
-		refused: because("look  exited 1: "),
+		answer: "0", as: []int{0}, terminal: noTerminal,
+		refused: because("look  exited 1: "), killed: says("look  ", ":"),
 	},
 	{
 		name: "ES upgrade", script: "scripts/internal/remote_alpha_upgrade_es.py",
@@ -331,14 +368,18 @@ except mod.CommandError as exc:
 				env = []string{"PATH=" + k.dir + ":" + os.Getenv("PATH")}
 			}
 			return k.python(script, `
-done = mod.run_as_es(uid, account.pw_gid, "a step", [look], 60)
-print(done.returncode, done.stderr.strip())
+try:
+    done = mod.run_as_es(uid, account.pw_gid, "a step", [look], 60)
+    print(done.returncode, done.stderr.strip())
+except mod.Refusal as exc:
+    print(exc)
 `, env, strconv.Itoa(uid))
 		},
-		answer: "0", as: []int{0},
+		answer: "0", as: []int{0}, terminal: noTerminal,
 		refused: func(reason string) string {
 			return "1 " + regexp.MustCompile(`the account \d+`).ReplaceAllString(reason, "ES's user")
 		},
+		killed: says("a step: it ", "; nothing was changed"),
 	},
 	{
 		name: "service upgrade", script: "scripts/internal/remote_alpha_upgrade_service.py",
@@ -355,8 +396,8 @@ except mod.Refusal as exc:
     print(str(exc).replace(look, "look"))
 `, nil, strconv.Itoa(uid), map[bool]string{true: "real", false: filepath.Join(k.dir, "setpriv")}[real])
 		},
-		answer: "0", as: []int{0},
-		refused: because("cannot run look: "),
+		answer: "0", as: []int{0}, terminal: noTerminal,
+		refused: because("cannot run look: "), killed: says("cannot run look: it ", ""),
 	},
 	{
 		name: "Vault setup", script: "scripts/internal/vault_setup.py",
@@ -372,6 +413,13 @@ except mod.Failure as exc:
 		},
 		answer: "0", as: []int{0},
 		refused: because(""),
+		killed: func(k *sessionKey) string {
+			account, err := user.LookupId(strconv.Itoa(os.Getuid()))
+			if err != nil {
+				k.t.Fatal(err)
+			}
+			return "the check stopped while it ran as " + account.Username
+		},
 	},
 	{
 		name: "runtime identity summary", script: "scripts/remote_alpha_runtime_identity_helper_summary.sh",
@@ -389,6 +437,7 @@ except mod.Failure as exc:
 		},
 		answer: "false false false", as: []int{10000, 0, 0},
 		refused: always("unknown unknown unknown"),
+		killed:  func(*sessionKey) string { return "unknown unknown unknown" },
 		sudo:    func(answer string) string { return "false " + answer + " false" },
 	},
 	{
@@ -396,49 +445,49 @@ except mod.Failure as exc:
 		start: func(k *sessionKey, script string, uid int, real bool) string {
 			return k.bash(script, uid, real, "remote_alpha_ags_hardening_passwordless_sudo_for_ds")
 		},
-		answer: "false", as: []int{0}, refused: always("unknown"), sudo: because(""),
+		answer: "false", as: []int{0}, refused: always("unknown"), killed: unknown, sudo: because(""), terminal: noInput,
 	},
 	{
 		name: "ARS hardening", script: "scripts/internal/remote_alpha_harden_ars_service.sh",
 		start: func(k *sessionKey, script string, uid int, real bool) string {
 			return k.bash(script, uid, real, "remote_alpha_ars_hardening_passwordless_sudo_for_ds")
 		},
-		answer: "false", as: []int{0}, refused: always("unknown"), sudo: because(""),
+		answer: "false", as: []int{0}, refused: always("unknown"), killed: unknown, sudo: because(""), terminal: noInput,
 	},
 	{
 		name: "EGS hardening", script: "scripts/internal/remote_alpha_harden_egs_service.sh",
 		start: func(k *sessionKey, script string, uid int, real bool) string {
 			return k.bash(script, uid, real, "remote_alpha_egs_hardening_passwordless_sudo_for_ds")
 		},
-		answer: "false", as: []int{0}, refused: always("unknown"), sudo: because(""),
+		answer: "false", as: []int{0}, refused: always("unknown"), killed: unknown, sudo: because(""), terminal: noInput,
 	},
 	{
 		name: "ES config and TLS prep", script: "scripts/internal/remote_alpha_prepare_es_config_tls.sh",
 		start: func(k *sessionKey, script string, uid int, real bool) string {
 			return k.bash(script, uid, real, "remote_alpha_es_config_tls_prep_passwordless_sudo_for_ds")
 		},
-		answer: "false", as: []int{0}, refused: always("unknown"), sudo: because(""),
+		answer: "false", as: []int{0}, refused: always("unknown"), killed: unknown, sudo: because(""), terminal: noInput,
 	},
 	{
 		name: "Vault and workload check, sudo", script: "scripts/internal/remote_alpha_vault_workload_auth_check.sh",
 		start: func(k *sessionKey, script string, uid int, real bool) string {
 			return k.bash(script, uid, real, "remote_alpha_vault_passwordless_sudo_for_ds")
 		},
-		answer: "false", as: []int{0}, refused: always("unknown"), sudo: because(""),
+		answer: "false", as: []int{0}, refused: always("unknown"), killed: unknown, sudo: because(""), terminal: noInput,
 	},
 	{
 		name: "Vault and workload check, socket as ds", script: "scripts/internal/remote_alpha_vault_workload_auth_check.sh",
 		start: func(k *sessionKey, script string, uid int, real bool) string {
 			return k.bash(script, uid, real, "remote_alpha_vault_access_probe_for_user", filepath.Join(k.dir, "no.sock"), "ds", "NO_ANSWER_GIVEN")
 		},
-		answer: "false", as: []int{0}, refused: always("unknown"),
+		answer: "false", as: []int{0}, refused: always("unknown"), killed: unknown,
 	},
 	{
 		name: "Vault and workload check, socket as 10000", script: "scripts/internal/remote_alpha_vault_workload_auth_check.sh",
 		start: func(k *sessionKey, script string, uid int, real bool) string {
 			return k.bash(script, uid, real, "remote_alpha_vault_access_probe_for_uid", filepath.Join(k.dir, "no.sock"), "10000", "10000", "NO_ANSWER_GIVEN")
 		},
-		answer: "false", as: []int{10000}, refused: always("unknown"),
+		answer: "false", as: []int{10000}, refused: always("unknown"), killed: unknown,
 	},
 }
 
@@ -555,7 +604,7 @@ func TestScriptsStartNothingThatIsNotExactlyTheOtherAccount(t *testing.T) {
 }
 
 // Whether ds can become root without a password is known only when ds's program
-// ran to its end.
+// ran to its end, and when sudo can work there at all.
 func TestScriptsSayWhetherDsCanBecomeRoot(t *testing.T) {
 	t.Parallel()
 	for _, change := range accountChanges {
@@ -572,8 +621,294 @@ func TestScriptsSayWhetherDsCanBecomeRoot(t *testing.T) {
 				}
 				k.requireAnswer(change, script, os.Getuid(), false, change.sudo(test.want))
 			}
+			// Under no_new_privs every sudo that isn't started by root refuses. The
+			// setting stays with this thread, which ends with the test.
+			runtime.LockOSThread()
+			if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(k.dir, "bin", "grep")); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			k.sudo, k.noNewPrivs = "", true
+			k.requireAnswer(change, script, os.Getuid(), false, change.sudo("unknown"))
 		})
 	}
+}
+
+// openTerminal returns the two ends of a new terminal: what a person would sit
+// at, and what a program gets.
+func openTerminal(t *testing.T) (person, program *os.File) {
+	t.Helper()
+	person, err := os.OpenFile("/dev/ptmx", os.O_RDWR|unix.O_NOCTTY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { person.Close() })
+	if err := unix.IoctlSetPointerInt(int(person.Fd()), unix.TIOCSPTLCK, 0); err != nil {
+		t.Fatal(err)
+	}
+	number, err := unix.IoctlGetInt(int(person.Fd()), unix.TIOCGPTN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	program, err = os.OpenFile(fmt.Sprintf("/dev/pts/%d", number), os.O_RDWR|unix.O_NOCTTY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { program.Close() })
+	return person, program
+}
+
+// A program of another account gets a session of its own, without the terminal
+// of the one who starts the script.
+func TestScriptsGiveAnotherAccountNoTerminal(t *testing.T) {
+	t.Parallel()
+	tried := 0
+	for _, change := range accountChanges {
+		if change.terminal == "" {
+			continue
+		}
+		tried++
+		t.Run(change.name, func(t *testing.T) {
+			t.Parallel()
+			k := newSessionKeyLook(t)
+			k.look = k.program("terminal", fmt.Sprintf(`#!/usr/bin/python3 -I
+import os
+found = [f"{fd}" for fd in range(3) if os.isatty(fd)]
+try:
+    os.close(os.open("/dev/tty", os.O_RDWR))
+    found.append("/dev/tty")
+except OSError:
+    pass
+with open(%q, "a") as seen:
+    print(*(found or ["nothing"]), file=seen)
+`, k.seen))
+			_, k.terminal = openTerminal(t)
+			// Without that, the test could pass without a terminal.
+			k.run(nil, k.look)
+			if got := mustRead(t, k.seen); got != "0 /dev/tty\n" {
+				t.Fatalf("the control says %q", got)
+			}
+			k.clear()
+			k.requireAnswer(change, k.withCall(change.script, unix.SYS_GETPID), os.Getuid(), false, change.answer)
+			if got := mustRead(t, k.seen); got != change.terminal+"\n" {
+				t.Errorf("a program of the other account has %q of the terminal, want %q", got, change.terminal)
+			}
+		})
+	}
+	if tried != 8 {
+		t.Errorf("%d places tried, want 8", tried)
+	}
+}
+
+// Ctrl-C doesn't reach a program in a session of its own. So the SPIRE helper
+// ends it itself, together with what it started, whenever it stops to wait.
+func TestSPIREHelperEndsWhatItStartedAsSPIRE(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct{ name, stop, want string }{
+		{"Ctrl-C", "kill = lambda: os.killpg(0, signal.SIGINT)", "stopped by SIGINT"},
+		{"SIGTERM", "kill = lambda: os.kill(os.getpid(), signal.SIGTERM)", "stopped by SIGTERM"},
+		{"SIGTERM as it starts", "early = True", "stopped by SIGTERM"},
+		{"SIGTERM before it waits", "late = True", "stopped by SIGTERM"},
+		{"too long", "limits = {'timeout': 8}", "lingers  timed out"},
+		{"too much output", "limits = {'max_output': 9}", "lingers  printed more than 9 bytes; it was stopped"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			k := newSessionKeyLook(t)
+			k.fakes(os.Getuid(), false)
+			pids := filepath.Join(k.dir, "pids")
+			lingers := k.program("lingers", fmt.Sprintf("#!/bin/sh\nsleep 60 &\necho $$ $! >%[1]s.new\nmv %[1]s.new %[1]s\necho more than nine bytes\nwait\n", pids))
+			// Ctrl-C goes to a whole process group, so the script gets its own.
+			got := k.python(k.withCall("scripts/internal/remote_alpha_spire_agent.py", unix.SYS_GETPID), `
+import signal, threading, time
+os.setsid()
+kill, early, late, limits = None, False, False, {}
+pids, lingers, setpriv, stop = sys.argv[4:]
+exec(stop)
+for number in mod._STOP_SIGNALS:
+    signal.signal(number, mod._stop_on_signal)
+def wait_for_start():
+    while not os.path.exists(pids):
+        time.sleep(0.01)
+if early:
+    start = subprocess.Popen
+    def start_and_stop(*args, **options):
+        child = start(*args, **options)
+        wait_for_start()
+        os.kill(os.getpid(), signal.SIGTERM)
+        return child
+    subprocess.Popen = start_and_stop
+if late:
+    def stop_first(*args):
+        wait_for_start()
+        os.kill(os.getpid(), signal.SIGTERM)
+        return collect_output(*args)
+    collect_output, mod.collect_output = mod.collect_output, stop_first
+if kill:
+    threading.Thread(target=lambda: (wait_for_start(), time.sleep(0.3), kill())).start()
+layout = mod.Layout(setpriv_bin=setpriv, spire_user=account.pw_name, spire_group=grp.getgrgid(account.pw_gid).gr_name)
+try:
+    print(mod.Runner(layout, mod.Report("status", False)).run([lingers], spire=True, **limits).returncode)
+except (mod.CommandError, mod.Interrupted) as exc:
+    print(exc)
+def runs(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as stat:
+            return stat.read().rpartition(")")[2].split()[0] != "Z"
+    except OSError:
+        return False
+left, end = open(pids).read().split(), time.monotonic() + 5
+while any(map(runs, left)) and time.monotonic() < end:
+    time.sleep(0.02)
+print(len(left), "started,", sum(map(runs, left)), "left")
+for pid in filter(runs, left):
+    os.kill(int(pid), signal.SIGKILL)
+`, nil, strconv.Itoa(os.Getuid()), pids, lingers, filepath.Join(k.dir, "setpriv"), test.stop)
+			if want := test.want + "\n2 started, 0 left"; got != want {
+				t.Errorf("the helper says %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// What the SPIRE helper starts as spire can be stopped by every signal, as ever.
+// What its data check starts stays in the session of the data check, so that it
+// ends together with it.
+func TestSPIREHelperStartsProgramsAsBefore(t *testing.T) {
+	t.Parallel()
+	k := newSessionKeyLook(t)
+	k.fakes(os.Getuid(), false)
+	k.look = k.program("state", "#!/usr/bin/python3 -I\nimport os, signal\nprint(os.getsid(0), *signal.pthread_sigmask(signal.SIG_BLOCK, []))\n")
+	got := k.python(k.withCall("scripts/internal/remote_alpha_spire_agent.py", unix.SYS_GETPID), `
+import signal
+def state(**options):
+    runner = mod.Runner(mod.Layout(setpriv_bin=sys.argv[4], spire_user=account.pw_name, spire_group=grp.getgrgid(account.pw_gid).gr_name), mod.Report("status", False))
+    session, _, blocked = runner.run([look], **options).stdout.decode().strip().partition(" ")
+    return ("the same session" if int(session) == os.getsid(0) else "a new session") + blocked
+print(state(spire=True), state(), sep=", ")
+try:
+    mod.Runner(mod.Layout(), mod.Report("status", False)).run(["/nowhere"])
+except mod.CommandError as exc:
+    print(exc)
+mod._IN_SPIRE_VIEW = True
+print(state(spire=True), *signal.pthread_sigmask(signal.SIG_BLOCK, []))
+`, nil, strconv.Itoa(os.Getuid()), filepath.Join(k.dir, "setpriv"))
+	if want := "a new session, the same session\ncannot run /nowhere: No such file or directory\nthe same session"; got != want {
+		t.Errorf("the programs are in %q, want %q", got, want)
+	}
+}
+
+// A system-call filter can end a step in place of an answer. Nothing runs as the
+// other account then, and no tool takes that for the answer of its program.
+func TestScriptsStartNoOtherAccountWhenAStepIsKilled(t *testing.T) {
+	t.Parallel()
+	for _, change := range accountChanges {
+		t.Run(change.name, func(t *testing.T) {
+			t.Parallel()
+			k := newSessionKeyLook(t)
+			runtime.LockOSThread()
+			// No kernel has this call, so the filter stops nothing else.
+			const join = 4000
+			filterCalls(t, unix.SECCOMP_RET_KILL_PROCESS, join)
+			k.noNewPrivs = true
+			k.requireAnswer(change, k.withCall(change.script, join), os.Getuid(), false, change.killed(k))
+			k.requireNothingRan("killed")
+		})
+	}
+}
+
+// Vault setup hides the copy of its memory right after the change of the
+// account, before it looks at anything.
+func TestVaultSetupHidesItsMemoryBeforeItLooks(t *testing.T) {
+	t.Parallel()
+	k := newSessionKeyLook(t)
+	got := k.python(k.withCall("scripts/internal/vault_setup.py", unix.SYS_GETPID), `
+import ctypes
+stand_in()
+get_dumpable, look_at_the_account = 3, mod.require_only_this_account
+def look(*account):
+    os.write(1, b"at the look: %d\n" % ctypes.CDLL(None).prctl(get_dumpable))
+    look_at_the_account(*account)
+mod.require_only_this_account = look
+print("here:", ctypes.CDLL(None).prctl(get_dumpable), flush=True)
+print("returned:", mod.as_account(account, lambda: 7))
+`, nil, strconv.Itoa(os.Getuid()))
+	if want := "here: 1\nat the look: 0\nreturned: 7"; got != want {
+		t.Errorf("the memory can be read (1) or not (0): %q, want %q", got, want)
+	}
+}
+
+// groupOfDs is a group that ds has besides its own in the tests of the socket
+// probes.
+const groupOfDs = 54321
+
+// requireGroupsOfDs runs the socket probes. Socket is Python text with a class
+// GroupSocket, which only who has the group can connect to.
+func requireGroupsOfDs(t *testing.T, uid int, real bool, socket func(t *testing.T, k *sessionKey) string) {
+	t.Helper()
+	for _, change := range accountChanges {
+		want := map[string]string{
+			"runtime identity summary":                  "false false true",
+			"Vault and workload check, socket as ds":    "true",
+			"Vault and workload check, socket as 10000": "false",
+		}[change.name]
+		if want == "" {
+			continue
+		}
+		t.Run(change.name, func(t *testing.T) {
+			t.Parallel()
+			k := newSessionKeyLook(t)
+			k.preamble = fmt.Sprintf("os.getgrouplist = lambda name, gid: [gid, %d]\n%s\nsocket.socket = GroupSocket\n", groupOfDs, socket(t, k))
+			k.requireAnswer(change, k.withCall(change.script, unix.SYS_GETPID), uid, real, want)
+		})
+	}
+}
+
+// A socket probe asks with every group that ds has, and for 10000, which is no
+// account of the host, with none.
+func TestSocketProbesCountEachGroupOfDs(t *testing.T) {
+	t.Parallel()
+	requireGroupsOfDs(t, os.Getuid(), false, func(*testing.T, *sessionKey) string {
+		return fmt.Sprintf(`
+class GroupSocket(Socket):
+    def connect(self, path):
+        with open("/proc/self/status") as status:
+            if "%d" not in status.read().split():
+                raise PermissionError(path)
+`, groupOfDs)
+	})
+}
+
+// So it is with the kernel's own look at a real socket.
+func TestSocketProbesCountEachGroupOfDsAsRoot(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("only root can run a program as another account")
+	}
+	t.Parallel()
+	if _, err := user.LookupId("65534"); err != nil {
+		t.Skipf("needs an account with the number 65534: %v", err)
+	}
+	requireGroupsOfDs(t, 65534, true, func(t *testing.T, k *sessionKey) string {
+		path := filepath.Join(k.dir, "group.sock")
+		listener, err := net.Listen("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { listener.Close() })
+		if err := os.Chown(path, 0, groupOfDs); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o660); err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf(`
+class GroupSocket(RealSocket):
+    def connect(self, path):
+        super().connect(%q)
+`, path)
+	})
 }
 
 // inheritCapabilities makes two capabilities of root's inheritable for what this
@@ -627,18 +962,24 @@ func TestScriptsGiveAnotherAccountNoKeyOfRootsAsRoot(t *testing.T) {
 	}
 }
 
-// answersForTheKernel puts a system-call filter around this test and what it
-// starts. It answers 0 to one call, or two, and doesn't make them. The thread is
-// never unlocked, so it ends with the test.
-func answersForTheKernel(t *testing.T, calls ...uint32) {
+// filterCalls puts a system-call filter around this test and what it starts. It
+// does action in place of one call, or two. The thread is never unlocked, so the
+// filter ends with the test.
+func filterCalls(t *testing.T, action uint32, calls ...uint32) {
 	t.Helper()
 	const load, equal, answer = unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, unix.BPF_RET | unix.BPF_K
 	filter := []unix.SockFilter{
 		{Code: load},
 		{Code: equal, Jt: 1, K: calls[0]},
 		{Code: equal, Jf: 1, K: calls[len(calls)-1]},
-		{Code: answer, K: unix.SECCOMP_RET_ERRNO},
+		{Code: answer, K: action},
 		{Code: answer, K: unix.SECCOMP_RET_ALLOW},
+	}
+	// Only root may set a filter without that.
+	if os.Geteuid() != 0 {
+		if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+			t.Fatal(err)
+		}
 	}
 	program := unix.SockFprog{Len: uint16(len(filter)), Filter: &filter[0]}
 	if err := unix.Prctl(unix.PR_SET_SECCOMP, unix.SECCOMP_MODE_FILTER, uintptr(unsafe.Pointer(&program)), 0, 0); err != nil {
@@ -680,7 +1021,8 @@ func TestScriptsStartNothingWithARightOfRootsAsRoot(t *testing.T) {
 				if err := unix.Prctl(unix.PR_SET_SECUREBITS, noSetuidFixup, 0, 0, 0); err != nil {
 					t.Fatal(err)
 				}
-				answersForTheKernel(t, calls...)
+				// It answers 0, and doesn't make the call.
+				filterCalls(t, unix.SECCOMP_RET_ERRNO, calls...)
 				// Root's other capabilities can follow in the answer.
 				got, want := change.start(k, k.withCall(change.script, unix.SYS_GETPID), 65534, true), change.refused("not exactly the account 65534, but "+left)
 				if !strings.HasPrefix(got, want) {
@@ -720,6 +1062,9 @@ func TestServiceUpgradeKnowsAProgramThatNeverRanAsTheService(t *testing.T) {
 		{"an answer", setpriv, "", "#!/bin/sh\necho bad >&2\nexit 3\n", "3 b'bad\\n'"},
 		{"setpriv refuses", refuses, "", "#!/bin/sh\nexit 0\n", "cannot run checker: setpriv: setresuid failed"},
 		{"another group", setpriv, "Gid:", "#!/bin/sh\nexit 0\n", fmt.Sprintf("cannot run checker: not exactly the account %d, but Gid: 7", os.Getuid())},
+		{"a step is killed", k.program("killed", "#!/bin/sh\nkill -SYS $$\n"), "", "#!/bin/sh\nexit 0\n", "cannot run checker: it was ended by signal 31 (Bad system call)"},
+		{"the checker is killed", setpriv, "", "#!/bin/sh\nkill -KILL $$\n", "cannot run checker: it was ended by signal 9 (Killed)"},
+		{"another command is killed", "", "", "#!/bin/sh\nkill -KILL $$\n", "-9 b''"},
 		{"no such program", setpriv, "", "#!/nowhere\n", "cannot run checker: FileNotFoundError: [Errno 2] No such file or directory"},
 		{"too much output", setpriv, "", "#!/bin/sh\nexec head -c 9000000 /dev/zero\n", "checker printed more than 4194304 bytes"},
 	} {
@@ -731,7 +1076,7 @@ func TestServiceUpgradeKnowsAProgramThatNeverRanAsTheService(t *testing.T) {
 mod.SETPRIV = sys.argv[4]
 checker = os.path.join(os.path.dirname(look), "checker")
 try:
-    done = mod.run([checker], account=(uid, account.pw_gid))
+    done = mod.run([checker], **({"account": (uid, account.pw_gid)} if sys.argv[4] else {}))
     print(done.returncode, done.stderr)
 except mod.Refusal as exc:
     print(str(exc).replace(checker, "checker"))
@@ -740,6 +1085,25 @@ except mod.Refusal as exc:
 				t.Errorf("the answer is %q, want %q", got, test.want)
 			}
 		})
+	}
+}
+
+// The SPIRE data check can be ended by a signal too.
+func TestSPIREHelperNamesTheSignalThatEndedItsDataCheck(t *testing.T) {
+	t.Parallel()
+	k := newSessionKeyLook(t)
+	k.fakes(os.Getuid(), false)
+	killed := k.program("killed", "#!/bin/sh\nkill -KILL $$\n")
+	got := k.python(k.withCall("scripts/internal/remote_alpha_spire_agent.py", unix.SYS_GETPID), `
+mod.own_source = lambda layout: b""
+layout = mod.Layout(python_argv=(sys.argv[4],), setpriv_bin=sys.argv[5], spire_user=account.pw_name, spire_group=grp.getgrgid(account.pw_gid).gr_name)
+try:
+    mod.spire_view(mod.Runner(layout, mod.Report("status", False)), {"op": "bundle"}, 100)
+except mod.CommandError as exc:
+    print(str(exc).replace(account.pw_name, "spire"))
+`, nil, strconv.Itoa(os.Getuid()), killed, filepath.Join(k.dir, "setpriv"))
+	if want := "the SPIRE data check (bundle) as spire was ended by signal 9 (Killed):"; got != want {
+		t.Errorf("the helper says %q, want %q", got, want)
 	}
 }
 
