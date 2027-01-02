@@ -445,17 +445,32 @@ remote_alpha_host_firewall_unit_start_check() {
   return 1
 }
 
+# Whether an --apply waits for --confirm and its tables are still as it loaded
+# them. --confirm takes no others.
+remote_alpha_host_firewall_applied_waits() {
+  remote_alpha_host_firewall_rollback_pending \
+    && remote_alpha_host_firewall_live_listing | cmp -s - "${REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR}/applied.listing"
+}
+
 # What to run to put the rules and the unit in place.
 remote_alpha_host_firewall_install_step() {
-  if remote_alpha_host_firewall_rollback_pending; then printf -- '--confirm\n'; else printf -- '--plan, --apply and --confirm\n'; fi
+  if remote_alpha_host_firewall_applied_waits; then
+    printf -- '--confirm\n'
+  elif remote_alpha_host_firewall_rollback_pending; then
+    printf -- '--confirm, which puts back what was there before --apply, then --plan, --apply and --confirm\n'
+  elif remote_alpha_host_firewall_unconfirmed_leftover; then
+    printf -- '--rollback, --plan, --apply and --confirm\n'
+  else
+    printf -- '--plan, --apply and --confirm\n'
+  fi
 }
 
 # What to run to have the unit load the installed rules. While an --apply waits
-# with its rules loaded, a start would put the earlier ones in their place.
+# with its tables loaded, a start would put the earlier ones in their place.
 remote_alpha_host_firewall_start_step() {
   if ! remote_alpha_host_firewall_unit_start_check >/dev/null; then
     remote_alpha_host_firewall_install_step
-  elif remote_alpha_host_firewall_rollback_pending && nft list table inet "${remote_alpha_host_firewall_table}" >/dev/null 2>&1; then
+  elif remote_alpha_host_firewall_applied_waits; then
     printf -- '--confirm\n'
   else
     printf 'systemctl restart %s\n' "${remote_alpha_host_firewall_unit}"

@@ -8517,6 +8517,12 @@ Known limits:
   `systemctl restart es-host-firewall.service`. `--status` says so afterwards,
   not before. Leave a few seconds between two such commands and run
   `--status` after them
+- the undo timer can run out at the very moment of `--confirm`. When the box is
+  slow just then, the undo step goes on beside it, and `--confirm` can say
+  `RESULT: confirmed` although the tables or the sshd drop-in are gone, or
+  although a copy of the earlier rules is left, which goes on refusing what
+  they refuse. So confirm well before the time that `--apply` names, and run
+  `--status` afterwards: it does not exit with 0 in any of these cases
 - `--status` and `--plan` judge the next start of this unit by what systemd has
   loaded of it and by whether nft accepts the installed file now on a host
   without tables (they ask in a network namespace of its own). They do not see
