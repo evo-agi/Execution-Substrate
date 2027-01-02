@@ -185,6 +185,7 @@ func (w *walk) short() int64 { return w.enough - w.facts.TextBytes }
 func (w *walk) normalized(text string, each func(piece []byte) bool) {
 	for w.texts.InitString(norm.NFKC, text); !w.texts.Done(); {
 		if !each(w.texts.Next()) {
+			w.texts = norm.Iter{} // or it would mix what is left into the next text
 			return
 		}
 	}
