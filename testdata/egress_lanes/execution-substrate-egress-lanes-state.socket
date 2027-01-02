@@ -1,0 +1,14 @@
+# Written by scripts/egress_lanes.sh.
+[Unit]
+Description=Where ES asks whether the closed networks of agent runs are in place
+
+[Socket]
+ListenStream=/run/execution-substrate-egress-lanes.sock
+SocketUser=es-account
+SocketMode=0600
+Accept=yes
+# Many questions in a short time must not end the socket for good.
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=sockets.target

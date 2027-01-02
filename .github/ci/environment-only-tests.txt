@@ -219,9 +219,11 @@ skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallSSHDDropInWi
 # Scripts package: the closed networks of egress lanes and their firewall
 # rules have to hold for real connections of runs, of the service at an
 # endpoint and of every other program of the host, also while nftables.service
-# loads the rules of the host (scripts/internal/egress_lanes.py). The tests make
-# Docker networks and load nftables, which needs root, so they skip themselves
-# in the step "Test".
+# loads the rules of the host (scripts/internal/egress_lanes.py). And only ES's
+# account may ask the host about them, over a socket of systemd. The tests make
+# Docker networks, load nftables and start units, which needs root, so they skip
+# themselves in the step "Test".
+skips-itself execution-substrate/scripts TestEgressLanesAnswerOverTheSocketAsRoot
 skips-itself execution-substrate/scripts TestEgressLanesHoldAsRoot
 skips-itself execution-substrate/scripts TestEgressLanesHoldWhileNftablesLoadsAsRoot
 skips-itself execution-substrate/scripts TestEgressLanesKnowWhoOpenedAConnectionAsRoot

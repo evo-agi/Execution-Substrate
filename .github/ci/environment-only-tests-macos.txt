@@ -176,8 +176,9 @@ skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallRealKernelBr
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallRealKernelTraffic
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallSSHDDropInWithRealSSHD
 
-# The closed networks of egress lanes, with a real Docker and nftables, which
-# only a Linux host has.
+# The closed networks of egress lanes, with a real Docker, nftables and systemd,
+# which only a Linux host has.
+skips-itself execution-substrate/scripts TestEgressLanesAnswerOverTheSocketAsRoot
 skips-itself execution-substrate/scripts TestEgressLanesHoldAsRoot
 skips-itself execution-substrate/scripts TestEgressLanesHoldWhileNftablesLoadsAsRoot
 skips-itself execution-substrate/scripts TestEgressLanesKnowWhoOpenedAConnectionAsRoot
