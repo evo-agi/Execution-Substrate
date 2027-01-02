@@ -1018,7 +1018,14 @@ func failingStore(t *testing.T) (*sqliteStore, *failures) {
 	}
 	store := &sqliteStore{dir: dir, db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
 	t.Cleanup(func() { _ = store.Close() })
-	if err := store.settle(ctx, func() error { return nil }); err != nil {
+	path := filepath.Join(dir, FileName)
+	if store.identity, err = pathIdentityOf(path); err != nil {
+		t.Fatal(err)
+	}
+	if store.identity.journal, err = keepJournal(path, makeDatabaseFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.settle(ctx, path, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.verify(ctx, schemaVersion, schema); err != nil {

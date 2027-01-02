@@ -997,9 +997,9 @@ installation is to join this database rather than a second store.
   a file that was removed, or whose name another file took, is gone for good
   once ES ends, and it holds the newest trust floor, decisions and runs.
   1. When you moved the files or the folder, first move what is there now to
-     another folder, a `-journal` file too, and then move both files or the
-     folder back. The next start applies the `-journal` file that it finds: one
-     of another database can lower the trust floor.
+     another folder, its `-journal`, `-wal` and `-shm` files too, and then move
+     both files or the folder back. The next start uses the `-journal` or `-wal`
+     file that it finds: one of another database can lower the trust floor.
   2. Otherwise save the files while ES still runs. On Linux, as root,
      `ls -l /proc/<pid>/fd | grep es-state.sqlite3` shows `es-state.sqlite3` and
      `es-state.sqlite3-journal`, each behind a number, and
@@ -1014,14 +1014,19 @@ installation is to join this database rather than a second store.
   4. When it is another one, or the file that ES had open is lost, follow the
      restore rule below before you start ES: the other one can hold an older
      trust floor.
-- When ES or an `es state` command opens the database, it looks at the path
-  right before SQLite looks for a `-journal` file there, and again once SQLite
-  has that file open. Another database that comes to the path between these two
-  looks can be damaged, and the one that was being opened too: SQLite applies
-  the `-journal` file that it finds to the database file that it has open, and
-  clears it. The refusal then says `it came while the database was being
-  opened`. Put a copy of the right database there, made before, and follow the
-  restore rule below.
+- When ES or an `es state` command opens the database, SQLite looks for the
+  `-journal` file by its name: it applies what it finds there to the database
+  file that it has open, and clears it. So another database that comes to the
+  path in that moment can be damaged, and the one that was being opened too. ES
+  refuses when the other one is still there, or when SQLite used its database
+  file or its `-journal` file, and says `this happened while the database was
+  being opened`. Move what is there to another folder, put a copy of the right
+  database there, made before, and follow the restore rule below. `es state
+  init` damages no other database: it fills its new one under a name of its own.
+- ES does not notice a `-wal` file of another database beside its own. ES never
+  makes such a file, but SQLite reads it as part of the database, so the trust
+  floor can then be an older one. Before you start ES on files that were moved
+  or copied, look for one, and move it to another folder.
 - ES in a container notices another file in `state.dir`, but not another folder
   or volume that takes the path of `state.dir` on the host: it goes on writing
   into the folder that the container was given at its start, and the next start

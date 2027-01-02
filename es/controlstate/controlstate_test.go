@@ -455,7 +455,7 @@ func TestSettleRefusesAConnectionWithoutADurableSetting(t *testing.T) {
 			}
 			store := &sqliteStore{db: db, conn: conn}
 			defer store.Close()
-			if err := store.settle(ctx, func() error { return nil }); !errors.Is(err, ErrUnavailable) || !strings.HasSuffix(err.Error(), ": "+test.refusal) {
+			if err := store.settle(ctx, filepath.Join(dir, FileName), func() error { return nil }); !errors.Is(err, ErrUnavailable) || !strings.HasSuffix(err.Error(), ": "+test.refusal) {
 				t.Fatalf("settle with %s: %v, want ErrUnavailable with %q", test.other, err, test.refusal)
 			}
 		})
@@ -477,7 +477,7 @@ func TestASettleWhoseBeginFailsReportsTheDatabaseHeld(t *testing.T) {
 	store := &sqliteStore{db: db, conn: conn}
 	defer store.Close()
 	openAt(t, dir)
-	if err := store.settle(ctx, func() error { return nil }); !errors.Is(err, ErrHeld) {
+	if err := store.settle(ctx, filepath.Join(dir, FileName), func() error { return nil }); !errors.Is(err, ErrHeld) {
 		t.Fatalf("settle beside an open store: %v, want ErrHeld", err)
 	}
 }
@@ -1382,6 +1382,9 @@ func openSQLite(ctx context.Context, path string) (*sqliteStore, error) {
 	if err != nil {
 		return nil, err
 	}
+	if identity.journal, err = keepJournal(path, makeDatabaseFile); err != nil {
+		return nil, err
+	}
 	return openSQLiteWithIdentity(ctx, path, identity)
 }
 
@@ -2182,30 +2185,35 @@ func TestOpenRefusesWhenContextEndsAndThePathChangesWhileItOpens(t *testing.T) {
 	}
 }
 
-// TestThePathCheckComparesTheFileKind checks that a database file whose noted
-// kind differs from the file at the path is refused even when device and inode
-// agree.
+// TestThePathCheckComparesTheFileKind checks that a database file or -journal
+// file whose noted kind differs from the file at the path is refused even when
+// device and inode agree.
 func TestThePathCheckComparesTheFileKind(t *testing.T) {
 	ctx := context.Background()
-	dir := newFolder(t)
-	initAt(t, dir, 0)
-	store := openAt(t, dir).(*sqliteStore)
-	dbPath := filepath.Join(dir, FileName)
-	store.identity.file.kind = fs.ModeDir
-	_, err := store.RaiseFloor(ctx, FloorTrustSequence, 1, 1, digestOf(1))
-	t.Logf("RaiseFloor with another noted kind: %v", err)
-	want := replacementRefusal("something else", dbPath)
-	if !errors.Is(err, ErrReplaced) || err.Error() != want {
-		t.Fatalf("RaiseFloor with another noted kind: %v, want %q", err, want)
+	for _, suffix := range []string{"", "-journal"} {
+		dir := newFolder(t)
+		initAt(t, dir, 0)
+		store := openAt(t, dir).(*sqliteStore)
+		if suffix == "" {
+			store.identity.file.kind = fs.ModeDir
+		} else {
+			store.identity.journal.kind = fs.ModeDir
+		}
+		_, err := store.RaiseFloor(ctx, FloorTrustSequence, 1, 1, digestOf(1))
+		t.Logf("RaiseFloor with another noted kind: %v", err)
+		want := replacementRefusal("something else", filepath.Join(dir, FileName+suffix))
+		if !errors.Is(err, ErrReplaced) || err.Error() != want {
+			t.Fatalf("RaiseFloor with another noted kind: %v, want %q", err, want)
+		}
 	}
 }
 
-// TestThePathCheckComparesTheDevice checks that a database file or folder on
-// another device than the noted one is refused even when the inode number
-// agrees.
+// TestThePathCheckComparesTheDevice checks that a database file, -journal file
+// or folder on another device than the noted one is refused even when the inode
+// number agrees.
 func TestThePathCheckComparesTheDevice(t *testing.T) {
 	ctx := context.Background()
-	for _, other := range []string{"file", "folder"} {
+	for _, other := range []string{"file", "journal", "folder"} {
 		t.Run(other, func(t *testing.T) {
 			dir := newFolder(t)
 			initAt(t, dir, 0)
@@ -2214,6 +2222,9 @@ func TestThePathCheckComparesTheDevice(t *testing.T) {
 			if other == "file" {
 				changed = filepath.Join(dir, FileName)
 				store.identity.file.dev++
+			} else if other == "journal" {
+				changed = filepath.Join(dir, FileName+"-journal")
+				store.identity.journal.dev++
 			} else {
 				store.identity.folder.dev++
 			}
