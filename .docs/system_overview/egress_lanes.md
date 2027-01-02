@@ -164,8 +164,8 @@ ES startup refuses:
   endpoint is not an `addon`, because nobody could then ask what the identity
   is;
 - `reaches_workload_vault`, with any value. Lanes had this field before they had
-  an endpoint. The workload-zone Vault cannot be an endpoint yet, so a run on a
-  lane gets no workload identity.
+  an endpoint. No run on a lane reaches the workload-zone Vault, so none gets a
+  workload identity.
 
 A run whose request sets a variable of its lane itself is refused with
 `400 invalid_request`. The owner's list may hold variables that a caller may
@@ -207,9 +207,9 @@ question of a general filtering proxy at an endpoint back to the owner:
 A lane with more than one endpoint is such a change too, because the lookup
 answers one add-on for each run.
 
-So is the workload-zone Vault as an endpoint. Until it is one, no run on these
-lanes gets a workload identity, and no runtime profile that needs a credential
-can run on them.
+The workload-zone Vault is no endpoint for runs. So no run on a lane gets a
+workload identity, and no runtime profile that needs a credential can run on
+one. How ES gives such a run its secrets without Vault is a design of its own.
 
 ## 8. What a lane does not stop
 
