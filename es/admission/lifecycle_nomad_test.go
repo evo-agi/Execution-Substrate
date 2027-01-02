@@ -282,7 +282,7 @@ func TestLogsFailureRetainsResultOnlyForTerminalRun(t *testing.T) {
 	newService := func(t *testing.T, jobStatus string, allocation string, logs logsAnswer) (*Service, executionLocator) {
 		t.Helper()
 		service, locator, _ := newResultTestService(t)
-		custody, layout := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+		custody, layout := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 		if err := custody.writeFile("run/result/summary.txt", []byte(resultContent), stableStageFileMode); err != nil {
 			t.Fatalf("write staged result: %v", err)
 		}

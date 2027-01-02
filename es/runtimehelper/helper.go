@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -37,6 +38,8 @@ type helperServer struct {
 
 	mu    sync.RWMutex
 	token cachedToken
+	// refused says that a request got no token.
+	refused bool
 }
 
 func runHelper(args []string) error {
@@ -234,7 +237,7 @@ func (s *helperServer) handleConnection(connection net.Conn) {
 		return
 	}
 
-	token, err := s.currentToken()
+	token, err := s.tokenForRequest()
 	if err != nil {
 		_, _ = connection.Write(appendJSONLine(endpointResponse{Error: "identity_unavailable"}))
 		return
@@ -320,26 +323,58 @@ func (s *helperServer) fetchAndStoreToken(ctx context.Context) error {
 		return err
 	}
 
-	s.mu.Lock()
-	s.token = cachedToken{
+	return s.storeToken(cachedToken{
 		jwt:    svid.Marshal(),
 		expiry: svid.Expiry.UTC(),
+	})
+}
+
+// storeToken takes a new token, unless a request got none before it came. The
+// helper then ends, because it has only an expired one.
+func (s *helperServer) storeToken(token cachedToken) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.refused {
+		return errors.New("the token came after a request that got none")
 	}
-	s.mu.Unlock()
+	s.token = token
 	return nil
+}
+
+// tokenForRequest returns the token for a request at the endpoint. Once a
+// request got none, no later one gets one: the workload may have given up work
+// because of it, and the supervisor asks last to learn that.
+func (s *helperServer) tokenForRequest() (cachedToken, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.token.check() != nil {
+		s.refused = true
+	}
+	if s.refused {
+		return cachedToken{}, errors.New("a request got no token")
+	}
+	return s.token, nil
 }
 
 func (s *helperServer) currentToken() (cachedToken, error) {
 	s.mu.RLock()
 	token := s.token
 	s.mu.RUnlock()
-	if strings.TrimSpace(token.jwt) == "" {
-		return cachedToken{}, fmt.Errorf("token not initialized")
-	}
-	if !time.Now().Before(token.expiry) {
-		return cachedToken{}, fmt.Errorf("token expired")
+	if err := token.check(); err != nil {
+		return cachedToken{}, err
 	}
 	return token, nil
+}
+
+// check returns an error when there is no token, or it has expired.
+func (token cachedToken) check() error {
+	if strings.TrimSpace(token.jwt) == "" {
+		return fmt.Errorf("token not initialized")
+	}
+	if !time.Now().Before(token.expiry) {
+		return fmt.Errorf("token expired")
+	}
+	return nil
 }
 
 func appendJSONLine(payload endpointResponse) []byte {

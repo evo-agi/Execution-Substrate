@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"execution-substrate/es/admission"
 )
@@ -77,6 +78,8 @@ func TestExecutionCancelRetainsStageRootForDebugging(t *testing.T) {
 	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
 set -eu
 echo START-BANNER
+trap '' TERM
+echo part > /execution/run/result/so-far
 i=1
 while [ "$i" -le 30 ]; do
   echo HEARTBEAT:$i
@@ -91,6 +94,15 @@ echo "{\"status\":\"ok\",\"artifact_digest\":\"${EXEC_ARTIFACT_DIGEST}\"}"
 
 	requirePathExists(t, stageRoot)
 	stack.nomad.waitForExecutionJob(t, submitted.RunID)
+	soFar := filepath.Join(stageRoot, "run", "result", "so-far")
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		if info, err := os.Stat(soFar); err == nil && info.Size() > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the workload never started")
+		}
+	}
 
 	response := doJSONRequest(
 		t,
@@ -118,6 +130,23 @@ echo "{\"status\":\"ok\",\"artifact_digest\":\"${EXEC_ARTIFACT_DIGEST}\"}"
 	fetchExecutionStatus(t, stack, submitted.RunID)
 
 	requirePathExists(t, stageRoot)
+
+	// The job names no kill timeout, so all this fits into the 5 seconds that
+	// Nomad then waits, although the workload does not end when asked.
+	stack.nomad.waitForTerminalExecutionAllocation(t, submitted.RunID)
+	if status := fetchExecutionStatus(t, stack, submitted.RunID); status.ExitCode == nil || *status.ExitCode != 143 {
+		t.Fatalf("status after the cancel = %+v, want exit code 143", status)
+	}
+	requireExecutionRefusal(t, executionResultRequestWithCaller(t, stack, submitted.RunID, "operator/local"), http.StatusConflict, "result_incomplete")
+	result := incompleteResultRequest(t, stack, submitted.RunID)
+	defer result.Body.Close()
+	body := mustReadBody(t, result.Body)
+	if end := result.Header.Get("Execution-Substrate-Workload-End"); result.StatusCode != http.StatusOK || end != "stopped" {
+		t.Fatalf("HTTP %d with the end %q, want 200 with stopped", result.StatusCode, end)
+	}
+	if got := readResultBundleEntries(t, body)["so-far"]; got != "part\n" {
+		t.Fatalf("the cancelled run's result holds %q", got)
+	}
 }
 
 func TestFailedAndAmbiguousSubmitRetainCreatedStageRoot(t *testing.T) {
