@@ -1307,7 +1307,7 @@ func assertNoSQLiteOutsideReliableSubmitPackage(t *testing.T, repoRoot string) {
 			// "Durable trust floor"): only its SQLite backend, and that
 			// backend's tests with their older databases, open SQLite there.
 			if rel == "es/controlstate/sqlite.go" || rel == "es/controlstate/controlstate_test.go" || rel == "es/controlstate/decision_test.go" ||
-				rel == "es/controlstate/controlstatetest/controlstatetest.go" {
+				rel == "es/controlstate/command_write_test.go" || rel == "es/controlstate/controlstatetest/controlstatetest.go" {
 				return nil
 			}
 			if !strings.HasPrefix(rel, "es/admission/internal/reliablesubmit/") {
