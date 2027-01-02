@@ -1492,13 +1492,14 @@ def addons(L: Layout, named: list[str], removed: list[str]) -> tuple[Service, ..
 
     def fits(name: str) -> bool:
         # The files of x are x.pem, x-ca.pem, x-key.pem and x.json, so the
-        # name x-ca would make one of them too.
-        return bool(STORE_NAME.fullmatch(name)) and name not in taken and not name.endswith(("-ca", "-key"))
+        # name x-ca would make one of them too. A policy is called
+        # x-login- and 16 digits (policy_name), and could be one with that name.
+        return bool(STORE_NAME.fullmatch(name)) and name not in taken and not re.search(r"(-ca|-key|-login-[0-9a-f]{16})\Z", name)
 
     for name in named:
         if not fits(name):
             raise ValueError(f"--addon {name}: take a name of 1 to 63 lower-case letters, digits and single hyphens that starts with a letter, "
-                             f"does not end in -ca or -key, and is none of {', '.join(sorted(taken))}")
+                             f"does not end in -ca, -key or -login-<16 hexadecimal digits>, and is none of {', '.join(sorted(taken))}")
     # Any of the four files is enough: a login key that is left still opens
     # Vault, and a run can end between two files.
     files = re.compile(r"(.+?)(?:(?:-ca|-key)?\.pem|\.json)", re.ASCII)
@@ -1628,8 +1629,12 @@ def strangers(L: Layout, vault: Vault, keys: set[str]) -> list[str]:
     ]
     tokens, wrapped, left = new_tokens(vault)
     if wrapped:
-        # One that took a service's login says more than one that anybody can have.
-        example = min(wrapped, key=lambda path: path.startswith(("sys/", "identity/oidc/", "cubbyhole/")))
+        # Of the paths, name one that says by itself that somebody had a login or
+        # a token. Otherwise one of an answer that was moved to another token: it
+        # can come from anywhere. The last kind every user of the host can have,
+        # and it holds nothing secret.
+        anybody, moved = ("identity/oidc/", "sys/internal/", "sys/replication/"), ("cubbyhole/", "sys/wrapping/")
+        example = min(wrapped, key=lambda path: 2 if path.startswith(anybody) else 1 if path.startswith(moved) else 0)
         say(f"answers of Vault that were wrapped during this run: {len(wrapped)}, one of them from {example}. Revoked: {len(wrapped) - left}")
     return [*([f"{tokens} new token{'s' if tokens > 1 else ''}"] if tokens else []),
             *([f"{left} wrapped answer{'s' if left > 1 else ''} that Vault did not revoke"] if left else []),

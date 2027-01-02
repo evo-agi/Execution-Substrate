@@ -1,6 +1,7 @@
 package scripts_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -310,7 +311,16 @@ func (l vaultLogin) read(ctx context.Context, path string) string {
 
 // wrap has Vault keep its answer under a token of its own, and returns that.
 func (l vaultLogin) wrap(ctx context.Context, path, ends string) (string, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, l.address+"/v1/"+path, nil)
+	return l.wrapAs(ctx, http.MethodGet, path, ends)
+}
+
+// move has the answer that this token opens kept under another one.
+func (l vaultLogin) move(ctx context.Context, ends string) (string, error) {
+	return l.wrapAs(ctx, http.MethodPost, "sys/wrapping/unwrap", ends)
+}
+
+func (l vaultLogin) wrapAs(ctx context.Context, method, path, ends string) (string, error) {
+	request, err := http.NewRequestWithContext(ctx, method, l.address+"/v1/"+path, nil)
 	if err != nil {
 		return "", err
 	}
@@ -846,6 +856,42 @@ func TestVaultSetupGoesOnWhileOthersHaveAnswersWrapped(t *testing.T) {
 	gone("after --remove-addon", "sk-ant-api03-")
 }
 
+// Somebody with a stolen login can have Vault wrap a secret, and then move the
+// answer to another token, which needs no login. The operator has to hear of it,
+// also when others have answers wrapped that hold nothing secret. The audit log
+// has the path that the answer came from.
+func TestVaultSetupNamesAnAnswerThatSomebodyMoved(t *testing.T) {
+	t.Parallel()
+	h, pastesKey := addOnHost(t)
+	const secret = "secrets/data/mags/agent-runs"
+	h.root(t).call(t, http.MethodPost, secret, map[string]any{"data": map[string]any{"value": "sk-ant-api03-MODEL"}})
+	ctx, stop := context.WithCancel(t.Context())
+	var wrapping sync.WaitGroup
+	defer func() {
+		stop()
+		wrapping.Wait()
+	}()
+	thief, anyone := h.login(t, "mags"), vaultLogin{h.client(t)}
+	wrapping.Go(func() {
+		for ctx.Err() == nil {
+			_, _ = anyone.wrap(ctx, "sys/internal/ui/mounts", "1h")
+			if token, err := thief.wrap(ctx, secret, "1h"); err == nil {
+				holder := vaultLogin{&vaultRoot{address: thief.address, client: thief.client, token: token}}
+				_, _ = holder.move(ctx, "1h")
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	})
+	run := h.run(t, "configure", pastesKey)
+	run.requireGood(t)
+	if !strings.Contains(run.output, ", one of them from sys/wrapping/unwrap. Revoked: ") {
+		t.Errorf("the operator does not hear of it:\n%s", run.output)
+	}
+	if !bytes.Contains(h.read(t, "systemd/journal"), []byte(`"creation_path":"`+secret+`"`)) {
+		t.Error("the audit log does not say where the answer came from")
+	}
+}
+
 // An entry of Vault's list of tokens can have no token behind it. Vault 2.2
 // leaves one when a wrapped answer gets too large. Nobody can open anything
 // with it, and Vault does not revoke it. It holds nothing up, and is no
@@ -916,6 +962,8 @@ answers of Vault that were wrapped during this run: 1, one of them from sys/inte
 ['1 wrapped answer that Vault did not revoke']
 answers of Vault that were wrapped during this run: 4, one of them from transit/sign/ags-signing-1. Revoked: 3
 ['1 wrapped answer that Vault did not revoke']
+answers of Vault that were wrapped during this run: 3, one of them from cubbyhole/response. Revoked: 2
+['1 wrapped answer that Vault did not revoke']
 the own token is gone
 `
 	if got := vaultSetupSays(t, `
@@ -953,8 +1001,10 @@ class WithNothingElse(Vault):
         return self.list if path.startswith("auth/token/") else []
 L = tool.Layout(services_dir=os.getcwd())
 print(tool.strangers(L, WithNothingElse("stuck", stuck=wrapped), set()))
-paths = {"good": "identity/oidc/.well-known/keys", "slow": "transit/sign/ags-signing-1", "wrapped": "cubbyhole/response"}
+paths = {"good": "identity/oidc/.well-known/keys", "wrapped": "cubbyhole/response", "slow": "transit/sign/ags-signing-1"}
 paths = {name: {"data": {"accessor": name, "policies": ["response-wrapping"], "path": path}} for name, path in paths.items()}
+print(tool.strangers(L, WithNothingElse("stuck", *paths, stuck=wrapped, **paths), set()))
+del paths["slow"]
 print(tool.strangers(L, WithNothingElse("stuck", *paths, stuck=wrapped, **paths), set()))
 vault = Vault("old")
 vault.own = False
@@ -992,6 +1042,7 @@ func TestVaultSetupRefusesNamesForAddOnsAndSecrets(t *testing.T) {
 		// Their files or their policy would be those of somebody else.
 		{"configure", "--addon", "ags"}, {"configure", "--addon", "es"}, {"configure", "--addon", "vault"}, {"configure", "--addon", "root"}, {"configure", "--addon", "default"},
 		{"configure", "--addon", "default-ceiling"}, {"configure", "--addon", "vault-ca"}, {"configure", "--addon", "ags-key"},
+		{"configure", "--addon", "ags-login-21edaa53137dd01b"},
 		// Vault keeps these policies for itself, and check tries this service.
 		{"configure", "--addon", "response-wrapping"}, {"configure", "--addon", "control-group"}, {"configure", "--addon", "no-such-service"},
 		// Nobody reads secrets there.
@@ -1013,7 +1064,7 @@ func TestVaultSetupRefusesNamesForAddOnsAndSecrets(t *testing.T) {
 		}
 	}
 	// These are fine: what is missing then is the terminal.
-	for _, name := range []string{"m", "mags-2", strings.Repeat("m", 63), "keys", "vault-door"} {
+	for _, name := range []string{"m", "mags-2", strings.Repeat("m", 63), "keys", "vault-door", "mags-login", "ags-login-21edaa53137dd01"} {
 		arguments := []string{"configure", "--addon", name}
 		for _, service := range []string{"ags", "egs", "es", name} {
 			arguments = append(arguments, "--account", service+"="+h.accounts["ags"])

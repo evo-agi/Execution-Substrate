@@ -251,6 +251,8 @@ operator are in the runbook
   login, and the token for that opens this one answer and nothing else. Whoever
   has such a token can move the answer to a new one again and again, so an answer
   can outlast the script. It holds nothing that they could not have read before.
+  But whoever has the login of a service can have a secret of it wrapped, so the
+  runbook says what to do when `configure` counts such answers.
   A token that ends by itself meanwhile holds nothing up, and neither does an
   entry of Vault's list that no token belongs to. Many of them do: each takes
   about as long as a request.
@@ -262,9 +264,10 @@ operator are in the runbook
   rights, every secret in its folder and its files away again, and fails when
   Vault still has one of the secrets. It also revokes the tokens for wrapped
   answers, as said above. The script refuses a name whose files or policy would
-  be those of Vault, of AGS, EGS or ES, or of another add-on, such as `vault-ca`.
-  When somebody else has made a role or a policy with the add-on's name, the
-  add-on's takes its place.
+  be those of Vault, of AGS, EGS or ES, or of another add-on, such as `vault-ca`
+  or one that ends like the name of a policy, in `-login-` and 16 hexadecimal
+  digits. When somebody else has made a role or a policy with the add-on's name,
+  the add-on's takes its place.
 - **A secret is typed in at a terminal.** `put-secret` asks for it without
   showing it, and it goes to Vault only. Vault's log gets it as a hash: before
   the script sends the secret, it puts the settings of its own log right, and it
@@ -288,13 +291,17 @@ operator are in the runbook
   has read, and one that is replaced in the same instant could then go on
   counting. `configure` turns that off, and so do `put-secret` and
   `delete-secret`.
-- **A secret is stored only for the login on this host.** `put-secret` refuses
+- **A secret waits until its service's login is in order.** `put-secret` refuses
   while the service's role in Vault is missing or is not the one for the
   certificate on the host, and while a policy from before is still there. It
   also refuses while the certificate is not good: when one of its files is
   missing or does not belong to the others, when its private key does not belong
   to root, or has another mode or an access control list, or when it ends in
-  less than 90 days.
+  less than 90 days. It looks at this service only. Somebody with a root token
+  can have given another login, or a token of their own, the right to read the
+  secret. `put-secret` does not look for that. `configure` compares all roles,
+  policies and login methods, and nothing finds a token that Vault does not
+  list.
 - **What the script does not know is a fault.** When Vault holds a login
   method, an engine, a role, a policy, a signing key or an audit log that the
   script does not make, `configure` names it, leaves it alone and fails. It
