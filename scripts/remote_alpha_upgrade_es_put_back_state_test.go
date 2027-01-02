@@ -559,8 +559,8 @@ if how == "as root":
 if how == "no new keyring":
     up.IN_NEW_SESSION_KEYRING = up.IN_NEW_SESSION_KEYRING.replace("JOIN_SESSION_KEYRING = 1", "JOIN_SESSION_KEYRING = -1")
 if sys.platform != "linux":
-    # Only Linux has keyrings.
-    up.IN_NEW_SESSION_KEYRING = "import os, sys; os.execvp(sys.argv[1], sys.argv[1:])"
+    # Only Linux has keyrings. macOS gives every Python a variable of its own.
+    up.IN_NEW_SESSION_KEYRING = "import os, sys; os.environ.pop('__CF_USER_TEXT_ENCODING', None); os.execvp(sys.argv[1], sys.argv[1:])"
 if how == "short time limits":
     run = up.run
     up.run = lambda args, timeout=120, **options: run(args, timeout=min(timeout, 1), **options)
