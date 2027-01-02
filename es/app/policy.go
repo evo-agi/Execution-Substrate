@@ -233,10 +233,11 @@ type signatureFile struct {
 
 // installPolicy verifies document with signatures as the next revision of the
 // policy in database, stores it, and returns the line `es policy install`
-// prints. Nobody signed for the keys of revision 1 but those keys themselves,
-// so it needs trusted, the fingerprint of each, which the person running it
-// compared with the owner's own record.
-func installPolicy(ctx context.Context, database controlstate.Database, document []byte, signatures []signatureFile, trusted []string) (string, ownerpolicy.Document, error) {
+// prints, which names stateDir, the folder of database. Nobody signed for the
+// keys of revision 1 but those keys themselves, so it needs trusted, the
+// fingerprint of each, which the person running it compared with the owner's
+// own record.
+func installPolicy(ctx context.Context, database controlstate.Database, stateDir string, document []byte, signatures []signatureFile, trusted []string) (string, ownerpolicy.Document, error) {
 	chain, err := controlstate.OwnerPolicyChain(ctx, database)
 	if err != nil {
 		return "", ownerpolicy.Document{}, err
@@ -289,21 +290,24 @@ func installPolicy(ctx context.Context, database controlstate.Database, document
 		return "", ownerpolicy.Document{}, err
 	}
 	err = database.AddOwnerPolicy(ctx, controlstate.OwnerPolicyRevision{Revision: installed.Revision, Document: document, Signatures: stored}, digest)
+	if errors.Is(err, controlstate.ErrStoredElsewhere) {
+		return "", ownerpolicy.Document{}, fmt.Errorf("store revision %d: %w; find out what changed at that path, then run es policy show to see which revision ES starts under", installed.Revision, err)
+	}
 	if errors.Is(err, controlstate.ErrCommitUnknown) {
 		return "", ownerpolicy.Document{}, fmt.Errorf("store revision %d: %w: run es policy show to see which revision is installed", installed.Revision, err)
 	}
 	if err != nil {
 		return "", ownerpolicy.Document{}, fmt.Errorf("store revision %d: %w; nothing was installed", installed.Revision, err)
 	}
-	next := "start ES to put it in force"
+	next := "start ES to put it in force, and check that its log names this revision and digest"
 	switch {
 	case installed.Revision < floor.Value:
 		next = fmt.Sprintf("ES starts only under revision %d or a later one: install revision %d next", floor.Value, installed.Revision+1)
 	case untaken != nil:
 		next = fmt.Sprintf("this ES does not start under it (%v): install a revision %d that it takes", untaken, installed.Revision+1)
 	}
-	return fmt.Sprintf("es policy install: installed %s; %s; keep the policy file, its signatures and the number %d in your record off this host",
-		policySummary(document, installed), next, installed.Revision), installed, nil
+	return fmt.Sprintf("es policy install: installed %s, in %s; %s; keep the policy file, its signatures and the number %d in your record off this host",
+		policySummary(document, installed), stateDir, next, installed.Revision), installed, nil
 }
 
 func checkTrustedKeys(d ownerpolicy.Document, first bool, trusted []string) error {
@@ -353,7 +357,7 @@ func installCommand(flags *flag.FlagSet) func() (stateWork, error) {
 				return err
 			}
 			defer database.Close()
-			line, installed, err := installPolicy(ctx, database, document, signatures, trusted)
+			line, installed, err := installPolicy(ctx, database, cfg.State.Dir, document, signatures, trusted)
 			if err != nil {
 				return err
 			}

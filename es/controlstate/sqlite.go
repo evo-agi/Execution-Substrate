@@ -206,8 +206,11 @@ const (
 // Open to Close, so no other process can read or write the database
 // meanwhile. mu orders the calls on that connection.
 type sqliteStore struct {
-	mu     sync.Mutex
-	dir    string
+	mu  sync.Mutex
+	dir string
+	// file is what the path of the database named right before SQLite opened it.
+	// A command compares it with what the path names now (checkPath).
+	file   fs.FileInfo
 	db     *sql.DB
 	conn   *sql.Conn
 	closed bool
@@ -294,7 +297,9 @@ func raiseFormat(ctx context.Context, tx *sql.Tx) error {
 // Init makes a new installation database in dir: a new installation ID
 // from the operating system's random source, epoch 1, and the trust
 // sequence floor at trustFloor with no digest. It refuses when dir already
-// holds the database or one of its files.
+// holds the database or one of its files. After ErrReplaced and
+// ErrStoredElsewhere it removes nothing, because what is at the path then may
+// not be its own.
 func Init(ctx context.Context, dir string, trustFloor int64) (Installation, Floor, error) {
 	if err := checkTrustFloor(trustFloor); err != nil {
 		return Installation{}, Floor{}, err
@@ -327,7 +332,9 @@ func Init(ctx context.Context, dir string, trustFloor int64) (Installation, Floo
 	}
 	installation, floor, err := initSchema(ctx, path, id, trustFloor)
 	if err != nil {
-		removeDatabaseFiles(path)
+		if !errors.Is(err, ErrReplaced) && !errors.Is(err, ErrStoredElsewhere) {
+			removeDatabaseFiles(path)
+		}
 		return Installation{}, Floor{}, err
 	}
 	if err := syncFolder(dir); err != nil {
@@ -342,7 +349,7 @@ func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64)
 		return Installation{}, Floor{}, err
 	}
 	defer store.Close()
-	err = store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err = store.commandWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		for _, object := range schemaOf(schemaVersion) {
 			if _, err := tx.ExecContext(ctx, object.sql); err != nil {
 				return err
@@ -378,6 +385,9 @@ func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64)
 	if err != nil {
 		return Installation{}, Floor{}, err
 	}
+	if err := store.checkStored(); err != nil {
+		return Installation{}, Floor{}, err
+	}
 	return installation, floor, nil
 }
 
@@ -400,6 +410,8 @@ type Floors struct {
 // policyFloor by another digest. An installation that never had a policy has
 // the floor 0 and the zero digest, and its database keeps an older format.
 // Restore returns the installation, and the floors as stored before and after.
+// After ErrStoredElsewhere what is at the path of the database may not be
+// restored.
 func Restore(ctx context.Context, dir string, trustFloor, policyFloor int64, policyDigest [32]byte) (before, after Floors, installation Installation, err error) {
 	if err := checkTrustFloor(trustFloor); err != nil {
 		return Floors{}, Floors{}, Installation{}, err
@@ -419,7 +431,7 @@ func Restore(ctx context.Context, dir string, trustFloor, policyFloor int64, pol
 	if err := store.checkOwnerPolicyDigest(ctx, before.OwnerPolicy, policyFloor, policyDigest); err != nil {
 		return Floors{}, Floors{}, Installation{}, err
 	}
-	err = store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err = store.commandWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		return restoreIn(ctx, tx, trustFloor, policyFloor, policyDigest)
 	})
 	if err != nil {
@@ -432,6 +444,9 @@ func Restore(ctx context.Context, dir string, trustFloor, policyFloor int64, pol
 		return Floors{}, Floors{}, Installation{}, err
 	}
 	if after, err = store.floors(ctx); err != nil {
+		return Floors{}, Floors{}, Installation{}, err
+	}
+	if err := store.checkStored(); err != nil {
 		return Floors{}, Floors{}, Installation{}, err
 	}
 	return before, after, installation, nil
@@ -610,6 +625,8 @@ func (s *sqliteStore) Close() error {
 // connection's settings, and takes the database's lock, which the
 // connection keeps until Close.
 func openSQLite(ctx context.Context, path string) (*sqliteStore, error) {
+	// Without the file, checkPath refuses every write of a command.
+	file, _ := os.Lstat(path)
 	db, err := sql.Open("sqlite", dsn(path))
 	if err != nil {
 		return nil, mapError(err)
@@ -623,7 +640,7 @@ func openSQLite(ctx context.Context, path string) (*sqliteStore, error) {
 		_ = db.Close()
 		return nil, mapError(err)
 	}
-	store := &sqliteStore{dir: filepath.Dir(path), db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
+	store := &sqliteStore{dir: filepath.Dir(path), file: file, db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
 	if err := store.settle(ctx); err != nil {
 		_ = store.Close()
 		return nil, err
@@ -822,6 +839,45 @@ func (s *sqliteStore) transaction(ctx context.Context, body func(context.Context
 			return mapError(err)
 		}
 		return fmt.Errorf("%w: %v", ErrCommitUnknown, err)
+	}
+	return nil
+}
+
+// commandWrite is the transaction of a command: one that ends after its write,
+// and whose answer a person goes by. SQLite keeps a file open that was moved
+// away, and does not notice when that happens during a write. So commandWrite
+// looks before the write and after it whether the path still names that file:
+// what the command says then holds for the database that the next start of ES
+// opens.
+func (s *sqliteStore) commandWrite(ctx context.Context, body func(context.Context, *sql.Tx) error) error {
+	if err := s.checkPath(); err != nil {
+		return err
+	}
+	if err := s.transaction(ctx, body); err != nil {
+		return err
+	}
+	return s.checkStored()
+}
+
+// checkStored is checkPath after a write that is stored.
+func (s *sqliteStore) checkStored() error {
+	if err := s.checkPath(); err != nil {
+		return fmt.Errorf("%w, but %w", ErrStoredElsewhere, err)
+	}
+	return nil
+}
+
+// checkPath returns nil only when the path of the database still names the file
+// that SQLite has open.
+func (s *sqliteStore) checkPath() error {
+	path := filepath.Join(s.dir, FileName)
+	switch now, err := os.Lstat(path); {
+	case errors.Is(err, fs.ErrNotExist):
+		return fmt.Errorf("%w: nothing is at %s now", ErrReplaced, path)
+	case err != nil:
+		return fmt.Errorf("%w: ES cannot see whether it is still at its path: %v", ErrUnavailable, err)
+	case !os.SameFile(s.file, now):
+		return fmt.Errorf("%w: something else is at %s now", ErrReplaced, path)
 	}
 	return nil
 }
@@ -1084,6 +1140,7 @@ func isOwnError(err error) bool {
 		ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed,
 		ErrRecordFull, ErrCallerRoomUsed, ErrDecisionTooLong, ErrNotInRecord,
 		ErrNoRunRecord, ErrRunRecorded, ErrHandoffKnown,
+		ErrReplaced, ErrStoredElsewhere,
 	} {
 		if errors.Is(err, own) {
 			return true

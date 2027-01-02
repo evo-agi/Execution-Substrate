@@ -176,7 +176,7 @@ func TestTheOwnerInstallsAndChangesThePolicy(t *testing.T) {
 	code, stdout, stderr := h.install("policy-2", h.sign(t, "policy-2", "bag:everyday")...)
 	if code != 0 || stderr != "" || !strings.HasPrefix(stdout, "es policy install: installed revision 2 of the owner policy of installation "+h.installation+", digest sha256:") ||
 		!strings.Contains(stdout, "bag (everyday) "+h.keys["bag"].Fingerprint()) ||
-		!strings.HasSuffix(stdout, "; start ES to put it in force; keep the policy file, its signatures and the number 2 in your record off this host\n") {
+		!strings.HasSuffix(stdout, ", in "+h.stateDir+"; start ES to put it in force, and check that its log names this revision and digest; keep the policy file, its signatures and the number 2 in your record off this host\n") {
 		t.Fatalf("install revision 2: exit %d, %q %q", code, stdout, stderr)
 	}
 	h.requireNewest(t, "policy-2", 2, 2)
@@ -533,7 +533,7 @@ func TestARestoredHostGetsItsRevisionsBack(t *testing.T) {
 		t.Fatalf("install rules for revision 4 that ES does not take: exit %d, %q", code, text)
 	}
 	h.draft(t, "policy-4", "-previous", h.path("policy-3"), "-rules", h.path("narrow"))
-	if code, line, text := h.install("policy-4", h.sign(t, "policy-4", "desk:everyday")...); code != 0 || !strings.Contains(line, "; start ES to put it in force; ") {
+	if code, line, text := h.install("policy-4", h.sign(t, "policy-4", "desk:everyday")...); code != 0 || !strings.Contains(line, "; start ES to put it in force, ") {
 		t.Fatalf("install revision 4: exit %d, %q %q", code, line, text)
 	}
 	h.requireNewest(t, "policy-4", 4, 4)
@@ -603,7 +603,7 @@ func TestAfterARestoreAKeyThatWasTakenOutBringsNothingIn(t *testing.T) {
 		t.Fatalf("another revision 2 after the restore: exit %d, %q %q, want %q", code, stdout, stderr, want)
 	}
 	h.requireNewest(t, "policy-1", 1, 2)
-	if code, line, stderr := h.install("policy-2", signed...); code != 0 || !strings.Contains(line, "; start ES to put it in force; ") {
+	if code, line, stderr := h.install("policy-2", signed...); code != 0 || !strings.Contains(line, "; start ES to put it in force, ") {
 		t.Fatalf("the owner's revision 2 after the restore: exit %d, %q %q", code, line, stderr)
 	}
 	h.requireNewest(t, "policy-2", 2, 2)
@@ -661,17 +661,20 @@ func TestInstallSaysWhenARevisionWasNotStored(t *testing.T) {
 	}
 	defer database.Close()
 	disk := errors.New("disk I/O error")
+	gone := fmt.Errorf("%w: nothing is there now", controlstate.ErrReplaced)
 	for want, failing := range map[string]failingDatabase{
 		"disk I/O error": {floor: disk},
+		"store revision 2: " + gone.Error() + "; nothing was installed": {add: gone},
+		"store revision 2: the write is stored, but " + gone.Error() + "; find out what changed at that path, then run es policy show to see which revision ES starts under": {add: fmt.Errorf("%w, but %w", controlstate.ErrStoredElsewhere, gone)},
 		"store revision 2: disk I/O error; nothing was installed":                                                                {add: disk},
 		"store revision 2: " + controlstate.ErrCommitUnknown.Error() + ": run es policy show to see which revision is installed": {add: controlstate.ErrCommitUnknown},
 	} {
 		failing.Database = database
-		if line, err := esapp.InstallPolicyInto(&failing, document, "everyday", h.path("policy-2.desk.everyday.sig")); line != "" || err == nil || err.Error() != want {
+		if line, err := esapp.InstallPolicyInto(&failing, h.stateDir, document, "everyday", h.path("policy-2.desk.everyday.sig")); line != "" || err == nil || err.Error() != want {
 			t.Fatalf("installed with %+v: %q, %v, want %q", failing, line, err, want)
 		}
 	}
-	if line, err := esapp.InstallPolicyInto(&failingDatabase{Database: database}, document, "everyday", h.path("policy-2.desk.everyday.sig")); err != nil || !strings.HasPrefix(line, "es policy install: installed revision 2 ") {
+	if line, err := esapp.InstallPolicyInto(&failingDatabase{Database: database}, h.stateDir, document, "everyday", h.path("policy-2.desk.everyday.sig")); err != nil || !strings.HasPrefix(line, "es policy install: installed revision 2 ") {
 		t.Fatalf("control: installed with a good disk: %q, %v", line, err)
 	}
 }

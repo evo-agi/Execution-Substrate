@@ -2127,7 +2127,7 @@ func TestMapErrorGivesEachFailureItsKind(t *testing.T) {
 		t.Fatalf("mapError(nil) = %v, want nil", got)
 	}
 	for _, own := range []error{ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown,
-		ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed} {
+		ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed, ErrReplaced, ErrStoredElsewhere} {
 		if got := mapError(fmt.Errorf("wrapped: %w", own)); !errors.Is(got, own) {
 			t.Errorf("mapError of %v = %v, want its kind kept", own, got)
 		}

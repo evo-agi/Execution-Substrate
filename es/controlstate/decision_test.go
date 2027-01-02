@@ -1031,7 +1031,11 @@ func failingStoreAt(t *testing.T, dir string) (*sqliteStore, *failures) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := &sqliteStore{dir: dir, db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
+	file, err := os.Lstat(filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &sqliteStore{dir: dir, file: file, db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
 	t.Cleanup(func() { _ = store.Close() })
 	if err := store.verify(ctx); err != nil {
 		t.Fatal(err)

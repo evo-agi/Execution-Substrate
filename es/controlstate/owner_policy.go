@@ -33,7 +33,9 @@ type OwnerPolicies interface {
 	// again. The first revision brings a database of an older format to the
 	// current one in the same transaction, and an older ES then refuses it.
 	// The caller has checked the revision's signatures.
-	// ErrCommitUnknown says that the revision may be stored all the same.
+	// ErrCommitUnknown says that the revision may be stored all the same, and
+	// ErrStoredElsewhere that it is stored, and that what is at the path of the
+	// database may lack it.
 	AddOwnerPolicy(ctx context.Context, next OwnerPolicyRevision, digest [32]byte) error
 	// OwnerPolicyRevisions calls visit for each revision, oldest first.
 	OwnerPolicyRevisions(ctx context.Context, visit func(OwnerPolicyRevision) error) error
@@ -102,7 +104,7 @@ func (s *sqliteStore) AddOwnerPolicy(ctx context.Context, next OwnerPolicyRevisi
 	if s.closed {
 		return ErrClosed
 	}
-	return s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	return s.commandWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if err := raiseFormat(ctx, tx); err != nil {
 			return err
 		}

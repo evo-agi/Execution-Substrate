@@ -307,7 +307,7 @@ func TestStartRulesStateErrorsAndLines(t *testing.T) {
 		}
 		wantRestore := fmt.Sprintf("es state mark-restored: installation %x, epoch 1 to 2, trust floor sequence 9 (restored 5, given 9), policy floor revision 0 (restored 0, given 0); "+
 			"ES accepts only EGS trust under a sequence above 9: set EGS's update_revision above it and restart EGS before you start ES; "+
-			"ES starts only under revision 0 of the owner policy or a later one: es policy show says which one is installed",
+			"ES starts only once es policy install has installed revision 1 of the owner policy",
 			installation.ID[:8])
 		if line != wantRestore {
 			t.Fatalf("restore line %q, want %q", line, wantRestore)

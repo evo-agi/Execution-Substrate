@@ -39,6 +39,9 @@ func InitState(ctx context.Context, cfg config.Config, trustFloor int64) (string
 		return "", fmt.Errorf("make the installation database in %s: %w: ES uses it as it is, and es state mark-restored applies the restore rule to it; "+
 			"if an es state init was interrupted, remove the files in %s and run es state init again", cfg.State.Dir, err, cfg.State.Dir)
 	}
+	if errors.Is(err, controlstate.ErrReplaced) || errors.Is(err, controlstate.ErrStoredElsewhere) {
+		return "", fmt.Errorf("make the installation database in %s: %w; find out what changed at that path before you go on", cfg.State.Dir, err)
+	}
 	if err != nil {
 		return "", fmt.Errorf("make the installation database in %s: %w", cfg.State.Dir, err)
 	}
@@ -59,11 +62,14 @@ func MarkStateRestored(ctx context.Context, cfg config.Config, trustFloor, polic
 	if err != nil {
 		return "", fmt.Errorf("mark the installation database in %s as restored: %w; fix this and run es state mark-restored again before you start ES", cfg.State.Dir, err)
 	}
+	next := fmt.Sprintf("ES starts only under revision %d of the owner policy or a later one: es policy show says which one is installed", after.OwnerPolicy.Value)
+	if after.OwnerPolicy.Value == 0 {
+		next = "ES starts only once es policy install has installed revision 1 of the owner policy"
+	}
 	return fmt.Sprintf("es state mark-restored: installation %x, epoch %d to %d, trust floor sequence %d (restored %d, given %d), policy floor revision %d (restored %d, given %d); "+
-		"ES accepts only EGS trust under a sequence above %d: set EGS's update_revision above it and restart EGS before you start ES; "+
-		"ES starts only under revision %d of the owner policy or a later one: es policy show says which one is installed",
+		"ES accepts only EGS trust under a sequence above %d: set EGS's update_revision above it and restart EGS before you start ES; %s",
 		installation.ID[:8], before.Trust.Epoch, installation.Epoch, after.Trust.Value, before.Trust.Value, trustFloor,
-		after.OwnerPolicy.Value, before.OwnerPolicy.Value, policyFloor, after.Trust.Value, after.OwnerPolicy.Value), nil
+		after.OwnerPolicy.Value, before.OwnerPolicy.Value, policyFloor, after.Trust.Value, next), nil
 }
 
 // parsePolicyFloor reads the value of `es state mark-restored`'s

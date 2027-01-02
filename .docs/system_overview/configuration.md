@@ -959,6 +959,15 @@ installation is to join this database rather than a second store.
   holds what the next open needs to undo a write that a crash cut short. Copy
   or move the folder only while ES is stopped, and after a crash leave
   `es-state.sqlite3-journal` where it is.
+- Move nothing either while `es policy install`, `es state init`, `es state
+  mark-restored` or `es decisions trim` runs. Each looks right before its write
+  and after it whether the database that it opened is still at its path, and
+  ends with an error when it is not, or when ES cannot see whether it is. When
+  that error says `the write is stored`, the change is in the database that the
+  command opened, and the next start of ES has it only if that database is at the
+  path then. Find out what changed there, put the right database back, and run
+  the command again when the change is not in it. A command cannot see what is
+  moved after its last look.
 - When ES cannot tell whether a new floor reached the disk, as after a disk
   error at the last sync of a write, it refuses every EGS answer under the
   floor it then reads back until it has stored a higher one: check the disk
@@ -1207,7 +1216,9 @@ they also run on a machine without an ES, such as the one with the keys.
    ```
 
 6. Start ES. Its log names the revision, its digest and the keys on a line that
-   starts with `es policy: ES decides by revision`.
+   starts with `es policy: ES decides by revision`. Compare the revision and the
+   digest with what `es policy install` printed: that line says what ES decides
+   by, and the command only what it stored.
 
 **On a host with an ES from before the owner policy**, install the first policy
 before you replace that ES. A new ES without a policy does not start, but it leaves
@@ -1247,6 +1258,9 @@ es policy signing-input -policy policy-2.json -role everyday > policy-2.everyday
 openssl dgst -sha384 -sign desk.key.pem -out policy-2.desk.sig policy-2.everyday
 es policy install -config <es.json> -policy policy-2.json -signature everyday:policy-2.desk.sig
 ```
+
+Then start ES and look for the new revision and its digest in its log, as in step
+6 above. Until the log names them, ES does not decide by the new rules.
 
 A revision that takes a permission away does not stop a run that ES has already
 admitted. ES cancels a run only for the caller that submitted it. A run of another

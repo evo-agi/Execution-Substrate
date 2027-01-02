@@ -175,7 +175,7 @@ done
 go run ./cmd/es policy install -config "${ES_CONFIG}" -policy policy-1.json -signature new:policy-1.desk.sig -signature new:policy-1.laptop.sig -signature new:policy-1.safe.sig -trust-owner-key sha256:<desk> -trust-owner-key sha256:<laptop> -trust-owner-key sha256:<safe>
 ```
 
-Expect `es policy install: installed revision 1 of the owner policy of installation <id>, digest sha256:<digest>, owner keys: <keys>; start ES to put it in force; keep the policy file, its signatures and the number 1 in your record off this host`. After ES starts, `es.log` holds `es policy: ES decides by revision 1 of the owner policy, digest sha256:<digest>`, with the digest from your record.
+Expect `es policy install: installed revision 1 of the owner policy of installation <id>, digest sha256:<digest>, owner keys: <keys>, in <state.dir>; start ES to put it in force, and check that its log names this revision and digest; keep the policy file, its signatures and the number 1 in your record off this host`. After ES starts, `es.log` holds `es policy: ES decides by revision 1 of the owner policy, digest sha256:<digest>`, with the digest from your record.
 
 ES keeps its record of admission decisions in the same database: which `:prepare` and `:submit` requests it admitted and refused, and why. Read it with ES stopped, as the account that runs ES:
 

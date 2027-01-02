@@ -1695,6 +1695,11 @@ A policy is one JSON document, with these fields in this order:
   revision in, and today only while ES is stopped. No route takes one, and no
   request, caller, publisher or other service supplies, selects or changes a
   rule.
+- `es policy install` says that it installed a revision only when the database
+  that took it was still at its path after the write. Otherwise it ends with an
+  error. Where that error says `the write is stored`, the revision is in the
+  database that the command opened, and ES starts under it only if that database
+  is at the path then.
 - ES keeps every revision with its signatures in its installation database
   (`.docs/system_overview/configuration.md`, ES, "state"). Each time ES starts it
   verifies them all again from revision 1 and takes the newest.

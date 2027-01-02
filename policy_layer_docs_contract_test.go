@@ -203,6 +203,8 @@ var ownerPolicyContract = []string{
 	"### How a revision reaches ES",
 	"- Only `es policy install`, run on ES's host by the user ES runs as, brings a revision in, and today only while ES is stopped. " +
 		"No route takes one, and no request, caller, publisher or other service supplies, selects or changes a rule.",
+	"- `es policy install` says that it installed a revision only when the database that took it was still at its path after the write. " +
+		"Otherwise it ends with an error. Where that error says `the write is stored`, the revision is in the database that the command opened, and ES starts under it only if that database is at the path then.",
 	"- ES keeps every revision with its signatures in its installation database (`.docs/system_overview/configuration.md`, ES, \"state\"). " +
 		"Each time ES starts it verifies them all again from revision 1 and takes the newest.",
 	"- The database also has a floor: the highest revision this installation has had, with its digest. " +
@@ -284,7 +286,8 @@ var ownerPolicyProcedures = []string{
 	"5. On ES's host, with ES stopped, as the user ES runs as, install it. " +
 		"Give the fingerprint of each key from your record, not from the policy file: nothing else tells ES that these are your keys.",
 	"```bash es policy install -config <es.json> -policy policy-1.json \\ -signature new:policy-1.desk.sig \\ -signature new:policy-1.laptop.sig \\ -signature new:policy-1.safe.sig \\ -trust-owner-key sha256:<desk> \\ -trust-owner-key sha256:<laptop> \\ -trust-owner-key sha256:<safe> ```",
-	"6. Start ES. Its log names the revision, its digest and the keys on a line that starts with `es policy: ES decides by revision`.",
+	"6. Start ES. Its log names the revision, its digest and the keys on a line that starts with `es policy: ES decides by revision`. " +
+		"Compare the revision and the digest with what `es policy install` printed: that line says what ES decides by, and the command only what it stored.",
 	"**On a host with an ES from before the owner policy**, install the first policy before you replace that ES. " +
 		"A new ES without a policy does not start, but it leaves the database as it was, so until the install an older ES that uses the database can start again:",
 	"1. Remove `admission_policy.configured_static_script_literal_deny` from `es.json` if it is there, because the new ES and its commands refuse it. " +
@@ -304,6 +307,7 @@ var ownerPolicyProcedures = []string{
 		"Stop it for step 5, once the new `es policy show` says that the new ES takes the policy.",
 	"**New rules.** Draft the next revision from the newest one, sign it with one everyday key, and install it with ES stopped:",
 	"```bash es policy draft -previous policy-1.json -rules rules.cedar > policy-2.json es policy signing-input -policy policy-2.json -role everyday > policy-2.everyday openssl dgst -sha384 -sign desk.key.pem -out policy-2.desk.sig policy-2.everyday es policy install -config <es.json> -policy policy-2.json -signature everyday:policy-2.desk.sig ```",
+	"Then start ES and look for the new revision and its digest in its log, as in step 6 above. Until the log names them, ES does not decide by the new rules.",
 	"A revision that takes a permission away does not stop a run that ES has already admitted. ES cancels a run only for the caller that submitted it. " +
 		"A run of another caller is stopped in Nomad, as in step 5 of `.runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md`. " +
 		"To go back to earlier rules, draft them as a new revision.",
@@ -829,7 +833,7 @@ var ownerPolicyMentions = map[string][]string{
 			"`go build -o /abs/path/es ./cmd/es` in the checkout makes it. `draft` prints the revision, its digest and the fingerprint of each key. " +
 			"Read `policy-1.json`, and write the digest and the fingerprints into your own record. " +
 			"Then copy `policy-1.json` and the three `.sig` files to ES's host, and install the policy there as the account that runs ES, with the fingerprints from your record: " +
-			"```bash go run ./cmd/es policy install -config \"${ES_CONFIG}\" -policy policy-1.json -signature new:policy-1.desk.sig -signature new:policy-1.laptop.sig -signature new:policy-1.safe.sig -trust-owner-key sha256:<desk> -trust-owner-key sha256:<laptop> -trust-owner-key sha256:<safe> ``` Expect `es policy install: installed revision 1 of the owner policy of installation <id>, digest sha256:<digest>, owner keys: <keys>; start ES to put it in force; keep the policy file, its signatures and the number 1 in your record off this host`. " +
+			"```bash go run ./cmd/es policy install -config \"${ES_CONFIG}\" -policy policy-1.json -signature new:policy-1.desk.sig -signature new:policy-1.laptop.sig -signature new:policy-1.safe.sig -trust-owner-key sha256:<desk> -trust-owner-key sha256:<laptop> -trust-owner-key sha256:<safe> ``` Expect `es policy install: installed revision 1 of the owner policy of installation <id>, digest sha256:<digest>, owner keys: <keys>, in <state.dir>; start ES to put it in force, and check that its log names this revision and digest; keep the policy file, its signatures and the number 1 in your record off this host`. " +
 			"After ES starts, `es.log` holds `es policy: ES decides by revision 1 of the owner policy, digest sha256:<digest>`, with the digest from your record.",
 		"An ES that is upgraded to one with an owner policy does not start before you have installed one, " +
 			"and until then it leaves the database as it was, so an older ES that uses the database can start again. " +

@@ -68,11 +68,18 @@ func TrimDecisions(ctx context.Context, cfg config.Config, through int64, hash [
 		return "", err
 	}
 	defer database.Close()
+	return trimRecord(ctx, database, through, hash)
+}
+
+func trimRecord(ctx context.Context, database controlstate.Database, through int64, hash [32]byte) (string, error) {
 	before, err := database.DecisionRange(ctx)
 	if err != nil {
 		return "", err
 	}
 	after, err := database.TrimDecisions(ctx, through, hash)
+	if errors.Is(err, controlstate.ErrStoredElsewhere) {
+		return "", fmt.Errorf("trim the record: %w; find out what changed at that path, then run es decisions export to see which entries the record has", err)
+	}
 	if errors.Is(err, controlstate.ErrCommitUnknown) {
 		return "", fmt.Errorf("trim the record: %w: run es decisions export to see which entries it has", err)
 	}
