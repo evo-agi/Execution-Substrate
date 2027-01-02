@@ -33,12 +33,11 @@ func showsAsESUser(t *testing.T, uid int, setpriv, old, new string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	host := newOwnerPolicyHost(t)
-	host.esBinary = fmt.Appendf(nil, `#!/usr/bin/python3 -I
+	host := ownerPolicyHostWith(t, fmt.Appendf(nil, `#!/usr/bin/python3 -I
 import ctypes, os, sys
 found = ctypes.CDLL(None).syscall(%d, %d, %d, b"user", b"%s", 0) > 0
 sys.exit(f"as {os.getuid()} with root's key" if found else f"as {os.getuid()} without root's key")
-`, unix.SYS_KEYCTL, unix.KEYCTL_SEARCH, unix.KEY_SPEC_SESSION_KEYRING, rootsKey)
+`, unix.SYS_KEYCTL, unix.KEYCTL_SEARCH, unix.KEY_SPEC_SESSION_KEYRING, rootsKey))
 	payload := runESBinaryDeploymentCheckOnlyWith(t, func(f esBinaryDeploymentFixture) []string {
 		host.prepare(t, f)
 		folder := filepath.Dir(f.StateDir)

@@ -46,6 +46,13 @@ func newOwnerPolicyHost(t *testing.T) ownerPolicyHost {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return ownerPolicyHostWith(t, esBinary)
+}
+
+// ownerPolicyHostWith is such a deployment with another program in the place of
+// ES.
+func ownerPolicyHostWith(t *testing.T, esBinary []byte) ownerPolicyHost {
+	t.Helper()
 	var example map[string]any
 	if err := json.Unmarshal([]byte(testutil.Read(t, ".examples/config/es.json")), &example); err != nil {
 		t.Fatal(err)
