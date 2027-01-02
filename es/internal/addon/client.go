@@ -68,7 +68,6 @@ func New(settings esconfig.AddonConfig) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("add-on %s: parse spiffe id: %w", settings.Name, err)
 	}
-	expectedSPIFFE := id.String()
 
 	tlsConfig := &tls.Config{
 		MinVersion:   tls.VersionTLS13,
@@ -97,10 +96,11 @@ func New(settings esconfig.AddonConfig) (*Client, error) {
 				KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 				CurrentTime:   time.Now(),
 			}
-			if _, err := leaf.Verify(options); err != nil {
+			chains, err := leaf.Verify(options)
+			if err != nil {
 				return err
 			}
-			if len(leaf.URIs) != 1 || leaf.URIs[0].String() != expectedSPIFFE {
+			if !callerauth.ServerHasID(chains, id, options.CurrentTime) {
 				return errors.New("server certificate is not the add-on's SPIFFE ID")
 			}
 			return nil

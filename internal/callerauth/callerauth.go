@@ -23,6 +23,10 @@
 // code elsewhere can build one from a SPIFFE ID, a string, a connection
 // state or a request, or change the certificates it is read from.
 //
+// Because no other package may read an identity out of a certificate, it also
+// answers, for ES's client of an add-on, whether a server has the SPIFFE ID
+// that the client expects (ServerHasID).
+//
 // The rules are the contract in .docs/system_overview/contracts.md, section
 // "3A. Caller Authentication". The four services use this package and keep
 // no copy of these rules.
@@ -213,6 +217,22 @@ func CallerFromConnectionState(state *tls.ConnectionState, now time.Time) (Calle
 		return Caller{}, err
 	}
 	return Caller{id: id, issuerCommonName: leaf.Issuer.CommonName}, nil
+}
+
+// ServerHasID reports whether the server that presented the leaf of
+// verifiedChains has the SPIFFE ID id at time now. verifiedChains is what
+// Go's verifier returned for the server's certificate, so the function checks
+// no signature itself. The rules for a certificate are those of
+// CallerFromConnectionState: an end-entity leaf within its validity period,
+// with exactly one URI SAN that passes ParseSPIFFEID. The zero SPIFFEID is
+// the ID of no server.
+//
+// It is for a client that knows which service it wants to reach and asks
+// only whether this is the one. It returns no Caller, and only the add-on
+// client may use it (caller_authentication_typed_guard_test.go).
+func ServerHasID(verifiedChains [][]*x509.Certificate, id SPIFFEID, now time.Time) bool {
+	server, err := CallerFromConnectionState(&tls.ConnectionState{VerifiedChains: verifiedChains}, now)
+	return err == nil && server.ID() == id
 }
 
 // verifiedChainAnchors returns the SHA-256 of the last certificate of every

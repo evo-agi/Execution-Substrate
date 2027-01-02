@@ -105,6 +105,12 @@ var callerConnectionServerPackages = []string{callerIdentityModule + "/es/app"}
 // do not refer to Authenticate, which reads r.TLS.
 var callerConnectionAPIPackages = []string{callerIdentityModule + "/es/api"}
 
+// callerauthServerCheckPackages are the clients that ask callerauth whether a
+// server has the SPIFFE ID they expect: ES's client of an add-on. No other
+// code refers to ServerHasID: a service that asked it about its own caller
+// would identify that caller without an Authenticator.
+var callerauthServerCheckPackages = []string{callerIdentityModule + "/es/internal/addon"}
+
 // callerauthFunctionName returns the name of the callerauth function, or of
 // the callerauth method as Type.Method, that object is, or "".
 func callerauthFunctionName(object types.Object) string {
@@ -408,6 +414,10 @@ func callerIdentityTypedViolations(t *testing.T, target callerIdentityBuildTarge
 			switch name := callerauthFunctionName(object); name {
 			case "CallerFromConnectionState":
 				at(ident.Pos(), "refers to callerauth.CallerFromConnectionState")
+			case "ServerHasID":
+				if !slices.Contains(callerauthServerCheckPackages, item.ImportPath) {
+					at(ident.Pos(), "refers to callerauth.ServerHasID outside ES's add-on client")
+				}
 			case "NewAuthenticator":
 				if !inAPI {
 					at(ident.Pos(), "refers to callerauth.NewAuthenticator outside the service API packages")
@@ -492,7 +502,9 @@ func callerIdentityTypedViolations(t *testing.T, target callerIdentityBuildTarge
 //
 // It also checks, by what each identifier refers to, where a caller can be
 // produced. No production package outside internal/callerauth refers to
-// CallerFromConnectionState; only the four service API packages refer to
+// CallerFromConnectionState, and only ES's add-on client
+// (callerauthServerCheckPackages) to ServerHasID, which answers yes or no for
+// a server and returns no caller; only the four service API packages refer to
 // NewAuthenticator, and only the three that read r.TLS to Authenticate. Only
 // ES's API (callerConnectionAPIPackages) refers to AuthenticateConnection,
 // and it does. Only ES's server setup (callerConnectionServerPackages)
@@ -825,7 +837,8 @@ func TestCallerIdentityTypedGuardCoversTheScriptsBuildTargets(t *testing.T) {
 // below the grant caller (a dot import, an import alias, a function or
 // method value, a method expression, a new package), moved onto the
 // connection path: a new reference to NewListener, ConnContext or
-// AuthenticateConnection outside the places the rules allow, a second
+// AuthenticateConnection outside the places the rules allow, a reference to
+// ServerHasID outside ES's add-on client, a second
 // listener or ConnContext hook in ES's server setup, a hook set or read other
 // than as an http.Server literal's field, the listener constructor taken as
 // a value, and Authenticate in ES's API. The probe files exist only in a go build
@@ -877,6 +890,8 @@ func zzMethodValue(ctx context.Context, w http.ResponseWriter, r *http.Request, 
 }
 
 var zzAliasListener = ca.NewListener
+
+var zzServerCheck = ca.ServerHasID
 `,
 		"internal/zzconnprobe/probe.go": `package zzconnprobe
 
@@ -902,6 +917,7 @@ var Listen = callerauth.NewListener
 import (
 	"context"
 	"net/http"
+	"time"
 
 	"execution-substrate/internal/callerauth"
 )
@@ -909,6 +925,10 @@ import (
 func zzAPIRebind(w http.ResponseWriter, r *http.Request, a callerauth.Authenticator) context.Context {
 	_, _ = a.Authenticate(w, r)
 	return callerauth.ConnContext(r.Context(), nil)
+}
+
+func zzAPIServerCheck(r *http.Request) bool {
+	return callerauth.ServerHasID(nil, callerauth.SPIFFEID{}, time.Time{})
 }
 `,
 		"es/app/zz_connprobe.go": `package app
@@ -968,6 +988,7 @@ func zzSecondListen(inner net.Listener) (net.Listener, error) { return calleraut
 	const hook = "refers to callerauth.ConnContext other than as the ConnContext hook of an http.Server literal in ES's server setup"
 	const read = "refers to callerauth.Authenticator.AuthenticateConnection outside ES's API"
 	const listen = "refers to callerauth.NewListener outside ES's server setup"
+	const serverCheck = "refers to callerauth.ServerHasID outside ES's add-on client"
 	want := []string{
 		dot + ":12: " + hook,
 		dot + ":15: refers to callerauth.NewAuthenticator outside the service API packages",
@@ -978,13 +999,15 @@ func zzSecondListen(inner net.Listener) (net.Listener, error) { return calleraut
 		alias + ":16: " + read,
 		newPackage + ":11: " + hook,
 		newPackage + ":14: refers to callerauth.CallerFromConnectionState",
-		api + ":11: refers to callerauth.Authenticator.Authenticate outside the service API packages that read r.TLS",
-		api + ":12: " + hook,
+		api + ":12: refers to callerauth.Authenticator.Authenticate outside the service API packages that read r.TLS",
+		api + ":13: " + hook,
 		app + ":19: " + hook,
 		app + ":21: " + hook,
 		"es/app:0: sets callerauth.ConnContext as an http.Server's ConnContext hook 2 times, want once",
 		dot + ":21: " + listen,
 		alias + ":21: " + listen,
+		alias + ":23: " + serverCheck,
+		api + ":17: " + serverCheck,
 		newPackage + ":18: " + listen,
 		app + ":21: reads or sets net/http.Server.ConnContext",
 		app + ":23: refers to callerauth.NewListener other than by calling it",

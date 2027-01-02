@@ -393,6 +393,52 @@ func TestCallerFromConnectionStateReadsTheLeafOfTheFirstVerifiedChain(t *testing
 	}
 }
 
+// ServerHasID says yes only for a certificate that would be a caller's too
+// and names exactly the ID asked for.
+func TestServerHasID(t *testing.T) {
+	parse := func(raw string) callerauth.SPIFFEID {
+		t.Helper()
+		id, err := callerauth.ParseSPIFFEID(raw)
+		if err != nil {
+			t.Fatalf("%q: %v", raw, err)
+		}
+		return id
+	}
+	id := parse("spiffe://execution.internal/operator/local")
+	cert := callerauthtest.Certificate(t, callerauthtest.RuntimeIssuer, id.String())
+	chains := callerauthtest.State(cert).VerifiedChains
+	if !callerauth.ServerHasID(chains, id, time.Now()) {
+		t.Fatal("the certificate with the ID was refused")
+	}
+	for _, other := range []callerauth.SPIFFEID{
+		{},
+		parse("spiffe://execution.internal/operator"),
+		parse("spiffe://execution.internal/operator/local2"),
+		parse("spiffe://execution.internal/operator/Local"),
+		parse("spiffe://execution.internal/operator/local/below"),
+	} {
+		if callerauth.ServerHasID(chains, other, time.Now()) {
+			t.Errorf("the certificate of %q was taken for %q", id, other)
+		}
+	}
+	if callerauth.ServerHasID(chains, id, cert.NotAfter.Add(time.Second)) {
+		t.Error("a certificate that has ended was accepted")
+	}
+	for _, tc := range callerauthtest.RefusedCallers("operator/local") {
+		var chains [][]*x509.Certificate
+		if tc.State != nil {
+			if state := tc.State(t); state != nil {
+				chains = state.VerifiedChains
+			}
+		}
+		for _, want := range []callerauth.SPIFFEID{id, {}} {
+			if callerauth.ServerHasID(chains, want, time.Now()) {
+				t.Errorf("%s: accepted as %q", tc.Name, want)
+			}
+		}
+	}
+}
+
 func request(state *tls.ConnectionState) *http.Request {
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
 	r.TLS = state
