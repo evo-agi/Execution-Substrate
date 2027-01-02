@@ -8475,6 +8475,16 @@ Modes:
   settings file stays
 - `--render`: prints the ruleset for the current settings
 
+Only one at a time ends or undoes an `--apply`: `--confirm`, the undo step of
+the timer, an `--apply` that fails, or `--rollback`. Each holds the lock
+`turn.lock` beside the records until it has ended, and whoever comes second
+waits for it. So when the timer runs out at the very moment of `--confirm`,
+either everything is confirmed and the undo step does nothing, or `--apply`
+is undone, `--confirm` installs nothing and does not exit with 0. After a wait
+of 60 seconds `--confirm` and `--rollback` give up and change nothing. An
+`--apply` that takes so long that its own timer runs out undoes everything and
+says so.
+
 Recovery: SSH reaches the box only from `SSH_SOURCES`. If the operator's
 address changes (for example a lost DHCP reservation), recover at the box's
 console with `sudo bash scripts/remote_alpha_host_firewall.sh --rollback`,
@@ -8517,12 +8527,6 @@ Known limits:
   `systemctl restart es-host-firewall.service`. `--status` says so afterwards,
   not before. Leave a few seconds between two such commands and run
   `--status` after them
-- the undo timer can run out at the very moment of `--confirm`. When the box is
-  slow just then, the undo step goes on beside it, and `--confirm` can say
-  `RESULT: confirmed` although the tables or the sshd drop-in are gone, or
-  although a copy of the earlier rules is left, which goes on refusing what
-  they refuse. So confirm well before the time that `--apply` names, and run
-  `--status` afterwards: it does not exit with 0 in any of these cases
 - `--status` and `--plan` judge the next start of this unit by what systemd has
   loaded of it and by whether nft accepts the installed file now on a host
   without tables (they ask in a network namespace of its own). They do not see
