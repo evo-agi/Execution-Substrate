@@ -119,7 +119,11 @@ func (m *meter) endEvent(data []byte) {
 			m.fail("the answer has counts that MAGS cannot read")
 			return
 		}
-		if output := delta.Usage[outputTokens]; output != nil && string(output) != "null" {
+		// The final count is that of the last of these events. Each can be it,
+		// so one without a number leaves the answer without its final count.
+		m.state = started
+		var output *int64
+		if json.Unmarshal(delta.Usage[outputTokens], &output) == nil && output != nil {
 			m.state = counted
 		}
 		m.usage(delta.Usage)
@@ -153,13 +157,10 @@ const maxCount = 1_000_000_000
 func (m *meter) usage(fields map[string]json.RawMessage) {
 	for _, name := range slices.Sorted(maps.Keys(fields)) {
 		value := fields[name]
-		// A count of 0 for the input is one: Reading asks whether it was there.
-		if isEmpty(value) && (name != inputTokens || string(value) != "0") {
-			continue
-		}
 		switch name {
 		case inputTokens, outputTokens, cacheWriteTokens, cacheReadTokens:
 			m.count(name, value)
+			continue
 		case "cache_creation":
 			var writes map[string]json.RawMessage
 			if json.Unmarshal(value, &writes) != nil {
@@ -167,13 +168,18 @@ func (m *meter) usage(fields map[string]json.RawMessage) {
 			}
 			for _, lifetime := range slices.Sorted(maps.Keys(writes)) {
 				switch place := name + "." + lifetime; {
-				case isEmpty(writes[lifetime]):
 				case place == cacheWrite5m || place == cacheWrite1h:
 					m.count(place, writes[lifetime])
-				default:
+				case !isEmpty(writes[lifetime]):
 					m.surprise(name)
 				}
 			}
+			continue
+		}
+		if isEmpty(value) {
+			continue
+		}
+		switch name {
 		case "output_tokens_details":
 			// A breakdown of output_tokens, which stays the billed total.
 		case "service_tier", "speed":
@@ -211,7 +217,9 @@ func (m *meter) usage(fields map[string]json.RawMessage) {
 	}
 }
 
-// isEmpty reports whether a value of the vendor's usage says nothing.
+// isEmpty reports whether a value of the vendor's usage says nothing. It is not
+// for the counts: a count in another form than a number is one that MAGS cannot
+// read.
 func isEmpty(value json.RawMessage) bool {
 	switch string(value) {
 	case "null", "0", "false", `""`, "{}", "[]":
@@ -220,12 +228,21 @@ func isEmpty(value json.RawMessage) bool {
 	return false
 }
 
+// count takes a count of the answer. null is what the vendor writes for one that
+// it does not give.
 func (m *meter) count(name string, value json.RawMessage) {
-	var count int64
-	if json.Unmarshal(value, &count) != nil || count < 0 || count > maxCount {
+	var count *int64
+	if json.Unmarshal(value, &count) != nil {
+		m.doubt(name)
+		return
+	}
+	if count == nil {
+		return
+	}
+	if *count < 0 || *count > maxCount {
 		m.doubt(name)
 	}
-	m.counts[name] = max(m.counts[name], min(count, maxCount))
+	m.counts[name] = max(m.counts[name], min(*count, maxCount))
 }
 
 func (m *meter) expect(name string, value json.RawMessage, known ...string) {

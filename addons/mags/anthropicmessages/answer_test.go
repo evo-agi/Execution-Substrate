@@ -1,6 +1,8 @@
 package anthropicmessages
 
 import (
+	"fmt"
+	"math/rand/v2"
 	"strings"
 	"testing"
 
@@ -142,6 +144,7 @@ func TestAnAnswerThatDoesNotComeToItsEnd(t *testing.T) {
 		"no final counts":           {startEvent + textEvents + stopEvent, "final counts", first},
 		"final counts are null":     {startEvent + `data: {"type":"message_delta","usage":{"output_tokens":null}}` + "\n\n" + stopEvent, "final counts", first},
 		"a delta without usage":     {startEvent + `data: {"type":"message_delta"}` + "\n\n" + stopEvent, "final counts", first},
+		"an earlier count":          {startEvent + deltaEvent + `data: {"type":"message_delta","usage":{"input_tokens":25}}` + "\n\n" + stopEvent, "final counts", last},
 		"only a stop":               {stopEvent, "final counts", none},
 		"no start":                  {deltaEvent + stopEvent, "counts that MAGS cannot read", none},
 		"two starts":                {startEvent + startEvent + deltaEvent + stopEvent, "start that MAGS cannot read", first},
@@ -183,7 +186,7 @@ func TestCountsThatMAGSCannotRead(t *testing.T) {
 		"no input at all":        {withUsage(`"input_tokens":0`), "no count of its input"},
 		"only cache writes":      {withUsage(`"cache_creation_input_tokens":9,"cache_read_input_tokens":9`), "no count of its input"},
 		"an input of null":       {withUsage(`"input_tokens":null,"cache_read_input_tokens":9`), "no count of its input"},
-		"an input without count": {withUsage(`"input_tokens":{},"cache_read_input_tokens":9`), "no count of its input"},
+		"an input without count": {withUsage(`"input_tokens":{},"cache_read_input_tokens":9`), `"input_tokens"`},
 		"no input count":         {withUsage(``), "no count of its input"},
 		"no model":               {strings.Replace(answer, `"model":"claude-sonnet-5-5",`, "", 1), "names no model"},
 		"no model and no count":  {strings.Replace(withUsage(`"input_tokens":-1`), `"model":"claude-sonnet-5-5",`, "", 1), `"input_tokens"`},
@@ -192,6 +195,7 @@ func TestCountsThatMAGSCannotRead(t *testing.T) {
 		"a count as text":        {withUsage(`"input_tokens":"1"`), `"input_tokens"`},
 		"a negative cache count": {withUsage(`"input_tokens":1,"cache_creation":{"ephemeral_1h_input_tokens":-5}`), "ephemeral_1h_input_tokens"},
 		"cache writes as a list": {withUsage(`"input_tokens":1,"cache_creation":[1]`), `"cache_creation"`},
+		"cache writes as no":     {withUsage(`"input_tokens":1,"cache_creation":false`), `"cache_creation"`},
 		"iterations as a number": {withUsage(`"input_tokens":1,"iterations":3`), `"iterations"`},
 		"tool uses as a number":  {withUsage(`"input_tokens":1,"server_tool_use":3`), `"server_tool_use"`},
 		"a new count":            {withUsage(`"input_tokens":1,"new_tokens":3`), `"new_tokens"`},
@@ -215,6 +219,88 @@ func TestCountsThatMAGSCannotRead(t *testing.T) {
 	for _, name := range []string{"sk-ant-api00-key", "Input_tokens", `a\nb`, strings.Repeat("a", 65), ""} {
 		if reading := read(t, withUsage(`"input_tokens":1,"`+name+`":3`)); reading.Unclear != "the answer has a usage field that MAGS cannot read" {
 			t.Errorf("a field named %q: %+v", name, reading)
+		}
+	}
+}
+
+// An answer is charged by its counts only when each of them is a number or not
+// there at all, and input_tokens and the last output_tokens are there. This
+// holds for every form that JSON has, wherever it stands.
+func TestEveryFormOfEveryCount(t *testing.T) {
+	t.Parallel()
+
+	random := rand.New(rand.NewPCG(9, 9))
+	const absent, null = "", "null"
+	numbers := []string{"0", "7", "900"}
+	others := []string{"{}", "[]", `""`, "false", "true", "-1", "1.5", "1e3", `"9"`, `{"a":1}`, "[1]"}
+	full := map[string]int{} // why an answer costs its full reservation
+	for range 15_000 {       // in a second
+		// One answer in two has a count in a form of its own.
+		odd := random.IntN(2) * (1 + random.IntN(18))
+		unreadable := false
+		number := "" // what value returned last, if that is a number
+		value := func() string {
+			odd--
+			number = ""
+			switch roll := random.IntN(8); {
+			case odd == 0:
+				unreadable = true
+				return others[random.IntN(len(others))]
+			case roll == 0:
+				return absent
+			case roll == 1:
+				return null
+			}
+			number = numbers[random.IntN(len(numbers))]
+			return number
+		}
+		input, some, output := false, false, false // some input is above 0
+		usage := func() string {
+			var fields []string
+			add := func(name string) {
+				if count := value(); count != absent {
+					fields = append(fields, fmt.Sprintf("%q:%s", name, count))
+				}
+			}
+			add("input_tokens")
+			input = input || number != ""
+			some = some || number > "0"
+			add("output_tokens")
+			output = number != ""
+			for _, name := range []string{"cache_creation_input_tokens", "cache_read_input_tokens"} {
+				add(name)
+				some = some || number > "0"
+			}
+			parts := fields
+			fields = nil
+			add("ephemeral_5m_input_tokens")
+			add("ephemeral_1h_input_tokens")
+			parts = append(parts, `"cache_creation":{`+strings.Join(fields, ",")+"}")
+			return "{" + strings.Join(parts, ",") + "}"
+		}
+		text := `data: {"type":"message_start","message":{"model":"` + testModel + `","usage":` + usage() + "}}\n\n"
+		for range 1 + random.IntN(2) {
+			text += `data: {"type":"message_delta","usage":` + usage() + "}\n\n"
+		}
+		var why string
+		switch {
+		case unreadable:
+			why = "a count that is no number"
+		case !input:
+			why = "no input_tokens"
+		case !output:
+			why = "no last output_tokens"
+		case !some:
+			why = "an input of nothing"
+		}
+		full[why]++
+		if reading := read(t, text+stopEvent); (reading.Unclear == "") != (why == "") {
+			t.Fatalf("%q: %+v\n%s", why, reading, text)
+		}
+	}
+	for _, why := range []string{"a count that is no number", "no input_tokens", "no last output_tokens", "an input of nothing", ""} {
+		if full[why] < 30 {
+			t.Errorf("%q: only %d answers", why, full[why])
 		}
 	}
 }
