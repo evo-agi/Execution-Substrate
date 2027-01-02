@@ -52,8 +52,9 @@ a minute, so that a run cannot fill it. The count has every packet, and it
 begins anew when the rules are loaded. A try to reach another run shows as the
 question for its hardware address. But most tries leave nothing, because they
 never get to the host: a run has no route out of its network, so its own kernel
-refuses every address elsewhere, and Docker answers what it looks up. Only the
-run itself can report those.
+refuses an address elsewhere, and Docker answers what it looks up. Only the run
+itself can report those. A program that binds its socket to the network
+interface gets around that refusal, and then its try leaves a record too.
 
 `TestEgressLanesHoldAsRoot` tries this with real connections, with both walls
 and with the rules alone. It does not try a socket that root opened, a full
@@ -129,9 +130,19 @@ with another program's long rules in between, and nothing gets through.
 
 - `apply` and `check` refuse a host where `nftables.service` has other commands
   than on Ubuntu, or where the rules in `/etc/nftables.conf` and those of the
-  lanes do not load together. They also refuse one where somebody else changes
-  a command of that unit or of the unit of the lanes, or adds one, such as an
-  `ExecStartPost`, because it could take the rules away.
+  lanes do not load together.
+- They also refuse one where that unit or one of the tool's own three is not as
+  `apply` leaves it, because another command, such as an `ExecStopPost`, could
+  take the rules away. Nobody else may have a file that adds to one of the four,
+  also none that adds to every service, whether systemd has read it yet or not.
+  And systemd has to show for each that it has loaded the files that are there,
+  without a fault and not as masked, with no second name for the unit, and with
+  exactly the commands that `apply` gives it. The unit of the lanes and the
+  socket of section 4 also have to be on for the next start, and active, and the
+  socket has to be open to the right account alone. In the host's own file for
+  `nftables.service` they compare nothing but the commands. The unit that
+  answers at the socket gets a new name for each question, which nobody knows
+  before. They do not look for a file that adds to one such name.
 - When the rules of the lanes do not load at a start of `nftables.service`, it
   loads those in `/etc/nftables.conf` alone, so that the host is not without
   them. Then the rules of the lanes are missing until `apply` has run, and
@@ -205,8 +216,13 @@ The program behind the socket is a copy of the tool that belongs to root,
   When they change, the service cannot ask the new ones until `apply` runs
   again, and `check` says that the rules differ.
 - Who is root on the host can take everything here away, for example with
-  `nft flush ruleset`. `check` finds that. It is the check that the contract
-  asks for before each run (section 4, item 7).
+  `nft flush ruleset`, and with `nft -f /etc/nftables.conf`, because that file
+  begins with the same command. After a change of it, `systemctl reload nftables`
+  loads it together with the rules of the lanes. `check` finds rules that are
+  missing. It is the check that the contract asks for before each run (section 4,
+  item 7).
+- systemd answers over the system bus (`busctl`). Without that, `apply` changes
+  nothing and `check` does not say "ready".
 - A connection that the service itself opened before `apply` ran for the first
   time, or while the rules were missing, goes on once they are there. So start
   the service after `apply`, and start it again when the rules were missing.
