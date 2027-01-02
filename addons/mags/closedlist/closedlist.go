@@ -84,7 +84,8 @@ type Facts struct {
 	// bytes, and those that the vendor could add before it counts tokens. It
 	// may rewrite text in Unicode normalization form NFKC, which makes some
 	// characters up to eleven times longer. And it may write the values of
-	// Free and JSONText as JSON in a form of its own.
+	// Free and JSONText as JSON in a form of its own. From the number on that
+	// was enough for Check, it can be too low, and is never below that number.
 	TextBytes int64
 }
 
@@ -93,11 +94,16 @@ type walk struct {
 	depth   int
 	free    bool // inside a free part, whose names an error leaves out
 	facts   Facts
+	enough  int64
+	texts   norm.Iter
 }
 
 // Check returns the facts of a document that shape allows. An error says what
-// is not on the list, and never repeats a value of the document.
-func Check(document []byte, shape Shape) (Facts, error) {
+// is not on the list, and never repeats a value of the document. enough is the
+// size from which on TextBytes makes no difference to the caller. What the
+// vendor could add beyond it is not counted, because that takes long for some
+// texts.
+func Check(document []byte, shape Shape, enough int64) (Facts, error) {
 	if !utf8.Valid(document) {
 		return Facts{}, errors.New("the body is not valid UTF-8")
 	}
@@ -110,6 +116,7 @@ func Check(document []byte, shape Shape) (Facts, error) {
 	}
 	w := &walk{
 		decoder: json.NewDecoder(bytes.NewReader(document)),
+		enough:  enough,
 		facts:   Facts{Texts: map[string]string{}, Counts: map[string]int64{}, TextBytes: int64(len(document))},
 	}
 	w.decoder.UseNumber()
@@ -165,53 +172,81 @@ func (w *walk) next() (json.Token, error) {
 		return nil, errors.New("the body is not one JSON document")
 	}
 	text, _ := token.(string)
-	w.facts.TextBytes += normalizedGrowth(text)
+	w.addNormalizedGrowth(text)
 	return token, nil
 }
 
-// normalizedGrowth is by how many bytes NFKC makes text longer, or 0.
-func normalizedGrowth(text string) int64 {
-	plain := norm.NFKC.QuickSpanString(text)
-	if plain == len(text) {
-		return 0
+// short is by how many bytes TextBytes is below the size that is enough.
+func (w *walk) short() int64 { return w.enough - w.facts.TextBytes }
+
+// normalized calls each for the pieces of text in NFKC, until it returns false.
+// It does not build the whole text, which can be eleven times longer.
+func (w *walk) normalized(text string, each func(piece []byte) bool) {
+	for w.texts.InitString(norm.NFKC, text); !w.texts.Done(); {
+		if !each(w.texts.Next()) {
+			return
+		}
 	}
-	return int64(max(len(norm.NFKC.String(text))-len(text), 0))
 }
 
-// rewrittenGrowth bounds what a value can gain when it is written as JSON
+// addNormalizedGrowth counts by how many bytes NFKC makes text longer.
+func (w *walk) addNormalizedGrowth(text string) {
+	if w.short() <= 0 || norm.NFKC.IsNormalString(text) {
+		return
+	}
+	growth := -int64(len(text))
+	w.normalized(text, func(piece []byte) bool {
+		growth += int64(len(piece))
+		return growth < w.short()
+	})
+	w.facts.TextBytes += max(growth, 0)
+}
+
+// addRewrittenGrowth bounds what a value can gain when it is written as JSON
 // again: a space or a line break before and after it, the escaped form of
 // every character that a JSON writer may escape, and all digits of a number
 // with an exponent. The text can be brought into NFKC first, and then it has
 // other characters.
-func rewrittenGrowth(token json.Token) int64 {
+func (w *walk) addRewrittenGrowth(token json.Token) {
 	const separators, longestNumber = 2, 24
-	growth := separators
+	growth := int64(separators)
 	switch value := token.(type) {
 	case string:
-		growth += max(escapedGrowth(value), escapedGrowth(norm.NFKC.String(value)))
+		if w.short() <= 0 {
+			break
+		}
+		var plain, normalized int64
+		for i := 0; i < len(value) && plain < w.short(); {
+			more, length := escapedGrowth(utf8.DecodeRuneInString(value[i:]))
+			plain, i = plain+more, i+length
+		}
+		w.normalized(value, func(piece []byte) bool {
+			for len(piece) > 0 {
+				more, length := escapedGrowth(utf8.DecodeRune(piece))
+				normalized, piece = normalized+more, piece[length:]
+			}
+			return normalized < w.short()
+		})
+		growth += max(plain, normalized)
 	case json.Number:
 		if strings.ContainsAny(string(value), "eE") {
 			growth += longestNumber
 		}
 	}
-	return int64(growth)
+	w.facts.TextBytes += growth
 }
 
 // escapedASCII are the printable characters of ASCII, and DEL, that the usual
 // JSON writer of at least one common language escapes.
 const escapedASCII = "\"\\&'+/<=>`\u007f"
 
-// escapedGrowth is by how many bytes text gets longer when every character
-// that a JSON writer may escape is written as \u and four digits, the longest
-// form.
-func escapedGrowth(text string) int {
-	growth := 0
-	for _, character := range text {
-		if character < ' ' || character >= utf8.RuneSelf || strings.ContainsRune(escapedASCII, character) {
-			growth += len(`\u0000`)*utf16.RuneLen(character) - utf8.RuneLen(character)
-		}
+// escapedGrowth is by how many bytes a character gets longer when it is written
+// as \u and four digits, the longest form, if a JSON writer may escape it.
+func escapedGrowth(character rune, length int) (int64, int) {
+	if character < ' ' || character >= utf8.RuneSelf || strings.ContainsRune(escapedASCII, character) {
+		return int64(len(`\u0000`)*utf16.RuneLen(character) - length), length
 	}
-	return growth
+	return 0, length
 }
 
 func (w *walk) value(at string, shape Shape) error {
@@ -249,7 +284,7 @@ func (w *walk) object(at string, token json.Token, field func(name string) Shape
 		}
 		names[name] = true
 		if w.free {
-			w.facts.TextBytes += rewrittenGrowth(name)
+			w.addRewrittenGrowth(name)
 		}
 		place := at
 		if !w.free {
@@ -412,7 +447,7 @@ func (f Free) check(w *walk, at string, token json.Token) error {
 	outer := w.free
 	w.free = true
 	defer func() { w.free = outer }()
-	w.facts.TextBytes += rewrittenGrowth(token)
+	w.addRewrittenGrowth(token)
 	switch token {
 	case json.Delim('{'):
 		_, err := w.object(at, token, func(string) Shape { return f })
@@ -425,7 +460,7 @@ func (f Free) check(w *walk, at string, token json.Token) error {
 }
 
 func (JSONText) check(w *walk, at string, token json.Token) error {
-	w.facts.TextBytes += rewrittenGrowth(token)
+	w.addRewrittenGrowth(token)
 	return Text{}.check(w, at, token)
 }
 

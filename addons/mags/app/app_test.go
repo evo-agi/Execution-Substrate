@@ -47,8 +47,9 @@ const (
 	key      = "sk-ant-api00-stand-in-key-for-tests"
 
 	body   = `{"model":"claude-sonnet-5-5","messages":[],"max_tokens":1000,"stream":true}`
-	answer = `data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","usage":{"input_tokens":100}}}` + "\n\n" +
-		`data: {"type":"message_delta","usage":{"output_tokens":20}}` + "\n\n" + `data: {"type":"message_stop"}` + "\n\n"
+	answer = "event: message_start\n" + `data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","usage":{"input_tokens":100}}}` + "\n\n" +
+		"event: message_delta\n" + `data: {"type":"message_delta","delta":{},"usage":{"output_tokens":20}}` + "\n\n" +
+		"event: message_stop\n" + `data: {"type":"message_stop"}` + "\n\n"
 )
 
 // now is a clock that starts on a day on which the models have a price, so that

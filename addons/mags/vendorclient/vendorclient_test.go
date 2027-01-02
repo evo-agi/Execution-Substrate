@@ -512,7 +512,7 @@ func TestTheLimitsOnTheContractPage(t *testing.T) {
 	const page = ".docs/system_overview/model_access_governance.md"
 	testutil.ContainsAll(t, page, testutil.Read(t, page),
 		"| Time to connect to the vendor, name lookup and TLS handshake included | 10 seconds |",
-		"| Wait for the vendor's first answer | 10 minutes |",
+		"| Wait for the vendor's first answer, from when the request is sent | 10 minutes |",
 		"| Silence within an answer | 5 minutes |",
 		"| Headers of the vendor's answer | 64 KiB |",
 	)

@@ -62,6 +62,15 @@ var priceTable = []modelapi.ModelPrice{
 	),
 }
 
+// mostContextTokens is the longest input that any row has.
+func mostContextTokens() int64 {
+	most := int64(0)
+	for _, row := range priceTable {
+		most = max(most, row.ContextTokens)
+	}
+	return most
+}
+
 // PriceOf implements modelapi.API.
 func (API) PriceOf(model string, now time.Time) (modelapi.ModelPrice, error) {
 	return modelapi.PriceOf(priceTable, model, now)

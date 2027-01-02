@@ -67,9 +67,9 @@ type Request struct {
 type Meter interface {
 	// Write never fails: what the meter cannot read makes the cost unclear.
 	io.Writer
-	// Complete reports whether the answer has come to its end. Nothing after
-	// it changes the reading.
-	Complete() bool
+	// AtEnd reports whether what was written so far is a whole answer. Any
+	// byte more makes its cost unclear.
+	AtEnd() bool
 	// Reading returns what the answer has said so far.
 	Reading() Reading
 }

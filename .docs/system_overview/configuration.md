@@ -25,7 +25,7 @@ A service that asks another service has a group for it under `dependencies`. Its
 
 ES and AGS do not follow a redirect from a service they ask. It counts as an answer with an unexpected status, and nothing is sent to the address it names.
 
-In ARS, EGS, AGS and ES, `http.read_timeout_seconds`, `http.write_timeout_seconds` and `http.shutdown_timeout_seconds` must be at most 3600 (one hour); the service refuses a larger value at startup.
+In ARS, EGS, AGS, ES and MAGS, `http.read_timeout_seconds`, `http.write_timeout_seconds` and `http.shutdown_timeout_seconds` must be at most 3600 (one hour); the service refuses a larger value at startup.
 
 All path values are expected to be explicit local filesystem paths.
 
@@ -1251,6 +1251,20 @@ section 5 of that page.
   and says that it is not ready. While the store is unavailable, MAGS goes on
   with the key that it read last. So also end a key at the vendor.
 - There is no file, variable or command that gives MAGS a key.
+
+### How much memory MAGS needs
+
+Give MAGS 2 GiB of memory for each scope. When the host ends MAGS because the
+memory is used up, each run with a request in progress loses its budget
+([model_access_governance.md](model_access_governance.md#6-spending),
+"Restart").
+
+MAGS holds the body of a request, of up to 8 MiB, until the answer has ended,
+and at most one line of each answer, of up to 2 MiB. One run has at most 8
+requests in progress, and MAGS checks one body of it at a time, so a single run
+takes only a small part of the memory. Measured on Linux with the largest
+bodies, MAGS took 0.2 GiB with the requests of one run, and 1.3 GiB with 8 runs
+on all 64 connections of a scope.
 
 ### How much `state.max_bytes` must allow
 

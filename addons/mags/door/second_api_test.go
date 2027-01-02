@@ -87,10 +87,10 @@ type madeUpMeter struct {
 	model string
 }
 
-func (m *madeUpMeter) Complete() bool { return strings.HasSuffix(m.String(), ".") }
+func (m *madeUpMeter) AtEnd() bool { return strings.HasSuffix(m.String(), ".") }
 
 func (m *madeUpMeter) Reading() modelapi.Reading {
-	reading := modelapi.Reading{VendorModel: m.model, Complete: m.Complete()}
+	reading := modelapi.Reading{VendorModel: m.model, Complete: m.AtEnd()}
 	if _, err := fmt.Sscanf(m.String(), "in %d out %d.", &reading.Tokens.Input, &reading.Tokens.Output); err != nil {
 		reading.Unclear = "the answer names no counts"
 	}
