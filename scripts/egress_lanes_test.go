@@ -51,7 +51,7 @@ try:
         "docker": lambda: tool.docker_problem(L),
         "kernel": lambda: tool.kernel_problem(L),
         "host": lambda: tool.host_problem(L) or tool.together_problem(L, L.with_host),
-        "units": lambda: tool.unit_problem(L),
+        "units": lambda: tool.host_problem(L) or tool.unit_problem(L),
         "network": lambda: tool.network_problem(L, services[0].endpoints[0]),
         "rules.nft": lambda: tool.rules_text(L, services),
         "with-host.nft": lambda: tool.with_host_text(L),
@@ -93,14 +93,14 @@ const egressLanesSettings = `{"schema": {"name": "execution-substrate.egress-lan
 func TestEgressLanesFiles(t *testing.T) {
 	t.Parallel()
 	folder := t.TempDir()
-	resolvers, systemctl := filepath.Join(folder, "resolv.conf"), filepath.Join(folder, "systemctl")
-	writeFile(t, systemctl, []byte("#!/bin/sh\n[ \"$*\" = 'show --property=User es.service' ] && echo User=es-account\n"), 0o700)
+	resolvers, busctl := filepath.Join(folder, "resolv.conf"), filepath.Join(folder, "busctl")
+	writeFile(t, busctl, []byte(egressBusctl), 0o700)
 	writeFile(t, resolvers, []byte("# nameserver 192.0.2.9\nsearch example.com\nnameserver\nnameserver 127.0.0.53\nnameserver 2001:db8::53\n"), 0o600)
 	// The addition to nftables.service has to bring the rules back in the same
 	// step in which each of its three commands empties the tables of the host.
 	for _, name := range []string{"rules.nft", "with-host.nft", "execution-substrate-egress-lanes.service", "execution-substrate-egress-lanes.conf",
 		"execution-substrate-egress-lanes-state.socket", "execution-substrate-egress-lanes-state@.service"} {
-		stdout, stderr, code := egressLanes(t, map[string]any{"resolvers": resolvers, "systemctl": systemctl}, egressLanesSettings, "render", name)
+		stdout, stderr, code := egressLanes(t, map[string]any{"resolvers": resolvers, "busctl": busctl}, egressLanesSettings, "render", name)
 		want, err := os.ReadFile(filepath.Join(executionSubstrateRepoRoot, "testdata/egress_lanes", name))
 		if err != nil {
 			t.Fatal(err)
@@ -114,10 +114,10 @@ func TestEgressLanesFiles(t *testing.T) {
 // Without an account of its own, ES runs as root, and then only root may ask.
 func TestEgressLanesAnswerOnlyTheAccountOfES(t *testing.T) {
 	t.Parallel()
-	systemctl := filepath.Join(t.TempDir(), "systemctl")
-	for shown, want := range map[string]string{"User=es-account": "es-account", "User=": "root", "": "root"} {
-		writeFile(t, systemctl, []byte("#!/bin/sh\necho '"+shown+"'\n"), 0o700)
-		stdout, stderr, code := egressLanes(t, map[string]any{"systemctl": systemctl}, egressLanesSettings, "render", "execution-substrate-egress-lanes-state.socket")
+	busctl := filepath.Join(t.TempDir(), "busctl")
+	for shown, want := range map[string]string{`{"data": [{"User": {"data": "es-account"}}]}`: "es-account", `{"data": [{"User": {"data": ""}}]}`: "root", `{"data": [{}]}`: "root"} {
+		writeFile(t, busctl, []byte("#!/bin/sh\necho '"+shown+"'\n"), 0o700)
+		stdout, stderr, code := egressLanes(t, map[string]any{"busctl": busctl}, egressLanesSettings, "render", "execution-substrate-egress-lanes-state.socket")
 		if code != 0 || !strings.Contains(stdout, "\nSocketUser="+want+"\nSocketMode=0600\n") {
 			t.Errorf("when systemd shows %q: exit %d, %s%s", shown, code, stdout, stderr)
 		}
@@ -268,60 +268,77 @@ func TestEgressLanesKnowWhatTheKernelOpensByItself(t *testing.T) {
 func TestEgressLanesKnowTheFirewallOfTheHost(t *testing.T) {
 	t.Parallel()
 	folder := t.TempDir()
-	unit, systemctl, nft := filepath.Join(folder, "nftables.service"), filepath.Join(folder, "systemctl"), filepath.Join(folder, "nft")
-	places := map[string]any{"systemctl": systemctl, "nft": nft, "with_host": "both.nft"}
+	unit, busctl, nft := filepath.Join(folder, "nftables.service"), filepath.Join(folder, "busctl"), filepath.Join(folder, "nft")
+	places := map[string]any{"busctl": busctl, "nft": nft, "with_host": "both.nft", "unit_dir": folder}
+	writeFile(t, busctl, []byte(egressBusctl), 0o700)
 	ubuntu := strings.ReplaceAll(egressHostUnit, "/usr/sbin/nft", nft)
-	for _, test := range []struct{ name, shown, unit, nft, want string }{
-		{"Ubuntu's", "LoadState=loaded\nFragmentPath=" + unit, ubuntu, "exit 0", ""},
-		{"no such unit", "LoadState=not-found\nFragmentPath=", ubuntu, "exit 1", ""},
-		{"a unit that nobody can start", "LoadState=masked\nFragmentPath=" + unit, "", "exit 1", ""},
-		{"another file of rules", "FragmentPath=" + unit + "\nLoadState=loaded", strings.ReplaceAll(ubuntu, "/etc/nftables.conf", "/etc/sysconfig/nftables.conf"), "exit 0",
+	for _, test := range []struct{ name, unit, nft, want string }{
+		{"Ubuntu's", ubuntu, "exit 0", ""},
+		{"no such unit", "", "exit 1", ""},
+		{"another file of rules", strings.ReplaceAll(ubuntu, "/etc/nftables.conf", "/etc/sysconfig/nftables.conf"), "exit 0",
 			unit + " has other commands than on Ubuntu, which are the only ones this tool can replace; put those back"},
-		{"one more command", "LoadState=loaded\nFragmentPath=" + unit, ubuntu + "ExecStartPost=/bin/true\n", "exit 0",
+		{"one more command", ubuntu + " ExecStartPost=/bin/true\n", "exit 0",
 			unit + " has other commands than on Ubuntu, which are the only ones this tool can replace; put those back"},
-		{"rules that do not load together", "LoadState=loaded\nFragmentPath=" + unit, ubuntu, `[ "$*" = "-c -f both.nft" ] && echo "In file included from both.nft:2:1-9:\na.nft:3:1-2: Error: no" >&2; exit 1`,
+		{"rules that do not load together", ubuntu, `[ "$*" = "-c -f both.nft" ] && echo "In file included from both.nft:2:1-9:\na.nft:3:1-2: Error: no" >&2; exit 1`,
 			"the rules in /etc/nftables.conf and those of the lanes do not load together; repair the file that nft names (a.nft:3:1-2: Error: no)"},
 	} {
-		writeFile(t, unit, []byte(test.unit), 0o600)
-		writeFile(t, systemctl, []byte("#!/bin/sh\ncat <<'E'\n"+test.shown+"\nE\n"), 0o700)
+		_ = os.Remove(unit)
+		if test.unit != "" {
+			writeFile(t, unit, []byte(test.unit), 0o600)
+		}
 		writeFile(t, nft, []byte("#!/bin/sh\n"+test.nft+"\n"), 0o700)
 		if stdout, stderr, code := egressLanes(t, places, egressLanesSettings, "render", "host"); code != 0 || stdout != test.want {
 			t.Errorf("%s: exit %d, %q%s, want %q", test.name, code, stdout, stderr, test.want)
 		}
 	}
+	writeFile(t, unit, []byte(ubuntu), 0o600)
+	writeFile(t, busctl+".shown.nftables.service", []byte(`{"LoadState": "masked"}`), 0o600)
+	want := "systemd has LoadState=\"masked\" for nftables.service in place of \"loaded\"; repair what systemctl status nftables.service names"
+	if stdout, stderr, code := egressLanes(t, places, egressLanesSettings, "render", "host"); code != 0 || stdout != want {
+		t.Errorf("masked: exit %d, %q%s, want %q", code, stdout, stderr, want)
+	}
 }
 
-// Each of these can take the rules of the lanes away at the next start, reload
-// or stop of a unit, also when the command stands before or after the unit's own.
-func TestEgressLanesSeeWhatOthersAddToTheUnits(t *testing.T) {
+// A unit is as this tool leaves it only when nobody else has a file for it, and
+// when systemd has each thing about it as it has to be. Anything else can take
+// the rules of the lanes away at the next start, reload or stop of a unit.
+func TestEgressLanesSeeWhatOthersMakeOfTheUnits(t *testing.T) {
 	t.Parallel()
 	const host, lanes = "nftables.service", "execution-substrate-egress-lanes.service"
+	// The last is a name that the unit for an answer never runs under.
+	const ask, answer, asked = "execution-substrate-egress-lanes-state.socket", "execution-substrate-egress-lanes-state@.service", "execution-substrate-egress-lanes-state@check.service"
 	folder := t.TempDir()
-	systemctl, hostUnit := filepath.Join(folder, "systemctl"), filepath.Join(folder, host)
-	places := map[string]any{"systemctl": systemctl, "unit_dir": folder, "uid": os.Getuid(), "tool": filepath.Join(folder, "tool.py")}
-	writeFile(t, systemctl, []byte(fmt.Sprintf(egressSystemctl, "none", hostUnit)), 0o700)
+	busctl, hostUnit, before := filepath.Join(folder, "busctl"), filepath.Join(folder, host), filepath.Join(folder, "before")
+	places := map[string]any{"busctl": busctl, "unit_dir": folder, "uid": os.Getuid(), "tool": filepath.Join(folder, "tool.py")}
+	writeFile(t, busctl, []byte(egressBusctl), 0o700)
 	tool, err := os.ReadFile(filepath.Join(executionSubstrateRepoRoot, "scripts/internal/egress_lanes.py"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, places["tool"].(string), tool, 0o600)
-	writeFile(t, systemctl+".user", []byte("User=es-account\n"), 0o600)
 	writeFile(t, hostUnit, []byte(egressHostUnit), 0o600)
-	for _, unit := range []string{host, lanes} {
-		if err := os.Mkdir(filepath.Join(folder, unit+".d"), 0o700); err != nil {
+	put := func(path, text string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, path, []byte(text), 0o600)
+	}
+	gone := func(path string) {
+		t.Helper()
+		if err := os.Remove(path); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for file, name := range map[string]string{
-		lanes: lanes, host + ".d/execution-substrate-egress-lanes.conf": "execution-substrate-egress-lanes.conf",
-		"execution-substrate-egress-lanes-state.socket":   "execution-substrate-egress-lanes-state.socket",
-		"execution-substrate-egress-lanes-state@.service": "execution-substrate-egress-lanes-state@.service",
-	} {
+	addition := filepath.Join(folder, host+".d/execution-substrate-egress-lanes.conf")
+	texts := map[string]string{}
+	for file, name := range map[string]string{filepath.Join(folder, lanes): lanes, filepath.Join(folder, ask): ask, filepath.Join(folder, answer): answer, addition: filepath.Base(addition)} {
 		text, stderr, code := egressLanes(t, places, egressLanesSettings, "render", name)
 		if code != 0 {
 			t.Fatalf("%s: %s", name, stderr)
 		}
-		writeFile(t, filepath.Join(folder, file), []byte(text), 0o600)
+		put(file, text)
+		texts[name] = text
 	}
 	said := func(name, want string) {
 		t.Helper()
@@ -329,34 +346,122 @@ func TestEgressLanesSeeWhatOthersAddToTheUnits(t *testing.T) {
 			t.Errorf("%s: exit %d, %q%s, want %q", name, code, stdout, stderr, want)
 		}
 	}
-	said("nothing added", "")
-	shown := systemctl + ".shown"
-	for _, unit := range []string{host, lanes} {
-		other := unit + " runs other commands than this tool gives it; take away what changes them (systemctl cat " + unit + ")"
-		addition := filepath.Join(folder, unit+".d/more.conf")
-		// The last one stands for a kind that a later systemd brings along.
-		for _, kind := range []string{"ExecCondition", "ExecStartPre", "ExecStart", "ExecStartPost", "ExecReload", "ExecReloadPost", "ExecStop", "ExecStopPost", "ExecLater"} {
-			writeFile(t, addition, []byte("[Service]\n"+kind+"=/bin/true\n"), 0o600)
-			said(unit+" with one more "+kind, other)
+	said("nothing changed", "")
+
+	// Files of others, whether systemd has read them or not.
+	for name, unit := range map[string]string{
+		host + ".d/more.conf": host, "service.d/more.conf": host, "before/" + host + ".d/more.conf": host,
+		lanes + ".d/more.conf": lanes, "execution-.service.d/more.conf": lanes, "execution-substrate-.service.d/more.conf": lanes,
+		"execution-substrate-egress-.service.d/more.conf": lanes, "before/" + lanes + ".d/more.conf": lanes, "before/" + lanes: lanes,
+		"socket.d/more.conf": ask, ask + ".d/more.conf": ask, "execution-substrate-egress-lanes-.socket.d/more.conf": ask, "before/" + ask: ask,
+		answer + ".d/more.conf": answer, "execution-substrate-egress-lanes-.service.d/more.conf": answer, "execution-@.service.d/more.conf": answer, "before/" + answer: answer,
+	} {
+		path := filepath.Join(folder, name)
+		put(path, "[Service]\nExecStartPost=/bin/true\n")
+		said("with "+path, path+" changes "+unit+"; delete it")
+		gone(path)
+	}
+	for _, name := range []string{host + ".d/more.conf.old", "timer.d/more.conf", "table-.service.d/more.conf", "execution-@.socket.d/more.conf", "another.service"} {
+		path := filepath.Join(folder, name)
+		put(path, "[Service]\nExecStartPost=/bin/true\n")
+		said("with "+name+", which systemd does not read for the units", "")
+		gone(path)
+	}
+	put(filepath.Join(before, host), egressHostUnit)
+	said("with a newer file of the host's unit", "systemd has FragmentPath=\""+hostUnit+"\" for "+host+" in place of \""+filepath.Join(before, host)+"\"; run systemctl daemon-reload")
+	gone(filepath.Join(before, host))
+
+	// What systemd has.
+	has := func(unit, state, want string) {
+		t.Helper()
+		path := busctl + ".shown." + unit
+		put(path, state)
+		said(unit+" with "+state, want)
+		gone(path)
+	}
+	fault := func(unit, name string, value, wanted any, repair string) string {
+		written := func(value any) string {
+			text, err := json.Marshal(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return strings.ReplaceAll(string(text), `","`, `", "`)
 		}
-		if err := os.Remove(addition); err != nil {
-			t.Fatal(err)
+		return fmt.Sprintf("systemd has %s=%s for %s in place of %s; %s", name, written(value), unit, written(wanted), repair)
+	}
+	const reload, names = "run systemctl daemon-reload", "delete the other names"
+	for unit, file := range map[string]string{host: host, lanes: lanes, ask: ask, asked: answer} {
+		file = filepath.Join(folder, file)
+		additions, status := []string{}, "repair what systemctl status "+unit+" names"
+		if unit == host {
+			additions = []string{addition}
 		}
-		// As systemd 255 shows them.
-		for name, line := range map[string]string{
-			"a path with a space":    "ExecStartPost={ path=/opt/a b/true ; argv[]=/opt/a b/true ; ignore_errors=no ; start_time=[n/a] ; pid=0 }",
-			"a line break in a word": "ExecStartPost={ path=/bin/echo ; argv[]=/bin/echo a\nb ; ignore_errors=no ; start_time=[n/a] ; pid=0 }",
+		for _, load := range []string{"masked", "bad-setting", "error", "not-found"} {
+			has(unit, `{"LoadState": "`+load+`"}`, fault(unit, "LoadState", load, "loaded", status))
+		}
+		has(unit, `{"Names": ["`+unit+`", "other.service"]}`, fault(unit, "Names", []string{unit, "other.service"}, []string{unit}, names))
+		has(unit, `{"FragmentPath": "/other/`+unit+`"}`, fault(unit, "FragmentPath", "/other/"+unit, file, reload))
+		has(unit, `{"DropInPaths": ["/other/more.conf"]}`, fault(unit, "DropInPaths", []string{"/other/more.conf"}, additions, reload))
+		has(unit, `{"NeedDaemonReload": true}`, fault(unit, "NeedDaemonReload", true, false, reload))
+		for _, state := range [][3]string{
+			{"UnitFileState", "disabled", "enabled"}, {"UnitFileState", "enabled-runtime", "enabled"},
+			{"ActiveState", "inactive", "active"}, {"ActiveState", "failed", "active"},
 		} {
-			writeFile(t, shown+"."+unit, []byte(line+"\n"), 0o600)
-			said(unit+" with "+name, other)
-		}
-		writeFile(t, shown+"."+unit, []byte("NeedDaemonReload=yes\n"), 0o600)
-		said(unit+" with an addition that systemd has not read", unit+" has changed since systemd read it; run systemctl daemon-reload")
-		if err := os.Remove(shown + "." + unit); err != nil {
-			t.Fatal(err)
+			want := fault(unit, state[0], state[1], state[2], "run apply")
+			if unit == host || unit == asked { // its owner may do without it, and systemd starts the other for a question
+				want = ""
+			}
+			has(unit, `{"`+state[0]+`": "`+state[1]+`"}`, want)
 		}
 	}
-	said("nothing added again", "")
+	has(ask, `{"Listen": [["Stream", "/run/other.sock"]]}`, fault(ask, "Listen", [][]string{{"Stream", "/run/other.sock"}}, [][]string{{"Stream", "/run/execution-substrate-egress-lanes.sock"}}, reload))
+	has(ask, `{"SocketUser": "bin"}`, fault(ask, "SocketUser", "bin", "es-account", reload))
+	has(ask, `{"SocketMode": 438}`, fault(ask, "SocketMode", 0o666, 0o600, reload))
+	// Several things at once: the first says what to do.
+	has(host, `{"Names": ["a.service"], "DropInPaths": []}`, fault(host, "Names", []string{"a.service"}, []string{host}, names))
+	has(host, `{"NeedDaemonReload": true, "LoadState": "bad-setting"}`, fault(host, "LoadState", "bad-setting", "loaded", "repair what systemctl status "+host+" names"))
+	has(lanes, `{"ActiveState": "inactive", "NeedDaemonReload": true}`, fault(lanes, "NeedDaemonReload", true, false, reload))
+
+	// The commands that systemd has, also when they are not those in the files.
+	// The last kind stands for one that a later systemd brings along.
+	for unit, text := range map[string]string{host: egressHostUnit + texts[filepath.Base(addition)], lanes: texts[lanes], asked: texts[answer]} {
+		start := text[strings.LastIndex(text, "ExecStart="):]
+		start = start[:strings.Index(start, "\n")+1]
+		line, words := strings.TrimSuffix(start, "\n"), strings.TrimPrefix(start, "ExecStart=")
+		changed := map[string]string{
+			"a command less":                         strings.Replace(text, start, "", 1),
+			"another program under the same name":    strings.Replace(text, start, "ExecStart=@/opt/other "+words, 1),
+			"a command whose failure does not count": strings.Replace(text, start, "ExecStart=-"+words, 1),
+			"a command of another kind":              strings.Replace(text, start, "ExecStartPre="+words, 1),
+			"one more word":                          strings.Replace(text, start, line+" true\n", 1),
+			"one more line in the last word":         strings.Replace(text, start, strings.TrimSuffix(line, "'")+"\\nflush ruleset"+line[len(strings.TrimSuffix(line, "'")):]+"\n", 1),
+			"words joined":                           strings.Replace(text, start, regexp.MustCompile(" (-[fI]) ").ReplaceAllString(line, "' $1 '")+"\n", 1),
+		}
+		if unit == host {
+			changed["the words of a command apart"] = strings.Replace(text, start, strings.ReplaceAll(start, "'", ""), 1)
+		}
+		for _, kind := range []string{"ExecCondition", "ExecStartPre", "ExecStart", "ExecStartPost", "ExecReload", "ExecReloadPost", "ExecStop", "ExecStopPost", "ExecLater"} {
+			changed["one more "+kind] = text + kind + "=/bin/true\n"
+		}
+		for name, text := range changed {
+			path := busctl + ".loaded." + unit
+			put(path, text)
+			said(unit+" with "+name, "systemd has other commands for "+unit+" than this tool gives it; "+reload)
+			gone(path)
+		}
+	}
+
+	for _, kind := range []string{"ExecStartPre", "ExecStartPost", "ExecStopPre", "ExecStopPost"} {
+		put(busctl+".loaded."+ask, texts[ask]+kind+"=/bin/true\n")
+		said(ask+" with one more "+kind, "systemd has other commands for "+ask+" than this tool gives it; "+reload)
+	}
+	gone(busctl + ".loaded." + ask)
+
+	// A host without nftables.service.
+	gone(hostUnit)
+	said("no "+host, "")
+	has(host, `{"FragmentPath": "`+hostUnit+`"}`, fault(host, "FragmentPath", hostUnit, "", reload))
+	has(host, `{"ExecStop": [["/bin/true", ["/bin/true"], false]]}`, "systemd has other commands for "+host+" than this tool gives it; "+reload)
 }
 
 // The script that the owner runs finds the tool from any folder, and hands on
@@ -689,36 +794,67 @@ client.close()
 print(got, flush=True)
 `
 
-// egressSystemctl says no to a question for which there is a file, and shows
-// the account of es.service and the commands of a unit as systemd does: all of
-// them, or only the kinds that it is asked for.
+// egressSystemctl restarts the unit of the lanes by loading its rules. A test can
+// put a file beside it that makes the next restart fail.
 const egressSystemctl = `#!/bin/sh
-if [ -e "$0.$1" ]; then exit 3; fi
-case "$1 $2" in
-restart*) exec /usr/sbin/nft -f '%s' ;;
-*FragmentPath*) echo LoadState=loaded; echo FragmentPath='%s' ;;
-*property=User*) cat "$0.user" ;;
-show*)
-	for unit; do :; done
-	folder=$(dirname "$0")
-	echo ExecMainPID=0
-	cat "$0.shown.$unit" 2>/dev/null
-	cat "$folder/$unit" "$folder/$unit.d"/*.conf 2>/dev/null | awk -v asked="$2" '
-		/^Exec/ {
-			kind = $0; sub(/=.*/, "", kind)
-			words = substr($0, length(kind) + 2); gsub("\047", "", words)
-			if (words == "") count[kind] = 0; else command[kind, ++count[kind]] = words
-		}
-		END {
-			for (kind in count) for (i = 1; i <= count[kind]; i++) {
-				if (asked ~ /^--property=/ && !index("," substr(asked, 12) ",", "," kind ",")) continue
-				split(command[kind, i], word, " ")
-				start = "={ path=" word[1] " ; argv[]=" command[kind, i]
-				print kind start " ; ignore_errors=no ; pid=0 }"
-				print kind "Ex" start " ; flags= ; pid=0 }"
-			}
-		}' ;;
+case "$1" in
+restart)
+	if [ -e "$0.fails" ]; then rm "$0.fails"; exit 1; fi
+	rm -f "${0%%/*}/busctl.shown."*
+	exec /usr/sbin/nft -f '%s' ;;
 esac
+`
+
+// egressBusctl answers about a unit as systemd does, from the files beside it. A
+// test can put other answers there, which count until the next restart, and the
+// text that systemd read earlier.
+const egressBusctl = `#!/usr/bin/python3 -I
+import glob, json, os, re, shlex, sys
+
+def say(data):
+    print(json.dumps({"type": "as", "data": data}))
+    sys.exit()
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+me = os.path.abspath(sys.argv[0])
+folder = os.path.dirname(me)
+if sys.argv[1:] == ["--json=short", "get-property", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "UnitPath"]:
+    say([folder + "/before", folder])
+assert sys.argv[1:4] + sys.argv[5:] == ["--json=short", "call", "org.freedesktop.systemd1", "org.freedesktop.DBus.Properties", "GetAll", "s", ""], sys.argv
+before, _, label = sys.argv[4].rpartition("/")
+assert before == "/org/freedesktop/systemd1/unit" and re.fullmatch("[A-Za-z0-9_]+", label), sys.argv
+unit = re.sub("_(..)", lambda c: chr(int(c[1], 16)), label)
+file = folder + "/" + re.sub("@.*[.]", "@.", unit)
+there = os.path.exists(file)
+additions = sorted(glob.glob(file + ".d/*.conf")) if there else []
+state = {
+    "Names": [unit], "LoadState": "loaded" if there else "not-found", "FragmentPath": file if there else "", "DropInPaths": additions,
+    "NeedDaemonReload": False, "UnitFileState": "enabled" if there else "", "ActiveState": "active" if there else "inactive",
+    "ExecMainPID": 7, "ExecSearchPath": [], "User": "es-account" if unit.endswith("es.service") else "",
+}
+for kind in ("Condition", "StartPre", "Start", "StartPost", "Reload", "Stop", "StopPost"):
+    state["Exec" + kind], state["Exec" + kind + "Ex"] = [], []
+loaded = me + ".loaded." + unit
+text = read(loaded) if os.path.exists(loaded) else "".join(map(read, [file, *additions])) if there else ""
+if unit.endswith(".socket"):
+    state["Listen"] = [list(listen) for listen in re.findall("^Listen(Stream)=(.*)", text, re.M)]
+    state["SocketUser"], = re.findall("^SocketUser=(.*)", text, re.M) or [""]
+    state["SocketMode"] = int((re.findall("^SocketMode=(.*)", text, re.M) or ["666"])[0], 8)
+for kind, words in re.findall(r"^(Exec\w+)=(.*)", text, re.M):
+    if not words:
+        state[kind], state[kind + "Ex"] = [], []
+        continue
+    marks, words = re.fullmatch("([-@]*)(.*)", words).groups()
+    words = [word.replace("\\n", "\n") for word in shlex.split(words)]
+    command, fails = [words.pop(0) if "@" in marks else words[0], words], "-" in marks
+    state.setdefault(kind, []).append([*command, fails, 0, 0, 0, 0, 0, 0, 0])
+    state.setdefault(kind + "Ex", []).append([*command, ["ignore-failure"] * fails, 0, 0, 0, 0, 0, 0, 0])
+if os.path.exists(me + ".shown." + unit):
+    state.update(json.loads(read(me + ".shown." + unit)))
+say([{name: {"type": "", "data": value} for name, value in state.items()}])
 `
 
 // What Ubuntu's package nftables brings along.
@@ -839,8 +975,8 @@ func newEgressLab(t *testing.T) *egressLab {
 	// All that the tool needs from it is that the unit loads the rules.
 	systemctl := filepath.Join(folder, "systemctl")
 	hostUnit, hostRules := filepath.Join(folder, "nftables.service"), filepath.Join(folder, "nftables.conf")
-	writeFile(t, systemctl, []byte(fmt.Sprintf(egressSystemctl, l.rules, hostUnit)), 0o700)
-	writeFile(t, systemctl+".user", []byte("User=es-account\n"), 0o600)
+	writeFile(t, systemctl, []byte(fmt.Sprintf(egressSystemctl, l.rules)), 0o700)
+	writeFile(t, filepath.Join(folder, "busctl"), []byte(egressBusctl), 0o700)
 	writeFile(t, hostUnit, []byte(strings.ReplaceAll(egressHostUnit, "/etc/nftables.conf", hostRules)), 0o600)
 	writeFile(t, hostRules, []byte(egressHostRules), 0o600)
 	resolvers := filepath.Join(folder, "resolv.conf")
@@ -849,7 +985,7 @@ func newEgressLab(t *testing.T) *egressLab {
 	writeFile(t, settings, []byte(strings.NewReplacer("10.231.0", l.lanes[0], "10.231.1", l.lanes[2], "10.231.2", l.lanes[1],
 		"8081", "8080", "8082", "8080", "[8445, 8200]", "["+l.local+"]", "[]", "["+l.hostPort+"]").Replace(egressLanesSettings)), 0o600)
 	l.places = map[string]any{
-		"settings": settings, "rules": l.rules, "with_host": filepath.Join(folder, "with-host.nft"), "host_rules": hostRules, "unit_dir": folder, "resolvers": resolvers, "systemctl": systemctl,
+		"settings": settings, "rules": l.rules, "with_host": filepath.Join(folder, "with-host.nft"), "host_rules": hostRules, "unit_dir": folder, "resolvers": resolvers, "systemctl": systemctl, "busctl": filepath.Join(folder, "busctl"),
 		"lock": filepath.Join(folder, "lock"), "tool": filepath.Join(folder, "libexec/egress_lanes.py"), "table": "es_" + l.id, "bridge": fmt.Sprintf("e%x", number%0xffff), "network": l.id + "-",
 	}
 	t.Cleanup(func() {
@@ -1215,12 +1351,9 @@ fcntl.ioctl(socket.socket(), 0x8916, struct.pack("16sH2s4s8x", b"eth0", socket.A
 	}
 	l.places["open"] = true
 	// No network comes up before its rules are there.
-	writeFile(t, l.places["systemctl"].(string)+".restart", nil, 0o600)
+	writeFile(t, l.places["systemctl"].(string)+".fails", nil, 0o600)
 	if stdout, stderr, code := l.tool("apply"); code != 1 || l.hasNetwork(0) {
 		t.Errorf("apply, when the rules do not load: exit %d\n%s%s", code, stdout, stderr)
-	}
-	if err := os.Remove(l.places["systemctl"].(string) + ".restart"); err != nil {
-		t.Fatal(err)
 	}
 	l.apply()
 	l.start()
@@ -1478,8 +1611,9 @@ func (l *egressLab) seesWhatIsWrong() {
 	t.Helper()
 	table, unit := l.places["table"].(string), filepath.Join(l.places["unit_dir"].(string), "execution-substrate-egress-lanes.service")
 	settings, hostRules, tool := l.places["settings"].(string), l.places["host_rules"].(string), l.places["tool"].(string)
-	systemctl := l.places["systemctl"].(string)
+	const lanes, ask, answer = "execution-substrate-egress-lanes.service", "execution-substrate-egress-lanes-state.socket", "execution-substrate-egress-lanes-state@.service"
 	hostUnit, addition := filepath.Join(l.places["unit_dir"].(string), "nftables.service"), filepath.Join(l.places["unit_dir"].(string), "nftables.service.d/more.conf")
+	shown := l.places["busctl"].(string) + ".shown."
 	ubuntu, err := os.ReadFile(hostUnit)
 	if err != nil {
 		t.Fatal(err)
@@ -1500,25 +1634,28 @@ func (l *egressLab) seesWhatIsWrong() {
 		{"no file for the rules of the host and of the lanes", func() { _ = os.Remove(l.places["with_host"].(string)) }, "problem: " + l.places["with_host"].(string) + " is missing\n"},
 		{"no unit", func() { _ = os.Remove(unit) }, "problem: execution-substrate-egress-lanes.service is missing\n"},
 		{"another unit", func() { writeFile(t, unit, []byte("x"), 0o600) }, "problem: execution-substrate-egress-lanes.service differs from what this tool writes\n"},
-		{"the unit is off at the next start", func() { writeFile(t, systemctl+".is-enabled", nil, 0o600) }, "problem: execution-substrate-egress-lanes.service is not enabled\n"},
-		{"the unit has not run", func() { writeFile(t, systemctl+".is-active", nil, 0o600) }, "problem: execution-substrate-egress-lanes.service is not active\n"},
+		{"the unit is off at the next start", func() { writeFile(t, shown+lanes, []byte(`{"UnitFileState": "disabled"}`), 0o600) },
+			"problem: systemd has UnitFileState=\"disabled\" for " + lanes + " in place of \"enabled\"; run apply\n"},
+		{"the unit has not run", func() { writeFile(t, shown+lanes, []byte(`{"ActiveState": "inactive"}`), 0o600) },
+			"problem: systemd has ActiveState=\"inactive\" for " + lanes + " in place of \"active\"; run apply\n"},
 		{"no socket for ES", func() {
-			_ = os.Remove(filepath.Join(l.places["unit_dir"].(string), "execution-substrate-egress-lanes-state.socket"))
+			_ = os.Remove(filepath.Join(l.places["unit_dir"].(string), ask))
 		},
-			"problem: execution-substrate-egress-lanes-state.socket is missing\n"},
-		{"ES has another account now", func() { writeFile(t, systemctl+".user", []byte("User=\n"), 0o600) },
-			"problem: execution-substrate-egress-lanes-state.socket differs from what this tool writes\n"},
+			"problem: " + ask + " is missing\n"},
+		{"the socket is closed", func() { writeFile(t, shown+ask, []byte(`{"ActiveState": "failed"}`), 0o600) },
+			"problem: systemd has ActiveState=\"failed\" for " + ask + " in place of \"active\"; run apply\n"},
+		{"ES has another account now", func() { writeFile(t, shown+"es.service", []byte(`{"User": ""}`), 0o600) },
+			"problem: " + ask + " differs from what this tool writes\n"},
 		{"another program behind the socket", func() {
-			writeFile(t, filepath.Join(l.places["unit_dir"].(string), "execution-substrate-egress-lanes-state@.service"), []byte("x"), 0o600)
-		}, "problem: execution-substrate-egress-lanes-state@.service differs from what this tool writes\n"},
+			writeFile(t, filepath.Join(l.places["unit_dir"].(string), answer), []byte("x"), 0o600)
+		}, "problem: " + answer + " differs from what this tool writes\n"},
 		{"another version of the tool behind the socket", func() { writeFile(t, tool, []byte("x"), 0o600) }, "problem: " + tool + " is another version of this tool\n"},
 		{"everybody can write the tool behind the socket", func() { _ = os.Chmod(tool, 0o666) }, "problem: " + tool + " must belong to root, be no link, and be writable by nobody else\n"},
 		{"nftables does not load the rules again", func() {
 			_ = os.Remove(filepath.Join(l.places["unit_dir"].(string), "nftables.service.d/execution-substrate-egress-lanes.conf"))
 		}, "problem: nftables.service.d/execution-substrate-egress-lanes.conf is missing\n"},
-		{"somebody else changes the commands of nftables", func() {
-			writeFile(t, addition, []byte("[Service]\nExecStart=/bin/true\n"), 0o600)
-		}, "problem: nftables.service runs other commands than this tool gives it; take away what changes them (systemctl cat nftables.service)\n"},
+		{"the host's nftables.service has one more addition", func() { writeFile(t, addition, []byte("[Service]\nExecStart=/bin/true\n"), 0o600) },
+			"problem: " + addition + " changes nftables.service; delete it\n"},
 		{"the host's nftables.service has other commands", func() { writeFile(t, hostUnit, []byte("[Service]\nExecStart=/bin/true\n"), 0o600) },
 			"problem: " + hostUnit + " has other commands than on Ubuntu, which are the only ones this tool can replace; put those back\n"},
 		{"the host's own rules do not load", func() { writeFile(t, hostRules, []byte("flush ruleset\nbroken {\n"), 0o600) },
@@ -1539,7 +1676,7 @@ func (l *egressLab) seesWhatIsWrong() {
 				t.Errorf("apply, when %s: exit %d\n%s%s", test.name, code, stdout, stderr)
 			}
 		}
-		for _, path := range []string{addition, systemctl + ".is-enabled", systemctl + ".is-active"} {
+		for _, path := range []string{addition, shown + "es.service"} {
 			_ = os.Remove(path)
 		}
 		writeFile(t, hostUnit, ubuntu, 0o600)
@@ -1575,15 +1712,13 @@ func (l *egressLab) seesWhatIsWrong() {
 	l.apply()
 
 	// On a host without nftables.service nothing else loads rules.
-	known, err := os.ReadFile(systemctl)
-	if err != nil {
+	if err := os.Remove(hostUnit); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, systemctl, bytes.Replace(known, []byte("LoadState=loaded"), []byte("LoadState=not-found"), 1), 0o700)
 	if stdout, stderr, code := l.tool("check"); code != 0 {
 		t.Errorf("without nftables.service: exit %d\n%s%s", code, stdout, stderr)
 	}
-	writeFile(t, systemctl, known, 0o700)
+	writeFile(t, hostUnit, ubuntu, 0o600)
 
 	// A network that a run uses stays as it is, and so does everything else.
 	writeFile(t, settings, bytes.ReplaceAll(original, []byte(l.lanes[0]+".0/24"), []byte(l.lanes[0]+".0/25")), 0o600)
