@@ -44,6 +44,11 @@ if places.pop("open", False):
 if wrong := places.pop("wrong", None):
     tool.shared_problems = lambda L, services: wrong["every"]
     tool.network_problem = lambda L, endpoint: wrong.get(str(endpoint.address), "")
+# What each part of the check says by itself.
+if (says := places.pop("says", None)) is not None:
+    for part in ("docker", "kernel", "host", "unit", "account", "rules", "together", "network"):
+        setattr(tool, part + "_problem", lambda L, *more, part=part: says.get(part, ""))
+    tool.networks = lambda L, name=None: [{"Name": found} for found in says.get("networks", [])]
 # A host on which nothing is wrong, and that only says what it is told to do.
 if places.pop("calm", False):
     tool.docker_problem = tool.kernel_problem = tool.host_problem = tool.check = lambda L: ""
@@ -743,6 +748,47 @@ func TestEgressLanesAreCheckedAtOnceAndChangedAlone(t *testing.T) {
 		}
 		if _, stderr, code := egressLanes(t, places, "", "check"); code != 1 || stderr != "egress_lanes: another account could hold "+lock+"; delete it once no other run of this tool is going\n" {
 			t.Errorf("a lock with the rights %o: exit %d, %s", mode, code, stderr)
+		}
+	}
+}
+
+// A lane is in place only when each part of the check finds nothing wrong. What a
+// part says after another one that it needs, is not asked while that one fails.
+func TestEgressLanesAreInPlaceWhenEveryPartSaysSo(t *testing.T) {
+	t.Parallel()
+	folder := t.TempDir()
+	settings := filepath.Join(folder, "settings.json")
+	writeFile(t, settings, []byte(egressLanesSettings), 0o600)
+	known := []string{"egress-lane-10.231.0.1", "egress-lane-10.231.1.1", "egress-lane-10.231.2.1"}
+	everything := map[string]any{"networks": append([]string{"egress-lane-10.9.9.1"}, known...)}
+	for _, part := range []string{"docker", "kernel", "host", "unit", "account", "rules", "together", "network"} {
+		everything[part] = part
+	}
+	stray := "the network egress-lane-10.9.9.1 is not in the settings"
+	for _, test := range []struct {
+		name string
+		says map[string]any
+		want []string
+	}{
+		{"nothing", map[string]any{"networks": known}, nil},
+		{"docker", map[string]any{"docker": "docker"}, []string{"docker"}},
+		{"kernel", map[string]any{"kernel": "kernel"}, []string{"kernel"}},
+		{"host", map[string]any{"host": "host"}, []string{"host"}},
+		{"unit", map[string]any{"unit": "unit"}, []string{"unit"}},
+		{"account", map[string]any{"account": "account"}, []string{"account"}},
+		{"rules", map[string]any{"rules": "rules"}, []string{"rules"}},
+		{"together", map[string]any{"together": "together"}, []string{"together"}},
+		{"a network that is not in the settings", map[string]any{"networks": everything["networks"]}, []string{stray}},
+		{"network", map[string]any{"network": "network"}, []string{"network", "network", "network"}},
+		{"everything", everything, []string{"docker", "kernel", "host", "account", "rules", stray, "network", "network", "network"}},
+	} {
+		want, wantCode := "", 0
+		for _, problem := range test.want {
+			want, wantCode = want+"problem: "+problem+"\n", 1
+		}
+		stdout, stderr, code := egressLanes(t, map[string]any{"uid": os.Getuid(), "lock": filepath.Join(folder, "lock"), "settings": settings, "says": test.says}, "", "check")
+		if got := stdout; code != wantCode || wantCode == 1 && got != want || wantCode == 0 && strings.Count(got, "ready: ") != 3 {
+			t.Errorf("%s: exit %d, %s%s, want %d, %s", test.name, code, stdout, stderr, wantCode, want)
 		}
 	}
 }
