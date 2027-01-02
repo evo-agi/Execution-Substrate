@@ -1615,6 +1615,19 @@ def new_tokens(vault: Vault) -> tuple[int, list[str], int]:
     return len(answers) - len(wrapped) + unknown, [token["path"] for token in wrapped], left
 
 
+# What Vault answers to every user of the host, without a login. It holds
+# nothing secret.
+FOR_EVERYBODY = ("identity/oidc/", "sys/decode-token", "sys/internal/", "sys/replication/", "sys/storage/raft/bootstrap/")
+# What gives an answer another token. The answer can come from anywhere.
+MOVES_ANSWERS = ("cubbyhole/", "sys/wrapping/")
+
+
+def says_most(wrapped: list[str]) -> str:
+    """Of the paths whose answers were wrapped, one that says by itself that
+    somebody had a login or a token. Otherwise one that can hide that."""
+    return min(wrapped, key=lambda path: 2 if path.startswith(FOR_EVERYBODY) else 1 if path.startswith(MOVES_ANSWERS) else 0)
+
+
 def strangers(L: Layout, vault: Vault, keys: set[str]) -> list[str]:
     """What Vault holds besides what this script makes and what a new Vault
     2.2 has by itself. keys are the names of the services' signing keys."""
@@ -1629,13 +1642,7 @@ def strangers(L: Layout, vault: Vault, keys: set[str]) -> list[str]:
     ]
     tokens, wrapped, left = new_tokens(vault)
     if wrapped:
-        # Of the paths, name one that says by itself that somebody had a login or
-        # a token. Otherwise one of an answer that was moved to another token: it
-        # can come from anywhere. The last kind every user of the host can have,
-        # and it holds nothing secret.
-        anybody, moved = ("identity/oidc/", "sys/internal/", "sys/replication/"), ("cubbyhole/", "sys/wrapping/")
-        example = min(wrapped, key=lambda path: 2 if path.startswith(anybody) else 1 if path.startswith(moved) else 0)
-        say(f"answers of Vault that were wrapped during this run: {len(wrapped)}, one of them from {example}. Revoked: {len(wrapped) - left}")
+        say(f"answers of Vault that were wrapped during this run: {len(wrapped)}, one of them from {says_most(wrapped)}. Revoked: {len(wrapped) - left}")
     return [*([f"{tokens} new token{'s' if tokens > 1 else ''}"] if tokens else []),
             *([f"{left} wrapped answer{'s' if left > 1 else ''} that Vault did not revoke"] if left else []),
             *(f"{kind} {name.rstrip('/')}" for kind, names, known in found for name in sorted(names) if name not in known)]
@@ -1998,6 +2005,9 @@ def change_secret(L: Layout, terminal: Terminal, name: str, store: bool) -> None
     with root_access(vault, token):
         if value == key:
             raise Failure("this secret is the unseal key of this Vault, so it was not stored: run this again with the secret")
+        # Vault's log can have shown tokens until now. So they end before this
+        # says what it held, also when it then stores nothing.
+        revoke_other_tokens(vault)
         # Before the value is sent: with other settings Vault would write it
         # into the log, or keep the value before it.
         ensure_engines(vault)
@@ -2023,8 +2033,8 @@ def change_secret(L: Layout, terminal: Terminal, name: str, store: bool) -> None
         elif there:
             vault.call("DELETE", f"secrets/metadata/{name}")
             say(f"the secret {name} is deleted")
-        # A service can have had Vault wrap the value from before, and a token
-        # for that outlives the value. A run that was cut off can have left one.
+        # A service can have had Vault wrap the value from before meanwhile, and
+        # a token for that outlives the value.
         revoke_other_tokens(vault)
         if store and there:
             say("the value from before is deleted")

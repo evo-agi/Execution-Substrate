@@ -94,9 +94,12 @@ def cut_off(module):
 
 def pause(module):
     """PAUSE=FUNCTION prints "paused" and waits a second when this function of
-    the tool is called, so that a step can come in there."""
-    name = os.environ.get("PAUSE")
+    the tool is called, so that a step can come in there. FUNCTION can be one of
+    a class of it, as in Vault.make_root_token."""
+    *owners, name = os.environ.get("PAUSE", "").split(".")
     if name:
+        for owner in owners:
+            module = getattr(module, owner)
         work = getattr(module, name)
 
         def after_a_pause(*arguments):
@@ -170,6 +173,9 @@ def child():
             if not termios.tcgetattr(0)[3] & termios.ECHO:
                 print("the terminal no longer shows what is typed")
                 code = 97
+            elif select.select([0], [], [], 0)[0]:
+                print("the next program at the terminal gets what was typed for the tool")
+                code = 96
             sys.stdout.flush()
             sys.stderr.flush()
         os._exit(code)

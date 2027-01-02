@@ -244,11 +244,13 @@ operator are in the runbook
   the key rotation moves them there with `--new-store`.
 - **No root token is kept.** `configure`, `put-secret` and `delete-secret` have
   Vault make one from the unseal key and revoke it at their end. They also
-  revoke every other token that Vault has stored: `configure` at its start, and
-  the other two once they have done their work. When new ones have come since
-  its start, `configure` says so and fails. One kind it revokes too, says so and
-  goes on: every user of the host can have Vault wrap an answer, also without a
-  login, and the token for that opens this one answer and nothing else. Whoever
+  revoke every other token that Vault has stored, at their start: none of those
+  that Vault's log may have shown stays good, also when nothing is stored in
+  the end. The last two do it again once they have done their work. When new
+  ones have come since its start, `configure` says so and fails. One kind it
+  revokes too, says so and goes on: every user of the host can have Vault wrap
+  an answer, also without a login, and the token for that opens this one answer
+  and nothing else. Whoever
   has such a token can move the answer to a new one again and again, so an answer
   can outlast the script. It holds nothing that they could not have read before.
   But whoever has the login of a service can have a secret of it wrapped, so the
