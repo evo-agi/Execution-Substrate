@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"execution-substrate/es/admission/internal/admissionstate"
 	"execution-substrate/es/admission/internal/grantcaller"
 	"execution-substrate/es/admission/internal/reliablesubmit"
+	"execution-substrate/internal/callerauth"
 )
 
 func (s *Service) composeOperationalOriginal(ctx context.Context, delivery privateReplayDelivery, keys operationalOriginalKeys,
@@ -133,16 +135,24 @@ type operationalDomain struct {
 	proof      *operationalHandoffProofHooks
 }
 
+// errOperationalDomainCaller: a domain's caller has no grant caller: the
+// caller is not an identity callerauth accepts as a caller, so its domain
+// could deliver nothing and expire nothing.
+var errOperationalDomainCaller = errors.New("operational domain caller has no grant caller")
+
 func newOperationalDomain(c *reliablesubmit.OperationalCustody, p *operationalProvider, keys operationalOriginalKeys, caller spiffeid.ID) (*operationalDomain, error) {
 	if c == nil || p == nil || caller.String() == "" || !keys.key.validated {
 		return nil, errPrivateReplayUnavailable
 	}
 	// A caller that callerauth would not accept, such as one of another
 	// trust domain or a workload identity, has no grant caller: its domain
-	// could deliver nothing and expire nothing, so it is refused here.
+	// could deliver nothing and expire nothing, so it is refused here with
+	// an error that names the caller and the kind of identity it needs.
 	callerFact, err := newSyntheticCallerFact(caller.String())
 	if err != nil || callerFact.grant.Principal() == "" {
-		return nil, errPrivateReplayUnavailable
+		return nil, fmt.Errorf("%w: caller %q needs a canonical SPIFFE ID in trust domain %s with a path "+
+			"whose first segment is not workload, in any letter case",
+			errOperationalDomainCaller, caller.String(), callerauth.TrustDomain)
 	}
 	stage, err := openQualifiedDirectoryExact(p.realm.staging)
 	if err != nil {

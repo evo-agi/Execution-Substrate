@@ -733,8 +733,9 @@ Cancel path:
     32 MiB aggregate body budgets before creating a checked allocation size
   - preserves PAX local-header and GNU long-name support under the stream
     budget
-  - refuses a path of more than 64 names or a name of more than 255 bytes
-    before the namespace ledger sees it, and stops at the entry that brings
+  - refuses a path of more than 64 names, a name of more than 255 bytes, or a
+    path longer than 4,095 bytes with its mount target before the namespace
+    ledger sees it, and stops at the entry that brings
     all mounts of the request above 4,096 files and folders; the ledger's
     probe says how many of them each entry creates
   - validates entry types and archive-relative paths before transferring file

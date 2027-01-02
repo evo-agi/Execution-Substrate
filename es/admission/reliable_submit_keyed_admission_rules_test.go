@@ -30,6 +30,7 @@ import (
 
 	"execution-substrate/es/admission/internal/admissionstate"
 	"execution-substrate/es/admission/internal/reliablesubmit"
+	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/contracts/evidence/evidencetest"
 )
@@ -628,35 +629,124 @@ func TestOperationalDomainRefusesUnqualifiedConstruction(t *testing.T) {
 	f := makeOperationalFixture(t, "")
 	missingStage := *f.domain.provider
 	missingStage.realm.staging = filepath.Join(t.TempDir(), "missing")
-	wrongOwner := *f.domain.provider
-	wrongOwner.realm.owner.UID++
-	for name, build := range map[string]func() (*operationalDomain, error){
-		"nil custody": func() (*operationalDomain, error) {
-			return newOperationalDomain(nil, f.domain.provider, f.domain.keys, f.domain.caller)
+	wrongOwnerUser := *f.domain.provider
+	wrongOwnerUser.realm.owner.UID++
+	wrongOwnerGroup := *f.domain.provider
+	wrongOwnerGroup.realm.owner.GID++
+	foreignCaller := spiffeid.RequireFromString("spiffe://synthetic.test/ns/other")
+	workloadCaller := spiffeid.RequireFromString("spiffe://execution.internal/workload/other")
+	workloadUpperCaller := spiffeid.RequireFromString("spiffe://execution.internal/Workload/other")
+	noPathCaller := spiffeid.RequireFromString("spiffe://execution.internal")
+	for name, tc := range map[string]struct {
+		build  func() (*operationalDomain, error)
+		caller string
+		want   error
+	}{
+		"nil custody": {
+			build: func() (*operationalDomain, error) {
+				return newOperationalDomain(nil, f.domain.provider, f.domain.keys, f.domain.caller)
+			},
+			want: errPrivateReplayUnavailable,
 		},
-		"nil provider": func() (*operationalDomain, error) {
-			return newOperationalDomain(f.domain.custody, nil, f.domain.keys, f.domain.caller)
+		"nil provider": {
+			build: func() (*operationalDomain, error) {
+				return newOperationalDomain(f.domain.custody, nil, f.domain.keys, f.domain.caller)
+			},
+			want: errPrivateReplayUnavailable,
 		},
-		"empty caller": func() (*operationalDomain, error) {
-			return newOperationalDomain(f.domain.custody, f.domain.provider, f.domain.keys, spiffeid.ID{})
+		"empty caller": {
+			build: func() (*operationalDomain, error) {
+				return newOperationalDomain(f.domain.custody, f.domain.provider, f.domain.keys, spiffeid.ID{})
+			},
+			want: errPrivateReplayUnavailable,
 		},
-		"unvalidated keys": func() (*operationalDomain, error) {
-			return newOperationalDomain(f.domain.custody, f.domain.provider, operationalOriginalKeys{}, f.domain.caller)
+		"unvalidated keys": {
+			build: func() (*operationalDomain, error) {
+				return newOperationalDomain(f.domain.custody, f.domain.provider, operationalOriginalKeys{}, f.domain.caller)
+			},
+			want: errPrivateReplayUnavailable,
 		},
-		"missing staging": func() (*operationalDomain, error) {
-			return newOperationalDomain(f.domain.custody, &missingStage, f.domain.keys, f.domain.caller)
+		"missing staging": {
+			build: func() (*operationalDomain, error) {
+				return newOperationalDomain(f.domain.custody, &missingStage, f.domain.keys, f.domain.caller)
+			},
+			want: errPrivateReplayUnavailable,
 		},
-		"stage parent owner mismatch": func() (*operationalDomain, error) {
-			return newOperationalDomain(f.domain.custody, &wrongOwner, f.domain.keys, f.domain.caller)
+		"stage parent owner user mismatch": {
+			build: func() (*operationalDomain, error) {
+				return newOperationalDomain(f.domain.custody, &wrongOwnerUser, f.domain.keys, f.domain.caller)
+			},
+			want: errPrivateReplayUnavailable,
+		},
+		"stage parent owner group mismatch": {
+			build: func() (*operationalDomain, error) {
+				return newOperationalDomain(f.domain.custody, &wrongOwnerGroup, f.domain.keys, f.domain.caller)
+			},
+			want: errPrivateReplayUnavailable,
+		},
+		"caller of another trust domain": {
+			build: func() (*operationalDomain, error) {
+				return newOperationalDomain(f.domain.custody, f.domain.provider, f.domain.keys, foreignCaller)
+			},
+			caller: foreignCaller.String(),
+			want:   errOperationalDomainCaller,
+		},
+		"caller with a workload identity": {
+			build: func() (*operationalDomain, error) {
+				return newOperationalDomain(f.domain.custody, f.domain.provider, f.domain.keys, workloadCaller)
+			},
+			caller: workloadCaller.String(),
+			want:   errOperationalDomainCaller,
+		},
+		"caller with a workload identity in another letter case": {
+			build: func() (*operationalDomain, error) {
+				return newOperationalDomain(f.domain.custody, f.domain.provider, f.domain.keys, workloadUpperCaller)
+			},
+			caller: workloadUpperCaller.String(),
+			want:   errOperationalDomainCaller,
+		},
+		"caller without a path": {
+			build: func() (*operationalDomain, error) {
+				return newOperationalDomain(f.domain.custody, f.domain.provider, f.domain.keys, noPathCaller)
+			},
+			caller: noPathCaller.String(),
+			want:   errOperationalDomainCaller,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			d, err := build()
+			d, err := tc.build()
 			if d != nil {
 				_ = d.close()
 			}
-			if err != errPrivateReplayUnavailable || d != nil {
-				t.Fatalf("newOperationalDomain with %s: domain=%v err=%v", name, d, err)
+			if err == nil {
+				t.Fatal("newOperationalDomain accepted an unqualified constructor")
+			}
+			t.Logf("newOperationalDomain with %s refused: %v", name, err)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("newOperationalDomain with %s: err=%v, want %v", name, err, tc.want)
+			}
+			other := errPrivateReplayUnavailable
+			if tc.want == errPrivateReplayUnavailable {
+				other = errOperationalDomainCaller
+			}
+			if errors.Is(err, other) {
+				t.Fatalf("newOperationalDomain with %s: err=%v also matches %v", name, err, other)
+			}
+			if d != nil {
+				t.Fatalf("newOperationalDomain with %s returned a domain", name)
+			}
+			if tc.want == errPrivateReplayUnavailable {
+				if err != errPrivateReplayUnavailable {
+					t.Fatalf("newOperationalDomain with %s: err=%v, want %v", name, err, errPrivateReplayUnavailable)
+				}
+				return
+			}
+			want := fmt.Sprintf("operational domain caller has no grant caller: caller %q "+
+				"needs a canonical SPIFFE ID in trust domain %s "+
+				"with a path whose first segment is not workload, in any letter case",
+				tc.caller, callerauth.TrustDomain)
+			if err.Error() != want {
+				t.Fatalf("newOperationalDomain with %s: error=%q, want %q", name, err.Error(), want)
 			}
 		})
 	}

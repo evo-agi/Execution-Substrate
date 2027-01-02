@@ -3,6 +3,7 @@ package admission
 import (
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 
 	esconfig "execution-substrate/es/config"
@@ -59,6 +60,9 @@ func (s *Service) validateRuntimeProfileForPrepare(req PrepareRequest, prepared 
 }
 
 func resolveExecutionRuntimeProfile(cfg esconfig.ExecutionConfig, req PrepareRequest, artifact preparedArtifact) (executionRuntimeProfile, *Error) {
+	if err := validateRuntimeProfileAnnotationKeys(req.Invocation.Annotations); err != nil {
+		return executionRuntimeProfile{}, err
+	}
 	requested := strings.TrimSpace(req.Invocation.Annotations[runtimeProfileAnnotationKey])
 	if requested == "" {
 		return executionRuntimeProfile{
@@ -71,8 +75,50 @@ func resolveExecutionRuntimeProfile(cfg esconfig.ExecutionConfig, req PrepareReq
 	case runtimeProfileAgent:
 		return resolveAgentRuntimeProfile(cfg, req, artifact)
 	default:
-		return executionRuntimeProfile{}, quotingRequestError(codeUnsupportedRuntimeProfile, "unsupported runtime profile", fmt.Sprintf(" %q", requested), "")
+		return executionRuntimeProfile{}, quotingRequestError(http.StatusBadRequest, codeUnsupportedRuntimeProfile, "unsupported runtime profile", fmt.Sprintf(" %q", requested), "")
 	}
+}
+
+// validateRuntimeProfileAnnotationKeys refuses an annotation key that a caller
+// mistook for the runtime profile annotation. It looks at every key before the
+// profile is resolved, whatever the value is and whether or not the right key
+// is also present. With more than one such key it names the first in sorted
+// order, so the answer does not depend on map iteration.
+func validateRuntimeProfileAnnotationKeys(annotations map[string]string) *Error {
+	var lookalikes []string
+	for key := range annotations {
+		if key == runtimeProfileAnnotationKey {
+			continue
+		}
+		if normalizedRuntimeProfileAnnotationKey(key) == runtimeProfileAnnotationKey {
+			lookalikes = append(lookalikes, key)
+		}
+	}
+	if len(lookalikes) == 0 {
+		return nil
+	}
+	sort.Strings(lookalikes)
+	return quotingRequestError(http.StatusBadRequest, codeUnsupportedRuntimeProfile, "annotation", fmt.Sprintf(" %q", lookalikes[0]), fmt.Sprintf(" is not a runtime profile annotation: write it as %q", runtimeProfileAnnotationKey))
+}
+
+// normalizedRuntimeProfileAnnotationKey copies key with ASCII letters A to Z
+// made lower case, spaces and tabs removed wherever they stand, and each '-'
+// written as '_'.
+func normalizedRuntimeProfileAnnotationKey(key string) string {
+	var normalized strings.Builder
+	for i := 0; i < len(key); i++ {
+		ch := key[i]
+		switch {
+		case ch >= 'A' && ch <= 'Z':
+			normalized.WriteByte(ch + ('a' - 'A'))
+		case ch == ' ' || ch == '\t':
+		case ch == '-':
+			normalized.WriteByte('_')
+		default:
+			normalized.WriteByte(ch)
+		}
+	}
+	return normalized.String()
 }
 
 func resolveAgentRuntimeProfile(cfg esconfig.ExecutionConfig, req PrepareRequest, artifact preparedArtifact) (executionRuntimeProfile, *Error) {

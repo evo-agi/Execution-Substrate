@@ -86,10 +86,16 @@ func TestNormalizeArchiveEntryNameEnforcesRelativeCleanPaths(t *testing.T) {
 		{"empty", "", "empty path"}, {"whitespace", " \t\n", "empty path"}, {"absolute", "/etc/passwd", "absolute paths"},
 		{"dot", ".", "path traversal"}, {"dot dot", "..", "path traversal"}, {"parent", "../escape", "path traversal"}, {"nested parent", "a/../../b", "path traversal"},
 	} {
-		got, err := normalizeArchiveEntryName(test.input)
+		got, err := normalizeArchiveEntryName(test.input, "/execution/mounts/a")
 		if err == nil || !strings.Contains(err.Error(), test.wantError) {
 			t.Fatalf("%s: normalize %q = %q, %v; want error containing %q", test.name, test.input, got, err, test.wantError)
 		}
+	}
+	if got, err := normalizeArchiveEntryName("./a//b", "/execution/mounts/a"); err != nil || got != "a/b" {
+		t.Fatalf("normalize a cleaned path = %q, %v; want %q", got, err, "a/b")
+	}
+	if got, err := normalizeArchiveEntryName("a//b", "/execution/mounts/a"); err != nil || got != "a/b" {
+		t.Fatalf("normalize a cleaned path with target = %q, %v; want %q", got, err, "a/b")
 	}
 }
 
@@ -113,7 +119,7 @@ func TestRuntimeMountArchiveValidatesThenMaterializesWithinLimits(t *testing.T) 
 		runtimeMountArchiveEntry{name: "config/settings.env", body: []byte("KEY=value\n"), typeflag: tar.TypeReg, mode: 0o644},
 	)
 
-	validated, extractedBytes, err := validateRuntimeMountArchive(archiveBytes, maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
+	validated, extractedBytes, err := validateRuntimeMountArchive(archiveBytes, "/execution/mounts/a", maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
 	if err != nil {
 		t.Fatal("validate runtime mount archive failed")
 	}
@@ -168,7 +174,7 @@ func TestRuntimeMountMaterializationUsesWorkloadReadableModesOnlyWithinClaimedRo
 		runtimeMountArchiveEntry{name: "config/nested/tool", typeflag: tar.TypeReg, mode: 0o6751, body: []byte("#!/bin/sh\nexit 0\n")},
 		runtimeMountArchiveEntry{name: "config/group-only", typeflag: tar.TypeReg, mode: 0o010, body: []byte("GROUP")},
 	)
-	archive, _, err := validateRuntimeMountArchive(archiveBytes, maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
+	archive, _, err := validateRuntimeMountArchive(archiveBytes, "/execution/mounts/a", maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
 	if err != nil {
 		t.Fatalf("validate mount archive: %v", err)
 	}
@@ -237,7 +243,12 @@ func TestResolvedPlanCustodyRepairMountNamesPreserveValidatedComponents(t *testi
 				runtimeMountArchiveEntry{name: "dir /a", body: []byte("space"), typeflag: tar.TypeReg, mode: 0o644},
 				runtimeMountArchiveEntry{name: "dir/a", body: []byte("plain"), typeflag: tar.TypeReg, mode: 0o644},
 			)
-			validated, _, err := validateRuntimeMountArchive(mustRuntimeMountArchiveBytes(t, entries...), maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
+			validated, _, err := validateRuntimeMountArchive(
+				mustRuntimeMountArchiveBytes(t, entries...),
+				"/execution/mounts/a",
+				maxRuntimeMountBytes,
+				maxRuntimeMountTotalBytes,
+			)
 			if err != nil {
 				t.Fatalf("validate distinct archive names: %v", err)
 			}
@@ -289,7 +300,7 @@ func TestRuntimeMountArchiveRejectsPathTraversalAndSymlinksBeforeMaterialization
 	for _, tc := range testCases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := validateRuntimeMountArchive(tc.archive, maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
+			_, _, err := validateRuntimeMountArchive(tc.archive, "/execution/mounts/a", maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
 			if err == nil {
 				t.Fatalf("expected archive extraction to fail for %s", tc.name)
 			}
@@ -320,7 +331,13 @@ func TestRuntimeMountArchiveRejectsUnsupportedEntriesAndMalformedStreams(t *test
 		{"invalid gzip", []byte("not a gzip stream"), "valid tar.gz archive"},
 		{"truncated file body", truncated, "file extraction failed"},
 	} {
-		if _, _, err := validateRuntimeMountArchive(test.archive, maxRuntimeMountBytes, maxRuntimeMountTotalBytes); err == nil || !strings.Contains(err.Error(), test.wantError) {
+		_, _, err := validateRuntimeMountArchive(
+			test.archive,
+			"/execution/mounts/a",
+			maxRuntimeMountBytes,
+			maxRuntimeMountTotalBytes,
+		)
+		if err == nil || !strings.Contains(err.Error(), test.wantError) {
 			t.Fatalf("%s: archive err=%v, want containing %q", test.name, err, test.wantError)
 		}
 	}
@@ -338,11 +355,19 @@ func TestRuntimeMountArchiveEntrySizeBoundsAndStreamCutInBody(t *testing.T) {
 	}
 	archive := mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "file", typeflag: tar.TypeReg, mode: 0o644, body: bytes.Repeat([]byte("x"), 100)})
 	for _, totalLimit := range []int64{maxRuntimeMountTotalStreamBytes, 515} {
-		if _, _, _, err := validateRuntimeMountArchiveWithinBudgets(archive, maxRuntimeMountBytes, maxRuntimeMountTotalBytes, 515, totalLimit, maxRuntimeMountEntries, nil); err == nil || err.Error() != "mount payload exceeds the per-mount decompressed-stream size limit" {
+		_, _, _, err := validateRuntimeMountArchiveWithinBudgets(
+			archive, "/execution/mounts/a", maxRuntimeMountBytes, maxRuntimeMountTotalBytes,
+			515, totalLimit, maxRuntimeMountEntries, nil,
+		)
+		if err == nil || err.Error() != "mount payload exceeds the per-mount decompressed-stream size limit" {
 			t.Fatalf("stream cut (total %d) result = %v, want per-mount stream limit", totalLimit, err)
 		}
 	}
-	if _, _, _, err := validateRuntimeMountArchiveWithinBudgets(gzipRuntimeMountBytes(t, nil), maxRuntimeMountBytes, maxRuntimeMountTotalBytes, maxRuntimeMountStreamBytes, 0, maxRuntimeMountEntries, nil); err == nil || err.Error() != "mount payload streams exceed the total decompressed-stream size limit" {
+	_, _, _, err := validateRuntimeMountArchiveWithinBudgets(
+		gzipRuntimeMountBytes(t, nil), "/execution/mounts/a", maxRuntimeMountBytes,
+		maxRuntimeMountTotalBytes, maxRuntimeMountStreamBytes, 0, maxRuntimeMountEntries, nil,
+	)
+	if err == nil || err.Error() != "mount payload streams exceed the total decompressed-stream size limit" {
 		t.Fatalf("zero remaining stream budget result = %v, want total stream limit", err)
 	}
 }
@@ -496,7 +521,7 @@ func TestResolveRuntimeMountCompressedBudgetBoundaries(t *testing.T) {
 func TestRuntimeMountArchiveMaterializerDoesNotReparseCompressedBytes(t *testing.T) {
 	validated, _, err := validateRuntimeMountArchive(mustRuntimeMountArchiveBytes(t,
 		runtimeMountArchiveEntry{name: "settings.env", body: []byte("KEY=value\n"), typeflag: tar.TypeReg, mode: 0o644},
-	), maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
+	), "/execution/mounts/a", maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
 	if err != nil {
 		t.Fatal("validate runtime mount archive failed")
 	}
@@ -521,7 +546,7 @@ func TestRuntimeMountArchiveMaterializerDoesNotReparseCompressedBytes(t *testing
 
 func TestRuntimeMountArchiveRejectsDeclaredSizeBeforeContentAllocation(t *testing.T) {
 	archive := mustRuntimeMountArchiveWithDeclaredSize(t, maxRuntimeMountBytes+1)
-	_, _, err := validateRuntimeMountArchive(archive, maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
+	_, _, err := validateRuntimeMountArchive(archive, "/execution/mounts/a", maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
 	if err == nil || err.Error() != "mount payload exceeds the per-mount size limit" {
 		t.Fatal("declared mount size was not refused by the remaining budget before content copy")
 	}
@@ -533,7 +558,7 @@ func TestRuntimeMountArchiveAggregateBodyEqualityAllowsOnlyZeroBodyEntries(t *te
 		runtimeMountArchiveEntry{name: "directory/empty", typeflag: tar.TypeReg, mode: 0o600},
 	)
 	archive, extracted, _, err := validateRuntimeMountArchiveWithinBudgets(
-		zeroBodyArchive,
+		zeroBodyArchive, "/execution/mounts/a",
 		maxRuntimeMountBytes,
 		0,
 		maxRuntimeMountStreamBytes,
@@ -549,7 +574,7 @@ func TestRuntimeMountArchiveAggregateBodyEqualityAllowsOnlyZeroBodyEntries(t *te
 		runtimeMountArchiveEntry{name: "positive", body: []byte("x"), typeflag: tar.TypeReg, mode: 0o600},
 	)
 	if _, _, _, err := validateRuntimeMountArchiveWithinBudgets(
-		positiveBodyArchive,
+		positiveBodyArchive, "/execution/mounts/a",
 		maxRuntimeMountBytes,
 		0,
 		maxRuntimeMountStreamBytes,
@@ -566,7 +591,10 @@ func TestRuntimeMountArchiveRejectsFileAfterImplicitParentDirectoryBeforeFreeze(
 		runtimeMountArchiveEntry{name: "config/settings.env", body: []byte("KEY=value\n"), typeflag: tar.TypeReg, mode: 0o644},
 		runtimeMountArchiveEntry{name: "config", body: []byte("not-a-directory"), typeflag: tar.TypeReg, mode: 0o644},
 	)
-	if _, _, err := validateRuntimeMountArchive(archive, maxRuntimeMountBytes, maxRuntimeMountTotalBytes); err == nil || err.Error() != "mount payload file creation failed" {
+	_, _, err := validateRuntimeMountArchive(
+		archive, "/execution/mounts/a", maxRuntimeMountBytes, maxRuntimeMountTotalBytes,
+	)
+	if err == nil || err.Error() != "mount payload file creation failed" {
 		t.Fatal("archive namespace collision was not rejected during pre-freeze validation")
 	}
 }
@@ -581,12 +609,13 @@ func TestRuntimeMountArchiveWholeStreamBudgetCountsPAXGNUAndTrailingBytesAtEqual
 	}
 	for _, format := range formats {
 		t.Run(format.name, func(t *testing.T) {
-			longName := strings.Repeat(strings.Repeat("s", 80)+"/", 63) + "material.txt"
+			longName := strings.Repeat(strings.Repeat("s", 60)+"/", 63) + "material.txt"
 			archiveBytes := mustRuntimeMountArchiveWithFormatAndTrailingBytes(t, format.format, longName, []byte("body"), []byte("governed-trailing-bytes"))
 			streamBytes := decompressedRuntimeMountArchiveBytes(t, archiveBytes)
 
 			archive, extracted, consumed, err := validateRuntimeMountArchiveWithinBudgets(
 				archiveBytes,
+				"/execution/mounts/a",
 				maxRuntimeMountBytes,
 				maxRuntimeMountTotalBytes,
 				int64(len(streamBytes)),
@@ -602,6 +631,7 @@ func TestRuntimeMountArchiveWholeStreamBudgetCountsPAXGNUAndTrailingBytesAtEqual
 			}
 			if _, _, _, err := validateRuntimeMountArchiveWithinBudgets(
 				archiveBytes,
+				"/execution/mounts/a",
 				maxRuntimeMountBytes,
 				maxRuntimeMountTotalBytes,
 				int64(len(streamBytes))-1,
@@ -613,6 +643,7 @@ func TestRuntimeMountArchiveWholeStreamBudgetCountsPAXGNUAndTrailingBytesAtEqual
 			}
 			if _, _, _, err := validateRuntimeMountArchiveWithinBudgets(
 				archiveBytes,
+				"/execution/mounts/a",
 				maxRuntimeMountBytes,
 				maxRuntimeMountTotalBytes,
 				int64(len(streamBytes))+1,
@@ -735,7 +766,7 @@ func TestRuntimeMountArchiveCompressedRadixPreservesNamespaceSemantics(t *testin
 			archiveBytes := mustRuntimeMountArchiveBytes(t, testCase.entries...)
 			work := &mountArchiveRadixWork{}
 			archive, _, _, err := validateRuntimeMountArchiveWithinBudgets(
-				archiveBytes,
+				archiveBytes, "/execution/mounts/a",
 				maxRuntimeMountBytes,
 				maxRuntimeMountTotalBytes,
 				maxRuntimeMountStreamBytes,
@@ -770,7 +801,7 @@ func TestRuntimeMountArchiveCompressedRadixMaximumFlatWorkIsLinear(t *testing.T)
 	}
 	work := &mountArchiveRadixWork{}
 	archive, extracted, consumed, err := validateRuntimeMountArchiveWithinBudgets(
-		gzipRuntimeMountBytes(t, exactStream),
+		gzipRuntimeMountBytes(t, exactStream), "/execution/mounts/a",
 		maxRuntimeMountBytes,
 		maxRuntimeMountTotalBytes,
 		maxRuntimeMountStreamBytes,
@@ -795,7 +826,7 @@ func TestRuntimeMountArchiveCompressedRadixMaximumFlatWorkIsLinear(t *testing.T)
 	}
 	footerWork := &mountArchiveRadixWork{}
 	footerArchive, _, _, err := validateRuntimeMountArchiveWithinBudgets(
-		gzipRuntimeMountBytes(t, footerStream),
+		gzipRuntimeMountBytes(t, footerStream), "/execution/mounts/a",
 		maxRuntimeMountBytes,
 		maxRuntimeMountTotalBytes,
 		maxRuntimeMountStreamBytes,
@@ -810,7 +841,7 @@ func TestRuntimeMountArchiveCompressedRadixMaximumFlatWorkIsLinear(t *testing.T)
 	plusOneWork := &mountArchiveRadixWork{}
 	plusOne := append(append([]byte(nil), exactStream...), 1)
 	if _, _, _, err := validateRuntimeMountArchiveWithinBudgets(
-		gzipRuntimeMountBytes(t, plusOne),
+		gzipRuntimeMountBytes(t, plusOne), "/execution/mounts/a",
 		maxRuntimeMountBytes,
 		maxRuntimeMountTotalBytes,
 		maxRuntimeMountStreamBytes,
@@ -826,9 +857,11 @@ func TestRuntimeMountArchiveCompressedRadixMaximumFlatWorkIsLinear(t *testing.T)
 }
 
 func TestRuntimeMountArchiveCompressedRadixDeepPAXGNUUsesEntryBoundedState(t *testing.T) {
-	// The longest path ES admits: 64 names of 255 bytes.
-	deepName := strings.Repeat(strings.Repeat("d", 255)+"/", 63) + strings.Repeat("z", 255)
-	if len(deepName) != 16383 {
+	// The longest path ES admits below the shortest mount target: 64 names
+	// whose bytes fit the combined path limit.
+	const targetPath = "/execution/mounts/a"
+	deepName := strings.Repeat(strings.Repeat("d", 60)+"/", 63) + strings.Repeat("z", 232)
+	if len(targetPath)+1+len(deepName) != 4095 {
 		t.Fatalf("deep fixture length is %d", len(deepName))
 	}
 	// Five hundred thousand folders: what a tar header can name, and ES refuses
@@ -844,7 +877,10 @@ func TestRuntimeMountArchiveCompressedRadixDeepPAXGNUUsesEntryBoundedState(t *te
 		t.Run(format.name, func(t *testing.T) {
 			archiveBytes := mustRuntimeMountArchiveWithFormatAndTrailingBytes(t, format.format, deepName, nil, nil)
 			work := &mountArchiveRadixWork{}
-			archive, _, _, err := validateRuntimeMountArchiveWithinBudgets(archiveBytes, maxRuntimeMountBytes, maxRuntimeMountTotalBytes, maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes, maxRuntimeMountEntries, work)
+			archive, _, _, err := validateRuntimeMountArchiveWithinBudgets(
+				archiveBytes, targetPath, maxRuntimeMountBytes, maxRuntimeMountTotalBytes,
+				maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes, maxRuntimeMountEntries, work,
+			)
 			if err != nil {
 				t.Fatalf("reachable deep archive rejected: %v", err)
 			}
@@ -857,7 +893,11 @@ func TestRuntimeMountArchiveCompressedRadixDeepPAXGNUUsesEntryBoundedState(t *te
 
 			refusedWork := &mountArchiveRadixWork{}
 			refused := mustRuntimeMountArchiveWithFormatAndTrailingBytes(t, format.format, tooDeepName, nil, nil)
-			if _, _, _, err := validateRuntimeMountArchiveWithinBudgets(refused, maxRuntimeMountBytes, maxRuntimeMountTotalBytes, maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes, maxRuntimeMountEntries, refusedWork); err == nil || err.Error() != mountPathTooDeepText {
+			_, _, _, err = validateRuntimeMountArchiveWithinBudgets(
+				refused, targetPath, maxRuntimeMountBytes, maxRuntimeMountTotalBytes,
+				maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes, maxRuntimeMountEntries, refusedWork,
+			)
+			if err == nil || err.Error() != mountPathTooDeepText {
 				t.Fatalf("path of 500001 names: got %v, want %q", err, mountPathTooDeepText)
 			}
 			if *refusedWork != (mountArchiveRadixWork{}) {
@@ -873,7 +913,11 @@ func TestRuntimeMountArchiveCompressedRadixDeepPAXGNUUsesEntryBoundedState(t *te
 			t.Fatalf("PAX special record size is %d", got)
 		}
 		work := &mountArchiveRadixWork{}
-		if _, _, _, err := validateRuntimeMountArchiveWithinBudgets(archiveBytes, maxRuntimeMountBytes, maxRuntimeMountTotalBytes, maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes, maxRuntimeMountEntries, work); err == nil || err.Error() != mountNameTooLongText {
+		_, _, _, err := validateRuntimeMountArchiveWithinBudgets(
+			archiveBytes, "/execution/mounts/a", maxRuntimeMountBytes, maxRuntimeMountTotalBytes,
+			maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes, maxRuntimeMountEntries, work,
+		)
+		if err == nil || err.Error() != mountNameTooLongText {
 			t.Fatalf("the longest name a PAX header carries: got %v, want %q", err, mountNameTooLongText)
 		}
 		if *work != (mountArchiveRadixWork{}) {
@@ -884,7 +928,12 @@ func TestRuntimeMountArchiveCompressedRadixDeepPAXGNUUsesEntryBoundedState(t *te
 		}
 		readerWork := &mountArchiveRadixWork{}
 		manual := append(runtimeMountRawSpecialHeader("PaxHeaders.0/plus-one", tar.TypeXHeader, 1048577), bytes.Repeat([]byte{'x'}, 1048577)...)
-		if _, _, _, err := validateRuntimeMountArchiveWithinBudgets(gzipRuntimeMountBytes(t, manual), maxRuntimeMountBytes, maxRuntimeMountTotalBytes, maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes, maxRuntimeMountEntries, readerWork); err == nil || err.Error() != "mount payload archive could not be read" {
+		_, _, _, err = validateRuntimeMountArchiveWithinBudgets(
+			gzipRuntimeMountBytes(t, manual), "/execution/mounts/a", maxRuntimeMountBytes,
+			maxRuntimeMountTotalBytes, maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes,
+			maxRuntimeMountEntries, readerWork,
+		)
+		if err == nil || err.Error() != "mount payload archive could not be read" {
 			t.Fatalf("oversized PAX reader record was not refused: %v", err)
 		}
 		if readerWork.ProbeCount != 0 || readerWork.CommitCount != 0 {
@@ -899,7 +948,11 @@ func TestRuntimeMountArchiveCompressedRadixDeepPAXGNUUsesEntryBoundedState(t *te
 			t.Fatalf("GNU long-name body size is %d", got)
 		}
 		work := &mountArchiveRadixWork{}
-		if _, _, _, err := validateRuntimeMountArchiveWithinBudgets(archiveBytes, maxRuntimeMountBytes, maxRuntimeMountTotalBytes, maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes, maxRuntimeMountEntries, work); err == nil || err.Error() != mountNameTooLongText {
+		_, _, _, err := validateRuntimeMountArchiveWithinBudgets(
+			archiveBytes, "/execution/mounts/a", maxRuntimeMountBytes, maxRuntimeMountTotalBytes,
+			maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes, maxRuntimeMountEntries, work,
+		)
+		if err == nil || err.Error() != mountNameTooLongText {
 			t.Fatalf("the longest name a GNU header carries: got %v, want %q", err, mountNameTooLongText)
 		}
 		if *work != (mountArchiveRadixWork{}) {
@@ -907,7 +960,11 @@ func TestRuntimeMountArchiveCompressedRadixDeepPAXGNUUsesEntryBoundedState(t *te
 		}
 		plusOne := mustRuntimeMountArchiveWithFormatAndTrailingBytes(t, tar.FormatGNU, exactName+"g", nil, nil)
 		readerWork := &mountArchiveRadixWork{}
-		if _, _, _, err := validateRuntimeMountArchiveWithinBudgets(plusOne, maxRuntimeMountBytes, maxRuntimeMountTotalBytes, maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes, maxRuntimeMountEntries, readerWork); err == nil || err.Error() != "mount payload archive could not be read" {
+		_, _, _, err = validateRuntimeMountArchiveWithinBudgets(
+			plusOne, "/execution/mounts/a", maxRuntimeMountBytes, maxRuntimeMountTotalBytes,
+			maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes, maxRuntimeMountEntries, readerWork,
+		)
+		if err == nil || err.Error() != "mount payload archive could not be read" {
 			t.Fatalf("oversized GNU reader record was not refused: %v", err)
 		}
 		if readerWork.ProbeCount != 0 || readerWork.CommitCount != 0 {
@@ -918,9 +975,10 @@ func TestRuntimeMountArchiveCompressedRadixDeepPAXGNUUsesEntryBoundedState(t *te
 
 func TestRuntimeMountArchiveCompressedRadixSharedPrefixWorkIsLinear(t *testing.T) {
 	// The longest folder path below which ES admits a file.
-	prefix := strings.Repeat(strings.Repeat("q", 255)+"/", 62) + strings.Repeat("r", 255)
+	const targetPath = "/execution/mounts/a"
+	prefix := strings.Repeat(strings.Repeat("q", 60)+"/", 62) + strings.Repeat("r", 255)
 	names := []string{prefix + "/left", prefix + "/right"}
-	if len(prefix) != 16127 || len(names[0]) != 16132 || len(names[1]) != 16133 {
+	if len(prefix) != 4037 || len(names[0]) != 4042 || len(names[1]) != 4043 {
 		t.Fatal("shared-prefix fixture has the wrong shape")
 	}
 	for _, format := range []struct {
@@ -933,7 +991,10 @@ func TestRuntimeMountArchiveCompressedRadixSharedPrefixWorkIsLinear(t *testing.T
 		t.Run(format.name, func(t *testing.T) {
 			archiveBytes := mustRuntimeMountArchiveNamesWithFormat(t, format.format, names)
 			work := &mountArchiveRadixWork{}
-			archive, _, _, err := validateRuntimeMountArchiveWithinBudgets(archiveBytes, maxRuntimeMountBytes, maxRuntimeMountTotalBytes, maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes, maxRuntimeMountEntries, work)
+			archive, _, _, err := validateRuntimeMountArchiveWithinBudgets(
+				archiveBytes, targetPath, maxRuntimeMountBytes, maxRuntimeMountTotalBytes,
+				maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes, maxRuntimeMountEntries, work,
+			)
 			if err != nil {
 				t.Fatalf("reachable shared-prefix archive rejected: %v", err)
 			}
@@ -951,7 +1012,10 @@ func TestRuntimeMountArchiveCompressedRadixSharedPrefixWorkIsLinear(t *testing.T
 func TestRuntimeMountArchiveRejectsDirectoryBody(t *testing.T) {
 	body := []byte("directory-body")
 	archive := mustRuntimeMountDirectoryBodyArchive(t, body)
-	if _, _, err := validateRuntimeMountArchive(archive, maxRuntimeMountBytes, maxRuntimeMountTotalBytes); err == nil || err.Error() != "mount payload archive could not be read" {
+	_, _, err := validateRuntimeMountArchive(
+		archive, "/execution/mounts/a", maxRuntimeMountBytes, maxRuntimeMountTotalBytes,
+	)
+	if err == nil || err.Error() != "mount payload archive could not be read" {
 		t.Fatalf("expected directory body refusal, got %v", err)
 	}
 }
@@ -971,7 +1035,7 @@ func TestRuntimeMountArchiveRejectsDamagedGzipTrailer(t *testing.T) {
 		{"last four bytes cut off", truncated},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, _, err := validateRuntimeMountArchive(test.archive, maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
+			_, _, err := validateRuntimeMountArchive(test.archive, "/execution/mounts/a", maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
 			if err == nil || err.Error() != "mount payload archive could not be read" {
 				t.Fatalf("%s: validateRuntimeMountArchive = %v, want %q", test.name, err, "mount payload archive could not be read")
 			}
@@ -1013,7 +1077,10 @@ func TestRuntimeMountArchiveRejectsTruncatedPAXExtensionRecord(t *testing.T) {
 	}
 	truncatedStream := stream[:700]
 	truncated := gzipRuntimeMountBytes(t, truncatedStream)
-	if _, _, err := validateRuntimeMountArchive(truncated, maxRuntimeMountBytes, maxRuntimeMountTotalBytes); err == nil || err.Error() != "mount payload archive could not be read" {
+	_, _, err := validateRuntimeMountArchive(
+		truncated, "/execution/mounts/a", maxRuntimeMountBytes, maxRuntimeMountTotalBytes,
+	)
+	if err == nil || err.Error() != "mount payload archive could not be read" {
 		t.Fatalf("expected truncated PAX extension refusal, got %v", err)
 	}
 }

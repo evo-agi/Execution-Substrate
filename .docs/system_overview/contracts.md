@@ -952,6 +952,7 @@ Current runtime-profile annotation:
   - omitted or empty: the default, `static-script/default`
   - `agent/v1`: opt in to the agent runtime profile
   - any other value: refused as `unsupported_runtime_profile`
+- a key other than `execution_substrate.runtime_profile` that becomes it after ASCII letters A to Z are folded to lower case, spaces and tabs are removed and each `-` is replaced by `_`: refused as `400 unsupported_runtime_profile` before any run ID exists, whatever its value and even when the right key is present, with the first such key in sorted order and the right key in the message
 
 Current lifecycle lookup policy:
 
@@ -1133,7 +1134,7 @@ Current successful response shapes:
   - at a target path the artifact declares in its signed `mount_targets`; an artifact that declares none admits no caller mount
 - Caller environment keys are limited to portable names that the artifact declares in its signed `environment_variables` and that ES does not reserve; an empty list admits none (`.docs/execution_lifecycle/contracts.md`, section 5).
 - Each runtime mount artifact is revalidated through ARS and runtime-trust enforcement before staging.
-- All mounts of a request together hold at most 4,096 files and folders, and a path in a mount archive has at most 64 names of at most 255 bytes (`.docs/execution_lifecycle/contracts.md`, "Tranche A resource and filesystem custody contract").
+- All mounts of a request together hold at most 4,096 files and folders, and a path in a mount archive has at most 64 names of at most 255 bytes, or 4,095 bytes with its mount target (`.docs/execution_lifecycle/contracts.md`, "Tranche A resource and filesystem custody contract").
 - Once ES exclusively creates `execution.staging_root_dir/<run_id>/`, every
   post-claim outcome retains that visible root: failed or partial Submit,
   ambiguous or accepted registration, terminal success or failure,

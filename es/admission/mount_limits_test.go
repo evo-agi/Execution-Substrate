@@ -37,6 +37,80 @@ func numberedMountFiles(count int) []runtimeMountArchiveEntry {
 	return entries
 }
 
+func mountEntryPathTooLongMessage(cleaned string) string {
+	shown := cleaned
+	if len(shown) > 64 {
+		shown = strings.ToValidUTF8(shown[:64], "") + "..."
+	}
+	return fmt.Sprintf(
+		"mount payload archive entry %q together with its mount target is longer than 4095 bytes: "+
+			"shorten the path or publish the artifact with a shorter mount target",
+		shown,
+	)
+}
+
+func TestShortenRuntimeMountMessagePathShortensAndMarks(t *testing.T) {
+	if got := shortenRuntimeMountMessagePath("a/b"); got != "a/b..." {
+		t.Fatalf("short path shown as %q, want %q", got, "a/b...")
+	}
+	long := strings.Repeat("é", 100)
+	want := strings.Repeat("é", 32) + "..."
+	if got := shortenRuntimeMountMessagePath(long); got != want {
+		t.Fatalf("long path shown as %q, want %q", got, want)
+	}
+}
+
+// mountPathOfBytes returns a cleaned relative path of exactly length bytes in
+// names of unit. Each name holds only whole copies of unit.
+func mountPathOfBytes(t *testing.T, length int, unit string) string {
+	t.Helper()
+	if length <= 0 || len(unit) == 0 || len(unit) > 2 {
+		t.Fatal("invalid mount path fixture parameters")
+	}
+	maxName := 255 - 255%len(unit)
+	names := 0
+	for count := 1; count <= 64; count++ {
+		nameBytes := length - (count - 1)
+		if nameBytes < count*len(unit) || nameBytes > count*maxName {
+			continue
+		}
+		if nameBytes%len(unit) != 0 {
+			continue
+		}
+		names = count
+		break
+	}
+	if names == 0 {
+		t.Fatalf("cannot make a mount path of %d bytes from %q", length, unit)
+	}
+	units := (length - (names - 1)) / len(unit)
+	parts := make([]string, names)
+	for index := range names {
+		count := units / names
+		if index < units%names {
+			count++
+		}
+		parts[index] = strings.Repeat(unit, count)
+	}
+	return strings.Join(parts, "/")
+}
+
+func mountTargetOfBytes(length int) string {
+	result := "/execution/mounts"
+	for len(result) < length {
+		result += "/" + strings.Repeat("t", min(200, length-len(result)-1))
+	}
+	return result
+}
+
+func mountPathWithDoubleSlash(cleaned string) string {
+	slash := strings.IndexByte(cleaned, '/')
+	if slash < 0 {
+		return cleaned
+	}
+	return cleaned[:slash+1] + "/" + cleaned[slash+1:]
+}
+
 func TestRuntimeMountArchiveLimitsNamesInOnePathAndBytesInOneName(t *testing.T) {
 	folders := func(count int) string { return strings.Repeat("d/", count) }
 	long := func(count int) string { return strings.Repeat("n", count) }
@@ -61,9 +135,16 @@ func TestRuntimeMountArchiveLimitsNamesInOnePathAndBytesInOneName(t *testing.T) 
 		{name: "middle folder of a path, 256 bytes", entry: mountFile("a/" + long(256) + "/f"), want: mountNameTooLongText},
 		{name: "255 bytes in 128 letters", entry: mountFile(strings.Repeat("é", 127) + "e"), staged: strings.Repeat("é", 127) + "e"},
 		{name: "256 bytes in 128 letters", entry: mountFile(strings.Repeat("é", 128)), want: mountNameTooLongText},
+		{name: "65 names longer than the whole path", entry: mountFile(strings.Repeat(long(100)+"/", 64) + long(100)), want: mountPathTooDeepText},
+		{name: "256-byte name longer than the whole path", entry: mountFile(strings.Repeat(long(255)+"/", 15) + long(256)), want: mountNameTooLongText},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			archive, _, err := validateRuntimeMountArchive(mustRuntimeMountArchiveBytes(t, mountFile("first"), test.entry), maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
+			archive, _, err := validateRuntimeMountArchive(
+				mustRuntimeMountArchiveBytes(t, mountFile("first"), test.entry),
+				"/execution/mounts/config",
+				maxRuntimeMountBytes,
+				maxRuntimeMountTotalBytes,
+			)
 			if test.want != "" {
 				if err == nil || err.Error() != test.want {
 					t.Fatalf("got %v, want %q", err, test.want)
@@ -83,17 +164,123 @@ func TestRuntimeMountArchiveLimitsNamesInOnePathAndBytesInOneName(t *testing.T) 
 	}
 }
 
-// ES takes everything the limits allow at once: an entry of 64 names of 255
-// bytes is not only accepted but staged and checked, and the file is there.
+func TestRuntimeMountArchiveLimitsTheWholePathWithItsMountTarget(t *testing.T) {
+	shortTarget := "/execution/mounts/config"
+	longestTarget := mountTargetOfBytes(512)
+	if len(shortTarget) != 24 || len(longestTarget) != 512 {
+		t.Fatalf("mount target fixture lengths are %d and %d", len(shortTarget), len(longestTarget))
+	}
+	for _, target := range []struct {
+		name   string
+		target string
+	}{
+		{name: "short target", target: shortTarget},
+		{name: "longest target", target: longestTarget},
+	} {
+		t.Run(target.name, func(t *testing.T) {
+			atLimit := 4095 - len(target.target) - 1
+			within := mountPathOfBytes(t, atLimit, "a")
+			over := mountPathOfBytes(t, atLimit+1, "a")
+			twoByteWithin := mountPathOfBytes(t, atLimit, "é")
+			twoByteOver := mountPathOfBytes(t, atLimit+1, "é")
+			cleanedWithin := "./" + mountPathWithDoubleSlash(within)
+			cleanedOver := "./" + mountPathWithDoubleSlash(over)
+			oldRegularWithin := runtimeMountArchiveEntry{name: within, typeflag: tar.TypeRegA, mode: 0o644}
+			oldRegularOver := runtimeMountArchiveEntry{name: over, typeflag: tar.TypeRegA, mode: 0o644}
+			if len(cleanedWithin) <= 4095-len(target.target)-1 || len(cleanedOver) <= len(cleanedWithin) {
+				t.Fatal("cleaned path fixture does not grow before cleaning")
+			}
+			for _, test := range []struct {
+				name   string
+				entry  runtimeMountArchiveEntry
+				staged string
+				want   string
+			}{
+				{name: "file at the limit", entry: mountFile(within), staged: within},
+				{name: "file one byte over", entry: mountFile(over), want: mountEntryPathTooLongMessage(over)},
+				{name: "old regular file at the limit", entry: oldRegularWithin, staged: within},
+				{name: "old regular file one byte over", entry: oldRegularOver, want: mountEntryPathTooLongMessage(over)},
+				{name: "two-byte names at the limit", entry: mountFile(twoByteWithin), staged: twoByteWithin},
+				{name: "two-byte names one byte over", entry: mountFile(twoByteOver), want: mountEntryPathTooLongMessage(twoByteOver)},
+				{name: "folder without slash at the limit", entry: mountDirectory(within), staged: within},
+				{name: "folder with slash at the limit", entry: mountDirectory(within + "/"), staged: within},
+				{name: "folder without slash one byte over", entry: mountDirectory(over), want: mountEntryPathTooLongMessage(over)},
+				{name: "folder with slash one byte over", entry: mountDirectory(over + "/"), want: mountEntryPathTooLongMessage(over)},
+				{name: "cleaned path at the limit", entry: mountFile(cleanedWithin), staged: within},
+				{name: "cleaned path one byte over", entry: mountFile(cleanedOver), want: mountEntryPathTooLongMessage(over)},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					archive, _, err := validateRuntimeMountArchive(
+						mustRuntimeMountArchiveBytes(t, test.entry),
+						target.target,
+						maxRuntimeMountBytes,
+						maxRuntimeMountTotalBytes,
+					)
+					if test.want != "" {
+						if err == nil || err.Error() != test.want {
+							t.Fatalf("got %v, want %q", err, test.want)
+						}
+						if len(archive.entries) != 0 {
+							t.Fatalf("a refused archive returned %d entries", len(archive.entries))
+						}
+						return
+					}
+					if err != nil {
+						t.Fatalf("an archive at the limit was refused: %v", err)
+					}
+					if len(archive.entries) != 1 || archive.entries[0].name != test.staged {
+						t.Fatalf("entries %+v, want %q", archive.entries, test.staged)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestRuntimeMountsUseTheMountTargetInTheWholePathLimit(t *testing.T) {
+	shortTarget := "/execution/mounts/a"
+	longTarget := mountTargetOfBytes(512)
+	path := mountPathOfBytes(t, 3583, "a")
+	if len(shortTarget)+1+len(path) > 4095 {
+		t.Fatalf("short target combined length is %d", len(shortTarget)+1+len(path))
+	}
+	if len(longTarget)+1+len(path) != 4096 {
+		t.Fatalf("long target combined length is %d", len(longTarget)+1+len(path))
+	}
+	archive := mustRuntimeMountArchiveBytes(t, mountFile(path))
+	short := newTrustRecheckFixtureWithMountArchives(t, [][]byte{archive}, shortTarget)
+	_, resolved, _, err := short.service.resolveRuntimeMounts(t.Context(), short.artifact.trustModel, short.request.Invocation.Mounts)
+	if err != nil || len(resolved) != 1 {
+		t.Fatalf("short target mount = %d archives, %+v; want one", len(resolved), err)
+	}
+	long := newTrustRecheckFixtureWithMountArchives(t, [][]byte{archive}, longTarget)
+	_, _, _, err = long.service.resolveRuntimeMounts(t.Context(), long.artifact.trustModel, long.request.Invocation.Mounts)
+	assertAdmissionError(t, err, http.StatusConflict, codeMountArtifactInvalid)
+	if err.Message != mountEntryPathTooLongMessage(path) {
+		t.Fatalf("message %q, want %q", err.Message, mountEntryPathTooLongMessage(path))
+	}
+}
+
+// ES takes everything the path limits allow at once: an entry of 64 names and
+// a 255-byte name whose combined path with its target is 4,095 bytes is not
+// only accepted but staged and checked, and the file is there.
 func TestRuntimeMountEntryAtBothPathLimitsIsStagedAndChecked(t *testing.T) {
-	name := strings.Repeat(strings.Repeat("d", 255)+"/", 63) + strings.Repeat("f", 255)
+	plan := resolvedMountPlan{targetPath: "/execution/mounts/config", readOnly: true}
+	name := strings.Repeat(strings.Repeat("d", 59)+"/", 62) + strings.Repeat("d", 94) + "/" + strings.Repeat("f", 255)
+	if len(plan.targetPath)+1+len(name) != 4095 {
+		t.Fatalf("combined path length is %d", len(plan.targetPath)+1+len(name))
+	}
 	custody, layout := claimTestStagingCustody(t, physicalTestTempDir(t), "run-0123456789abcdef")
 	body := []byte("deep")
-	archive, _, err := validateRuntimeMountArchive(mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: name, typeflag: tar.TypeReg, mode: 0o644, body: body}), maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
+	archive, _, err := validateRuntimeMountArchive(
+		mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: name, typeflag: tar.TypeReg, mode: 0o644, body: body}),
+		plan.targetPath,
+		maxRuntimeMountBytes,
+		maxRuntimeMountTotalBytes,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan := resolvedMountPlan{targetPath: "/execution/mounts/config", readOnly: true}
 	if _, err := materializeValidatedRuntimeMounts(t.Context(), custody, layout, []resolvedMountPlan{plan}, []validatedMountArchive{archive}); err != nil {
 		t.Fatalf("stage the deepest admitted entry: %+v", err)
 	}
@@ -143,7 +330,12 @@ func TestRuntimeMountArchiveCountsEveryFileAndFolderItCreates(t *testing.T) {
 		{name: "folder at a branch of the names below it", entries: []runtimeMountArchiveEntry{mountFile("a/b"), mountFile("ac"), mountDirectory("a")}, want: 4},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			archive, _, err := validateRuntimeMountArchive(mustRuntimeMountArchiveBytes(t, test.entries...), maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
+			archive, _, err := validateRuntimeMountArchive(
+				mustRuntimeMountArchiveBytes(t, test.entries...),
+				"/execution/mounts/a",
+				maxRuntimeMountBytes,
+				maxRuntimeMountTotalBytes,
+			)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -249,14 +441,25 @@ func TestRuntimeMountArchiveLimitsFilesAndFolders(t *testing.T) {
 		{name: "one folder named again and again", entries: repeated, most: 4096},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			archive, _, err := validateRuntimeMountArchive(mustRuntimeMountArchiveBytes(t, test.entries(test.most)...), maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
+			archive, _, err := validateRuntimeMountArchive(
+				mustRuntimeMountArchiveBytes(t, test.entries(test.most)...),
+				"/execution/mounts/a",
+				maxRuntimeMountBytes,
+				maxRuntimeMountTotalBytes,
+			)
 			if err != nil {
 				t.Fatalf("%d entries: %v", test.most, err)
 			}
 			if len(archive.entries) != test.most || archive.countedEntries != 4096 {
 				t.Fatalf("got %d entries counted as %d, want %d counted as 4096", len(archive.entries), archive.countedEntries, test.most)
 			}
-			if _, _, err := validateRuntimeMountArchive(mustRuntimeMountArchiveBytes(t, test.entries(test.most+1)...), maxRuntimeMountBytes, maxRuntimeMountTotalBytes); err == nil || err.Error() != mountsTooManyText {
+			_, _, err = validateRuntimeMountArchive(
+				mustRuntimeMountArchiveBytes(t, test.entries(test.most+1)...),
+				"/execution/mounts/a",
+				maxRuntimeMountBytes,
+				maxRuntimeMountTotalBytes,
+			)
+			if err == nil || err.Error() != mountsTooManyText {
 				t.Fatalf("%d entries: got %v, want %q", test.most+1, err, mountsTooManyText)
 			}
 		})
@@ -268,11 +471,23 @@ func TestRuntimeMountArchiveLimitsFilesAndFolders(t *testing.T) {
 func TestRuntimeMountArchiveOverTheLimitIsRefusedAtTheFirstEntryTooMany(t *testing.T) {
 	stream := decompressedRuntimeMountArchiveBytes(t, mustRuntimeMountArchiveBytes(t, numberedMountFiles(4097)...))
 	damaged := append(stream[:4097*512:4097*512], []byte(strings.Repeat("x", 512))...)
-	if _, _, err := validateRuntimeMountArchive(gzipRuntimeMountBytes(t, damaged), maxRuntimeMountBytes, maxRuntimeMountTotalBytes); err == nil || err.Error() != mountsTooManyText {
+	_, _, err := validateRuntimeMountArchive(
+		gzipRuntimeMountBytes(t, damaged),
+		"/execution/mounts/a",
+		maxRuntimeMountBytes,
+		maxRuntimeMountTotalBytes,
+	)
+	if err == nil || err.Error() != mountsTooManyText {
 		t.Fatalf("got %v, want %q", err, mountsTooManyText)
 	}
 	damaged = append(stream[:4096*512:4096*512], []byte(strings.Repeat("x", 512))...)
-	if _, _, err := validateRuntimeMountArchive(gzipRuntimeMountBytes(t, damaged), maxRuntimeMountBytes, maxRuntimeMountTotalBytes); err == nil || err.Error() != "mount payload archive could not be read" {
+	_, _, err = validateRuntimeMountArchive(
+		gzipRuntimeMountBytes(t, damaged),
+		"/execution/mounts/a",
+		maxRuntimeMountBytes,
+		maxRuntimeMountTotalBytes,
+	)
+	if err == nil || err.Error() != "mount payload archive could not be read" {
 		t.Fatalf("control: got %v, want an archive ES can't read after 4096 entries", err)
 	}
 }
@@ -354,6 +569,7 @@ func TestRuntimeMountsCountAnArchiveOnceForEachTarget(t *testing.T) {
 // A Submit whose mount breaks a limit is refused before ES claims a run root,
 // stages anything or speaks to Nomad.
 func TestSubmitRefusesAMountOverALimitBeforeItStagesAnything(t *testing.T) {
+	longPath := mountPathOfBytes(t, 4095-24-1+1, "a")
 	for _, test := range []struct {
 		name  string
 		entry runtimeMountArchiveEntry
@@ -361,6 +577,7 @@ func TestSubmitRefusesAMountOverALimitBeforeItStagesAnything(t *testing.T) {
 	}{
 		{name: "path", entry: mountFile(strings.Repeat("d/", 64) + "f"), want: mountPathTooDeepText},
 		{name: "name", entry: mountFile(strings.Repeat("n", 256)), want: mountNameTooLongText},
+		{name: "whole path", entry: mountFile(longPath), want: mountEntryPathTooLongMessage(longPath)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newTrustRecheckFixtureWithMountArchives(t, [][]byte{mustRuntimeMountArchiveBytes(t, test.entry)}, "/execution/mounts/config")
@@ -433,5 +650,23 @@ func TestReliableSubmitBindingSharesTheMountFileAndFolderLimit(t *testing.T) {
 	}
 	if bindingMountsValid(build(4096 - 63)) {
 		t.Fatal("two mounts over the shared limit were accepted")
+	}
+}
+
+// The keyed path judges an archive path with the mount's target path.
+func TestReliableSubmitBindingUsesTheMountTargetInTheWholePathLimit(t *testing.T) {
+	resolved, _, _, _, _ := reliableBindingResolvedFixture(t)
+	path := mountPathOfBytes(t, 3583, "a")
+	archive := mustRuntimeMountArchiveBytes(t, mountFile(path))
+	reliableBindingAttachMount(t, &resolved, archive, "/execution/mounts/a", labeledDigest("c1"))
+	if !bindingMountsValid(resolved) {
+		t.Fatal("the binding refused a path that fits with its short target")
+	}
+	resolved.plan.mounts[0].targetPath = mountTargetOfBytes(512)
+	if len(resolved.plan.mounts[0].targetPath)+1+len(path) != 4096 {
+		t.Fatalf("long target combined length is %d", len(resolved.plan.mounts[0].targetPath)+1+len(path))
+	}
+	if bindingMountsValid(resolved) {
+		t.Fatal("the binding accepted a path over the combined limit with its target")
 	}
 }

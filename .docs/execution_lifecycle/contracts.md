@@ -489,6 +489,7 @@ runtime-selection design.
 | `agent/v1` | `Bounded slice rule` | Accepted only as an explicit opt-in annotation when submit is configured, `execution.runtime_profiles.agent.enabled=true` and the artifact is `static-script`. The run gets the agent container of section 6 (agent runtime profile): an image pinned by digest, a read-only root file system, the owner's caps on time, CPU, memory and processes, and no workload identity, workload-zone Vault settings or SPIRE socket. Until WI-4 it gets no network either: an artifact whose signed evidence has `network_access=true` is refused with `403 network_access_not_granted` (section 5B). | Not the default runtime model, not a sandbox for hostile code beyond the container boundary, not an identity, credential or egress decision, and not evidence that the image holds a particular agent. |
 | `execution.runtime_profiles.agent.*` | `Bounded slice rule` | ES deployment/admin config that enables the agent profile, names its image by digest, and sets the owner's maxima for time, CPU, memory and processes (section 6, agent runtime profile). | Not a public runtime-profile name, not request grammar, and not a capacity reservation. |
 | any other non-empty value, the retired `control-plane-normal-shell/v1` included | `Rejected/unsupported` | Rejected by `:prepare` and by the configured `:submit` path as `unsupported_runtime_profile` before run ID creation, staging, or scheduler handoff. | No fallback profile is selected. |
+| a key other than `execution_substrate.runtime_profile` that becomes it after ASCII letters A to Z are folded to lower case, spaces and tabs are removed and each `-` is replaced by `_` | `Rejected/unsupported` | Rejected by `:prepare` and by the configured `:submit` path as `400 unsupported_runtime_profile` before run ID creation, staging, or scheduler handoff, whatever its value and even when the right key is present. With more than one such key, the message names the first in sorted order as the caller wrote it and the right key. | Any other annotation stays allowed; no fallback profile is selected. |
 | long-term runtime-profile vocabulary, runtime identity handoff owner, and workload-zone runtime-config owner | `Reopened redesign seam` | Remain open beyond the current default runtime behavior. | This cleanup does not settle final package layout, DTOs, runtime identity, workload-zone config, credential acquisition, or final runtime vocabulary. |
 
 Runtime-profile public surfaces remain non-secret. Producer declarations expose
@@ -530,7 +531,7 @@ object or scheduler handoff.
   - optional `env`
   - optional `mounts`
   - optional `annotations`
-- The only currently defined runtime-profile annotation is `execution_substrate.runtime_profile`. Omitted or empty keeps the default current `static-script` runtime behavior; `agent/v1` opts in to the agent runtime profile (section 6).
+- The only currently defined runtime-profile annotation is `execution_substrate.runtime_profile`. Omitted or empty keeps the default current `static-script` runtime behavior; `agent/v1` opts in to the agent runtime profile (section 6). A request annotation key that is not `execution_substrate.runtime_profile` but becomes it after ASCII letters A to Z are folded to lower case, spaces and tabs are removed and each `-` is replaced by `_` is refused with `400 unsupported_runtime_profile` before any run ID exists, whatever its value and even when the right key is present, naming the first such key in sorted order and the right key.
 
 **Current contract invariants**
 
@@ -565,13 +566,13 @@ object or scheduler handoff.
   - read-only
   - absolute cleaned target paths
   - target paths under `/execution/mounts`
-  - each target path at most 512 bytes long, and each name in it at most 255 bytes, the longest name Linux creates. The whole path is held far below the 4,095 bytes Linux takes, because Docker creates the target below the container's root folder on the host, whose own path counts too, and the workload opens files below the target. The record of admission decisions names target paths too (section 5C).
+  - each target path at most 512 bytes long, and each name in it at most 255 bytes, the longest name Linux creates. The target is held far below the 4,095 bytes Linux takes, because Docker creates the target below the container's root folder on the host, whose own path counts too, and the workload opens files below the target. A mount target, a slash and the cleaned path of an archive entry are together at most 4,095 bytes, so the workload can open each mounted file by its absolute path. The record of admission decisions names target paths too (section 5C).
   - no overlap between mount targets
   - each target path one the artifact declares in its signed `mount_targets` list, compared byte for byte with the declared entries after surrounding white space is trimmed from them. An artifact that declares no mount target admits no caller mount, and a declared target that breaks the rules above can never be used. A declared target admits a mount of any artifact that passes evidence and runtime-trust checks, whoever published it: the declaration says where the artifact reads caller-supplied files, not whose files it trusts.
 - A request whose `invocation.artifact_digest` or `invocation.derivation_spec_digest` is not a labeled SHA-256 digest in that exact form is refused with `400 invalid_request` in `validatePrepareRequest`, before ES asks EGS or ARS, reads any evidence, stages anything or contacts Nomad. A request whose mount `source.artifact_digest` is not a labeled SHA-256 digest in that exact form is refused with `400 invalid_request` in `validateInvocationAgainstManifest`, after ES verifies the artifact evidence and before it reads the payload or any mount artifact, stages anything or contacts Nomad. A request that breaks a rule on environment keys or mount targets is refused with `400 invalid_request`, except overlapping mount targets, which keep `409 mount_conflict`. ES refuses it after it verifies the artifact evidence and before it reads the payload or any mount artifact, stages anything or contacts Nomad. ES checks environment keys in byte order of the key and reports the first that fails.
 - `invocation.argv` is not bounded by a declaration. The arguments go to the artifact's own entrypoint, and the artifact's code decides what they mean: an artifact that runs its arguments as a command lets every caller ES admits run that command with the artifact's network access and identity.
 - Every `invocation.env` key and value and every `invocation.argv` element goes into the job that `:submit` registers with Nomad. Nomad keeps that job, and shows it to every Nomad token that may read ES's jobs, until it collects the job: in the supported Nomad configuration, at least 24 hours after the job ends (`job_gc_threshold`, [configuration](../system_overview/configuration.md#nomad-requirements)). Nomad's data directory on the host can keep them longer, in its Raft log and snapshots, which Nomad trims by count, not by age. So a secret never goes in `env` or `argv`: the workload reads it from Vault with its own identity (section 14).
-- A request leaves `execution_substrate.runtime_profile` out, or empty, to run on `static-script/default`, or names `agent/v1` where the owner has enabled it. Any other value fails during `:prepare` before any run ID exists.
+- A request leaves `execution_substrate.runtime_profile` out, or empty, and has no lookalike annotation key, to run on `static-script/default`, or names `agent/v1` where the owner has enabled it. Any other value fails during `:prepare` before any run ID exists. A runtime-profile-looking annotation key is refused as section 4B describes.
 
 ### Response contract
 
@@ -1683,7 +1684,7 @@ requirements for current Submit:
 | complete decompressed mount stream | 16 MiB per mount; 64 MiB aggregate | bytes between gzip and tar, including metadata, headers, padding, bodies, end records, and trailing bytes |
 | extracted regular-file bodies | 8 MiB per mount; 32 MiB aggregate | declared and consumed regular body bytes before allocation |
 | files and folders of all mounts | 4,096 aggregate | each archive entry, and each folder that only an entry's path names, as its header is read; an entry that names a folder again counts once more |
-| one path in a mount archive | 64 names; 255 bytes per name | the entry's cleaned name, before anything is recorded for it |
+| one path in a mount archive | 64 names; 255 bytes per name; with its mount target 4,095 bytes together | the entry's cleaned name with its mount target, before anything is recorded for it |
 | runtime-support binary | 32 MiB | stable no-follow regular-file capture |
 | normalized Vault CA; selected system CA | 256 KiB each | normalized captured bytes |
 | combined workload trust bundle | 524,289 bytes | two bounded inputs plus at most one separator |
@@ -1709,10 +1710,11 @@ slower disk takes longer, and when a Submit runs out of time there ("Error
 contract" below), ES refuses it and starts no run. A larger tree is mounted as
 one archive file inside the mount, which the workload unpacks. The 64-name
 limit bounds the folders that staging and the handoff revalidation hold open at
-once. A name over 255 bytes cannot be created on Linux at all. ES refuses an
-archive over one of these limits with `409 mount_artifact_invalid`, at the
-first entry that breaks it, before it claims a run root. The message names the
-limit and what to change.
+once. A name over 255 bytes cannot be created on Linux at all. A path over
+4,095 bytes together with its mount target cannot be opened by its absolute
+path on Linux. ES refuses an archive over one of these limits with `409
+mount_artifact_invalid`, at the first entry that breaks it, before it claims a
+run root. The message names the limit and what to change.
 
 Zero remaining aggregate regular-body budget still permits directories and empty
 regular files when compressed and whole-stream budgets remain available; any positive
@@ -1785,7 +1787,8 @@ for a stable no-follow runtime-support file; 256 KiB each for normalized Vault
 and system CA input; 524,289 bytes for the combined bundle. Limits are checked
 before unsafe allocation or accumulation. All mounts of one submission together
 hold at most 4,096 files and folders, and a path in a mount archive at most 64
-names of at most 255 bytes. No global concurrency/capacity budget is selected.
+names of at most 255 bytes, or 4,095 bytes with its mount target. No global
+concurrency/capacity budget is selected.
 Oversize material, unstable files,
 invalid roots, unavailable filesystem capabilities, malformed archives and
 unsafe links now reject. Startup fails when configured Submit cannot prove a

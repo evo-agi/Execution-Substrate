@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -764,11 +765,13 @@ func TestOperationalHandoffExpiryLeavesAnotherCallersClaimActive(t *testing.T) {
 // A domain is not built for a caller that callerauth would not accept, so it
 // has no grant caller: one of another trust domain, the trust domain's own ID
 // with no path, or a workload identity in any letter case (check 01 of PR
-// #140, Sonnet S140-3). A domain is built for every caller class callerauth
-// accepts and the docs name: the fixture's own operator caller, a user
-// caller and a service caller (Control Plane's ID), and for a first segment
-// "workloads", which callerauth accepts on purpose as a different word from
-// "workload" (checks 02 and 03 of PR #140, C02-N1, C03-N1).
+// #140, Sonnet S140-3). It gets errOperationalDomainCaller, an error of its
+// own that names the caller and the kind of identity it needs, and not
+// errPrivateReplayUnavailable. A domain is built for every caller class
+// callerauth accepts and the docs name: the fixture's own operator caller, a
+// user caller and a service caller (Control Plane's ID), and for a first
+// segment "workloads", which callerauth accepts on purpose as a different
+// word from "workload" (checks 02 and 03 of PR #140, C02-N1, C03-N1).
 func TestOperationalDomainRefusesACallerWithoutAGrantCaller(t *testing.T) {
 	f := makeOperationalFixture(t, "")
 	for _, caller := range []string{
@@ -777,8 +780,16 @@ func TestOperationalDomainRefusesACallerWithoutAGrantCaller(t *testing.T) {
 		"spiffe://execution.internal/workload/other",
 		"spiffe://execution.internal/Workload/other",
 	} {
-		if d, err := f.reopenAs(spiffeid.RequireFromString(caller)); err != errPrivateReplayUnavailable || d != nil {
-			t.Fatalf("a domain bound to %s: domain=%v err=%v, want errPrivateReplayUnavailable", caller, d, err)
+		d, err := f.reopenAs(spiffeid.RequireFromString(caller))
+		if d != nil {
+			_ = d.close()
+		}
+		if err == nil {
+			t.Fatalf("a domain bound to %s was built", caller)
+		}
+		t.Logf("a domain bound to %s refused: %v", caller, err)
+		if !errors.Is(err, errOperationalDomainCaller) || errors.Is(err, errPrivateReplayUnavailable) || d != nil {
+			t.Fatalf("a domain bound to %s: domain=%v err=%v, want %v", caller, d, err, errOperationalDomainCaller)
 		}
 	}
 	for _, caller := range []spiffeid.ID{
