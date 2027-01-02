@@ -5103,10 +5103,9 @@ ES gives a run that asks for network access only through an owner rule in
 (`publisher_principal`, the AGS caller that published the artifact) and the
 ES caller that submits it (`caller_principal`, as ES authenticated it over
 mTLS), and refuses other such runs with `403 network_access_not_granted`
-(`.docs/execution_lifecycle/contracts.md`, section 5B). The Remote Alpha ES
-upgrade writes rules for the box's other callers and none for a `user/`
-name, and `allow` writes none, so a `user/<name>` caller has no network
-access until the box owner adds a rule naming it. `allow`'s plan says so
+(`.docs/execution_lifecycle/contracts.md`, section 5B). Neither the
+Remote Alpha ES upgrade nor `allow` writes such a rule, so a `user/<name>`
+caller has no network access until the box owner adds a rule naming it. `allow`'s plan says so
 and names that step. Runs that do not ask for network access are not
 affected.
 
@@ -5120,10 +5119,11 @@ lock ends with the shell it opens), the owner appends to
 `spiffe://execution.internal/user/<name>` as both `publisher_principal` and
 `caller_principal`, the file's `verification.provenance.key_id` as
 `signer_key_id`, `artifact_type` `static-script`, `runtime_profile`
-`static-script/default` and `egress_lane` `unrestricted`, and restarts
-`es.service`. Step 6 of the runbook has the exact rule and the steps. The
-lane `unrestricted` is the containers' bridge network under the box's host
-firewall. ES matches the rule against the caller's own certificate, so it
+`agent/v1` and, as `egress_lane`, the name of a lane in
+`admission_policy.workload_grants.egress_lanes`, and restarts `es.service`. Step
+6 of the runbook has the exact rule and the steps. The run reaches the one
+address of that lane and nothing else (`.docs/system_overview/egress_lanes.md`).
+ES matches the rule against the caller's own certificate, so it
 gives no network to another name or to a path below `user/<name>`.
 
 ES refuses at startup a rule whose caller the allowlist does not admit, so

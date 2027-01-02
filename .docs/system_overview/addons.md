@@ -11,12 +11,10 @@ Model Access Governance Service, is the first add-on
 
 ## 1. Status
 
-MAGS keeps its side of this page (sections 4 and 7). ES has the settings `addons`
-of section 3, can ask an add-on whether it is ready as section 4 describes, and
-answers `POST /v1/executions:lookup` as sections 5 and 6 say. Nothing asks an
-add-on when a run starts yet, and no lane can name an add-on, so no run has a run
-identity. The change that brings both is in
-`.docs/system_overview/runtime_identity_handoff.md`, section 11.10.
+MAGS keeps its side of this page (sections 4 and 7), and ES keeps its own: the
+settings `addons` of section 3, the question before a run of section 4, the run
+identity of section 5, and `POST /v1/executions:lookup` as section 6 describes
+it.
 
 ## 2. What passes between them
 

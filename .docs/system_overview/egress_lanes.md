@@ -17,18 +17,18 @@ Three pages belong to it:
 ## 1. Status
 
 `scripts/egress_lanes.sh` makes the closed networks and the rules of section 4
-on a host and checks them. ES puts no run on a lane yet, and does none of what
-sections 4 (item 7), 5 and 6 ask of it. The owner decided the main lines: a run
-reaches only what its lane lists, the first lanes reach only a model API,
-vendor keys stay out of the run, and each run has a hard spending cap. The rest
-is the design that the implementing changes build and test.
+on a host and checks them. ES puts a run on the lane that a grant gives it, and
+asks the host and the add-on before each start, as sections 4 (item 7), 5 and 6
+say. `.docs/execution_lifecycle/contracts.md`, section 5B, has the grants and
+what a caller gets when a lane is not ready.
 
-Until those changes merge, `.docs/execution_lifecycle/contracts.md`, section
-5B, describes what a run reaches today and how grants work. Each implementing
-change moves its part of this page to current behavior and updates section 5B
-in the same change. The order of those changes is in
-`.docs/system_overview/runtime_identity_handoff.md`, section 11.10. Section 9
-lists what is still open.
+The owner decided the main lines: a run reaches only what its lane lists, the
+first lanes reach only a model API, vendor keys stay out of the run, and each run
+has a hard spending cap. The rest is design. Section 9 lists what is still open.
+
+The setup of the Remote Supported Host Alpha box does not make the closed
+networks yet (`.docs/system_overview/runtime_identity_handoff.md`, section
+11.10).
 
 ## 2. Terms
 
@@ -54,8 +54,7 @@ lists what is still open.
   reach nothing gets no lane.
 - Inside a lane, looking up a name outside it fails, because a lookup can
   carry data out. The run gets the address of its endpoint as a setting.
-- No lane reaches everything. The lane `unrestricted` ends when runs move to
-  these lanes.
+- No lane reaches everything.
 - ES needs no add-on. While one is down or not installed, ES starts and admits
   every run whose lane does not name it.
 
@@ -107,13 +106,12 @@ setting that skips a check.
 
 ## 5. What the owner configures
 
-A lane in `admission_policy.workload_grants.egress_lanes` gains its
+A lane in `admission_policy.workload_grants.egress_lanes` has a name, its
 endpoint and the variables that its runs get:
 
 ```json
 {
   "name": "claude-coding",
-  "reaches_workload_vault": false,
   "endpoints": [
     {"type": "addon", "address": "10.0.0.1:8080", "name": "mags", "scope": "anthropic-coding"}
   ],
@@ -165,15 +163,18 @@ ES startup refuses:
 - a `reference` to anything but `run_identity`, and one on a lane whose
   endpoint is not an `addon`, because nobody could then ask what the identity
   is;
-- `reaches_workload_vault=true`. The workload-zone Vault cannot be an endpoint
-  yet, so a run on one of these lanes gets no workload identity.
+- `reaches_workload_vault`, with any value. Lanes had this field before they had
+  an endpoint. The workload-zone Vault cannot be an endpoint yet, so a run on a
+  lane gets no workload identity.
 
 A run whose request sets a variable of its lane itself is refused with
 `400 invalid_request`. The owner's list may hold variables that a caller may
 never set, such as the address and the key of a client program.
 
-ES refuses a grant rule that gives a lane with an add-on to a runtime profile
-that does not keep both of these:
+ES refuses a grant rule that gives a lane to another runtime profile than
+`agent/v1`, because a run on the default profile gets a workload identity. And it
+refuses one that gives a lane with an add-on to a runtime profile that does not
+keep both of these:
 
 - The owner limits the run time, because the answer of ES about a run names its
   end.

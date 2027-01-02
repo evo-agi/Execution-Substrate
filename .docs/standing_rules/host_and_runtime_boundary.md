@@ -237,11 +237,8 @@ Workstream F slice F1 land.
   network namespaces, a real-sshd test of the drop-in, fakes for the
   apply/confirm/rollback order, and a container probe on the box.
 - Workstream F slice F1 builds on this firewall rather than replacing it.
-  Until WI-4, the only egress lane is `unrestricted`, which is the current
-  `bridge` network under this firewall. WI-4 keeps the firewall as the second
-  wall under egress lanes: it limits what a lane network reaches and what the
-  service at a lane's endpoint, such as MAGS, reaches
-  (`.docs/system_overview/egress_lanes.md`, section 4). Once the workload-zone
+  It stays as a further wall under the egress lanes, whose own rules come
+  before it (`.docs/system_overview/egress_lanes_on_a_host.md`, section 1). Once the workload-zone
   Vault is the endpoint of a lane, each workload Vault role's bound CIDRs cover
   that lane's subnet.
 

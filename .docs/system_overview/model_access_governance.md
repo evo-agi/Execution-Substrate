@@ -10,10 +10,9 @@ from going around it is in `.docs/system_overview/egress_lanes.md`.
 
 ## 1. Status
 
-MAGS is implemented, in `addons/mags`. No run reaches it yet: ES gives no run a
-lane or an identity to show. The change that brings this is in
-`.docs/system_overview/runtime_identity_handoff.md`, section 11.10. All that
-its configuration has to hold, and what it needs to start, is in
+MAGS is implemented, in `addons/mags`. A run reaches it when a grant puts the run
+on a lane whose endpoint names MAGS (`.docs/system_overview/egress_lanes.md`,
+section 5). All that its configuration has to hold, and what it needs to start, is in
 `.docs/system_overview/configuration.md`, "MAGS".
 
 ## 2. Terms

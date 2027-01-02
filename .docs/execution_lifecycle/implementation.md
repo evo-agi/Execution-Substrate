@@ -1024,10 +1024,11 @@ Current job-spec assumptions:
 - network mode:
   - `none` when signed aggregate evidence execution claims carry
     `network_access=false`
-  - `bridge` when signed aggregate evidence execution claims carry
-    `network_access=true`; admission admits such a run only with a workload
-    grant whose egress lane is `unrestricted`, the only lane until WI-4, and
-    never on `agent/v1`
+  - the network of the run's egress lane when signed aggregate evidence
+    execution claims carry `network_access=true`. Admission admits such a run
+    only on `agent/v1` and only with a workload grant that names a lane. The
+    host names the network in its answer to `readyLane`
+    (`es/admission/lane.go`)
 - image:
   - default executions use `execution.base_image`
   - `agent/v1` executions use `execution.runtime_profiles.agent.image`, which is pinned by digest

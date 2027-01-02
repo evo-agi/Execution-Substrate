@@ -698,16 +698,18 @@ turns into `operator/local`.
   `.docs/execution_lifecycle/contracts.md`, section 5B. No setting turns
   grants off: a configuration without grants admits only runs that request
   no network.
-  - A list of allowed hosts and ports limits where a run connects, not what
-    it sends: a program that may talk to a site where anyone can store
-    something, such as a code host, can send data there. Allow such a host
-    only for runs that hold nothing secret. ES has no such list yet (WI-4).
+  - Each lane has the one address that its runs may reach, in `endpoints`, and
+    the environment variables that they get, in `env`
+    (`.docs/system_overview/egress_lanes.md`, section 5). ES asks the host
+    before each start whether the lane is in place
+    (`.docs/system_overview/egress_lanes_on_a_host.md`, section 4), so
+    `scripts/egress_lanes.sh apply` has to run there first.
   - A rule's `signer_key_id` must be `verification.provenance.key_id`, the
     only key ES admits artifact evidence from, and its `runtime_profile`
     must be `static-script/default` or `agent/v1`.
-  - Until WI-3, ES refuses to start when a rule for `agent/v1` grants an
-    egress lane with `reaches_workload_vault=true`. Before WI-4 that is the
-    only kind of lane, so a rule for `agent/v1` grants none.
+  - Only a rule for `agent/v1` can grant a lane. ES refuses to start when a rule
+    for `static-script/default` has an `egress_lane`, and when a lane still has
+    `reaches_workload_vault`, which lanes had before they had an address.
   - A rule's `caller_principal` must be a caller that
     `authorization.allowed_spiffe_path_prefixes` admits, and both principals
     need at least two path segments. Neither may be a workload identity:
@@ -715,18 +717,11 @@ turns into `operator/local`.
   - The registered workload identity names (`workload_identities`) and a
     rule's `workload_identity` land with WI-3; until then ES refuses both as
     unknown keys.
-  - Today's grants, written by the example configurations,
-    `scripts/72_supported_local_setup.sh` and the Remote Alpha ES upgrade
-    (`scripts/internal/remote_alpha_upgrade_es.py migrate-config`), give the
-    lane `unrestricted` to `static-script` runs on
-    `static-script/default`, and none to runs on `agent/v1`, for each
-    `<prefix>` in `authorization.allowed_spiffe_path_prefixes`, where
-    `spiffe://execution.internal/<prefix>` is both the publisher and the
-    caller, signed with the provenance key. A prefix whose first segment is
-    `user`, in any letter case, gets no grant: a person's caller gets a
-    network only where the owner writes a rule that names it. A tool that
-    writes its own ES configuration must write grants for the runs that need
-    a network.
+  - The example configurations, `scripts/72_supported_local_setup.sh` and the
+    Remote Alpha ES upgrade (`scripts/internal/remote_alpha_upgrade_es.py
+    migrate-config`) write no lane and no grant, because only the owner knows
+    what a run may reach. So no run has a network until the owner writes a lane
+    and a rule that names it.
   - ES reads `es.json` with exact keys: it refuses a key repeated in one
     object and a key that matches a field only in another letter case,
     anywhere in the file. `scripts/10_health_check.sh` refuses a repeated key
@@ -734,10 +729,6 @@ turns into `operator/local`.
     (`admission_policy`, `workload_grants`, `rules`, `egress_lane`). So for
     every file ES starts with, it reports the lanes ES reads; for a file ES
     refuses only for a key elsewhere, it still prints its line.
-  - While any rule grants the lane `unrestricted`, readiness reports
-    `workload_egress_unrestricted=true`: `scripts/10_health_check.sh`
-    prints that line in its "workload grants" section. It is a `Temporary
-    compatibility edge` that WI-4 removes.
 - `verification.derivation_attestation.*` and `verification.workload_identity_binding.*` remain required because the current ES startup path still constructs those verifier shapes
 - those two verifier config groups are current configuration/startup-verifier residue, not active shared-kernel authorization meaning and not a settlement of Workstream E runtime-config ownership or Workstream F runtime-identity handoff
 - `runtime_config.workload_zone_vault_config_ref.digest` must point at the current workload-zone Vault config blob in ARS
@@ -901,7 +892,7 @@ they were not passed or waived.
     limited to 256 KiB; the combined workload TLS bundle is limited to 524,289
     bytes. These are explicit compatibility/security bounds and add no config
     fields.
-- the agent runtime profile `agent/v1` runs without a workload identity, without workload-zone Vault settings and, until WI-4, without a network; `.docs/execution_lifecycle/contracts.md`, section 6 (agent runtime profile), is its contract. When `execution.runtime_profiles.agent.enabled` is true, ES startup requires:
+- the agent runtime profile `agent/v1` runs without a workload identity, without workload-zone Vault settings, and with no network but the egress lane that a workload grant gives it; `.docs/execution_lifecycle/contracts.md`, section 6 (agent runtime profile), is its contract. When `execution.runtime_profiles.agent.enabled` is true, ES startup requires:
   - `execution.runtime_profiles.agent.image`: the image, written `<name>@sha256:<64 lowercase hex digits>` without a tag; `docker image inspect --format '{{index .RepoDigests 0}}' <image>` prints this form for an image that was pulled from a registry
   - `execution.runtime_profiles.agent.max_timeout_seconds`: the longest time a run may ask for and the time a run gets that asks for none, 1 to 86,400 seconds
   - `execution.runtime_profiles.agent.max_cpu`: the most CPU a run may ask for, in Nomad's MHz, and what a run gets that asks for none; 100 to 2,147,483,647
@@ -1298,7 +1289,7 @@ The current host-qualification boundary for the supported Linux environment is d
 - readiness (`scripts/10_health_check.sh`, bring-up and supported-local setup) refuses a Nomad whose agent does not report the Docker-only allowlist, `allow_privileged = false` and capabilities within the list above (`nomad: drivers=docker docker_privileged=refused docker_caps=...`)
 - explicit local data directory for repeatable manual bring-up
 - when the current slice-0 single-node topology binds Nomad to `127.0.0.1`, the Nomad config must also set explicit loopback `advertise` addresses for `http`, `rpc`, and `serf`
-- the client's host network pinned to loopback: `client { network_interface = "lo" }` (`scripts/70_linux_setup.sh` and `.examples/config/nomad.hcl` write it). ES's jobs (Docker with `network_mode` `none`, or `bridge` when the execution has network access, no Nomad network block, no ports) can be placed only on a node with a host-mode network, which Nomad takes from the interface `network_interface` names, or from the default route's interface when it names none. Loopback exists whether the host is on Wi-Fi or a cable, so the supported setup works on either and assumes neither: pinned to a wired port, the node has no host network while the cable is out and every plan fails with `missing network`; unpinned, Nomad does not start while there is no default route (Wi-Fi not up yet). Readiness refuses a node without a host-mode network (`<node>=no-host-network`), and `sudo scripts/nomad_acl_setup.sh placement`, run after every Nomad start, plans ES's job shapes with ES's token (see [Nomad access control](#nomad-access-control))
+- the client's host network pinned to loopback: `client { network_interface = "lo" }` (`scripts/70_linux_setup.sh` and `.examples/config/nomad.hcl` write it). ES's jobs (Docker with `network_mode` `none`, or the network of its egress lane for a run that has one, no Nomad network block, no ports) can be placed only on a node with a host-mode network, which Nomad takes from the interface `network_interface` names, or from the default route's interface when it names none. Loopback exists whether the host is on Wi-Fi or a cable, so the supported setup works on either and assumes neither: pinned to a wired port, the node has no host network while the cable is out and every plan fails with `missing network`; unpinned, Nomad does not start while there is no default route (Wi-Fi not up yet). Readiness refuses a node without a host-mode network (`<node>=no-host-network`), and `sudo scripts/nomad_acl_setup.sh placement`, run after every Nomad start, plans ES's job shapes with ES's token (see [Nomad access control](#nomad-access-control))
 - for the supported Linux environment story in this slice, Nomad should already be running as a pre-managed non-dev service on the host/VM before `scripts/01_bringup.sh up`; the local script-managed Nomad startup path remains bounded fallback/troubleshooting scaffolding
 - the operator readiness path now inspects `GET /v1/agent/self` and rejects `config.DevMode=true`; `nomad agent -dev` is unsupported for the slice-0 supported-environment claim even if it reports healthy Docker and positive compute
 - when Nomad uses the Docker driver on Linux, HashiCorp's Docker driver guidance treats root-managed Nomad as the compatible mode for CPU-core / NUMA-aware behavior; user-managed Nomad startup may still be useful for bounded proof and troubleshooting, but it is not the supported-environment baseline

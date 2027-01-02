@@ -54,12 +54,11 @@ start when its configuration names one (the grants contract). WI-3d, WI-3e
 and WI-3f reach `trunk_dev` together, so that ES never accepts a name that the
 owner could not cut off.
 
-An identity also needs an egress lane that reaches Vault: ES refuses to start
-when a rule names an identity without one (the grants contract). The egress
-lanes of WI-4 replace the lane `unrestricted`, and from then on no lane reaches
-Vault. If that happens first, WI-3d to WI-3g wait for a new one, because their
-tests admit runs that hold an identity. Designing that lane is then the first
-part of WI-3d, and its design goes into the grants contract before any code.
+An identity also needs an egress lane that reaches Vault, and no lane does
+(`.docs/system_overview/egress_lanes.md`, section 7). So WI-3d to WI-3g wait for
+one, because their tests admit runs that hold an identity. Designing that lane
+is the first part of WI-3d, and its design goes into the grants contract before
+any code.
 
 ## 3. Runs without an identity
 
@@ -429,8 +428,7 @@ WI-3f repeat these checks on cgroup version 2.
 
 ## 12. Still open
 
-- Which lane reaches Vault once `unrestricted` is gone (section 2). WI-3d to
-  WI-3g need one.
+- Which lane reaches Vault (section 2). WI-3d to WI-3g need one.
 - Whether the runs with an identity share the services' Vault or get a Vault of
   their own (section 5).
 - How a runtime other than Docker reports which run is asking.

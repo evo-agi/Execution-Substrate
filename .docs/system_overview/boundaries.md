@@ -534,8 +534,9 @@ a temporary compatibility edge; whole-root reclamation remains reopened.
 - One bounded opt-in runtime profile for agents, `agent/v1`: selected by the
   same annotation, realized by an ES-configured image pinned by digest, held to
   the owner's limits on time, CPU, memory and processes, and handed no runtime
-  identity, no workload-zone Vault settings and, until WI-4, no network
-  (`.docs/execution_lifecycle/contracts.md`, section 6)
+  identity, no workload-zone Vault settings, and no network but the egress lane
+  that a workload grant gives it (`.docs/execution_lifecycle/contracts.md`,
+  sections 5B and 6)
 
 **Explicit non-ownership**
 

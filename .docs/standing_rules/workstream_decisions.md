@@ -445,9 +445,8 @@ F1 - Named Workload Identities And Workload Grants:
   process on the host is removed. ES picks the name from owner grant rules and
   holds no SPIRE or Vault administrative access; publishers request no name.
 - Network: `network_access=true` is only a request; it also needs an owner
-  grant naming the publisher, the ES caller and an egress lane. Until lanes land, the only lane is `unrestricted`, a `Temporary
-  compatibility edge` that readiness reports as
-  `workload_egress_unrestricted=true`; its removal condition is WI-4.
+  grant naming the publisher, the ES caller and an egress lane. The first form
+  of a lane, `unrestricted`, which reached everything, ended with WI-4d.
 - Lanes: on 2026-12-22 the owner decided that the first lanes lead only to the
   Model Access Governance Service (MAGS), and that there is no general-purpose
   proxy. This replaces the earlier plan of a pinned Envoy proxy as the only

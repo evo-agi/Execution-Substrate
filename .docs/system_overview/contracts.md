@@ -1119,13 +1119,14 @@ Current successful response shapes:
 - Runtime network mode is derived from signed execution access claims of
   admitted runs:
   - `network_access=false -> network_mode=none`
-  - `network_access=true -> network_mode=bridge`
+  - `network_access=true -> network_mode=<the network of the run's egress lane>`
   A run that requests the network is admitted only with an owner grant in ES
   configuration that names its publisher and its ES caller and grants an
   egress lane, and is otherwise refused with
   `network_access_not_granted` (`.docs/execution_lifecycle/contracts.md`,
-  section 5B). The only lane, `unrestricted`, is this `bridge` mapping. From
-  WI-4, a granted run joins its egress lane's network instead of `bridge`.
+  section 5B). The host names the network of a lane when ES asks it whether the
+  lane is in place (`.docs/system_overview/egress_lanes_on_a_host.md`, section
+  4).
 - Caller runtime mounts are currently limited to governed artifact-backed mounts that are:
   - read-only
   - absolute

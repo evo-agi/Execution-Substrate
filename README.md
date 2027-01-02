@@ -106,7 +106,7 @@ work without it, and no other code in this repository may need it.
 
 | Add-on | What it does |
 | --- | --- |
-| MAGS (Model Access Governance Service) | The way from a run to a model API, for runs such as coding agents. Holds the vendor keys, lets a run use only the models that the owner listed, and stops it at its spending cap. No run uses it yet: ES gives no run a way to it. |
+| MAGS (Model Access Governance Service) | The way from a run to a model API, for runs such as coding agents. Holds the vendor keys, lets a run use only the models that the owner listed, and stops it at its spending cap. A run reaches it only when the owner grants it an egress lane that leads there. |
 
 ARS, AGS, EGS and ES are the Go services in this repository. Nomad,
 Docker, SPIRE and Vault are third-party software that ES uses. In the terms of

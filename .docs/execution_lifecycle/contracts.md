@@ -488,7 +488,7 @@ runtime-selection design.
 | `execution_substrate.runtime_profile` | `Temporary compatibility edge` | The only current request annotation key for opt-in runtime-profile selection. Omitted or empty keeps the default current `static-script` runtime behavior. | Not the final runtime-profile selection model, not a shared-kernel grammar, and not CP workflow authority. |
 | omitted or empty `execution_substrate.runtime_profile` | `Bounded slice rule` | Accepted. Resolves to the current default runtime name `static-script/default` and uses `execution.base_image`. | Not a package-kind redesign, not proof that every advertised runtime profile can prepare, and not a final default-runtime vocabulary. |
 | `static-script/default` | `Bounded slice rule` | The current default runtime name, used in producer declarations, submit metadata, and `authority_handoff`. It is selected by omitting the annotation or leaving it empty; current source does not treat a non-empty annotation value of `static-script/default` as a separate opt-in selector. | Not the final package model and not a promise that the explicit annotation value is accepted unless a future ES-owned migration documents that change. |
-| `agent/v1` | `Bounded slice rule` | Accepted only as an explicit opt-in annotation when submit is configured, `execution.runtime_profiles.agent.enabled=true` and the artifact is `static-script`. The run gets the agent container of section 6 (agent runtime profile): an image pinned by digest, a read-only root file system, the owner's caps on time, CPU, memory and processes, and no workload identity, workload-zone Vault settings or SPIRE socket. Until WI-4 it gets no network either: an artifact whose signed evidence has `network_access=true` is refused with `403 network_access_not_granted` (section 5B). | Not the default runtime model, not a sandbox for hostile code beyond the container boundary, not an identity, credential or egress decision, and not evidence that the image holds a particular agent. |
+| `agent/v1` | `Bounded slice rule` | Accepted only as an explicit opt-in annotation when submit is configured, `execution.runtime_profiles.agent.enabled=true` and the artifact is `static-script`. The run gets the agent container of section 6 (agent runtime profile): an image pinned by digest, a read-only root file system, the owner's caps on time, CPU, memory and processes, and no workload identity, workload-zone Vault settings or SPIRE socket. It gets a network only when a workload grant puts it on an egress lane, and then it reaches the one address of that lane (section 5B). | Not the default runtime model, not a sandbox for hostile code beyond the container boundary, not an identity, credential or egress decision, and not evidence that the image holds a particular agent. |
 | `execution.runtime_profiles.agent.*` | `Bounded slice rule` | ES deployment/admin config that enables the agent profile, names its image by digest, and sets the owner's maxima for time, CPU, memory and processes (section 6, agent runtime profile). | Not a public runtime-profile name, not request grammar, and not a capacity reservation. |
 | any other non-empty value, the retired `control-plane-normal-shell/v1` included | `Rejected/unsupported` | Rejected by `:prepare` and by the configured `:submit` path as `unsupported_runtime_profile` before run ID creation, staging, or scheduler handoff. | No fallback profile is selected. |
 | long-term runtime-profile vocabulary, runtime identity handoff owner, and workload-zone runtime-config owner | `Reopened redesign seam` | Remain open beyond the current default runtime behavior. | This cleanup does not settle final package layout, DTOs, runtime identity, workload-zone config, credential acquisition, or final runtime vocabulary. |
@@ -852,7 +852,8 @@ workload identity it gets. The design is the F1 decision in
 
 ### Status
 
-The network part of this contract is implemented: WI-2 landed it. The
+The network part of this contract is implemented, with the lanes of
+`.docs/system_overview/egress_lanes.md`. The
 identity part is decided and not yet implemented; it lands with WI-3
 (`.docs/system_overview/runtime_identity_handoff.md`, section 11.10). Until
 it lands, sections 5 and 6 describe current behavior for it: every run
@@ -871,20 +872,27 @@ Grants live in ES deployment configuration at
 ```json
 "admission_policy": {
   "workload_grants": {
-    "workload_identities": ["codex-agent"],
     "egress_lanes": [
-      {"name": "unrestricted", "reaches_workload_vault": true}
+      {
+        "name": "claude-coding",
+        "endpoints": [
+          {"type": "addon", "address": "10.231.0.1:8080", "name": "mags", "scope": "anthropic-coding"}
+        ],
+        "env": [
+          {"type": "static", "name": "ANTHROPIC_BASE_URL", "value": "http://10.231.0.1:8080"},
+          {"type": "reference", "name": "ANTHROPIC_API_KEY", "value": "run_identity"}
+        ]
+      }
     ],
     "rules": [
       {
-        "id": "release-bot-default",
+        "id": "release-bot-agent",
         "publisher_principal": "spiffe://execution.internal/service/release-bot",
         "caller_principal": "spiffe://execution.internal/service/release-bot",
         "signer_key_id": "<AGS evidence signing key ID>",
         "artifact_type": "static-script",
-        "runtime_profile": "static-script/default",
-        "workload_identity": "codex-agent",
-        "egress_lane": "unrestricted"
+        "runtime_profile": "agent/v1",
+        "egress_lane": "claude-coding"
       }
     ]
   }
@@ -909,16 +917,12 @@ Grants live in ES deployment configuration at
   scripts (one SPIRE entry, one Vault role and one Vault policy each). A name
   is 1 to 63 characters from `a-z`, `0-9` and `-`, starting with a letter or a
   digit.
-- `egress_lanes` lists the lanes, each with a `name` under the same rule as
-  identity names and a Boolean `reaches_workload_vault`. Until WI-4, the only
-  accepted lane is `unrestricted` with `reaches_workload_vault=true`, realized
-  as the current `bridge` network mode. On the Remote Supported Host Alpha
-  box that network sits under the host firewall of
-  `.docs/system_overview/remote_supported_host_alpha.md`. Supported-local
-  hosts have no host firewall, so there `unrestricted` is the full `bridge`
-  network, which reaches the local network and host services. The lanes that
-  replace it, and the fields a lane gains with them, are in
-  `.docs/system_overview/egress_lanes.md`.
+- `egress_lanes` lists the lanes. Each has a `name` under the same rule as
+  identity names, the one address that its runs may reach, in `endpoints`, and
+  the environment variables that they get, in `env`. What the fields mean and
+  which values ES startup refuses is in `.docs/system_overview/egress_lanes.md`,
+  section 5. A change of a lane takes effect when ES restarts. A run that has
+  started keeps the network and the variables that it got.
 - Each rule has:
   - `id`: unique, at most 64 bytes, starting and ending with an ASCII letter
     or digit, and containing only ASCII letters, digits, dot, underscore and
@@ -984,28 +988,27 @@ Grants live in ES deployment configuration at
   identity, since workload identities are never callers; a
   `caller_principal` that `authorization.allowed_spiffe_path_prefixes` does
   not admit, since ES would refuse that caller before admission; a name not
-  in its list; a lane other than `unrestricted`, or `unrestricted` with
-  `reaches_workload_vault=false`, before WI-4; and a rule that grants an
-  identity without a lane that reaches the workload-zone Vault.
+  in its list; and a lane that
+  `.docs/system_overview/egress_lanes.md`, section 5, refuses.
 - ES startup also refuses rules that could never match a run, and values
   that differ from a matching one only in what cannot be seen: a
   `signer_key_id` other than `verification.provenance.key_id`, the only key
   ES admits artifact evidence from; a `runtime_profile` other than
   `static-script/default` and `agent/v1`; an `artifact_type` or
   `signer_key_id` longer than 256 bytes, not valid UTF-8, or with control,
-  format or other unprintable characters; a lane without
-  `reaches_workload_vault`; and two lanes with the same name.
-- Until WI-3, ES startup refuses every rule whose `runtime_profile` is
-  `agent/v1` and whose `egress_lane` names a lane with
-  `reaches_workload_vault=true`, whether or not
-  `execution.runtime_profiles.agent.enabled` is set. An agent run may go
-  before named workload identities only because it is cut off from the
-  workload-zone Vault: it has no identity, no Vault settings, no SPIRE socket
-  and no route to Vault. This refusal is what keeps the last of these true.
-  Before WI-4 the only lane is `unrestricted`, which reaches Vault, so a rule
-  for `agent/v1` can grant no lane at all. A rule that names `agent/v1`
-  without an `egress_lane` is accepted and grants nothing. WI-3 replaces the
-  refusal with the identity a rule grants, and changes this text with it.
+  format or other unprintable characters; and two lanes with the same name.
+- ES startup refuses an `egress_lane` in a rule whose `runtime_profile` is
+  `static-script/default`. Such a run gets the shared workload identity and the
+  settings of the workload-zone Vault, and no run on a lane gets those
+  (`.docs/system_overview/egress_lanes.md`, section 7). So only runs on
+  `agent/v1` can get a network.
+- No lane reaches the workload-zone Vault. An agent run may go before named
+  workload identities only because it is cut off from that Vault: it has no
+  identity, no Vault settings, no SPIRE socket and no route to Vault. That a
+  lane has no address but the one of its endpoint keeps the last of these true.
+- A lane of the form that ES had before, with `reaches_workload_vault`, is
+  refused at startup. The message says what to do: give the lane an address, or
+  remove the lane and each `egress_lane` that names it.
 
 ### Evaluation
 
@@ -1033,7 +1036,8 @@ inspection:
    `403`, reason code `network_access_not_granted` and safe message
    `network access not granted by admission policy`.
 4. The effective identity is the rule's `workload_identity` when the
-   effective lane reaches the workload-zone Vault, and none otherwise.
+   effective lane reaches the workload-zone Vault, and none otherwise. No lane
+   does yet.
 5. A runtime profile that needs a credential (ES has none today), with no
    effective identity, is refused by
    `execution-substrate.admission.workload-identity-grant/v1` with `403`,
@@ -1057,45 +1061,52 @@ Rules for these policies:
   profile names ES supports.
 - The runtime-profile check also applies the owner's limits of `agent/v1`
   (section 6, agent runtime profile), so a request above one is refused with
-  `403 resource_limit_exceeded` before any grant decision. Until WI-4 it also
-  refuses a run on `agent/v1` whose signed `network_access` is true with
-  `403 network_access_not_granted`, whatever the grants say. This does not
-  depend on the startup refusal above: each of the two alone keeps an agent
-  run off a network that reaches Vault.
+  `403 resource_limit_exceeded` before any grant decision.
+- A request that sets a variable of its lane itself is refused with `400
+  invalid_request`, on `:prepare` and `:submit` alike. The message names the
+  variable and not its value.
 - Both refusals are deterministic policy denials in the existing redacted
   error envelope. A failure to read the workload-zone Vault config remains an
   unavailable dependency, not a grant denial.
 - The decision holds the matching rule ID, the effective identity name and
-  the effective lane name. These are safe, non-secret values. Until WI-3,
-  nothing acts on them: the only lane, `unrestricted`, is realized as the
-  network mode signed `network_access` already selects. The record of
-  admission decisions names the lane (section 5C). WI-3 hands the
-  identity name to runtime realization and carries it into durable formats,
-  and WI-5 does the latter for the lane name.
+  the effective lane name. These are safe, non-secret values. Runtime
+  realization turns the lane into the run's network and variables ("Starting a
+  run on a lane" below), and the record of admission decisions names it
+  (section 5C). WI-3 hands the identity name to runtime realization and carries
+  it into durable formats, and WI-5 does the latter for the lane name.
 - Every delivery that can cause an effect evaluates the grants again with the
   configuration ES runs with at that time, and refuses when a grant was
   removed or narrowed. Read-only receipt recovery does not evaluate them.
   This settles, for workload grants only, the question that
   `.docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md`
   section 11 leaves open for mutable admission policy.
-- While any rule grants the lane `unrestricted`, readiness reports
-  `workload_egress_unrestricted=true`. This is a `Temporary compatibility
-  edge`: a granted run reaches the internet without an egress filter of its
-  own, through the host firewall on the Remote Supported Host Alpha box and
-  through the full `bridge` network on supported-local hosts.
-  WI-4 removes the value, and from then on ES startup refuses a configuration
-  that uses it. Four tests in `es/config` are the trigger. While ES still
-  accepts `unrestricted`, they fail once an egress lane gains a field; once
-  ES accepts another lane named by one of the tests' sample names, alone or
-  listed in any other configuration list as well, or by any string written
-  in ES's source; once any code keeps the decision that a call of
-  `decideWorkloadGrants` returns; or once any non-test Go code other than the
-  grant validation in `es/config` and the grant code in admission reads a field
-  that holds a lane. The code that hands a run's lane to the record of admission
-  decisions, which only stores it, is pinned word for word. The check for code
-  that reads a lane looks for the names of those fields in the source: code that
-  prints, encodes or compares a whole value that holds a lane, such as an entry
-  of the record, passes it.
+
+### Starting a run on a lane
+
+A `:submit` of a run on a lane asks two more questions, after every check of the
+request and before ES stores the admit:
+
+1. Is the lane in place on this host? ES asks the host each time
+   (`.docs/system_overview/egress_lanes.md`, section 4, item 7). When it is not,
+   or the host does not answer, the submit ends with `503
+   egress_lane_unavailable`.
+2. When the endpoint is an add-on: could it serve one more run? ES asks it
+   (`.docs/system_overview/addons.md`, section 4). When it could not, or does not
+   answer, the submit ends with `503 addon_unavailable`.
+
+- A submit that ends so leaves nothing behind but its entry in the record of
+  admission decisions: no run ID, no folder and no job. The caller may send it
+  again.
+- The message names the lane or the add-on. Why it is not ready is in ES's log. The
+  entry has the stage `execution`, and its code says which of the two it was.
+- `:prepare` asks neither question, because it starts nothing.
+- The questions say how things stand before the start. ES does not ask again
+  while the run goes on.
+
+The job of the run has the lane's network, its variables, and nothing else about
+the lane. For a variable with the `type` `reference`, the job asks the scheduler
+for the run identity, and ES itself never has its value. A run without a lane has
+the job that it had before there were lanes, byte for byte.
 
 ### Guardrails
 
@@ -1115,14 +1126,11 @@ Rules for these policies:
 - A grant names one ES caller. Another caller of the same artifact, such as
   a principal under a `user/` prefix that the caller allowlist admits, gets
   a network only where a rule names it.
-- Grants are not a sandbox, an egress filter or a firewall. Until WI-4, a
-  granted run's network is the current `bridge` network: under the host
-  firewall on the Remote Supported Host Alpha box, and without one on
-  supported-local hosts.
-- A list of allowed hosts and ports limits where a run connects, not what it
-  sends: a program that may talk to a site where anyone can store something,
-  such as a code host, can send data there. Allow such a host only for runs
-  that hold nothing secret. ES has no such list yet (WI-4).
+- Grants are not a sandbox, an egress filter or a firewall. A grant names a
+  lane, and the host keeps a run on it to the lane's endpoint
+  (`.docs/system_overview/egress_lanes.md`, section 4).
+- A lane limits where a run connects, not what it sends: what the run can read,
+  it can send to the service at its endpoint.
 
 ## 5C. Admission decision record contract
 
@@ -1565,9 +1573,9 @@ existed, byte for byte.
 Selection. A request selects the profile with the runtime-profile annotation.
 ES refuses it with `400 unsupported_runtime_profile` when
 `execution.runtime_profiles.agent.enabled` is not true or the artifact is not
-`static-script`. Until WI-4 an artifact whose signed evidence has
-`network_access=true` is refused with `403 network_access_not_granted`
-(section 5B), so an agent run has Docker network mode `none`.
+`static-script`. An agent run has Docker network mode `none`, unless a workload
+grant puts it on an egress lane (section 5B). Then it is attached to the network
+of that lane, which the host names.
 
 Image. ES runs the image `execution.runtime_profiles.agent.image` names and no
 other. It must be written `<name>@sha256:<64 lowercase hex digits>`, without a
@@ -1978,6 +1986,8 @@ Successful response is `202` JSON with these fields:
 | Invalid or unusable mount artifact | `409` | `mount_artifact_invalid` |
 | Payload unavailable | `503` | `payload_unavailable` |
 | Execution runtime unavailable | `503` | `execution_runtime_unavailable` |
+| The egress lane of the run is not in place (section 5B) | `503` | `egress_lane_unavailable` |
+| The add-on at the endpoint of the run's lane is not ready (section 5B) | `503` | `addon_unavailable` |
 | Nomad submission failed | `503` | `submission_failed` |
 | Request ended while ES resolved the run, checked Nomad's access control, stored the run's admit or a newer trust floor, or staged or checked the run's files, and no refusal of a step stands (below) | `500` | `submission_failed` |
 | ES cannot store its decision (section 5C) | `503` | `decision_record_unavailable` |
@@ -3040,6 +3050,7 @@ runtime. This section says what the lookup is with Nomad.
 | Terminal execution has no retained result bundle | `result` | `404` | JSON | `result_not_found` |
 | Aggregate artifact evidence unavailable after registration | `:prepare`, `:submit` | `503` | JSON | `artifact_evidence_unavailable` |
 | ES cannot store its decision (section 5C) | `:prepare`, `:submit` | `503` | JSON | `decision_record_unavailable` |
+| The egress lane of the run is not in place, or its add-on is not ready | `:submit` | `503` | JSON | `egress_lane_unavailable` or `addon_unavailable`; no run was started |
 | Submit ended while ES resolved the run, checked Nomad's access control, stored the run's admit or a newer trust floor, or staged or checked the run's files, and no refusal of a step stands | `:submit` | `500` | JSON | `submission_failed`; no run was started |
 | Nomad unavailable or malformed runtime response, or a run folder or end record (section 12) or a run record (section 4, run submitter) that ES cannot read | `status`, `logs`, `result` when it still needs terminal lookup, `cancel`, and submit runtime path | `503` | JSON | `execution_runtime_unavailable` or `submission_failed` depending on operation |
 | Workload failure reflected in status | `status` | `200` | JSON | failure is expressed in Nomad-derived fields, not a separate HTTP error |
@@ -3131,7 +3142,7 @@ The answers of `POST /v1/executions:lookup` are not in this table: `.docs/system
 - Status is a minimal Nomad-backed projection.
 - Logs are a minimal single-allocation stdout contract.
 - Result retrieval is a bounded retained opaque bundle contract for `/execution/run/result` in the current `static-script` slice.
-- `agent/v1` is a bounded runtime-profile slice rule layered on the current `static-script` package/runtime path, without an identity and, until WI-4, without a network.
+- `agent/v1` is a bounded runtime-profile slice rule layered on the current `static-script` package/runtime path, without an identity, and with no network but the egress lane that a workload grant gives it.
 - The `execution_substrate.runtime_profile` annotation remains preserved
   unless an explicit migration/versioning plan exists.
 - No retry or reschedule policy is exposed.
