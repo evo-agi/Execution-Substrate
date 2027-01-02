@@ -153,6 +153,9 @@ func TestAnAnswerThatDoesNotComeToItsEnd(t *testing.T) {
 		"not JSON":                  {startEvent + "data: {\n\n" + deltaEvent + stopEvent, "not JSON", first},
 		"an event of one byte":      {startEvent + "data:x\n\n" + deltaEvent + stopEvent, "not JSON", first},
 		"a start of another form":   {`data: {"type":"message_start","message":[]}` + "\n\n" + deltaEvent + stopEvent, "start that MAGS cannot read", none},
+		"a type of another form":    {startEvent + `data: {"type":1}` + "\n\n" + deltaEvent + stopEvent, "not JSON", first},
+		"a model of another form":   {strings.Replace(answer, `"model":"claude-sonnet-5-5"`, `"model":1`, 1), "start that MAGS cannot read", none},
+		"a first usage of no form":  {`data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","usage":[]}}` + "\n\n" + deltaEvent + stopEvent, "start that MAGS cannot read", none},
 		"usage of another form":     {startEvent + `data: {"type":"message_delta","usage":[]}` + "\n\n" + stopEvent, "counts that MAGS cannot read", first},
 		"an endless event in lines": {startEvent + strings.Repeat("data: "+strings.Repeat("x", 1<<20)+"\n", 5) + "\n" + deltaEvent + stopEvent, "too long", first},
 	} {
