@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"testing"
 	"time"
 
@@ -38,6 +39,8 @@ func (c movingContext) Err() error {
 	return c.Context.Err()
 }
 
+var ownName = regexp.MustCompile(`\.init-[0-9a-f]{32}`)
+
 // A command whose database is moved away or overwritten meanwhile never says that
 // it is done. It says whether the write was stored, and what to do next.
 func TestAStateCommandSaysWhenItsDatabaseWasReplaced(t *testing.T) {
@@ -68,7 +71,7 @@ func TestAStateCommandSaysWhenItsDatabaseWasReplaced(t *testing.T) {
 		for _, way := range []string{"nothing", "a file", "another database", "an older copy"} {
 			t.Run(name+", "+way+" in place of the database", func(t *testing.T) {
 				t.Parallel()
-				stored, notStored := 0, 0
+				stored, notStored, notNamed := 0, 0, 0
 				for ask := 1; ; ask++ {
 					dir := filepath.Join(t.TempDir(), "es-state")
 					StartRulesMkdir(t, dir, 0o700)
@@ -128,6 +131,10 @@ func TestAStateCommandSaysWhenItsDatabaseWasReplaced(t *testing.T) {
 						what = "the write was stored, but " + what
 					case errors.Is(err, controlstate.ErrReplaced) && command.made:
 						notStored++
+					case errors.Is(err, controlstate.ErrReplaced):
+						notNamed++
+						what = "the installation database was replaced or removed while it was open: nothing is at " + path + ".init- now"
+						err = errors.New(ownName.ReplaceAllString(err.Error(), ".init-"))
 					case errors.Is(err, controlstate.ErrExists) && !command.made:
 						notStored++
 						want := fmt.Sprintf(command.start, dir) + "the installation database already exists: " + path +
@@ -146,6 +153,9 @@ func TestAStateCommandSaysWhenItsDatabaseWasReplaced(t *testing.T) {
 				}
 				if stored == 0 || (way == "another database" || way == "an older copy") && notStored == 0 {
 					t.Fatalf("the database was replaced %d times after the write, and %d times before it with an answer of its own", stored, notStored)
+				}
+				if !command.made && way == "another database" && notNamed == 0 {
+					t.Fatal("es state init never said that the file it was making is gone")
 				}
 			})
 		}

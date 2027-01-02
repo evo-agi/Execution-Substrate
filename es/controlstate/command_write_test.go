@@ -392,6 +392,67 @@ func TestAReplacedDatabaseIsNamedAndLeftAlone(t *testing.T) {
 	})
 }
 
+// Reading the database again tells it from the one before the write for each
+// command, also where a new revision of the owner's policy raises no floor: after a
+// restore the floor can be above the revisions that the copy has.
+func TestTheDatabaseFromBeforeTheWriteIsToldFromTheOneAfter(t *testing.T) {
+	ctx := context.Background()
+	dir, _, other := writtenHost(t, databasesToWrite(t), false)
+	older := databaseFile{path: filepath.Join(other, FileName)}
+	newer := databaseFile{path: filepath.Join(dir, FileName)}
+	for _, name := range []string{"mark-restored", "install", "trim", "mark-restored"} {
+		before, err := os.ReadFile(newer.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(os.WriteFile(older.path, before, 0o600), commandWrites[name].run(ctx, dir)); err != nil {
+			t.Fatal(err)
+		}
+		store := openAt(t, dir).(*sqliteStore)
+		written, err := loadContents(ctx, store.conn)
+		if err := errors.Join(err, store.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if name != "trim" && written.floors.OwnerPolicy.Value != 3 {
+			t.Fatalf("control: after %s the floor of the policy is %d", name, written.floors.OwnerPolicy.Value)
+		}
+		if err := readAgain(ctx, newer, written); err != nil {
+			t.Fatalf("after %s: %v", name, err)
+		}
+		if err := readAgain(ctx, older, written); !errors.Is(err, ErrReplaced) {
+			t.Fatalf("the database from before %s is taken for the one after: %v", name, err)
+		}
+	}
+}
+
+// A reading that stops before its end never passes for one that found what was
+// written, at whatever step it stops. Here nothing was written, so that it cannot
+// have found it before it stopped.
+func TestAReadingThatStopsFindsNothing(t *testing.T) {
+	dir, _, _ := writtenHost(t, databasesToWrite(t), false)
+	file := databaseFile{path: filepath.Join(dir, FileName)}
+	stopped := 0
+	for ask := int64(1); ; ask++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		left := new(atomic.Int64)
+		left.Store(ask)
+		err := readAgain(askedContext{Context: ctx, left: left, act: cancel}, file, contents{})
+		cancel()
+		if err == nil {
+			t.Fatalf("stopped at question %d, the reading has found what nobody wrote", ask)
+		}
+		if left.Load() > 0 {
+			if !errors.Is(err, ErrReplaced) || stopped < 20 {
+				t.Fatalf("control: stopped %d times, and a reading to the end: %v", stopped, err)
+			}
+			break
+		}
+		if errors.Is(err, ErrUnavailable) {
+			stopped++
+		}
+	}
+}
+
 // What ES itself wrote through an open database is no reason to refuse a command
 // on it.
 func TestAnOwnWriteIsNotTakenForAnothers(t *testing.T) {
