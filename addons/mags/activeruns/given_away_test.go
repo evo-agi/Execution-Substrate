@@ -87,6 +87,7 @@ func (a afterTheEnd) longest(t *testing.T) time.Duration {
 					others.Go(func() {
 						time.Sleep(at - a.limit - 5*time.Second)
 						if use, err := runs.Begin(t.Context(), identity, scope, address); err == nil {
+							use.Follow()
 							time.Sleep(2 * time.Second)
 							use.End()
 						}
@@ -98,6 +99,10 @@ func (a afterTheEnd) longest(t *testing.T) time.Duration {
 					return
 				}
 				defer use.End()
+				// The vendor gets nothing when the run is over by then.
+				if use.Follow(); use.Err() != nil {
+					return
+				}
 				<-use.Context().Done()
 				most = max(most, time.Since(end))
 			})
