@@ -11,7 +11,7 @@ RequiresMountsFor=/etc/execution-substrate
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/sbin/nft -f /etc/execution-substrate/egress-lanes.nft
+ExecStart=/bin/sh -c '/usr/sbin/nft -f /etc/execution-substrate/egress-lanes.nft || { /usr/sbin/nft -f /etc/execution-substrate/egress-lanes-closed.nft; exit 1; }'
 
 [Install]
 WantedBy=sysinit.target

@@ -2,6 +2,7 @@ package executionsubstrate_test
 
 import (
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -243,7 +244,7 @@ var modelAccessGovernanceText = []string{
 	"- A run shows its run identity in exactly one of the headers that the vendor accepts a key in. A program that knows only the vendor needs no change: it gets the identity where it expects its key.",
 	"- MAGS takes the scope from the address where the connection arrived, and never from the request.",
 	"- MAGS follows the rules of `.docs/system_overview/addons.md`, section 7. It serves a request only when ES calls the run active and names the scope of that address.",
-	"- It asks ES before a request when it has no answer about the run or the last one is older than 15 seconds, unless it began a question about the identity within the last second. Then MAGS needs the run's ledger, which can take long when the disk is slow, and may not hear of the end of the run meanwhile. So it looks again once it has the ledger, by the same rule. It then asks also when a second or more has passed since it looked first, with the same exception. While it does something for a run, it keeps one question waiting that ES answers when the run ends. As soon as ES says that the run is not active, or its `expires_at` passes, MAGS cuts the vendor's request off, also when the connection from the run stays open. Section 6 says what the request then costs.",
+	"- It asks ES before a request when it has no answer about the run or the last one is older than 15 seconds, unless it began a question about the identity within the last second, or one without `wait` is still open. It waits for the answer of that one then, however long ago the question began. After this MAGS needs the run's ledger, which can take long when the disk is slow, and may not hear of the end of the run meanwhile. So it looks again once it has the ledger, by the same rule. It then asks also when a second or more has passed since it looked first, with the same two exceptions. While it does something for a run, it keeps one question waiting that ES answers when the run ends. As soon as ES says that the run is not active, or its `expires_at` passes, MAGS cuts the vendor's request off, also when the connection from the run stays open. Section 6 says what the request then costs.",
 	"- An add-on can have 256 questions open at ES. So MAGS can have a question waiting for at most that many runs at the same time. It begins such a question only after it has compared the address (below), and works for at most two identities of one run from one address at a time. So a run keeps at most two questions waiting. What another address shows takes no place from it and keeps no question waiting. Beside them come short ones: about a value that MAGS does not know yet (section 5 limits how many), and about an identity that it knows, when the last answer is too old or the ledger took long (above). A question that is waiting when the last request of a run ends goes on, and keeps its place. So the limit of connections for one scope (section 5) does not limit these questions, and the runs of one scope can take all 256 places. Then ES has none for the next question, whichever run it is about, and MAGS goes on as if ES had not answered (section 3). With a low `max_answer_age_seconds`, 0 included, that can cut off what is in progress for the run.",
 	"- MAGS serves a run at one address only (`.docs/system_overview/addons.md`, section 7, rule 8): that of the request with which it begins the ledger of the run, or first tries to. The first line of the ledger keeps it. A request with the same identity from another address is refused, as a rule with `403` and `run_identity_refused`. MAGS compares the address before it counts a request, so this one takes none of the run's requests, none of its places for identities, nothing of its cap and no line in its ledger. For the first `403` of this kind for each run since MAGS started, it writes one line with both addresses into its own log. When the address of the run itself changes, the same happens: the run has to be started anew. While MAGS has not been able to read the ledger and write it anew since its start, it cannot tell the addresses apart. It refuses every request then, and each counts toward the 10,000 of section 6, \"When the disk fails\".",
 	"- When ES gives no answer, a run that ES has called active goes on for as long as `max_answer_age_seconds` lets it (section 3). Then MAGS refuses it and cuts off what is in progress. It refuses a run that it does not know. After a restart MAGS knows no run.",
@@ -259,14 +260,14 @@ var modelAccessGovernanceText = []string{
 	"5. It checks that the scope lists the model, that the model has a current price, that the request asks for no more output than the model can write, and that MAGS has the vendor key.",
 	"6. It reserves the most the request can cost (section 6).",
 	"7. It builds a new request to the vendor from the accepted headers, the unchanged body and the vendor key. Nothing else the run sent goes on.",
-	"8. It passes the answer back piece by piece as it arrives, with only the headers on the closed list.",
-	"9. It settles the cost and writes the record (sections 6 and 7).",
+	"8. It passes the answer back piece by piece as it arrives, with only the headers on the closed list. It keeps the piece with the end of the answer until the vendor has sent all of it.",
+	"9. It settles the cost and writes the record (sections 6 and 7). Then it passes that last piece on.",
 	"These never go on a closed list:",
 	"- anything that makes the vendor run a tool, open an address or read a stored file, because that is a way out of the lane;",
 	"- a list of other models to fall back on;",
 	"- a choice that changes the price in a way the price table does not hold;",
 	"- content whose number of tokens has no known upper bound from the request itself, such as an image or a document, until such a bound is tested.",
-	"Everything that depends on the vendor is behind one interface in the code: the closed list, the check of a body, the prices, the reading of the token counts, the header for the key and the form of an error. A test runs MAGS with a second model API that is made up for it, so a second vendor needs no change to the steps above.",
+	"Everything that depends on the vendor is behind one interface in the code: the closed list, the check of a body, the prices, the closed form of an answer, the header for the key and the form of an error. A test runs MAGS with a second model API that is made up for it, so a second vendor needs no change to the steps above.",
 	"### The first closed list",
 	"The list for `anthropic-messages` starts from what the first agent sent in a measurement. A request needs the parts that the table calls required:",
 	"| Part | On the list |",
@@ -298,6 +299,34 @@ var modelAccessGovernanceText = []string{
 	"| `thinking-display-updates-2026-08-18` | `display` with `updates` in `thinking` |",
 	"| `thinking-token-count-2026-05-13` | An estimate of the thinking tokens while the answer arrives |",
 	"The two values without documentation are a judgment, not a check. They are on the list for two reasons: each feature that this section forbids needs a field or a value that the list refuses, and an answer with a price outside the price table ends the budget (section 6).",
+	"### The closed form of an answer",
+	"An answer with status `200` is a stream of events. MAGS charges by the vendor's token counts only when all of the answer has the form below. Any other answer costs the full reservation (section 6, \"Settle\"), still reaches the run, and leaves the first reason in MAGS's log:",
+	"| Part | In the form |",
+	"| --- | --- |",
+	"| Event | Three lines: `event:` with its name, `data:` with one JSON object in valid UTF-8 whose `type` is that name, and an empty line. Each line ends with a line feed, or with a carriage return and a line feed |",
+	"| Order | `message_start` once; any number of `content_block_start`, `content_block_delta` and `content_block_stop`; `message_delta` at least once; `message_stop` once, and nothing after it. `ping` may stand anywhere before the end. There is no other event |",
+	"| `message_start` | `type` and `message` |",
+	"| `message` | `usage`, required, and `model`, which has to be the model asked for or a dated version of it; `type`, `id`, `role`, `content`, `incomplete_content`, `stop_reason`, `stop_sequence`, `stop_details`, `container`, `context_management`, `diagnostics` and `input_transformations` |",
+	"| `content_block_start` | `content_block` with a `type` of `text`, `thinking`, `redacted_thinking` or `tool_use`. Its other fields are free |",
+	"| `content_block_delta` | `delta` with a `type` of `text_delta`, `thinking_delta`, `signature_delta` or `input_json_delta`. Its other fields are free |",
+	"| `content_block_stop` | Its fields are free |",
+	"| `message_delta` | `type`; `delta`, required, with `stop_reason`, `stop_sequence`, `stop_details` and `container`; `usage`, required, with a number as `output_tokens`; `context_management` and `input_transformations` |",
+	"| `message_stop` and `ping` | `type` |",
+	"| `usage` | The counts `input_tokens`, `output_tokens`, `cache_creation_input_tokens` and `cache_read_input_tokens`; `cache_creation`, `output_tokens_details`, `iterations`, `service_tier`, `speed`, `inference_geo`, `server_tool_use` and `fallback_credit` |",
+	"| `cache_creation` | The counts `ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens`, together at most as many as `cache_creation_input_tokens` |",
+	"| `output_tokens_details` | The count `thinking_tokens`, at most as many as `output_tokens` |",
+	"| `iterations`, each | `type` with `message`; `model`, as in `message`; `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` and `cache_creation`. All entries together say no more than `usage` does |",
+	"| `server_tool_use` | `web_search_requests` and `web_fetch_requests`, each 0 |",
+	"| `service_tier` and `speed` | `standard` |",
+	"| `inference_geo` | `global`, `not_available` or an empty text |",
+	"| `container` and `fallback_credit` | Nothing but `null` |",
+	"- A count is one whole number from 0 up, in digits alone and at most 1,000,000,000. `null` says the same as a field that is not there: for a count none, and for any other field nothing about the cost. The answer needs at least one count of its input that is above 0, and `input_tokens` has to be there.",
+	"- Counts are totals of the whole answer up to there. When two events give the same count, the higher one counts.",
+	"- No object in an event names a field twice, at any depth. Two names that differ only in upper and lower case count as the same.",
+	"- Counts stand in `usage` of `message` and of `message_delta`, and nowhere else. So no other field, at any depth, is named `usage` or has `_tokens` in its name, in any letter case. Two names are excepted, because they count nothing of this request: `estimated_tokens`, the vendor's estimate while a model thinks, and `cleared_input_tokens`, what it left out of the input.",
+	"- The events that carry counts are closed at every name that the table gives. Inside `stop_details`, `context_management` and the other parts about which the table says nothing, only the two rules before this one hold.",
+	"- The fields of the content are free but for the same two rules, and that is a choice. The vendor documents that it adds fields to its answers without a new version. MAGS charges nothing by the content, only by the counts. So were the form closed there too, every request would cost its full reservation from the day of such a change, although its cost is as clear as before. The types of content are closed, because the run sends the content back with its next request, and the closed list above takes only those types.",
+	"- Some parts outside the form are a price that the table does not hold, and end the budget too (section 6, \"Stop on surprise\"): another `model`, another value of `service_tier`, `speed`, `inference_geo`, `server_tool_use`, `container` or `fallback_credit`, an entry of `iterations` with another `type` or `model`, and another field of `cache_creation`, `output_tokens_details` or `server_tool_use` whose value is neither 0 nor `null`.",
 	"### Limits",
 	"Every limit is always on:",
 	"| Limit | Value |",
@@ -307,14 +336,15 @@ var modelAccessGovernanceText = []string{
 	"| Body of a request | 8 MiB |",
 	"| Time to send the body, from when MAGS has the run's ledger and has looked at the run again | 60 seconds |",
 	"| Time to connect to the vendor, name lookup and TLS handshake included | 10 seconds |",
-	"| Wait for the vendor's first answer | 10 minutes |",
+	"| Wait for the vendor's first answer, from when the request is sent | 10 minutes |",
 	"| Silence within an answer | 5 minutes |",
 	"| Time for the run to take the next piece of an answer | 5 minutes |",
 	"| One request from start to end | 1 hour, or until ES says that the run is not active, or until its `expires_at` |",
 	"| Idle connection | 2 minutes |",
 	"| Headers of the vendor's answer | 64 KiB |",
+	"| One line of an answer | 2 MiB. A longer one still reaches the run, but the answer does not have the closed form then |",
 	"| Requests at the same time for one run | 8 |",
-	"| Bodies that MAGS checks at the same time, over all runs | 4. More wait |",
+	"| Bodies that MAGS checks at the same time | 4 over all runs, and 1 for one run. More wait |",
 	"| Connections at the same time for one scope | 64, of which one address has at most 16 |",
 	"| Identities of one run that MAGS works for at the same time | 2 for each address that shows them |",
 	"| Questions to ES about identities that MAGS does not know, open or begun in the last second | 8 for one scope, of which one address has at most 2 |",
@@ -339,9 +369,9 @@ var modelAccessGovernanceText = []string{
 	"- **What the vendor rewrites and adds.** The vendor may bring text into the Unicode form NFKC, which makes some characters longer, and may write the free parts, and the names and descriptions of tools, as JSON in a form of its own. MAGS counts the bytes that this can add, with the longest escaped form for every character that a common JSON writer escapes. For a request with tools the price table holds the tokens that the vendor adds. For the text that the vendor adds while a model thinks, whose length it does not publish, MAGS takes 4,096 tokens.",
 	"- **Compare.** What the run has spent, what is reserved, and the new reservation together must not exceed the cap. Otherwise the request is refused and nothing is sent. Comparing and reserving are one step, so two requests cannot both take the last of the money.",
 	"- **Write first.** The reservation is safely on disk before the request goes out. When it cannot be written, the request is refused.",
-	"- **Settle.** When the answer is complete, the vendor's own token counts replace the reservation, before the run sees the end of the answer. Whenever MAGS cannot tell for certain what the request cost, it charges the full reservation: for example when the answer breaks off, when the run hangs up or is not active any more, when `input_tokens` or the final `output_tokens` is missing or `null`, when the name of the model is missing, when a count that MAGS charges by is there and is neither a whole number from 0 up nor `null`, when an event of the answer names a field twice, or when the answer names a price that the table does not hold. A count of the cache that is missing or `null` counts as none. If the counts that MAGS has read by then cost more than the reservation, that cost is charged instead.",
+	"- **Settle.** When the answer is complete and has the closed form of section 5, the vendor's own token counts replace the reservation, before the run sees the end of the answer. Any other request that went out costs the full reservation, also when its answer breaks off, or the run hangs up or is not active any more. If the counts that MAGS has read by then cost more than the reservation, that cost is charged instead.",
 	"- **Release.** A reservation is released only when MAGS sent nothing, or for answers on a closed list of those that are not billed. That list is empty. The vendor documents that a refusal before any output is free in some categories, but those categories can change, and about other failed requests it does not say. So an answer with an error, such as `429` or `529`, costs the full reservation, and an agent that keeps trying can use up its cap.",
-	"- **Stop on surprise.** When a charge is above its reservation, or the answer names a price the table does not hold, the bound was wrong. The budget then ends when that answer ends. Until then the run can send further requests. Such a price is another model than the one asked for, another speed, service tier or region, a tool that the vendor ran, or a cache time that the table lacks. A dated version of the model asked for is that model. Requests that are out when the budget ends run to their own end and are charged.",
+	"- **Stop on surprise.** When a charge is above its reservation, or the answer names a price the table does not hold, the bound was wrong. The budget then ends when that answer ends. Until then the run can send further requests. Such a price is another model than the one asked for, another speed, service tier or region, a tool or a program that the vendor ran, or a cache time that the table lacks. A dated version of the model asked for is that model. Requests that are out when the budget ends run to their own end and are charged.",
 	"- **One run, one budget.** The ledger goes by the run ID that ES names, so a run has one budget however many identities of its own it shows. A budget that has ended stays ended.",
 	"- **Restart.** After a start, MAGS knows only what is in the ledger. When the end of a request is missing there, for whatever reason, MAGS cannot know what the request cost, or whether its answer ended the budget. So it charges the full reservation and ends the budget of that run. A crash while a request has a reservation does this, for example. A last line that a crash cut off is dropped. If it was a reservation, nothing was sent for it. A ledger that is damaged in any other way refuses its run's requests.",
 	"- **When the disk fails.** When the end of a request cannot be written, MAGS keeps it in memory. It writes it at the latest before it accepts another request of the run, and tries to when it stops. While MAGS cannot read or write the ledger of a run, it refuses the requests of that run. After 10,000 of them it refuses the run until MAGS restarts (section 8, `spend_record_unavailable`), and writes nothing more into that ledger, also no end that it has kept.",
@@ -387,7 +417,7 @@ var modelAccessGovernanceText = []string{
 	"- MAGS does not protect against someone who controls its host.",
 	"## 10. Still open",
 	"These are settled by the change that needs them:",
-	"- what a long run against the real vendor adds to the first closed list, since the measurement used short runs (section 5), and whether the vendor's counts stay under the reservations of section 6, above all for thinking that the agent sends back;",
+	"- what a long run against the real vendor adds to the first closed list, since the measurement used short runs (section 5), whether the vendor's answers keep to the closed form there, which is made from its documentation and its client libraries, and whether the vendor's counts stay under the reservations of section 6, above all for thinking that the agent sends back;",
 	"- which failed requests the vendor does not bill (section 6, \"Release\");",
 	"- whether ES copies a summary of the ledger into its evidence of the run.",
 }
@@ -405,14 +435,14 @@ var egressLanesOnAHostText = []string{
 	"- Nothing connects to an endpoint from anywhere else, a program of the host included, and root too.",
 	"- No frame passes from one run to another.",
 	"- A connection to an endpoint opens only with an answer from the account of its service, and only a connection that opened so carries anything, in either direction. So no other program can wait there in its place, for example while the service is down, and collect what the runs send. All it can do is keep the service from starting, by listening there first. While nobody listens, a run is refused at once. What goes on from a time without these rules is in section 5. The service has to open that address itself, as its account. A socket that root opened for it, such as one of a systemd socket unit, answers nobody. While its queue of new connections is full, further ones wait.",
-	"- The account of the service opens connections only to the host's name resolvers, to port 443 of public addresses, and to the ports at `127.0.0.1` that its settings name.",
+	"- The account of the service opens connections only to the host's name resolvers, to port 443 of public addresses, and to the ports at `127.0.0.1` that its settings name. No address counts as public there that is in a range which IANA's registries of special addresses call not globally reachable. Besides the runs, only programs of the host get answers from the service, on TCP connections that they opened.",
 	"What a run sends to anything but its endpoint leaves a record on the host: a line that begins with `egress lane refused:` in the log of the kernel (`journalctl -k`), with the sender and where it wanted to go, and a count in the rule that dropped it (`nft list ruleset`). For each endpoint and each of the three places where such rules stand, the log takes 20 lines at once and then 10 a minute, so that a run cannot fill it. The count has every packet, and it begins anew when the rules are loaded. A try to reach another run shows as the question for its hardware address. But most tries leave nothing, because they never get to the host: a run has no route out of its network, so its own kernel refuses an address elsewhere, and Docker answers what it looks up. Only the run itself can report those. A program that binds its socket to the network interface gets around that refusal, and then its try leaves a record too.",
 	"`TestEgressLanesHoldAsRoot` tries this with real connections, with both walls and with the rules alone. It does not try a socket that root opened, a full queue of the service, or what the host answers by ARP. The same tries on the Remote Alpha box, against everything that it serves, come with WI-4e.",
 	"A table can drop what another one accepts, but not the other way round. A host firewall that drops what comes in from unknown bridges has to let these bridges through, and may leave the decision to these tables.",
 	"## 2. Settings",
 	"`/etc/execution-substrate/egress-lanes.json` belongs to root:",
 	"```json { \"schema\": {\"name\": \"execution-substrate.egress-lanes\", \"version\": \"v1\"}, \"services\": [ { \"account\": \"mags\", \"endpoints\": [{\"address\": \"10.231.0.1\", \"port\": 8080, \"subnet\": \"10.231.0.0/24\"}], \"local_ports\": [8200, 8445] } ] } ```",
-	"- `account` is the user that the service runs as. It has to exist, cannot be root, and runs nothing else, because the rules know the service by it. For the same reason it has no line in `/etc/subuid`, and the unit of the service sets `NoNewPrivileges=yes`: no program that the service starts may become another user. Nor may another account become this one, so no line there holds its number.",
+	"- `account` is the user that the service runs as. It has to exist, cannot be root, and runs nothing else, because the rules know the service by it. For the same reason it has no line in `/etc/subuid`, and the unit of the service sets `NoNewPrivileges=yes`: no program that the service starts may become another user. Nor may another account become this one, so no line there holds its number. It cannot be the account of `es.service` either, which the rules would cut off. The tool does not look for other programs of the account, such as somebody's login: they lose their connections too.",
 	"- `endpoints` are the addresses where the service listens for runs. Each has a private network of its own, from `/16` to `/29`, which nothing else on the host or around it uses.",
 	"- `local_ports` are the ports at `127.0.0.1` that the service may reach, such as the one of ES where it asks about a run and the one of its secret store.",
 	"## 3. Commands",
@@ -426,8 +456,9 @@ var egressLanesOnAHostText = []string{
 	"- The chain for each hook (input, forward, output) stands there twice, one right behind the other. In that moment the kernel has the old chains beside the new ones. A packet can pass a new chain before its rules count, and come to the place of the old one after the kernel has taken that out. The second new chain then drops it. Otherwise the second one finds nothing to drop.",
 	"`TestEgressLanesHoldWhileNftablesLoadsAsRoot` sends packets and begins connections as fast as it can while these commands run again and again, also with another program's long rules in between, and nothing gets through.",
 	"- `apply` and `check` refuse a host where `nftables.service` has other commands than on Ubuntu, or where the rules in `/etc/nftables.conf` and those of the lanes do not load together.",
-	"- They also refuse one where that unit or one of the tool's own three is not as `apply` leaves it, because another command, such as an `ExecStopPost`, could take the rules away. Nobody else may have a file that adds to one of the four, also none that adds to every service, whether systemd has read it yet or not. And systemd has to show for each that it has loaded the files that are there, without a fault and not as masked, with no second name for the unit, and with exactly the commands that `apply` gives it. The unit of the lanes and the socket of section 4 also have to be on for the next start, and active, and the socket has to be open to the right account alone. In the host's own file for `nftables.service` they compare nothing but the commands. The unit that answers at the socket gets a new name for each question, which nobody knows before. They do not look for a file that adds to one such name.",
-	"- When the rules of the lanes do not load at a start of `nftables.service`, it loads those in `/etc/nftables.conf` alone, so that the host is not without them. Then the rules of the lanes are missing until `apply` has run, and `check` says so.",
+	"- They also refuse one where others have changed that unit or one of the tool's own three, because another command, such as an `ExecStopPost`, could take the rules away. In systemd's folders nobody else may have a file that adds to one of the four or to every service, a link that gives one of them another unit to start with it, or a link that gives it a second name, whether systemd has read it yet or not. The links by which a start of the host starts the unit of the lanes and the socket of section 4 have to be there. And systemd has to show for each unit that it has loaded the files that are there, without a fault and not as masked, with no second name, and with exactly the commands that `apply` gives it, for the unit of the lanes and the socket that they are active, and for the socket that it is open to the right account alone. In the host's own file for `nftables.service` they compare nothing but the commands. The unit that answers at the socket gets a new name for each question, which nobody knows before. They do not look for a file that adds to one such name.",
+	"- They do not see what other units say about these, such as a `Conflicts=` that stops one of them, or which units a start of the host runs.",
+	"- When the rules of the lanes do not load at a start of `nftables.service` or of the unit of the lanes, others take their place that close every lane: no run reaches anything, its endpoint included, and no service does either. That lasts until the right ones load, for example by `apply`, and `check` says so. `nftables.service` loads those in `/etc/nftables.conf` with them, so that the host is not without its own.",
 	"- When `/etc/nftables.conf` itself has a mistake, a start fails as it would without the lanes, and the host has none of its own rules until somebody repairs that file and starts the unit again. The rules of the lanes stay, and after a start of the host their own unit loads them. `check` names the line.",
 	"## 4. How ES asks",
 	"ES has to know before each run whether its lane is in place (`egress_lanes.md`, section 4, item 7). Only root can compare the rules, and ES may run as another account. So `apply` sets up the socket `/run/execution-substrate-egress-lanes.sock`. Besides root, only the account of `es.service` can open it. For each connection systemd starts a `check --json` of its own as root, which reads nothing from the connection, writes one JSON object and ends:",
@@ -448,7 +479,6 @@ var egressLanesOnAHostText = []string{
 	"- The host's resolvers are those in `/etc/resolv.conf` at the time of `apply`. When they change, the service cannot ask the new ones until `apply` runs again, and `check` says that the rules differ.",
 	"- Who is root on the host can take everything here away, for example with `nft flush ruleset`, and with `nft -f /etc/nftables.conf`, because that file begins with the same command. After a change of it, `systemctl reload nftables` loads it together with the rules of the lanes. `check` finds rules that are missing. It is the check that the contract asks for before each run (section 4, item 7).",
 	"- systemd answers over the system bus (`busctl`). Without that, `apply` changes nothing and `check` does not say \"ready\".",
-	"- A connection that the service itself opened before `apply` ran for the first time, or while the rules were missing, goes on once they are there. So start the service after `apply`, and start it again when the rules were missing.",
 	"- While the rules are missing, a run can connect to another program that listens in the place of the service. That connection goes on once the rules are there when its ports are those of an earlier connection to the service. So end the runs too when the rules were missing.",
 }
 
@@ -469,6 +499,10 @@ func TestEgressLaneContractsAreDocumented(t *testing.T) {
 	} {
 		raw := mustRead(t, doc)
 		assertReviewedText(t, doc, raw, want)
+		if doc == modelAccessGovernanceDoc {
+			// A field of the vendor's answer has this name too.
+			raw = strings.ReplaceAll(raw, "`container`", "")
+		}
 		if term := laneContractRuntimeTerm.FindString(raw); term != "" {
 			t.Errorf("%s names %q: the contract must stay free of runtime terms, so that another runtime can meet it", doc, term)
 		}
