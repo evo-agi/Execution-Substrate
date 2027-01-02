@@ -48,6 +48,7 @@ import (
 	"execution-substrate/internal/secretstore"
 	"execution-substrate/internal/secretstore/storeconfig"
 	"execution-substrate/internal/testports"
+	"execution-substrate/internal/testutil"
 )
 
 // vaultHost is a host as the tool sees it, in a folder of its own.
@@ -136,9 +137,7 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(h.path(to), data, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		testutil.WriteExecutable(t, h.path(to), data, 0o755)
 	}
 	h.tool = h.path("tool")
 	h.write(t, "systemd/journal", nil)
