@@ -381,6 +381,10 @@ func TestTheSizeThatIsEnough(t *testing.T) {
 			if err != nil || facts.TextBytes > exact || facts.TextBytes < min(exact, enough) {
 				t.Fatalf("%q counts %d, with %d as enough and %d as the exact size, %v", document, facts.TextBytes, enough, exact, err)
 			}
+			// One more character can go over it, with the marks on it.
+			if facts.TextBytes > max(enough, int64(len(document)))+1_000 {
+				t.Fatalf("%q counts %d, although %d is enough", document, facts.TextBytes, enough)
+			}
 			if facts.TextBytes < exact {
 				stopped++
 			}

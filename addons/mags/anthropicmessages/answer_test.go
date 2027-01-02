@@ -257,6 +257,9 @@ func TestAnswersOutsideTheClosedForm(t *testing.T) {
 		if reading.Unclear == "" || !strings.Contains(reading.Unclear, test.want) {
 			t.Errorf("%s: %+v, want %q", name, reading, test.want)
 		}
+		if test.want == end && reading.Complete {
+			t.Errorf("%s: that is a whole answer: %+v", name, reading)
+		}
 		if strings.Contains(reading.Unclear, "900") || strings.Contains(strings.ToLower(reading.Unclear), "new_tokens") {
 			t.Errorf("%s: the reason quotes the answer: %s", name, reading.Unclear)
 		}
@@ -268,6 +271,7 @@ func TestAnswersOutsideTheClosedForm(t *testing.T) {
 		"an error":         startEvent + event("error", `{"type":"error"}`) + higher + stopEvent,
 		"a long line":      startEvent + "data: " + strings.Repeat("x", 3<<20) + "\n" + higher + stopEvent,
 		"after the end":    answer + higher,
+		"data twice":       startEvent + strings.TrimSuffix(deltaEvent, "\n") + strings.SplitAfterN(higher, "\n", 2)[1] + stopEvent,
 	} {
 		if reading := read(t, text); reading.Tokens.Output != 900 || reading.Unclear == "" {
 			t.Errorf("%s: %+v", name, reading)
