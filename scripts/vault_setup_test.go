@@ -35,7 +35,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
@@ -53,6 +52,7 @@ import (
 	"execution-substrate/internal/secretstore"
 	"execution-substrate/internal/secretstore/storeconfig"
 	"execution-substrate/internal/testports"
+	"execution-substrate/internal/testutil"
 )
 
 // vaultHost is a host as the tool sees it, in a folder of its own.
@@ -138,9 +138,7 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(h.path(to), data, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		testutil.WriteExecutable(t, h.path(to), data, 0o755)
 	}
 	h.tool = h.path("tool")
 	h.write(t, "systemd/journal", nil)
@@ -3122,7 +3120,7 @@ func TestVaultSetupRenewsCertificates(t *testing.T) {
 
 	// unseal starts a Vault again that has another certificate than the files,
 	// as a run leaves it that ended in the middle.
-	files := map[string][]byte{"etc/vault/server.pem": nil, "etc/vault/server-key.pem": nil, "etc/secret-store/vault-ca.pem": nil}
+	files := map[string][]byte{"etc/vault/server.pem": nil, "etc/vault/server-key.pem": nil, "etc/secret-store/vault-ca.pem": nil, "etc/vault/vault-ca.pem.sha256": nil}
 	for name := range files {
 		files[name] = h.read(t, name)
 	}
@@ -3137,82 +3135,108 @@ func TestVaultSetupRenewsCertificates(t *testing.T) {
 	h.run(t, "check").requireGood(t)
 }
 
-// Whoever could write into a service's files once can have put a CA of their own
-// there, with a certificate for the key that the service has: then nothing in the
-// files is wrong, and with their rights repaired by hand nothing about them.
-// After configure, Vault takes no login from that CA.
+// Whoever could write into a certificate's files once can have put a CA of their
+// own there, with a certificate for the key that the service has: then nothing in
+// the files is wrong, and with their rights repaired by hand nothing about them.
+// After configure, Vault takes no login from that CA, and no service trusts it.
 func TestVaultSetupKeepsNoCAThatOthersCouldWrite(t *testing.T) {
 	t.Parallel()
 	h := newVaultHost(t)
 	h.init(t)
-	uri, err := url.Parse("spiffe://execution.internal/secret-store-login/es")
-	if err != nil {
-		t.Fatal(err)
-	}
 	theirs, caKey := newStrangersKey(t), newStrangersKey(t)
 	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "somebody"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().AddDate(2, 0, 0),
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
-	issue := func(template *x509.Certificate, key any) []byte {
+	issue := func(like *x509.Certificate, key any) []byte {
 		t.Helper()
+		template := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: like.Subject, NotBefore: ca.NotBefore, NotAfter: time.Now().AddDate(1, 0, 0), URIs: like.URIs, IPAddresses: like.IPAddresses,
+			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: like.ExtKeyUsage}
+		if like == ca {
+			template = ca
+		}
 		der, err := x509.CreateCertificate(rand.Reader, template, ca, key, caKey)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return der
 	}
-	login := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "es"}, NotBefore: ca.NotBefore, NotAfter: time.Now().AddDate(1, 0, 0), URIs: []*url.URL{uri},
-		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
-	const caFile, file = "etc/secret-store/es-ca.pem", "etc/secret-store/es.pem"
 	inPEM := func(der []byte) []byte { return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}) }
 	theirCA := inPEM(issue(ca, &caKey.PublicKey))
-	instead := func() {
-		h.write(t, caFile, theirCA)
-		h.write(t, file, inPEM(issue(login, h.certificate(t, file).PublicKey)))
+	const es, esCA, server, vaultCA = "etc/secret-store/es.pem", "etc/secret-store/es-ca.pem", "etc/vault/server.pem", "etc/secret-store/vault-ca.pem"
+	record := func(caName string) string { return h.path("etc/vault/" + filepath.Base(caName) + ".sha256") }
+	beside := func(_, caName string) { h.write(t, caName, append(h.read(t, caName), theirCA...)) }
+	instead := func(name, caName string) {
+		h.write(t, name, inPEM(issue(h.certificate(t, name), h.certificate(t, name).PublicKey)))
+		h.write(t, caName, theirCA)
 	}
+	const unknown = "nothing shows that this script made %s: run configure"
 	for _, test := range []struct {
-		name           string
-		change         func()
-		mode           os.FileMode // of both files, in the end
-		found, problem string
+		name   string
+		change func(name, caName string)
+		mode   os.FileMode // of the certificate and its CA, in the end
+		found  string      // what check says about the CA
 	}{
-		{"their CA and certificate in the place of ours", instead, 0o666,
-			"es's login certificate: " + h.path(caFile) + " has the mode 666, not 644: run configure, which makes new files; do not repair this one by hand", h.path(caFile) + " has the mode 666, not 644"},
+		{"others can still change the files", instead, 0o666, "%s has the mode 666, not 644: run configure, which makes new files; do not repair this one by hand"},
 		// From here on somebody has given the files their rights back by hand.
-		{"their CA behind ours", func() { h.write(t, caFile, append(h.read(t, caFile), theirCA...)) }, 0o644,
-			"es's login certificate: " + h.path(caFile) + " holds more than the one CA of " + h.path(file) + ": run configure", h.path(caFile) + " holds more than the one CA of " + h.path(file)},
-		{"their CA and certificate in the place of ours, with the right rights", instead, 0o644,
-			"es can use Vault, as the user " + h.accounts["es"] + ": Vault refused the login with HTTP 400: run this script's action configure", h.path(caFile) + " is not the CA that Vault has for es"},
-	} {
-		test.change()
-		for _, name := range []string{caFile, file} {
-			if err := os.Chmod(h.path(name), test.mode); err != nil {
+		{"their CA stands beside ours", beside, 0o644, unknown},
+		{"their CA and certificate stand in the place of ours", instead, 0o644, unknown},
+		// An earlier version of this script kept no record, and gave Vault the
+		// CA that it found.
+		{"and Vault has their CA already", func(name, caName string) {
+			instead(name, caName)
+			if name == es {
+				root := h.root(t)
+				role := root.call(t, http.MethodGet, "auth/cert/certs/es", nil)["data"].(map[string]any)
+				role["certificate"] = string(theirCA)
+				root.call(t, http.MethodPost, "auth/cert/certs/es", role)
+			}
+			if err := os.Remove(record(caName)); err != nil {
 				t.Fatal(err)
 			}
+		}, 0o644, unknown},
+		{"others could change the record too", func(name, caName string) {
+			instead(name, caName)
+			if err := errors.Join(os.WriteFile(record(caName), fmt.Appendf(nil, "%x\n", sha256.Sum256(theirCA)), 0), os.Chmod(record(caName), 0o646)); err != nil {
+				t.Fatal(err)
+			}
+		}, 0o644, unknown},
+	} {
+		found := map[string]string{}
+		// check says nothing about a service when it doesn't trust Vault.
+		for _, files := range [][4]string{{es, esCA, "es's login certificate", "secret store login es"}, {server, vaultCA, "Vault's certificate", "vault"}} {
+			name, caName, holder := files[0], files[1], files[3]
+			test.change(name, caName)
+			if err := errors.Join(os.Chmod(h.path(name), test.mode), os.Chmod(h.path(caName), test.mode)); err != nil {
+				t.Fatal(err)
+			}
+			problem := fmt.Sprintf(test.found, h.path(caName))
+			h.run(t, "check").requireFailure(t, files[2]+": "+problem)
+			problem, _, _ = strings.Cut(problem, ": run configure")
+			found[caName] = "new certificate for " + holder + ": " + problem + "\n"
 		}
-		h.run(t, "check").requireFailure(t, test.found)
 		run := h.configure(t)
 		run.requireGood(t)
-		if !strings.Contains(run.output, "new certificate for secret store login es: "+test.problem+"\n") {
-			t.Errorf("%s: configure does not say that it made a new certificate:\n%s", test.name, run.output)
+		for caName, line := range found {
+			if !strings.Contains(run.output, line) {
+				t.Errorf("%s: configure does not say %q:\n%s", test.name, line, run.output)
+			}
+			if bytes.Contains(h.read(t, caName), theirCA) {
+				t.Errorf("%s: %s still has their CA", test.name, caName)
+			}
+		}
+		if !strings.Contains(run.output, "restart es if it runs: ") {
+			t.Errorf("%s: configure does not say that es needs a restart:\n%s", test.name, run.output)
 		}
 		vault := h.client(t)
-		vault.client.Transport.(*http.Transport).TLSClientConfig.Certificates = []tls.Certificate{{Certificate: [][]byte{issue(login, &theirs.PublicKey)}, PrivateKey: theirs}}
+		vault.client.Transport.(*http.Transport).TLSClientConfig.Certificates = []tls.Certificate{{Certificate: [][]byte{issue(h.certificate(t, es), &theirs.PublicKey)}, PrivateKey: theirs}}
 		if status, answer := vault.request(t, http.MethodPost, "auth/cert/login", map[string]any{"name": "es"}); status != http.StatusBadRequest {
 			t.Errorf("%s: a login with a certificate of their CA: HTTP %d, not 400: %v", test.name, status, answer["errors"])
 		}
 	}
-
-	// The CA by which the services know Vault.
-	h.write(t, "etc/secret-store/vault-ca.pem", append(h.read(t, "etc/secret-store/vault-ca.pem"), theirCA...))
-	if err := os.Chmod(h.path("etc/secret-store/vault-ca.pem"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	more := h.path("etc/secret-store/vault-ca.pem") + " holds more than the one CA of " + h.path("etc/vault/server.pem")
-	h.run(t, "check").requireFailure(t, "Vault's certificate: "+more+": run configure")
-	run := h.configure(t)
-	run.requireGood(t)
-	if !strings.Contains(run.output, "new certificate for vault: "+more+"\n") || bytes.Contains(h.read(t, "etc/secret-store/vault-ca.pem"), theirCA) {
-		t.Errorf("their CA beside Vault's own:\n%s", run.output)
+	// What this script made stays.
+	before := filesBelow(t, h.path("etc"))
+	h.configure(t).requireGood(t)
+	if !maps.Equal(before, filesBelow(t, h.path("etc"))) {
+		t.Error("another configure changed the files")
 	}
 }
 
