@@ -453,7 +453,11 @@ func TestSettleRefusesAConnectionWithoutADurableSetting(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			store := &sqliteStore{db: db, conn: conn}
+			identity, err := pathIdentityOf(filepath.Join(dir, FileName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := &sqliteStore{db: db, conn: conn, identity: identity}
 			defer store.Close()
 			if err := store.settle(ctx, filepath.Join(dir, FileName), func() error { return nil }); !errors.Is(err, ErrUnavailable) || !strings.HasSuffix(err.Error(), ": "+test.refusal) {
 				t.Fatalf("settle with %s: %v, want ErrUnavailable with %q", test.other, err, test.refusal)
@@ -1373,7 +1377,11 @@ func pathIdentityOf(path string) (pathIdentity, error) {
 		return pathIdentity{}, err
 	}
 	file, err := lstatFile(path)
-	return pathIdentity{folder: folder, file: file}, err
+	if err != nil {
+		return pathIdentity{}, err
+	}
+	content, err := contentOf(path)
+	return pathIdentity{folder: folder, file: file, content: content}, err
 }
 
 // openSQLite opens what path names now with openSQLiteWithIdentity.
@@ -1474,7 +1482,7 @@ type replacementCall struct {
 // stands at path was exchanged for what, "something else" or "nothing".
 func replacementRefusal(what, path string) string {
 	return "the installation database was replaced or removed while it was open: " + what + " is at " + path +
-		" now; ES stores nothing until the one it opened is back there; before you stop ES, save the file that it has open, or it can be lost" +
+		" now; ES stores nothing until the one it opened is back there; before ES ends, save the file that it has open, or it can be lost" +
 		" (.docs/system_overview/configuration.md, \"state\")"
 }
 
@@ -2608,7 +2616,7 @@ func requireAbsent(t *testing.T, dir string, suffixes ...string) {
 // with every check, at the floor stored last, while the database is open
 // and after it is closed. While it is open the folder holds no write-ahead
 // log and no shared-memory file; the -journal file that SQLite keeps
-// between transactions in exclusive mode is gone after Close.
+// between transactions in exclusive mode stays after Close.
 func TestTheDatabaseFileAloneHoldsEveryStoredFloor(t *testing.T) {
 	ctx := context.Background()
 	dir := newFolder(t)

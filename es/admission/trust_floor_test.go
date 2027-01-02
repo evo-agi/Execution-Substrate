@@ -576,8 +576,9 @@ func TestESDoesNotStartWithoutItsTrustFloorRow(t *testing.T) {
 
 // When something replaced the database while ES started, no line tells the
 // operator to restart ES at once: the file that ES has open can be lost then.
-// An answer under the floor's own sequence is refused all the same. Once a later
-// write has an unknown outcome, the refusal speaks of the disk again.
+// Each line says that this ES ends by itself. An answer under the floor's own
+// sequence is refused all the same. Once a later write has an unknown outcome, the
+// refusal speaks of the disk again.
 func TestADatabaseReplacedWhileESStartsIsSavedBeforeARestart(t *testing.T) {
 	ctx := context.Background()
 	lists := func(name string) [32]byte { return sha256.Sum256([]byte(name)) }
@@ -603,7 +604,8 @@ func TestADatabaseReplacedWhileESStartsIsSavedBeforeARestart(t *testing.T) {
 	logs := captureLog(t)
 	s.confirmTrustFloor(ctx)
 	line := logs.String()
-	for _, want := range []string{"ES could not write its trust floor, sequence 3, again at start", "nothing is at " + filepath.Join(dir, controlstate.FileName) + " now", "before you stop ES, save the file that it has open"} {
+	for _, want := range []string{"ES could not write its trust floor, sequence 3, again at start", "nothing is at " + filepath.Join(dir, controlstate.FileName) + " now", "before ES ends, save the file that it has open",
+		"; because ES is starting, it does not wait for that: it ends once EGS has answered, unless it can store a higher trust sequence by then"} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("the start logged %q without %q", line, want)
 		}
@@ -615,7 +617,7 @@ func TestADatabaseReplacedWhileESStartsIsSavedBeforeARestart(t *testing.T) {
 	}
 	err = s.holdTrustFloor(ctx, 3, lists("three"))
 	if !errors.Is(err, errTrustFloorUnconfirmed) || strings.Contains(err.Error(), "check that disk") ||
-		!strings.Contains(err.Error(), "once the file that ES has open is back there or saved, restart ES") {
+		!strings.Contains(err.Error(), " was replaced or removed; "+endsAtStart) {
 		t.Fatalf("the floor's own sequence is answered with %v", err)
 	}
 	if err := s.holdTrustFloor(ctx, 4, lists("four")); !errors.Is(err, controlstate.ErrReplaced) {
@@ -628,6 +630,67 @@ func TestADatabaseReplacedWhileESStartsIsSavedBeforeARestart(t *testing.T) {
 	}
 	if err := s.holdTrustFloor(ctx, 3, lists("three")); !errors.Is(err, errTrustFloorUnconfirmed) || !strings.Contains(err.Error(), "check that disk, then restart ES") {
 		t.Fatalf("after a raise of unknown outcome the floor's own sequence is answered with %v", err)
+	}
+}
+
+// An ES that is starting when its database is gone can't wait until somebody has
+// saved the file. So its last line says that it ends, what that means for the
+// file, and what to do then, and never to save the file before a stop. Only a
+// database that is back and takes a higher sequence lets that start go on.
+func TestAnESThatLosesItsDatabaseWhileItStartsSaysThatItEnds(t *testing.T) {
+	ctx := context.Background()
+	for name, test := range map[string]struct {
+		sequence int64
+		back     bool
+		starts   bool
+	}{
+		"gone, the floor's own sequence":          {6, false, false},
+		"gone, a higher sequence":                 {7, false, false},
+		"gone and back, the floor's own sequence": {6, true, false},
+		"gone and back, a higher sequence":        {7, true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := newTestStateDir(t)
+			before := newAdmissionTrustFixture(t)
+			attachTrustFloor(t, before.service, dir)
+			before.egs.serveAt(before.trust, 6)
+			before.admitted()
+			stopped(t, before.service)
+
+			f := newAdmissionTrustFixture(t)
+			startFresh(f.service)
+			store, floor, err := openTrustFloor(esconfig.StateConfig{Dir: dir})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			s := f.service
+			s.cfg.State.Dir = dir
+			s.trustFloor, s.decisions, s.runs, s.trustFloorUnconfirmed = store, store, store, true
+			s.setTrustFloor(floor)
+			path, aside := filepath.Join(dir, controlstate.FileName), filepath.Join(t.TempDir(), "moved")
+			if err := os.Rename(path, aside); err != nil {
+				t.Fatal(err)
+			}
+			captureLog(t)
+			s.confirmTrustFloor(ctx)
+			if test.back {
+				if err := os.Rename(aside, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.egs.serveAt(f.trust, test.sequence)
+			err = s.Initialize(ctx)
+			if test.starts {
+				if err != nil {
+					t.Fatalf("with the database back and a higher sequence, the start ends with %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.HasSuffix(err.Error(), "; "+endsAtStart) || strings.Contains(err.Error(), "restart ES") {
+				t.Fatalf("the start ends with %v", err)
+			}
+		})
 	}
 }
 

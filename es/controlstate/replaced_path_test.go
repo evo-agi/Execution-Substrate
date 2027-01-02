@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -41,6 +42,14 @@ func crashedDatabase(t *testing.T) string {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
+	return crashOf(t, source, crashedFloor+5)
+}
+
+// crashOf runs statements on the closed database in source, and makes a folder
+// with that database as a crash leaves it in the middle of a write that would set
+// the floor to floor and add two entries.
+func crashOf(t *testing.T, source string, floor int64, statements ...string) string {
+	t.Helper()
 	db, err := sql.Open("sqlite", filepath.Join(source, FileName))
 	if err != nil {
 		t.Fatal(err)
@@ -49,12 +58,12 @@ func crashedDatabase(t *testing.T) string {
 	db.SetMaxOpenConns(1)
 	// With a cache of one page SQLite writes the pages of a transaction to the
 	// database file before it commits.
-	for _, statement := range []string{
-		"PRAGMA cache_size = 1", "PRAGMA journal_mode = PERSIST", "BEGIN IMMEDIATE",
-		fmt.Sprintf("UPDATE es_floor SET value = %d, digest = NULL, revision = revision + 1", crashedFloor+5),
-		"INSERT INTO es_decision (sequence, entry) VALUES (4, zeroblob(60000))",
-		"INSERT INTO es_decision (sequence, entry) VALUES (5, zeroblob(60000))",
-	} {
+	for _, statement := range append(append([]string{"PRAGMA cache_size = 1", "PRAGMA journal_mode = PERSIST"}, statements...),
+		"BEGIN IMMEDIATE",
+		fmt.Sprintf("UPDATE es_floor SET value = %d, digest = NULL, revision = revision + 1", floor),
+		"INSERT INTO es_decision (sequence, entry) SELECT coalesce(max(sequence), 0) + 1, zeroblob(60000) FROM es_decision",
+		"INSERT INTO es_decision (sequence, entry) SELECT coalesce(max(sequence), 0) + 1, zeroblob(60000) FROM es_decision",
+	) {
 		if _, err := db.Exec(statement); err != nil {
 			t.Fatalf("%s: %v", statement, err)
 		}
@@ -353,8 +362,8 @@ func TestAnExchangeAtSQLitesFirstReadIsToldAsSuch(t *testing.T) {
 				return err
 			})
 			want := "the installation database was replaced or removed while it was open: " + test.want(dir) +
-				" now; this happened while the database was being opened, so both databases can be damaged:" +
-				" move what is there to another folder, put a copy of the right one there and follow the restore rule (.docs/system_overview/configuration.md, \"state\")"
+				" now; this happened while the database was being opened, so both databases can be damaged, and the next start does not notice it:" +
+				" before that, move what is there to another folder, put a copy of the right one there and follow the restore rule (.docs/system_overview/configuration.md, \"state\")"
 			if !errors.Is(err, ErrReplaced) || err.Error() != want {
 				t.Fatalf("settle answered %v, want %q", err, want)
 			}
@@ -403,39 +412,37 @@ func TestAnotherDatabaseThatIsGoneAgainIsNoticed(t *testing.T) {
 		own, other func(t *testing.T) string
 		from       int
 		file       map[string]string // what the refusal names, for each way
+		unused     bool              // SQLite used nothing of the other one
 	}{
 		"when SQLite opens the database file": {stoppedDatabase, stoppedDatabase, 0,
-			map[string]string{"both files": "", "the folder": ""}},
+			map[string]string{"both files": "", "the folder": ""}, false},
 		"when SQLite opens the database file, ES's from a crash": {crashedDatabase, stoppedDatabase, 0,
-			map[string]string{"both files": "", "the folder": ""}},
+			map[string]string{"both files": "", "the folder": ""}, false},
 		"when SQLite would apply ES's journal": {crashedDatabase, stoppedDatabase, 1,
-			map[string]string{"both files": "-journal", "the folder": "-journal", "only the journal": "-journal"}},
+			map[string]string{"both files": "-journal", "the folder": "-journal", "only the journal": "-journal"}, true},
 		"when SQLite applies the other journal": {stoppedDatabase, crashedDatabase, 1,
-			map[string]string{"both files": "-journal", "the folder": "-journal", "only the journal": "-journal"}},
+			map[string]string{"both files": "-journal", "the folder": "-journal", "only the journal": "-journal"}, false},
 	} {
 		for way, suffix := range test.file {
 			t.Run(name+", "+way, func(t *testing.T) {
 				dir, other := test.own(t), test.other(t)
 				path := filepath.Join(dir, FileName)
-				looks := 0
-				store := connect(t, dir, func() {
-					if test.from == 0 {
-						visits[way](t, dir, other)
+				content, otherContent := folderContent(t, dir), folderContent(t, other)
+				store, err := settleWithAVisit(t, dir, other, way, test.from)
+				if test.unused {
+					want := fmt.Sprintf("%v: SQLite did not apply %s-journal: something else, or nothing, was there for a moment, or the disk failed; "+
+						"try again, and when this stays, put a copy of the database there and follow the restore rule (.docs/system_overview/configuration.md, \"state\")", ErrUnavailable, path)
+					if !errors.Is(err, ErrUnavailable) || err.Error() != want {
+						t.Fatalf("settle answered %v, want %s", err, want)
 					}
-				})
-				err := store.settle(context.Background(), path, func() error {
-					if looks == test.from {
-						visits[way](t, dir, other)
-					}
-					looks++
-					err := changedPath(dir, path, store.identity)
-					if looks == test.from {
-						visits[way](t, dir, other)
-					}
-					return err
-				})
+					mustDo(t, store.Close())
+					requireFolderContent(t, dir, content)
+					requireFolderContent(t, other, otherContent)
+					requireCrashedDatabase(t, dir)
+					return
+				}
 				want := regexp.MustCompile("^the installation database was replaced or removed while it was open: something else(, or nothing,)? was at " +
-					regexp.QuoteMeta(path+suffix) + " for a moment; this happened while the database was being opened, so both databases can be damaged: ")
+					regexp.QuoteMeta(path+suffix) + " for a moment; this happened while the database was being opened, so both databases can be damaged, and the next start does not notice it: ")
 				if !errors.Is(err, ErrReplaced) || !want.MatchString(err.Error()) {
 					t.Fatalf("settle answered %v, want %s", err, want)
 				}
@@ -444,8 +451,175 @@ func TestAnotherDatabaseThatIsGoneAgainIsNoticed(t *testing.T) {
 	}
 }
 
+// settleWithAVisit opens the database in dir while the one in other is at the
+// path between two looks only, from is the first of them, and returns the store
+// and what settle answered.
+func settleWithAVisit(t *testing.T, dir, other, way string, from int) (*sqliteStore, error) {
+	t.Helper()
+	path := filepath.Join(dir, FileName)
+	looks := 0
+	store := connect(t, dir, func() {
+		if from == 0 {
+			visits[way](t, dir, other)
+		}
+	})
+	err := store.settle(context.Background(), path, func() error {
+		if looks == from {
+			visits[way](t, dir, other)
+		}
+		looks++
+		err := changedPath(dir, path, store.identity)
+		if looks == from {
+			visits[way](t, dir, other)
+		}
+		return err
+	})
+	return store, err
+}
+
+// The mix of two databases that are not laid out alike often can't be read. Then
+// SQLite's first read fails, and the refusal still has to say that another
+// database was there and that both can be damaged. Here each kind of database
+// visits each other one: a refusal that doesn't say so has changed neither, and
+// an opening that succeeds has not changed the visitor.
+func TestAMixThatCannotBeReadIsToldAsAnExchange(t *testing.T) {
+	stopped := func(entries int) func(t *testing.T) string {
+		return func(t *testing.T) string {
+			dir := newFolder(t)
+			initAt(t, dir, 7)
+			store := openAt(t, dir)
+			for i := range entries {
+				appendTo(t, store, refused(fmt.Sprintf("entry_%d", i)))
+			}
+			mustDo(t, store.Close())
+			return dir
+		}
+	}
+	upgraded := func(t *testing.T) string {
+		dir := formatOne(t)
+		store := openAt(t, dir)
+		appendTo(t, store, refused("entry_0"))
+		mustDo(t, store.Close())
+		return dir
+	}
+	kinds := map[string]func(t *testing.T) string{
+		"with 3 entries": stopped(3), "with 40 entries": stopped(40), "once of format 1": upgraded,
+		"with 3 entries, from a crash":   func(t *testing.T) string { return crashOf(t, stopped(3)(t), 900) },
+		"with 40 entries, from a crash":  func(t *testing.T) string { return crashOf(t, stopped(40)(t), 900) },
+		"once of format 1, from a crash": func(t *testing.T) string { return crashOf(t, upgraded(t), 900) },
+	}
+	unreadable := 0
+	for own, makeOwn := range kinds {
+		for visitor, makeVisitor := range kinds {
+			for way := range visits {
+				for from := 0; from <= 1; from++ {
+					if from == 0 && way == "only the journal" {
+						continue // SQLite opens no journal with the file
+					}
+					dir, other := makeOwn(t), makeVisitor(t)
+					content, otherContent := folderContent(t, dir), folderContent(t, other)
+					store, err := settleWithAVisit(t, dir, other, way, from)
+					if store.closeRemoves {
+						unreadable++
+					}
+					if errors.Is(err, ErrReplaced) && strings.Contains(err.Error(), "; this happened while the database was being opened, so both databases can be damaged, and the next start does not notice it: ") {
+						continue
+					}
+					what := fmt.Sprintf("the database %s, visited by one %s (%s, look %d): settle answered %v", own, visitor, way, from, err)
+					_ = store.Close()
+					if !maps.Equal(folderContent(t, other), otherContent) {
+						t.Errorf("%s, and the visitor changed", what)
+					}
+					if err != nil && !maps.Equal(folderContent(t, dir), content) {
+						t.Errorf("%s, and it changed", what)
+					}
+				}
+			}
+		}
+	}
+	if unreadable < 10 {
+		t.Fatalf("only %d of the mixes could not be read", unreadable)
+	}
+}
+
+// damagedDatabase makes a folder with a database from a crash whose schema
+// SQLite can't read, also once it has undone the write.
+func damagedDatabase(t *testing.T) string {
+	t.Helper()
+	return crashOf(t, stoppedDatabase(t), 900, "PRAGMA writable_schema = ON",
+		"UPDATE sqlite_schema SET sql = 'CREATE TABLE es_decision (' WHERE name = 'es_decision'")
+}
+
+// A database that is only damaged is told as that, whether SQLite had a journal
+// to apply or not: nothing else was at the path.
+func TestADamagedDatabaseIsNotToldAsAnExchange(t *testing.T) {
+	for name, undone := range map[string]bool{"with a write to undo": false, "with nothing to undo": true} {
+		t.Run(name, func(t *testing.T) {
+			dir := damagedDatabase(t)
+			if undone {
+				db, err := sql.Open("sqlite", filepath.Join(dir, FileName))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = db.Exec("PRAGMA journal_mode = PERSIST")
+				mustDo(t, db.Close())
+			}
+			if _, err := Open(context.Background(), dir); !errors.Is(err, ErrCorrupt) || strings.Contains(err.Error(), "while the database was being opened") {
+				t.Fatalf("open answered %v", err)
+			}
+		})
+	}
+	// A database of es state init that can't be read is no exchange either: nobody
+	// else knows its name, and ES notes nothing of what it holds.
+	own := filepath.Join(newFolder(t), FileName+".init-00")
+	mustDo(t, os.WriteFile(own, []byte(strings.Repeat("no database ", 100)), 0o600))
+	file, err := lstatFile(own)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unread := connectTo(t, filepath.Dir(own), dsn(own), pathIdentity{file: file})
+	if err := unread.settle(context.Background(), own, func() error { return nil }); !errors.Is(err, ErrCorrupt) || errors.Is(err, ErrReplaced) {
+		t.Fatalf("an unreadable database of init is answered with %v", err)
+	}
+	// Another process that has the database can write into it meanwhile.
+	dir := stoppedDatabase(t)
+	store := connect(t, dir, func() {})
+	store.identity.content.written--
+	if err := store.usedAnother(filepath.Join(dir, FileName), ErrHeld); err != nil {
+		t.Fatalf("with the database held, usedAnother answered %v", err)
+	}
+}
+
+// When SQLite's first read fails after it applied a journal, closing it would
+// remove the file at the journal's name. Another database that has come to the
+// path by then keeps its journal: it needs it after a crash.
+func TestAFailedOpeningLeavesAnotherJournalThere(t *testing.T) {
+	for how, exchange := range exchanges {
+		t.Run(how, func(t *testing.T) {
+			dir, other := damagedDatabase(t), crashedDatabase(t)
+			path, want := filepath.Join(dir, FileName), folderContent(t, other)
+			store := connect(t, dir, func() {})
+			looks := 0
+			err := store.settle(context.Background(), path, func() error {
+				err := changedPath(dir, path, store.identity)
+				if looks++; looks == 3 {
+					exchange(t, other, dir)
+				}
+				return err
+			})
+			if err == nil || looks != 3 {
+				t.Fatalf("settle looked %d times and answered %v", looks, err)
+			}
+			mustDo(t, store.Close())
+			requireFolderContent(t, dir, want)
+			requireCrashedDatabase(t, dir)
+		})
+	}
+}
+
 // The same when another database is there only while SQLite opens its journal for
-// the first write: SQLite writes into the journal that it finds then.
+// the first write: SQLite writes into the journal that it finds then. Before, it
+// asks whether the database file still has its name, and writes nothing when not.
 func TestAnotherDatabaseAtSQLitesFirstWriteIsNoticed(t *testing.T) {
 	ctx := context.Background()
 	for way, suffix := range map[string]string{"both files": "", "the folder": "", "only the journal": "-journal"} {
@@ -456,12 +630,22 @@ func TestAnotherDatabaseAtSQLitesFirstWriteIsNoticed(t *testing.T) {
 			if err := store.firstRead(ctx); err != nil {
 				t.Fatal(err)
 			}
+			content, otherContent := folderContent(t, dir), folderContent(t, other)
 			visits[way](t, dir, other)
 			err := store.firstWrite(ctx, path)
 			visits[way](t, dir, other)
-			if !errors.Is(err, ErrReplaced) || !strings.Contains(err.Error(), " was at "+path+suffix+" for a moment") {
-				t.Fatalf("the first write answered %v", err)
+			if suffix == "-journal" {
+				if want := fmt.Sprintf("%v: something else was at %s-journal for a moment", ErrReplaced, path); !errors.Is(err, ErrReplaced) || err.Error() != want {
+					t.Fatalf("the first write answered %v, want %s", err, want)
+				}
+				return
 			}
+			if want := fmt.Sprintf("%v: something else, or nothing, was at %s for a moment, or the disk failed; try again", ErrUnavailable, path); !errors.Is(err, ErrUnavailable) || err.Error() != want {
+				t.Fatalf("the first write answered %v, want %s", err, want)
+			}
+			mustDo(t, store.Close())
+			requireFolderContent(t, dir, content)
+			requireFolderContent(t, other, otherContent)
 		})
 	}
 }
@@ -474,7 +658,7 @@ func TestOnlyTheJournalThatESNotedCountsAsApplied(t *testing.T) {
 		want           string
 	}{
 		"applied":                    {true, false, ""},
-		"not applied":                {false, false, "something else, or nothing, was at %s for a moment"},
+		"not applied":                {false, false, "SQLite did not apply %s: something else, or nothing, was there for a moment, or the disk failed; try again, and when this stays, put a copy of the database there and follow the restore rule (.docs/system_overview/configuration.md, \"state\")"},
 		"another one there, applied": {false, true, "something else is at %s now"},
 		"none there":                 {false, false, "nothing is at %s now"},
 	} {
@@ -498,7 +682,11 @@ func TestOnlyTheJournalThatESNotedCountsAsApplied(t *testing.T) {
 				mustDo(t, err)
 				return
 			}
-			if want := fmt.Sprintf("%v: "+test.want, ErrReplaced, path); !errors.Is(err, ErrReplaced) || err.Error() != want {
+			kind := ErrReplaced
+			if name == "not applied" {
+				kind = ErrUnavailable // settle asks what SQLite used instead
+			}
+			if want := fmt.Sprintf("%v: "+test.want, kind, path); !errors.Is(err, kind) || err.Error() != want {
 				t.Fatalf("answered %v, want %q", err, want)
 			}
 		})
@@ -580,6 +768,30 @@ func TestADatabaseOpensOnAReadOnlyDisk(t *testing.T) {
 			mustDo(t, store.Close())
 			requireFolderContent(t, dir, want)
 		})
+	}
+	// What has to be written first is refused there, and nothing changes: a write
+	// to undo, and the step from an older format.
+	for name, database := range map[string]func(t *testing.T) string{"from a crash": crashedDatabase, "of format 1": formatOne} {
+		dir := database(t)
+		path := filepath.Join(dir, FileName)
+		want := folderContent(t, dir)
+		identity, err := pathIdentityOf(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if identity.journal, err = keepJournal(path, refuse); err != nil {
+			t.Fatal(err)
+		}
+		store := connectTo(t, dir, strings.Replace(dsn(path), "mode=rw", "mode=ro", 1), identity)
+		err = store.settle(ctx, path, func() error { return changedPath(dir, path, identity) })
+		if err == nil {
+			err = store.upgrade(ctx)
+		}
+		if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "attempt to write a readonly database") {
+			t.Fatalf("a database %s is answered with %v", name, err)
+		}
+		_ = store.Close()
+		requireFolderContent(t, dir, want)
 	}
 	// SQLite can write after all: it has made a journal that ES did not note.
 	dir := newFolder(t)

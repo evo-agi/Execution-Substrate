@@ -671,6 +671,11 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		}
 	}
 
+	// To hash the running program takes a moment. It is done before the
+	// installation database is opened, because a database that is replaced between
+	// its opening and the first write ends ES (endsAtStart).
+	release := operationalReleaseOf(debug.ReadBuildInfo, runningExecutableSHA256)
+
 	// The installation database is opened last, so that a refusal above
 	// never leaves its lock held.
 	trustFloor, floor, err := openTrustFloor(cfg.State)
@@ -688,7 +693,7 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		provenanceVerifier:         provenanceVerifier,
 		nomadClient:                nomadClient,
 		admissionPolicyEvaluator:   admissionPolicyEvaluatorFromConfig(cfg.AdmissionPolicy),
-		operationalRelease:         operationalReleaseOf(debug.ReadBuildInfo, runningExecutableSHA256),
+		operationalRelease:         release,
 		trustFloor:                 trustFloor,
 		decisions:                  trustFloor,
 		runs:                       trustFloor,
@@ -761,6 +766,9 @@ func (s *Service) Initialize(ctx context.Context) error {
 	// start.
 	if err := s.acceptTrustModel(ctx, served, sequence); err != nil {
 		s.mu.Unlock()
+		if errors.Is(err, controlstate.ErrReplaced) {
+			return fmt.Errorf("%w; %s", err, endsAtStart)
+		}
 		return err
 	}
 	s.trustModelVerified = true
