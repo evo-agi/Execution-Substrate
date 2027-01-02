@@ -217,7 +217,7 @@ operator are in the runbook
 
 | Place on the host | What | Who can read it |
 | --- | --- | --- |
-| `/etc/execution-substrate/vault-server/` | Vault's configuration, certificate and private key | the private key and the configuration: root and Vault's group |
+| `/etc/execution-substrate/vault-server/` | Vault's configuration, certificate and private key, and the record of each CA that the script made | the private key and the configuration: root and Vault's group |
 | `/etc/execution-substrate/secret-store/` | Vault's CA; for each service its login certificate with CA and private key, and its settings | a private key: root and that service's group. The rest: everyone |
 | `/var/lib/execution-substrate-vault/data-<time>/` | what a Vault stores, encrypted by Vault | Vault's user |
 | `/etc/systemd/system/vault.service.d/50-execution-substrate.conf` | makes `vault.service` of HashiCorp's package start with this configuration | everyone |
@@ -293,10 +293,21 @@ operator are in the runbook
   copy of its data, as the runbook says, or `init` makes a new Vault.
 - **Only root changes the script's files.** `check` names one that somebody
   else can change, or that has an access control list, and `configure` gives it
-  back its rights. A private key that somebody else could read is replaced.
+  back its rights. When a certificate, its CA or its private key has any other
+  rights than the script gives it, `configure` makes all three new: somebody
+  could have read the key, or put a CA of their own there, and go on with that.
+- **A CA counts only when this script made it.** The script keeps a record of
+  each CA that it made, which only root can change. When the file of a CA holds
+  anything else, or there is no such record, `check` says so, and `configure`
+  makes a new certificate with a new CA. An earlier version of the script kept no
+  record, so after it every certificate is made new once.
+- **Rights that somebody repaired by hand show nothing any more**: neither that
+  others could have read a private key, nor that they could have changed a
+  record. So run `configure` first.
 - **Only the unit's own Vault gets the unseal key.** While `vault.service` does
   not run, or runs with another configuration, another program could answer at
-  Vault's address, if it ever got hold of Vault's private key. So before
+  Vault's address, if it ever got hold of Vault's private key or could change
+  the file with the CA that the script trusts. So before
   it asks for the key, the script looks whether the program that listens there
   is the unit's, started as the script says. If not, it restarts the unit,
   whose start fails while another program has Vault's port. It looks again

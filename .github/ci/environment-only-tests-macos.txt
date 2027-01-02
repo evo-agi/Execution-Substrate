@@ -200,6 +200,7 @@ skips-itself execution-substrate/scripts TestVaultSetupFromEmpty
 skips-itself execution-substrate/scripts TestVaultSetupGivesVaultItsDataFolderAsRoot
 skips-itself execution-substrate/scripts TestVaultSetupGivesTheKeyToNoOtherProgram
 skips-itself execution-substrate/scripts TestVaultSetupInitGoesBack
+skips-itself execution-substrate/scripts TestVaultSetupKeepsNoCAThatOthersCouldWrite
 skips-itself execution-substrate/scripts TestVaultSetupKeepsToItsSigningKeys
 skips-itself execution-substrate/scripts TestVaultSetupKnowsAVaultThatNoLongerListens
 skips-itself execution-substrate/scripts TestVaultSetupMakesItsRootTokenUndisturbed

@@ -169,15 +169,21 @@ ssh "$BOX_SSH" "sudo sh -c 'cd /etc/execution-substrate && cp vault-server/vault
 
 Then run step 8 with the unseal key of the Vault from before. It says that the settings are missing and writes them again. If AGS and EGS had moved to the keys of the Vault that you leave, do step 12 and then step 13 with `--new-store`. EGS has the earlier AGS key on its list of revoked ones, so it takes a new key.
 
-### 10. If somebody else may have read a login key
+### 10. If somebody else may have read a private key
 
-Whoever has a service's private key in `/etc/execution-substrate/secret-store/` can log in to Vault as that service, from this host. Remove the certificate, then run step 8:
+Whoever has a service's private key in `/etc/execution-substrate/secret-store/` can log in to Vault as that service, from this host. Whoever has Vault's own, `/etc/execution-substrate/vault-server/server-key.pem`, can answer the services in Vault's place while Vault is down. Step 8 makes a new key when it finds one with rights for others, so don't repair the rights by hand first. If somebody already did, or if you don't know, remove the certificate, then run step 8. For a service:
 
 ```bash
 ssh "$BOX_SSH" "sudo rm /etc/execution-substrate/secret-store/<service>.pem"
 ```
 
-`configure` makes a new key and a new certificate, and Vault takes only those from then on. It cannot take back what was signed or read with the old one.
+For Vault itself:
+
+```bash
+ssh "$BOX_SSH" "sudo rm /etc/execution-substrate/vault-server/server.pem"
+```
+
+`configure` makes a new key and a new certificate with a new CA, and only those count from then on. It names the services to restart. It cannot take back what was signed or read with the old one.
 
 ### 11. If somebody else may have the unseal key
 
@@ -238,6 +244,7 @@ The script ends with exit status 0 when everything is as it should be, 1 when so
 | --- | --- |
 | `[fail] Vault is open: it is sealed: run unseal` | step 7 |
 | `[fail] …: run configure` | step 8 |
+| `[fail] …: nothing shows that this script made <file>: run configure` | an earlier version of the script made the file, or somebody else did. Step 8 makes a new one. Then restart the services that it names |
 | `[fail] …: run unseal` | step 7 |
 | `[fail] <service> can do its work in Vault, and nothing else that was tried: …` | step 8. Someone has changed something in Vault: read the audit log (Notes) |
 | `[fail] going back did not work, look at vault.service: …` | the line says what failed. Put that right, then run step 4 again. If this script made the Vault from before, the next line names its configuration: step 9 |
@@ -253,7 +260,7 @@ The script ends with exit status 0 when everything is as it should be, 1 when so
 | `<file> is missing or damaged, so nothing shows that Vault still has the same keys. …` | the file is there again, with the keys that Vault has now. If a service or somebody else already trusts these public keys, compare them. If they are other ones, do step 11 |
 | `another program on this host disturbed Vault while it made a root token. …` | run the step again. If it stays, somebody on the host keeps asking Vault: `sudo ss -tnp dst 127.0.0.1:8200` names the program |
 | `<name> and <name> have the same user <user>: …` | give each a user of its own, and correct `ACCOUNTS` (step 3) |
-| `the group of the user <user> has other members, who can read what is meant for <name>: …` | take them out of the group: `sudo gpasswd -d <member> <group>`. They could read the private key until now, so then do step 10 for a service. For `vault`, `sudo rm /etc/execution-substrate/vault-server/server.pem` and step 8 |
+| `the group of the user <user> has other members, who can read what is meant for <name>: …` | take them out of the group: `sudo gpasswd -d <member> <group>`. They could read the private key until now, so then do step 10 |
 | `<file> changes vault.service too, so Vault may do something else than this script set up. …` | `systemctl cat vault` shows what the file says. Find out who needs it. Then remove it, run `sudo systemctl daemon-reload`, and run the step again. If Vault ran with it, do step 8 |
 | `vault.service comes from <file>, which others can change: …` | the line names the file or folder. Find out who could change it, and read with `systemctl cat vault` what the unit says now. Then give it back to root, with `sudo chown root:root <path>` and `sudo chmod go-w <path>`, and do step 8 |
 | `vault.service starts <program>, which others can change: …` | the line names the file or folder. It can also be the folder of a link that leads to the program. If it is the program of HashiCorp's package, install the package again. If it is another program, find out who put it there. Remove `/etc/systemd/system/vault.service.d/50-execution-substrate.conf`, run `sudo systemctl daemon-reload`, and do step 8 |

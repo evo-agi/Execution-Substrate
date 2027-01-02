@@ -45,6 +45,7 @@ import datetime
 import fcntl
 import functools
 import grp
+import hashlib
 import http.client
 import json
 import os
@@ -313,6 +314,18 @@ def public_files_problem(L: Layout, *paths: str) -> str:
     """The first of paths that somebody besides root can change, or that not
     everyone can read, and what is wrong with it. Or ''."""
     return next(filter(None, (rights_problem(L, path, 0o644, os.getegid()) for path in paths)), "")
+
+
+def certificate_rights_problem(L: Layout, files: tuple[str, str, str], gid: int) -> str:
+    """Which of a certificate's files has other rights than this script gives
+    it, so that somebody else could have read the key, or put a CA of their own
+    in the place of the one that is trusted. Or ''."""
+    return rights_problem(L, files[2], PRIVATE_KEY_MODE, gid) or public_files_problem(L, *files[:2])
+
+
+# What a rights problem of such a file asks for. With its rights repaired by
+# hand, nothing shows any more that somebody could have read the key.
+NEW_FILES = ", which makes new files; do not repair this one by hand"
 
 
 def set_rights(fd: int, mode: int, gid: int, uid: int) -> None:
@@ -654,6 +667,24 @@ def make_certificate(L: Layout, name: str, usage: str, san: str) -> tuple[bytes,
     return made
 
 
+def record_of(L: Layout, ca: str) -> str:
+    return f"{L.server_dir}/{os.path.basename(ca)}.sha256"
+
+
+def digest(data: bytes) -> bytes:
+    return hashlib.sha256(data).hexdigest().encode("ascii") + b"\n"
+
+
+def unknown_ca_problem(L: Layout, ca: str) -> str:
+    """Whether the file ca holds what this script wrote there. Nothing else
+    tells its CA from one that somebody put there with a certificate for the
+    same key, while they could change the files. Or ''."""
+    record = record_of(L, ca)
+    if public_files_problem(L, record) or read_file(record) != digest(read_file(ca) or b""):
+        return f"nothing shows that this script made {ca}"
+    return ""
+
+
 def login_files(L: Layout, service: Service) -> tuple[str, str, str]:
     base = f"{L.services_dir}/{service.name}"
     return f"{base}-ca.pem", f"{base}.pem", f"{base}-key.pem"
@@ -680,11 +711,10 @@ def advise_restart(service: Service) -> None:
 
 
 def ensure_certificate(L: Layout, files: tuple[str, str, str], name: str, usage: str, san: str, gid: int) -> bool:
-    """Make sure a certificate, its key and its CA are there and good, and
-    that only root and the group gid can read the key. Returns whether the
-    certificate is a new one."""
-    # With other rights than these, somebody may have read the key.
-    problem = certificate_problem(L, files, san) or rights_problem(L, files[2], PRIVATE_KEY_MODE, gid)
+    """Make sure a certificate, its key and its CA are there and good, that
+    only root can change them and only root and the group gid read the key, and
+    that this script made them. Returns whether the certificate is a new one."""
+    problem = certificate_problem(L, files, san) or certificate_rights_problem(L, files, gid) or unknown_ca_problem(L, files[0])
     if problem:
         ca, certificate, key = make_certificate(L, name, usage, san)
         say(f"new certificate for {name}: {problem}")
@@ -693,6 +723,7 @@ def ensure_certificate(L: Layout, files: tuple[str, str, str], name: str, usage:
     write_file(L, files[2], key, PRIVATE_KEY_MODE, gid)
     write_file(L, files[1], certificate, 0o644)
     write_file(L, files[0], ca, 0o644)
+    write_file(L, record_of(L, files[0]), digest(ca), 0o644)
     return bool(problem)
 
 
@@ -1548,6 +1579,9 @@ def check(L: Layout, accounts: dict[str, pwd.struct_passwd]) -> bool:
     def for_configure(problem: str) -> str:
         return problem and f"{problem}: run configure"
 
+    def for_new_files(problem: str) -> str:
+        return problem and for_configure(problem) + NEW_FILES
+
     since = int(time.time())
     unit = read_unit(L)
     data = current_data_folder(L)
@@ -1558,9 +1592,9 @@ def check(L: Layout, accounts: dict[str, pwd.struct_passwd]) -> bool:
         else rights_problem(L, L.config, 0o640, unit.account.pw_gid) or public_files_problem(L, L.dropin)))
     report("Vault's data is for its user only", foreign_data_problem(unit, data) or for_configure(data_problem(L, unit, data)))
     report("Vault's certificate", for_configure(
-        certificate_problem(L, server_files(L), f"IP:{SERVER_NAME}")
-        or rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid)
-        or public_files_problem(L, *server_files(L)[:2])) or sharing_problem(L, "vault", everybody))
+        certificate_problem(L, server_files(L), f"IP:{SERVER_NAME}"))
+        or for_new_files(certificate_rights_problem(L, server_files(L), unit.account.pw_gid))
+        or for_configure(unknown_ca_problem(L, server_files(L)[0])) or sharing_problem(L, "vault", everybody))
 
     vault = Vault(L)
     try:
@@ -1587,9 +1621,9 @@ def check(L: Layout, accounts: dict[str, pwd.struct_passwd]) -> bool:
         stop_if_asked()
         account = accounts[service.name]
         report(f"{service.name}'s login certificate", for_configure(
-            certificate_problem(L, login_files(L, service), login_san(service))
-            or rights_problem(L, login_files(L, service)[2], PRIVATE_KEY_MODE, account.pw_gid)
-            or public_files_problem(L, *login_files(L, service)[:2])) or sharing_problem(L, service.name, everybody))
+            certificate_problem(L, login_files(L, service), login_san(service)))
+            or for_new_files(certificate_rights_problem(L, login_files(L, service), account.pw_gid))
+            or for_configure(unknown_ca_problem(L, login_files(L, service)[0])) or sharing_problem(L, service.name, everybody))
         try:
             answer = as_account(account, lambda service=service: try_service(L, service, keys))
         except Failure as exc:
@@ -1631,9 +1665,10 @@ def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Termi
     require_nothing_foreign(L, unit)
     require_own_data(unit, data)
     require_separate_accounts(L, unit, accounts)
-    # Whoever can read Vault's private key can take its place and be given the
-    # unseal key, so such a key is replaced before the question.
-    if not (vault.is_the_units_own() and vault.answers()) or rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid):
+    # Whoever can read Vault's private key, or change the CA that this script
+    # trusts, can take Vault's place and be given the unseal key. So such files
+    # are replaced before the question.
+    if not (vault.is_the_units_own() and vault.answers()) or certificate_rights_problem(L, server_files(L), unit.account.pw_gid):
         ensure_host_files(L, unit, data)
         restart_vault(L, vault)
     if key:
@@ -1755,13 +1790,14 @@ def go_back(L: Layout, unit: Unit, before: dict[str, bytes | None], data: str, s
 def unseal(L: Layout, terminal: Terminal) -> None:
     data = current_data_folder(L)
     unit, vault = read_unit_anew(L), Vault(L)
-    # Whoever can read Vault's private key can take its place and be given the
-    # unseal key.
+    # Whoever can read Vault's private key, or change the CA that this script
+    # trusts, can take Vault's place and be given the unseal key.
     require_nothing_foreign(L, unit)
     require_own_data(unit, data)
     require_separate_accounts(L, unit, {})
-    problem = rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid) or data_problem(L, unit, data)
-    if problem:
+    if problem := certificate_rights_problem(L, server_files(L), unit.account.pw_gid):
+        raise Failure(f"{problem}: run this script's action configure{NEW_FILES}")
+    if problem := data_problem(L, unit, data):
         raise Failure(f"{problem}: run this script's action configure")
     if unit.command != wanted_command(L, unit):
         raise Failure(f"{L.unit} starts a Vault with another configuration: run this script's action configure")
