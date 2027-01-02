@@ -537,13 +537,14 @@ func TestAnAnswerThatGoesOnAfterItsEnd(t *testing.T) {
 		f := newFixture(t)
 		f.answerWith(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = io.WriteString(w, startEvent+deltaEvent+stopEvent)
-			for range 3 {
+			// The last piece can be one byte, which no other follows.
+			for range 2 {
 				_ = http.NewResponseController(w).Flush()
 				time.Sleep(50 * time.Millisecond)
 				_, _ = io.WriteString(w, more)
 			}
 		})
-		if status, _, body, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 || body != startEvent+deltaEvent+stopEvent+strings.Repeat(more, 3) {
+		if status, _, body, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 || body != startEvent+deltaEvent+stopEvent+strings.Repeat(more, 2) {
 			t.Errorf("%s: %d %q, %v", name, status, body, err)
 		}
 		if got := f.last(1); got.ChargedUSD != reserved || got.Tokens != nil || got.EndsBudget != "" {
