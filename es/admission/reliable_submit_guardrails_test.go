@@ -1375,7 +1375,7 @@ func operationalAdmissionStateMembers(admission string, handoff string, stateFil
 		{"View", "Token", map[string]int{handoff + "Service.operatePrivateHandoff": 1, handoff + "Service.advanceOperational": 2}, false},
 		{"View", "Trust", map[string]int{admission + "Service.qualifyOperationalRetained": 1}, true},
 		{"View", "Verifier", map[string]int{admission + "Service.qualifyOperationalRetained": 1}, true},
-		{"View", "Policies", map[string]int{admission + "Service.qualifyOperationalRetained": 1}, true},
+		{"View", "OwnerPolicy", map[string]int{admission + "Service.qualifyOperationalRetained": 1}, true},
 		{"View", "Sequence", map[string]int{admission + "Service.confirmOperationalAdmission": 1}, true},
 		{"View", "Proof", map[string]int{admission + "operationalProofOf": 1}, true},
 		{"View", "Release", map[string]int{}, true},
@@ -1391,9 +1391,9 @@ var operationalAdmissionStateSurface = []string{
 	"func Digest", "func FloorOf", "func New",
 	"method State.Commissioned", "method State.Confirm", "method State.Confirmable", "method State.Current", "method State.Inspect",
 	"method State.Install", "method State.Installable", "method State.Withdraw",
-	"method View.Installed", "method View.Policies", "method View.Proof", "method View.Release", "method View.Sequence", "method View.Token",
+	"method View.Installed", "method View.OwnerPolicy", "method View.Proof", "method View.Release", "method View.Sequence", "method View.Token",
 	"method View.Trust", "method View.Verifier",
-	"type Content{Policies,Release,Sequence,Trust,Verifier}", "type Policy{Entries,ID}", "type PolicyEntry{ID,Literal}",
+	"type Content{OwnerPolicy,Release,Sequence,Trust,Verifier}",
 	"type State{}", "type Status{Confirmed,Superseded,View,Withdrawn}", "type Verifier{Algorithm,KeyID,PublicKey}", "type View{}",
 }
 
@@ -1953,7 +1953,7 @@ func TestOperationalHandoffNoPublicStartupOrdinaryOrFixtureCaller(t *testing.T) 
 				{"View.Trust", "func zzGuardProbeState(v admissionstate.View) int { return len(v.Trust().SignerPolicy.AllowedSigners) }", "reference inventory changed"},
 				{"View.Sequence", "func zzGuardProbeState(v admissionstate.View) int64 { return v.Sequence() }", "reference inventory changed"},
 				{"View.Verifier", "func zzGuardProbeState(v admissionstate.View) string { return v.Verifier().KeyID }", "reference inventory changed"},
-				{"View.Policies", "func zzGuardProbeState(v admissionstate.View) int { return len(v.Policies()) }", "reference inventory changed"},
+				{"View.OwnerPolicy", "func zzGuardProbeState(v admissionstate.View) int { return len(v.OwnerPolicy()) }", "reference inventory changed"},
 				{"View.Proof", "func zzGuardProbeState(v admissionstate.View) bool { return v.Proof() != nil }", "reference inventory changed"},
 				{"View.Release", "func zzGuardProbeState(v admissionstate.View) string { return v.Release() }", "reference inventory changed"},
 				// A method reached without a call at the site, which an

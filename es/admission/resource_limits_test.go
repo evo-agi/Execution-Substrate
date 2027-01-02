@@ -13,6 +13,7 @@ import (
 
 	arscontract "execution-substrate/ars/contract"
 	"execution-substrate/es/internal/runlog"
+	"execution-substrate/es/ownerpolicy"
 	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/pathtrust"
 	"golang.org/x/sys/unix"
@@ -163,10 +164,10 @@ func TestResourceLimitLedgerConstantsAndAggregateCeiling(t *testing.T) {
 		want int64
 	}{
 		{name: "dependency JSON", got: maxDependencyJSONResponseBytes, want: 256 << 10},
-		{name: "policy payload", got: maxAdmissionPolicyPayloadBytes, want: 256 << 10},
-		{name: "policy static-script text", got: maxAdmissionPolicyStaticScriptTextBytes, want: 64 << 10},
-		{name: "policy static-script entries", got: maxAdmissionPolicyStaticScriptEntries, want: 64},
-		{name: "policy decoded archive", got: maxAdmissionPolicyDecodedArchiveBytes, want: 16 << 20},
+		{name: "static-script payload", got: maxStaticScriptPayloadBytes, want: 256 << 10},
+		{name: "static-script entrypoint", got: maxStaticScriptEntrypointBytes, want: 64 << 10},
+		{name: "static-script entries", got: maxStaticScriptEntries, want: 64},
+		{name: "static-script decoded", got: maxStaticScriptDecodedBytes, want: 16 << 20},
 		{name: "primary payload", got: maxPrimaryPayloadBytes, want: 32 << 20},
 		{name: "mount compressed per component", got: maxRuntimeMountBytes, want: 8 << 20},
 		{name: "mount compressed aggregate", got: maxRuntimeMountTotalBytes, want: 32 << 20},
@@ -234,18 +235,11 @@ func TestBoundedDependencyPublicErrorMappings(t *testing.T) {
 			t.Fatalf("unexpected runtime-config limit mapping: %+v", got)
 		}
 	})
-	t.Run("admission policy", func(t *testing.T) {
-		service := Service{arsClient: oversizedClient(t, maxAdmissionPolicyPayloadBytes)}
-		_, got := service.fetchAdmissionPolicyPayloadBytes(t.Context(), labeledDigest("a5"))
-		if got == nil || got.Status != http.StatusForbidden || got.Code != codeAdmissionPolicyInputUnavailable || got.Message != admissionPolicyInputUnavailableMessage {
-			t.Fatalf("unexpected admission-policy limit mapping: %+v", got)
-		}
-	})
-	t.Run("primary payload", func(t *testing.T) {
-		service := Service{arsClient: oversizedClient(t, maxPrimaryPayloadBytes)}
-		_, got := service.fetchPayloadBytes(t.Context(), labeledDigest("a6"))
-		if got == nil || got.Status != http.StatusServiceUnavailable || got.Code != codePayloadUnavailable || got.Message != "artifact payload read failed" {
-			t.Fatalf("unexpected primary-payload limit mapping: %+v", got)
+	t.Run("static-script payload", func(t *testing.T) {
+		service := Service{arsClient: oversizedClient(t, maxStaticScriptPayloadBytes)}
+		_, got := service.readStaticScriptPayload(t.Context(), labeledDigest("a5"))
+		if got == nil || got.Status != http.StatusForbidden || got.Code != codePayloadInvalid || got.Message != payloadInvalidMessage {
+			t.Fatalf("unexpected static-script payload limit mapping: %+v", got)
 		}
 	})
 }
@@ -276,6 +270,7 @@ func TestBoundedDependencyHealthPreservesExtensionTolerance(t *testing.T) {
 func TestMountTransportLimitUsesPublicMountError(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service := fixture.service()
+	service.ownerPolicy = permissiveOwnerPolicy(t)
 	service.arsClient = newArtifactRegistryTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/artifacts/" + fixture.discovery.Artifact.ArtifactDigest + "/discovery":
@@ -297,7 +292,7 @@ func TestMountTransportLimitUsesPublicMountError(t *testing.T) {
 	if err := validateRuntimeMounts(mounts); err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, got := service.resolveRuntimeMounts(t.Context(), fixture.trustModel, mounts)
+	_, _, _, got := service.resolveRuntimeMounts(t.Context(), fixture.trustModel, ownerpolicy.Run{Caller: testGrantCaller}, mounts)
 	if got == nil || got.Status != http.StatusConflict || got.Code != codeMountArtifactInvalid || got.Message != "mount payload exceeds the per-mount size limit" {
 		t.Fatalf("unexpected mount transport limit mapping: %+v", got)
 	}

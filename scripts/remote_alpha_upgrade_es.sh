@@ -7,7 +7,7 @@
 #   sudo scripts/remote_alpha_upgrade_es.sh rollback --backup-dir <dir>
 #   sudo scripts/remote_alpha_upgrade_es.sh drop-retired-profile [--dry-run]
 #   sudo scripts/remote_alpha_upgrade_es.sh narrow-config --from <changed copy> [--dry-run]
-#   sudo scripts/remote_alpha_upgrade_es.sh put-back-state --from <copy of state.dir> --trust-floor <n>
+#   sudo scripts/remote_alpha_upgrade_es.sh put-back-state --from <copy of state.dir> --highest-egs-revision <n> [--highest-policy-revision <p> --policy-digest <d>]
 # Contract: .docs/system_overview/remote_supported_host_alpha.md, section
 # "Remote ES Upgrade And Nomad HTTPS".
 set -euo pipefail

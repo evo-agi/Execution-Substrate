@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,10 +25,15 @@ import (
 const (
 	// applicationID marks an installation database ("ESST").
 	applicationID = 0x45535354
-	// schemaVersion is the one format this ES reads and writes. Open brings a
-	// database of format 1, which has the floors only, or of format 2, which
-	// adds the record of admission decisions, to it.
-	schemaVersion = 3
+	// schemaVersion is the newest format, which Init makes. Open takes a
+	// database of an older one as it is, and raiseFormat brings it to this one.
+	schemaVersion = 4
+	// decisionFormat, runRecordFormat and ownerPolicyFormat are the first
+	// formats with the record of admission decisions, with the run records and
+	// with the owner's policy.
+	decisionFormat    = 2
+	runRecordFormat   = 3
+	ownerPolicyFormat = 4
 	// maxTrustFloor is the highest trust sequence floor Init and Restore
 	// set: one below the highest sequence EGS can sign, so that EGS can
 	// still publish above it. A floor is never lowered.
@@ -38,29 +44,32 @@ const (
 	sqliteWriteFailed = 778
 )
 
-// formatTwoSchema is format 2: the floors and the record of admission
-// decisions.
-var formatTwoSchema = append(append([]schemaObject(nil), floorSchema...), decisionSchema...)
+// schemaOf returns the whole schema of a format, statement by statement, and
+// nothing for a format this ES does not know. Open compares the stored schema
+// with it, so a database whose rules were changed, a dropped trigger among
+// them, is refused.
+func schemaOf(format int64) []schemaObject {
+	older := slices.Concat([]schemaObject{installationTable, trustFloorTable}, installationRules, floorRules)
+	switch format {
+	case 1:
+		return older
+	case 2:
+		return slices.Concat(older, decisionSchema)
+	case 3:
+		return slices.Concat(older, decisionSchema, runRecordSchema)
+	case schemaVersion:
+		return slices.Concat([]schemaObject{installationTable, floorTable}, installationRules, floorRules, decisionSchema, runRecordSchema, ownerPolicySchema)
+	}
+	return nil
+}
 
-// schema is the whole schema of the current format, statement by statement.
-// Open compares the stored schema with it, so a database whose rules were
-// changed, a dropped trigger among them, is refused.
-var schema = append(append([]schemaObject(nil), formatTwoSchema...), runRecordSchema...)
-
-// floorSchema is the installation and the floors: the whole of format 1.
-var floorSchema = []schemaObject{
-	{"table", "es_installation", `CREATE TABLE es_installation (
+var installationTable = schemaObject{"table", "es_installation", `CREATE TABLE es_installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     installation_id BLOB NOT NULL CHECK (length(installation_id) = 32 AND installation_id <> zeroblob(32)),
     epoch INTEGER NOT NULL CHECK (epoch >= 1)
-) STRICT`},
-	{"table", "es_floor", `CREATE TABLE es_floor (
-    name TEXT PRIMARY KEY CHECK (name IN ('egs_trust_sequence')),
-    value INTEGER NOT NULL CHECK (value >= 0),
-    digest BLOB CHECK (digest IS NULL OR length(digest) = 32),
-    revision INTEGER NOT NULL CHECK (revision >= 1),
-    epoch INTEGER NOT NULL CHECK (epoch >= 1)
-) STRICT`},
+) STRICT`}
+
+var installationRules = []schemaObject{
 	{"trigger", "es_installation_kept", `CREATE TRIGGER es_installation_kept BEFORE DELETE ON es_installation
 BEGIN SELECT RAISE(ABORT, 'the installation is never deleted'); END`},
 	// An INSERT OR REPLACE removes the row it replaces without firing the
@@ -71,6 +80,29 @@ BEGIN SELECT RAISE(ABORT, 'the installation is made once'); END`},
 	{"trigger", "es_installation_forward", `CREATE TRIGGER es_installation_forward BEFORE UPDATE ON es_installation
 WHEN NEW.singleton IS NOT OLD.singleton OR NEW.installation_id IS NOT OLD.installation_id OR NEW.epoch < OLD.epoch
 BEGIN SELECT RAISE(ABORT, 'the installation ID never changes and the epoch never goes down'); END`},
+}
+
+// trustFloorTable is the table of the floors before ownerPolicyFormat. It
+// has the trust sequence only.
+var trustFloorTable = schemaObject{"table", "es_floor", `CREATE TABLE es_floor (
+    name TEXT PRIMARY KEY CHECK (name IN ('egs_trust_sequence')),
+    value INTEGER NOT NULL CHECK (value >= 0),
+    digest BLOB CHECK (digest IS NULL OR length(digest) = 32),
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    epoch INTEGER NOT NULL CHECK (epoch >= 1)
+) STRICT`}
+
+// floorTable is the table of the floors since ownerPolicyFormat.
+var floorTable = schemaObject{"table", "es_floor", `CREATE TABLE es_floor (
+    name TEXT PRIMARY KEY CHECK (name IN ('egs_trust_sequence', 'owner_policy_revision')),
+    value INTEGER NOT NULL CHECK (value >= 0),
+    digest BLOB CHECK (digest IS NULL OR length(digest) = 32),
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    epoch INTEGER NOT NULL CHECK (epoch >= 1)
+) STRICT`}
+
+// floorRules are the triggers of the floors, the same in every format.
+var floorRules = []schemaObject{
 	{"trigger", "es_floor_kept", `CREATE TRIGGER es_floor_kept BEFORE DELETE ON es_floor
 BEGIN SELECT RAISE(ABORT, 'a floor is never deleted'); END`},
 	{"trigger", "es_floor_first", `CREATE TRIGGER es_floor_first BEFORE INSERT ON es_floor
@@ -84,7 +116,7 @@ WHEN NEW.name IS NOT OLD.name OR NEW.value < OLD.value OR NEW.revision IS NOT OL
 BEGIN SELECT RAISE(ABORT, 'a floor only rises; at the same value it keeps its digest or loses it'); END`},
 }
 
-// decisionSchema is the record of admission decisions, which format 2 adds.
+// decisionSchema is the record of admission decisions, which decisionFormat adds.
 // An INSERT OR REPLACE of a stored entry is refused as an entry out of place.
 var decisionSchema = []schemaObject{
 	{"table", "es_decision", `CREATE TABLE es_decision (
@@ -101,8 +133,55 @@ WHEN OLD.sequence IS NOT (SELECT min(sequence) FROM es_decision) OR OLD.sequence
 BEGIN SELECT RAISE(ABORT, 'only the oldest entry is removed, and never the newest'); END`},
 }
 
+// ownerPolicySchema is the owner's policy, which ownerPolicyFormat adds: every
+// revision this installation has accepted, none ever changed or removed.
+var ownerPolicySchema = []schemaObject{
+	{"table", "es_owner_policy", `CREATE TABLE es_owner_policy (
+    revision INTEGER PRIMARY KEY CHECK (revision >= 1),
+    document BLOB NOT NULL CHECK (length(document) BETWEEN 1 AND 327680),
+    signatures BLOB NOT NULL CHECK (length(signatures) BETWEEN 1 AND 131072)
+) STRICT`},
+	{"trigger", "es_owner_policy_kept", `CREATE TRIGGER es_owner_policy_kept BEFORE UPDATE ON es_owner_policy
+BEGIN SELECT RAISE(ABORT, 'a revision never changes'); END`},
+	{"trigger", "es_owner_policy_next", `CREATE TRIGGER es_owner_policy_next BEFORE INSERT ON es_owner_policy
+WHEN NEW.revision IS NOT (SELECT coalesce(max(revision), 0) + 1 FROM es_owner_policy)
+BEGIN SELECT RAISE(ABORT, 'a revision is only added after the newest one'); END`},
+	{"trigger", "es_owner_policy_whole", `CREATE TRIGGER es_owner_policy_whole BEFORE DELETE ON es_owner_policy
+BEGIN SELECT RAISE(ABORT, 'a revision is never deleted'); END`},
+}
+
 type schemaObject struct {
 	kind, name, sql string
+}
+
+// upgradeOf returns the statements that make the next format of an older one,
+// and nothing for any other format.
+func upgradeOf(format int64) []string {
+	switch format {
+	case 1:
+		return statements(decisionSchema)
+	case 2:
+		return statements(runRecordSchema)
+	case 3:
+		// SQLite cannot change the CHECK of a table, so the floors move to a
+		// new one. Its triggers come after the rows, which are not first
+		// writes.
+		return slices.Concat([]string{
+			`ALTER TABLE es_floor RENAME TO es_floor_before`,
+			floorTable.sql,
+			`INSERT INTO es_floor (name, value, digest, revision, epoch) SELECT name, value, digest, revision, epoch FROM es_floor_before`,
+			`DROP TABLE es_floor_before`,
+		}, statements(floorRules), []string{firstOwnerPolicyFloorSQL}, statements(ownerPolicySchema))
+	}
+	return nil
+}
+
+func statements(objects []schemaObject) []string {
+	var texts []string
+	for _, object := range objects {
+		texts = append(texts, object.sql)
+	}
+	return texts
 }
 
 const (
@@ -112,9 +191,14 @@ const (
     epoch = (SELECT epoch FROM es_installation) WHERE name = ? AND revision = ? AND value < ?`
 	confirmFloorSQL = `UPDATE es_floor SET revision = revision + 1,
     epoch = (SELECT epoch FROM es_installation) WHERE name = ? AND revision = ?`
+	// An installation starts without a policy, so its first floor is 0.
+	firstOwnerPolicyFloorSQL = `INSERT INTO es_floor (name, value, digest, revision, epoch)
+    SELECT 'owner_policy_revision', 0, NULL, 1, epoch FROM es_installation`
 	restoreEpochSQL = `UPDATE es_installation SET epoch = epoch + 1 WHERE singleton = 1`
 	restoreFloorSQL = `UPDATE es_floor SET value = max(value, ?), digest = NULL, revision = revision + 1,
     epoch = (SELECT epoch FROM es_installation) WHERE name = ?`
+	restoreOwnerPolicyFloorSQL = `UPDATE es_floor SET value = max(value, ?), digest = iif(? > value, ?, digest),
+    revision = revision + 1, epoch = (SELECT epoch FROM es_installation) WHERE name = 'owner_policy_revision'`
 )
 
 // sqliteStore is the SQLite backend of Database. It keeps one connection,
@@ -122,8 +206,10 @@ const (
 // Open to Close, so no other process can read or write the database
 // meanwhile. mu orders the calls on that connection.
 type sqliteStore struct {
-	mu     sync.Mutex
-	dir    string
+	mu  sync.Mutex
+	dir string
+	// file is the database's file as this connection left it.
+	file   databaseFile
 	db     *sql.DB
 	conn   *sql.Conn
 	closed bool
@@ -154,9 +240,11 @@ type sqliteStore struct {
 // Open opens the installation database in dir, which must exist. It refuses
 // a folder or file that is not safe (checkFolder, checkFile), a database of
 // another kind or format, one that fails SQLite's quick check or this
-// package's rules, and one that another process holds. It brings a database
-// of format 1 or 2 to the current format, in one transaction; an ES that
-// reads only the older format refuses it from then on.
+// package's rules, and one that another process holds. It leaves a database of
+// an older format as it is, so that an older ES can go on with it: that
+// database has no owner policy, before runRecordFormat no run records, and
+// before decisionFormat no record of decisions. It takes no entry, no run and no
+// handoff until a write about the owner policy brings it to the current format.
 func Open(ctx context.Context, dir string) (Database, error) {
 	path, err := databasePath(dir)
 	if err != nil {
@@ -169,63 +257,52 @@ func Open(ctx context.Context, dir string) (Database, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := store.upgrade(ctx); err != nil {
-		_ = store.Close()
-		return nil, err
-	}
-	if err := store.verify(ctx, schemaVersion, schema); err != nil {
+	if err := store.verify(ctx); err != nil {
 		_ = store.Close()
 		return nil, err
 	}
 	return store, nil
 }
 
-// upgrade brings a database of format 1 or 2 to the current format: it checks
-// the whole database as its old format and adds what the old format lacks and
-// the new format number in one transaction. It leaves any other database as
-// it is, for verify to judge.
-func (s *sqliteStore) upgrade(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var id, version int64
-	if err := s.conn.QueryRowContext(ctx, "PRAGMA application_id").Scan(&id); err != nil {
-		return mapError(err)
+// loadFormat returns the format that the database has now.
+func loadFormat(ctx context.Context, q queryer) (int64, error) {
+	var format int64
+	if err := q.QueryRowContext(ctx, "PRAGMA user_version").Scan(&format); err != nil {
+		return 0, mapError(err)
 	}
-	if err := s.conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return mapError(err)
-	}
-	if id != applicationID {
-		return nil
-	}
-	var old, added []schemaObject
-	switch version {
-	case 1:
-		old = floorSchema
-		added = append(append([]schemaObject(nil), decisionSchema...), runRecordSchema...)
-	case 2:
-		old = formatTwoSchema
-		added = runRecordSchema
-	default:
-		return nil
-	}
-	if err := s.verifyLocked(ctx, version, old); err != nil {
+	return format, nil
+}
+
+// raiseFormat brings a database of an older format to the current one, in the
+// transaction of the write that needs it, after which an older ES refuses the
+// database. verify has judged the whole of it as the format it has. ES's start
+// comes to such a write only with an owner policy it has accepted: an ES that
+// refuses to start leaves the older ES a database that it can go on with.
+func raiseFormat(ctx context.Context, tx *sql.Tx) error {
+	format, err := loadFormat(ctx, tx)
+	if err != nil {
 		return err
 	}
-	return s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		for _, object := range added {
-			if _, err := tx.ExecContext(ctx, object.sql); err != nil {
+	for ; format < schemaVersion; format++ {
+		for _, step := range append(upgradeOf(format), fmt.Sprintf("PRAGMA user_version = %d", format+1)) {
+			if _, err := tx.ExecContext(ctx, step); err != nil {
 				return err
 			}
 		}
-		_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion))
-		return err
-	})
+	}
+	return nil
 }
 
 // Init makes a new installation database in dir: a new installation ID
 // from the operating system's random source, epoch 1, and the trust
 // sequence floor at trustFloor with no digest. It refuses when dir already
 // holds the database or one of its files.
+//
+// It makes the database under a name that it draws, and gives it the name of the
+// database once it is complete, in one step that fails when something has that
+// name. So it never changes or removes a database that comes there meanwhile.
+// ErrStoredUnconfirmed says that the database got its name, and that what is at
+// its path may not be it, or may not outlast a crash.
 func Init(ctx context.Context, dir string, trustFloor int64) (Installation, Floor, error) {
 	if err := checkTrustFloor(trustFloor); err != nil {
 		return Installation{}, Floor{}, err
@@ -234,47 +311,89 @@ func Init(ctx context.Context, dir string, trustFloor int64) (Installation, Floo
 	if err != nil {
 		return Installation{}, Floor{}, err
 	}
-	for _, name := range databaseFiles(path) {
-		if _, err := os.Lstat(name); err == nil {
-			return Installation{}, Floor{}, fmt.Errorf("%w: %s", ErrExists, name)
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return Installation{}, Floor{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
-		}
+	if err := requireNoDatabase(path); err != nil {
+		return Installation{}, Floor{}, err
 	}
-	var id [32]byte
-	if _, err := rand.Read(id[:]); err != nil {
+	var drawn [48]byte
+	if _, err := rand.Read(drawn[:]); err != nil {
 		return Installation{}, Floor{}, fmt.Errorf("%w: draw the installation ID: %v", ErrUnavailable, err)
 	}
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	id, own := [32]byte(drawn[:32]), fmt.Sprintf("%s.init-%x", path, drawn[32:])
+	if err := makeEmptyFile(own); err != nil {
+		return Installation{}, Floor{}, err
+	}
+	defer removeDatabaseFiles(own)
+	file, written, err := makeDatabase(ctx, own, id, trustFloor)
+	if err == nil {
+		err = nameDatabase(own, path)
+	}
 	if err != nil {
-		if errors.Is(err, fs.ErrExist) {
-			return Installation{}, Floor{}, fmt.Errorf("%w: %s", ErrExists, path)
+		if _, gone := os.Lstat(own); errors.Is(gone, fs.ErrNotExist) && !errors.Is(err, ErrExists) {
+			err = fmt.Errorf("%w: nothing is at %s now", ErrReplaced, own)
 		}
-		return Installation{}, Floor{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
-	}
-	if err := file.Close(); err != nil {
-		removeDatabaseFiles(path)
-		return Installation{}, Floor{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
-	}
-	installation, floor, err := initSchema(ctx, path, id, trustFloor)
-	if err != nil {
-		removeDatabaseFiles(path)
 		return Installation{}, Floor{}, err
 	}
-	if err := syncFolder(dir); err != nil {
+	file.path = path
+	syncErr := syncFolder(dir)
+	if err := file.readBack(ctx, written); err != nil {
 		return Installation{}, Floor{}, err
 	}
-	return installation, floor, nil
+	if syncErr != nil {
+		return Installation{}, Floor{}, fmt.Errorf("%w, but %w", ErrStoredUnconfirmed, syncErr)
+	}
+	return written.installation, written.floors.Trust, nil
 }
 
-func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64) (Installation, Floor, error) {
+// requireNoDatabase refuses when there is a database at path, or a file that
+// SQLite would take for a part of it.
+func requireNoDatabase(path string) error {
+	for _, name := range databaseFiles(path) {
+		if _, err := os.Lstat(name); err == nil {
+			return fmt.Errorf("%w: %s", ErrExists, name)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		}
+	}
+	return nil
+}
+
+// nameDatabase gives the complete database at own the name path, which must be
+// free.
+func nameDatabase(own, path string) error {
+	if err := requireNoDatabase(path); err != nil {
+		return err
+	}
+	switch err := renameToFreeName(own, path); {
+	case errors.Is(err, fs.ErrExist):
+		return fmt.Errorf("%w: %s", ErrExists, path)
+	case err != nil:
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	return nil
+}
+
+// makeEmptyFile makes an empty file at path, where nothing may be.
+func makeEmptyFile(path string) error {
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err == nil {
+		err = file.Close()
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	return nil
+}
+
+// makeDatabase makes a new installation database in the empty file at path, reads
+// it again once it is closed, and returns its file and what it holds.
+func makeDatabase(ctx context.Context, path string, id [32]byte, trustFloor int64) (databaseFile, contents, error) {
 	store, err := openSQLite(ctx, path)
 	if err != nil {
-		return Installation{}, Floor{}, err
+		return databaseFile{}, contents{}, err
 	}
-	defer store.Close()
+	var written contents
 	err = store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		for _, object := range schema {
+		for _, object := range schemaOf(schemaVersion) {
 			if _, err := tx.ExecContext(ctx, object.sql); err != nil {
 				return err
 			}
@@ -286,70 +405,103 @@ func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64)
 			string(FloorTrustSequence), trustFloor); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, firstOwnerPolicyFloorSQL); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id = %d", applicationID)); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion))
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
+			return err
+		}
+		written, err = loadContents(ctx, tx)
 		return err
 	})
-	if err != nil {
-		return Installation{}, Floor{}, err
+	if closeErr := store.Close(); err == nil {
+		err = closeErr
 	}
-	if err := store.verify(ctx, schemaVersion, schema); err != nil {
-		return Installation{}, Floor{}, err
+	if err == nil {
+		err = readAgain(ctx, store.file, written)
 	}
-	installation, err := store.Installation(ctx)
-	if err != nil {
-		return Installation{}, Floor{}, err
-	}
-	floor, err := store.Floor(ctx, FloorTrustSequence)
-	if err != nil {
-		return Installation{}, Floor{}, err
-	}
-	return installation, floor, nil
+	return store.file, written, err
+}
+
+// Floors are the floors of an installation.
+type Floors struct {
+	Trust       Floor
+	OwnerPolicy Floor
 }
 
 // Restore applies the restore rule to the installation database in dir
 // after a restore of the host or of the database: it starts a new epoch,
-// and sets the trust sequence floor to the higher of its stored value and
-// trustFloor, the value proven outside the restored state, with no digest,
-// so that only a higher value is accepted afterwards. A floor added later
-// brings its own value proven outside the restored state. It
-// returns the installation and the trust sequence floor as stored before
-// and after.
-func Restore(ctx context.Context, dir string, trustFloor int64) (before, after Floor, installation Installation, err error) {
+// and sets each floor to the higher of its stored value and the value proven
+// outside the restored state. The trust sequence floor then names no digest,
+// so that only a higher value is accepted afterwards. The floor of the owner's
+// policy names the digest of its revision, policyDigest when it rises: a
+// number alone does not name a revision, because a key that a missing revision
+// took out can still sign another one with that number. The revisions above
+// the newest one stored are then missing, and ES does not start before each is
+// added again. Restore changes nothing when the database knows revision
+// policyFloor by another digest. An installation that never had a policy has
+// the floor 0 and the zero digest, and its database keeps an older format.
+// Restore returns the installation, and the floors as stored before and after.
+// After ErrStoredUnconfirmed what is at the path of the database may not be
+// restored.
+func Restore(ctx context.Context, dir string, trustFloor, policyFloor int64, policyDigest [32]byte) (before, after Floors, installation Installation, err error) {
 	if err := checkTrustFloor(trustFloor); err != nil {
-		return Floor{}, Floor{}, Installation{}, err
+		return Floors{}, Floors{}, Installation{}, err
+	}
+	if policyFloor < 0 || (policyFloor == 0) != (policyDigest == [32]byte{}) {
+		return Floors{}, Floors{}, Installation{}, errors.New("the floor of the owner policy must be a revision with its digest, or neither")
 	}
 	opened, err := Open(ctx, dir)
 	if err != nil {
-		return Floor{}, Floor{}, Installation{}, err
+		return Floors{}, Floors{}, Installation{}, err
 	}
 	store := opened.(*sqliteStore)
 	defer store.Close()
-	before, err = store.Floor(ctx, FloorTrustSequence)
-	if err != nil {
-		return Floor{}, Floor{}, Installation{}, err
+	if before, err = loadFloors(ctx, store.conn); err != nil {
+		return Floors{}, Floors{}, Installation{}, err
 	}
-	err = store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		if err := execOne(ctx, tx, restoreEpochSQL); err != nil {
-			return err
-		}
-		return execOne(ctx, tx, restoreFloorSQL, trustFloor, string(FloorTrustSequence))
+	if err := store.checkOwnerPolicyDigest(ctx, before.OwnerPolicy, policyFloor, policyDigest); err != nil {
+		return Floors{}, Floors{}, Installation{}, err
+	}
+	written, err := store.commandWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return restoreIn(ctx, tx, trustFloor, policyFloor, policyDigest)
 	})
 	if err != nil {
-		return Floor{}, Floor{}, Installation{}, err
+		return Floors{}, Floors{}, Installation{}, err
 	}
-	if err := store.verify(ctx, schemaVersion, schema); err != nil {
-		return Floor{}, Floor{}, Installation{}, err
+	return before, written.floors, written.installation, nil
+}
+
+// restoreIn is what Restore changes, in one transaction.
+func restoreIn(ctx context.Context, tx *sql.Tx, trustFloor, policyFloor int64, policyDigest [32]byte) error {
+	if err := execOne(ctx, tx, restoreEpochSQL); err != nil {
+		return err
 	}
-	if installation, err = store.Installation(ctx); err != nil {
-		return Floor{}, Floor{}, Installation{}, err
+	if err := execOne(ctx, tx, restoreFloorSQL, trustFloor, string(FloorTrustSequence)); err != nil {
+		return err
 	}
-	if after, err = store.Floor(ctx, FloorTrustSequence); err != nil {
-		return Floor{}, Floor{}, Installation{}, err
+	if policyFloor == 0 {
+		if format, err := loadFormat(ctx, tx); err != nil || format < ownerPolicyFormat {
+			return err
+		}
 	}
-	return before, after, installation, nil
+	if err := raiseFormat(ctx, tx); err != nil {
+		return err
+	}
+	return execOne(ctx, tx, restoreOwnerPolicyFloorSQL, policyFloor, policyFloor, policyDigest[:])
+}
+
+func loadFloors(ctx context.Context, q queryer) (floors Floors, err error) {
+	if floors.Trust, err = loadFloor(ctx, q, FloorTrustSequence); err != nil {
+		return Floors{}, err
+	}
+	if floors.OwnerPolicy, err = loadFloor(ctx, q, FloorOwnerPolicy); err != nil {
+		return Floors{}, err
+	}
+	return floors, nil
 }
 
 // checkTrustFloor accepts a trust sequence floor that Init or Restore may
@@ -405,6 +557,7 @@ func (s *sqliteStore) RaiseFloor(ctx context.Context, name FloorName, expectedRe
 	if err != nil {
 		return Floor{}, err
 	}
+	defer s.file.note()
 	tx, err := s.conn.BeginTx(ctx, nil)
 	if err != nil {
 		return Floor{}, mapError(err)
@@ -496,10 +649,26 @@ func (s *sqliteStore) Close() error {
 // connection's settings, and takes the database's lock, which the
 // connection keeps until Close.
 func openSQLite(ctx context.Context, path string) (*sqliteStore, error) {
+	// Without info, check refuses every write of a command.
+	info, _ := os.Lstat(path)
 	db, err := sql.Open("sqlite", dsn(path))
 	if err != nil {
 		return nil, mapError(err)
 	}
+	store, err := onOneConnection(ctx, databaseFile{path, info}, db)
+	if err != nil {
+		return nil, err
+	}
+	if err := store.settle(ctx); err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	// SQLite may have undone a write that a crash cut short.
+	store.file.note()
+	return store, nil
+}
+
+func onOneConnection(ctx context.Context, file databaseFile, db *sql.DB) (*sqliteStore, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
@@ -509,12 +678,7 @@ func openSQLite(ctx context.Context, path string) (*sqliteStore, error) {
 		_ = db.Close()
 		return nil, mapError(err)
 	}
-	store := &sqliteStore{dir: filepath.Dir(path), db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
-	if err := store.settle(ctx); err != nil {
-		_ = store.Close()
-		return nil, err
-	}
-	return store, nil
+	return &sqliteStore{dir: filepath.Dir(file.path), file: file, db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}, nil
 }
 
 func dsn(path string) string {
@@ -542,6 +706,19 @@ func dsn(path string) string {
 	query.Add("_pragma", "trusted_schema(OFF)")
 	query.Add("_pragma", "busy_timeout(0)")
 	query.Set("_txlock", "immediate")
+	uri.RawQuery = query.Encode()
+	return uri.String()
+}
+
+// readOnlyDSN reads the file at path as it is. With immutable SQLite takes no
+// lock on it and looks for no journal, so it does not disturb a connection that
+// holds the database.
+func readOnlyDSN(path string) string {
+	uri := url.URL{Scheme: "file", Path: path}
+	query := uri.Query()
+	query.Set("mode", "ro")
+	query.Set("immutable", "1")
+	query.Add("_pragma", "trusted_schema(OFF)")
 	uri.RawQuery = query.Encode()
 	return uri.String()
 }
@@ -589,32 +766,31 @@ func (s *sqliteStore) settle(ctx context.Context) error {
 	return nil
 }
 
-// verify checks a whole database against a format and its schema: its kind
-// and format, SQLite's quick check, the schema object by object, and the
+// verify checks a whole database against the format it has: its kind and
+// format, SQLite's quick check, the schema object by object, and the
 // stored rows against this package's rules.
-func (s *sqliteStore) verify(ctx context.Context, format int64, objects []schemaObject) error {
+func (s *sqliteStore) verify(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.verifyLocked(ctx, format, objects)
-}
-
-func (s *sqliteStore) verifyLocked(ctx context.Context, format int64, objects []schemaObject) error {
-	var id, version int64
+	var id int64
 	if err := s.conn.QueryRowContext(ctx, "PRAGMA application_id").Scan(&id); err != nil {
 		return mapError(err)
 	}
 	if id == 0 {
-		// An es state init that did not finish leaves such a file.
-		return fmt.Errorf("%w: it holds no installation (application ID 0), as an interrupted es state init leaves it: remove the files in the state folder and run es state init again", ErrUnsupported)
+		// An es state init that did not finish left such a file before Init made
+		// the database under another name.
+		return fmt.Errorf("%w: it holds no installation (application ID 0), as an interrupted es state init of an older ES leaves it: remove the files in the state folder and run es state init again", ErrUnsupported)
 	}
 	if id != applicationID {
 		return fmt.Errorf("%w: it is not an installation database (application ID %d)", ErrUnsupported, id)
 	}
-	if err := s.conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return mapError(err)
+	format, err := loadFormat(ctx, s.conn)
+	if err != nil {
+		return err
 	}
-	if version != format {
-		return fmt.Errorf("%w: format %d, and this ES reads format %d only", ErrUnsupported, version, schemaVersion)
+	objects := schemaOf(format)
+	if len(objects) == 0 {
+		return fmt.Errorf("%w: format %d, and this ES reads formats 1 to %d", ErrUnsupported, format, schemaVersion)
 	}
 	var check string
 	if err := s.conn.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&check); err != nil {
@@ -662,15 +838,14 @@ func (s *sqliteStore) verifyLocked(ctx context.Context, format int64, objects []
 	if err != nil {
 		return err
 	}
-	floor, err := loadFloor(ctx, s.conn, FloorTrustSequence)
-	if err != nil {
-		return err
-	}
-	if floor.Epoch > installation.Epoch {
-		return fmt.Errorf("%w: the trust floor names epoch %d, after the installation's %d", ErrCorrupt, floor.Epoch, installation.Epoch)
-	}
-	if format == 1 {
-		return nil
+	for _, name := range []FloorName{FloorTrustSequence, FloorOwnerPolicy} {
+		floor, err := loadFloor(ctx, s.conn, name)
+		if err != nil {
+			return err
+		}
+		if floor.Epoch > installation.Epoch {
+			return fmt.Errorf("%w: the %s floor names epoch %d, after the installation's %d", ErrCorrupt, name, floor.Epoch, installation.Epoch)
+		}
 	}
 	entriesOf := map[string]int64{}
 	if err := s.readDecisions(ctx, 0, func(stored StoredDecision) error {
@@ -680,12 +855,11 @@ func (s *sqliteStore) verifyLocked(ctx context.Context, format int64, objects []
 		return err
 	}
 	s.entriesOf = entriesOf
-	if format == 2 {
-		return nil
-	}
-	runs, err := loadRunRecords(ctx, s.conn)
-	if err != nil {
-		return err
+	runs := map[string]RunRecord{}
+	if format >= runRecordFormat {
+		if runs, err = loadRunRecords(ctx, s.conn); err != nil {
+			return err
+		}
 	}
 	s.keepRuns(runs)
 	return nil
@@ -696,6 +870,7 @@ func (s *sqliteStore) transaction(ctx context.Context, body func(context.Context
 	if err != nil {
 		return err
 	}
+	defer s.file.note()
 	tx, err := s.conn.BeginTx(ctx, nil)
 	if err != nil {
 		return mapError(err)
@@ -712,6 +887,137 @@ func (s *sqliteStore) transaction(ctx context.Context, body func(context.Context
 			return mapError(err)
 		}
 		return fmt.Errorf("%w: %v", ErrCommitUnknown, err)
+	}
+	return nil
+}
+
+// commandWrite is the transaction of a command: one that ends after its write,
+// and whose answer a person goes by. SQLite keeps a file open that was moved
+// away, and it reads no page again that another program overwrites. So
+// commandWrite looks at the path before the write and reads the whole database
+// there again after it: what the command says then holds for the database that the
+// next start of ES opens. It returns what that one holds.
+func (s *sqliteStore) commandWrite(ctx context.Context, body func(context.Context, *sql.Tx) error) (contents, error) {
+	if err := s.file.check(); err != nil {
+		return contents{}, err
+	}
+	var written contents
+	err := s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		err := body(ctx, tx)
+		if err == nil {
+			written, err = loadContents(ctx, tx)
+		}
+		return err
+	})
+	if err != nil {
+		return contents{}, err
+	}
+	return written, s.file.readBack(ctx, written)
+}
+
+// contents is what a database holds of all that a command can change.
+type contents struct {
+	installation Installation
+	floors       Floors
+	decisions    DecisionRange
+	// policies is the number of the newest revision of the owner's policy, and
+	// newest the digest of its row.
+	policies int64
+	newest   [32]byte
+}
+
+func loadContents(ctx context.Context, q queryer) (held contents, err error) {
+	if held.installation, err = loadInstallation(ctx, q); err != nil {
+		return contents{}, err
+	}
+	if held.floors, err = loadFloors(ctx, q); err != nil {
+		return contents{}, err
+	}
+	if held.decisions, err = loadDecisionRange(ctx, q); err != nil {
+		return contents{}, err
+	}
+	if held.policies, held.newest, err = loadNewestOwnerPolicy(ctx, q); err != nil {
+		return contents{}, err
+	}
+	return held, nil
+}
+
+// databaseFile is the file of a database: its path, and what the system said
+// about the file there when this process last wrote to it, or opened it.
+type databaseFile struct {
+	path string
+	info fs.FileInfo
+}
+
+// note takes what the system says now, after a write of this process. Another file
+// at the path is not the one that it wrote to.
+func (f *databaseFile) note() {
+	if now, err := os.Lstat(f.path); err == nil && os.SameFile(f.info, now) {
+		f.info = now
+	}
+}
+
+// check returns nil only when the path still names the file, and nothing wrote to
+// it since note.
+func (f databaseFile) check() error {
+	switch now, err := os.Lstat(f.path); {
+	case errors.Is(err, fs.ErrNotExist):
+		return fmt.Errorf("%w: nothing is at %s now", ErrReplaced, f.path)
+	case err != nil:
+		return fmt.Errorf("%w: ES cannot see whether it is still at its path: %v", ErrUnavailable, err)
+	case !os.SameFile(f.info, now):
+		return fmt.Errorf("%w: something else is at %s now", ErrReplaced, f.path)
+	case now.Size() != f.info.Size() || !now.ModTime().Equal(f.info.ModTime()):
+		return fmt.Errorf("%w: something else wrote to %s", ErrReplaced, f.path)
+	}
+	return nil
+}
+
+// fileTimeStep is longer than the steps in which the time of a file moves on,
+// 10 ms at most on Linux: a write that is this much later than another has a later
+// time, unless the file system keeps whole seconds only.
+const fileTimeStep = 20 * time.Millisecond
+
+// readBack returns nil only when the database at the path is whole and holds what
+// was written, as the next start of ES finds it. What it reads is not the memory of
+// the connection that wrote, and it looks at the file again at the end, because
+// another program can write to it while it reads.
+func (f databaseFile) readBack(ctx context.Context, written contents) error {
+	time.Sleep(fileTimeStep)
+	err := f.check()
+	if err == nil {
+		err = readAgain(ctx, f, written)
+		if changed := f.check(); changed != nil {
+			err = changed
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("%w, but %w", ErrStoredUnconfirmed, err)
+	}
+	return nil
+}
+
+// readAgain reads and checks the whole database at the path of file, and refuses
+// one that does not hold what was written.
+func readAgain(ctx context.Context, file databaseFile, written contents) error {
+	db, err := sql.Open("sqlite", readOnlyDSN(file.path))
+	if err != nil {
+		return mapError(err)
+	}
+	store, err := onOneConnection(ctx, file, db)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	if err := store.verify(ctx); err != nil {
+		return err
+	}
+	held, err := loadContents(ctx, store.conn)
+	if err != nil {
+		return err
+	}
+	if held != written {
+		return fmt.Errorf("%w: what is at %s does not have it", ErrReplaced, file.path)
 	}
 	return nil
 }
@@ -810,7 +1116,17 @@ func loadInstallation(ctx context.Context, q queryer) (Installation, error) {
 	return installation, nil
 }
 
+// loadFloor returns the stored floor of that name. For the owner's policy, a
+// database from before ownerPolicyFormat has the floor that raiseFormat makes.
 func loadFloor(ctx context.Context, q queryer, name FloorName) (Floor, error) {
+	if name == FloorOwnerPolicy {
+		if format, err := loadFormat(ctx, q); err != nil {
+			return Floor{}, err
+		} else if format < ownerPolicyFormat {
+			installation, err := loadInstallation(ctx, q)
+			return Floor{Revision: 1, Epoch: installation.Epoch}, err
+		}
+	}
 	var digest []byte
 	var floor Floor
 	if err := q.QueryRowContext(ctx, loadFloorSQL, string(name)).Scan(&floor.Value, &digest, &floor.Revision, &floor.Epoch); err != nil {
@@ -964,6 +1280,7 @@ func isOwnError(err error) bool {
 		ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed,
 		ErrRecordFull, ErrCallerRoomUsed, ErrDecisionTooLong, ErrNotInRecord,
 		ErrNoRunRecord, ErrRunRecorded, ErrHandoffKnown,
+		ErrReplaced, ErrStoredUnconfirmed,
 	} {
 		if errors.Is(err, own) {
 			return true

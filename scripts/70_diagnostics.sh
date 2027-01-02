@@ -484,6 +484,7 @@ collect_category_bundle() {
       summary_line "category_bundle=policy"
       copy_bringup_log "es"
       summary_line "note=ES workload grant rules live in ES configuration at admission_policy.workload_grants; only the operator can add one."
+      summary_line "note=The owner policy is in ES's installation database, and only its owner can sign a new revision; with ES stopped, es policy show prints the newest one and says whether this ES takes it."
       ;;
   esac
 }

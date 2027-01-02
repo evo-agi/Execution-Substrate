@@ -3,8 +3,10 @@
 // only one writes at a time. It holds the installation (a random ID and the
 // epoch) and the floors, each a register that only rises and that ES writes
 // before it first uses the value it raised it to, and writes again at each
-// start before it trusts what it read (ConfirmFloor). Today the one floor is
-// the sequence of EGS's trust model (FloorTrustSequence).
+// start before it trusts what it read (ConfirmFloor): the sequence of EGS's
+// trust model (FloorTrustSequence) and the revision of the owner's policy
+// (FloorOwnerPolicy). It also holds the record of admission decisions
+// (DecisionRecord) and the owner's policy itself (OwnerPolicies).
 //
 // Store is the port: ES reads and raises a floor only through it. SQLite,
 // one file in the folder state.dir names, is its one backend
@@ -28,6 +30,11 @@ type FloorName string
 // reader of this installation has verified, with the digest of the lists it
 // carried at that sequence.
 const FloorTrustSequence FloorName = "egs_trust_sequence"
+
+// FloorOwnerPolicy is the highest revision of the owner's policy that this
+// installation has accepted, with the digest of that revision; it is 0 while
+// it has none. ES does not start on an older revision.
+const FloorOwnerPolicy FloorName = "owner_policy_revision"
 
 // Installation is the identity of one installation: an ID drawn from the
 // operating system's random source when the database is made, and the epoch,
@@ -93,6 +100,13 @@ var (
 	// ErrUnsafe: the folder or a file of the database is not safe to use
 	// (not ES's own, open to other users, a link, or another kind of file).
 	ErrUnsafe = errors.New("the installation database's folder or file is not safe to use")
+	// ErrReplaced: the path of the database no longer names the file that was
+	// opened, or something else wrote to that file.
+	ErrReplaced = errors.New("the installation database was replaced or removed while it was open")
+	// ErrStoredUnconfirmed: the write was stored in the database that was opened,
+	// and ES then did not find it, or could not look for it, in the database at
+	// the path. So the next start of ES may open one without the write.
+	ErrStoredUnconfirmed = errors.New("the write was stored")
 	// ErrUnsupported: the database is not an installation database of a
 	// format this ES reads, a newer one among them.
 	ErrUnsupported = errors.New("the installation database has a format this ES does not read")

@@ -2,14 +2,9 @@ package controlstate
 
 import (
 	"context"
-	"crypto/sha256"
-	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -112,272 +107,9 @@ func (c *cancelAfterFirstErr) Err() error {
 
 func (c *cancelAfterFirstErr) Done() <-chan struct{} { return c.done }
 
-// formatTwoEntries are the entries of a database of format 2, from the first
-// to the third epoch of the installation.
-func formatTwoEntries(t *testing.T) []StoredDecision {
-	t.Helper()
-	installation := Installation{ID: [32]byte([]byte(strings.Repeat("\x5a", 32))), Epoch: 3}
-	var entries []StoredDecision
-	previous := [32]byte{}
-	base := time.Date(2026, 12, 24, 10, 4, 5, 0, time.UTC)
-	for i, epoch := range []int64{1, 2, 3} {
-		salt := [16]byte{byte(i + 1)}
-		entry, err := encodeDecision(Installation{ID: installation.ID, Epoch: epoch},
-			int64(i+1), previous, base.Add(time.Duration(i)*time.Second), salt, refused(fmt.Sprintf("code_%d", i)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		hash := sha256.Sum256(entry)
-		entries = append(entries, StoredDecision{Sequence: int64(i + 1), Hash: hash, Entry: entry})
-		previous = hash
-	}
-	return entries
-}
-
-// formatTwo makes a database of format 2, as ES made it before the run
-// records: the installation at epoch 3, the trust floor raised to 41 in epoch
-// 3, and three entries from epochs 1 to 3.
-func formatTwo(t *testing.T) string {
-	t.Helper()
-	var text strings.Builder
-	for _, object := range formatTwoSchema {
-		fmt.Fprintf(&text, "%s %s %s\n", object.kind, object.name, object.sql)
-	}
-	if got := sha256.Sum256([]byte(text.String())); hex.EncodeToString(got[:]) != formatTwoSHA256 {
-		t.Fatalf("the schema of format 2 changed (%x): databases that hold it would no longer open", got)
-	}
-	dir := newFolder(t)
-	file, err := os.OpenFile(filepath.Join(dir, FileName), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
-	for _, object := range formatTwoSchema {
-		if err := rawExec(t, dir, object.sql); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := rawExec(t, dir, fmt.Sprintf(`INSERT INTO es_installation (singleton, installation_id, epoch) VALUES (1, x'%s', 3);
-INSERT INTO es_floor (name, value, digest, revision, epoch) VALUES ('egs_trust_sequence', 0, NULL, 1, 3);
-UPDATE es_floor SET value = 41, digest = x'%s', revision = 2;
-PRAGMA application_id = %d; PRAGMA user_version = 2`, strings.Repeat("5a", 32), strings.Repeat("c3", 32), applicationID)); err != nil {
-		t.Fatal(err)
-	}
-	for _, entry := range formatTwoEntries(t) {
-		statement := fmt.Sprintf(`INSERT INTO es_decision (sequence, entry) VALUES (%d, x'%s')`, entry.Sequence, hex.EncodeToString(entry.Entry))
-		if err := rawExec(t, dir, statement); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return dir
-}
-
-const formatTwoSHA256 = "3a493fb26ce68ba7731685d8216edb23692632ff10ecd6ec0d0c9b9d960eba33"
-
-func requireFormatTwoKept(t *testing.T, store Database) {
-	t.Helper()
-	ctx := context.Background()
-	installation, err := store.Installation(ctx)
-	if err != nil || installation != (Installation{ID: [32]byte([]byte(strings.Repeat("\x5a", 32))), Epoch: 3}) {
-		t.Fatalf("the upgraded database holds %+v (%v)", installation, err)
-	}
-	wantFloor := Floor{Value: 41, Digest: [32]byte([]byte(strings.Repeat("\xc3", 32))), DigestKnown: true, Revision: 2, Epoch: 3}
-	if floor := floorOf(t, store); floor != wantFloor {
-		t.Fatalf("the upgraded database holds the floor %+v", floor)
-	}
-	entries := decisionsOf(t, store, 0)
-	want := formatTwoEntries(t)
-	if len(entries) != len(want) {
-		t.Fatalf("the upgraded database holds %d entries, want %d", len(entries), len(want))
-	}
-	for i := range want {
-		if entries[i].Sequence != want[i].Sequence || entries[i].Hash != want[i].Hash || string(entries[i].Entry) != string(want[i].Entry) {
-			t.Fatalf("entry %d reads back as %+v, want %+v", i+1, entries[i], want[i])
-		}
-	}
-}
-
-// Open brings a database of format 1 or 2 to format 3 and changes nothing it
-// held.
-func TestOpenUpgradesFormatOneAndTwoToFormatThree(t *testing.T) {
-	ctx := context.Background()
-	t.Run("format 1", func(t *testing.T) {
-		dir := formatOne(t)
-		store := openAt(t, dir).(*sqliteStore)
-		requireFormatOneKept(t, store)
-		if held, err := store.DecisionRange(ctx); err != nil || held != (DecisionRange{}) {
-			t.Fatalf("the upgraded record: %+v %v", held, err)
-		}
-		var version int64
-		if err := store.conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != 3 {
-			t.Fatalf("the upgraded database has format %d (%v), want 3", version, err)
-		}
-		admit := admitted("run-0000000000000001")
-		stored, room := admitRunTo(t, store, admit, runOpening(admit))
-		if want := (DecisionRoom{Record: MaxDecisions - 1, Caller: MaxDecisionsPerCaller - 1}); stored.Sequence != 1 || room != want {
-			t.Fatalf("the first run of an upgraded database: %+v, room %+v, want sequence 1 and room %+v", stored, room, want)
-		}
-		if err := store.verify(ctx, 1, floorSchema); !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "format 3") {
-			t.Fatalf("an ES that reads format 1 would answer %v", err)
-		}
-		if err := store.Close(); err != nil {
-			t.Fatal(err)
-		}
-	})
-	t.Run("format 2", func(t *testing.T) {
-		dir := formatTwo(t)
-		store := openAt(t, dir).(*sqliteStore)
-		requireFormatTwoKept(t, store)
-		requireRunAbsent(t, store, "run-0000000000000001")
-		var version int64
-		if err := store.conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != 3 {
-			t.Fatalf("the upgraded database has format %d (%v), want 3", version, err)
-		}
-		admit := admitted("run-0000000000000001")
-		stored, _ := admitRunTo(t, store, admit, runOpening(admit))
-		if stored.Sequence != 4 {
-			t.Fatalf("the entry after the upgrade is %d, want 4", stored.Sequence)
-		}
-		record := runRecordOf(t, store, admit.Run.ID)
-		if record.Decision != (RunDecision{Epoch: 3, Sequence: 4, Hash: stored.Hash}) {
-			t.Fatalf("the run names the decision %+v, want epoch 3, sequence 4 and %x", record.Decision, stored.Hash)
-		}
-		if err := store.verify(ctx, 2, formatTwoSchema); !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "format 3") {
-			t.Fatalf("an ES that reads format 2 would answer %v", err)
-		}
-		if err := store.Close(); err != nil {
-			t.Fatal(err)
-		}
-	})
-	t.Run("restore upgrades format 2", func(t *testing.T) {
-		dir := formatTwo(t)
-		_, after, installation, err := Restore(ctx, dir, 50)
-		if err != nil || after != (Floor{Value: 50, Revision: 3, Epoch: 4}) || installation.Epoch != 4 {
-			t.Fatalf("restore of format 2: %+v %+v %v", after, installation, err)
-		}
-		store := openAt(t, dir)
-		stored, err := store.Installation(ctx)
-		wantInstallation := Installation{ID: [32]byte([]byte(strings.Repeat("\x5a", 32))), Epoch: 4}
-		if err != nil || stored != wantInstallation {
-			t.Fatalf("after the restore the database holds %+v (%v), want %+v", stored, err, wantInstallation)
-		}
-		if floor := floorOf(t, store); floor != after {
-			t.Fatalf("after the restore the database holds the floor %+v, want %+v", floor, after)
-		}
-		entries := decisionsOf(t, store, 0)
-		want := formatTwoEntries(t)
-		if len(entries) != len(want) {
-			t.Fatalf("after the restore the database holds %d entries, want %d", len(entries), len(want))
-		}
-		for i := range want {
-			if string(entries[i].Entry) != string(want[i].Entry) || entries[i].Hash != want[i].Hash {
-				t.Fatalf("after the restore entry %d reads back as %+v, want %+v", i+1, entries[i], want[i])
-			}
-		}
-	})
-}
-
-// failingUpgradeStore opens dir over a driver whose ExecContext fails failQuery.
-func failingUpgradeStore(t *testing.T, dir, failQuery string) *sqliteStore {
-	t.Helper()
-	ctx := context.Background()
-	fail := &failures{statement: failQuery, statementErr: errors.New("the statement failed for the test")}
-	db := sql.OpenDB(failingDriver{filepath.Join(dir, FileName), fail})
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := &sqliteStore{dir: dir, db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
-	t.Cleanup(func() { _ = store.Close() })
-	if err := store.settle(ctx); err != nil {
-		t.Fatal(err)
-	}
-	return store
-}
-
-func requireOldFormat(t *testing.T, dir string, format int64) {
-	t.Helper()
-	ctx := context.Background()
-	store, err := openSQLite(ctx, filepath.Join(dir, FileName))
-	if err != nil {
-		t.Fatalf("open the old format after a failed upgrade: %v", err)
-	}
-	defer store.Close()
-	objects := floorSchema
-	if format == 2 {
-		objects = formatTwoSchema
-	}
-	if err := store.verify(ctx, format, objects); err != nil {
-		t.Fatalf("after a failed upgrade the database is not format %d: %v", format, err)
-	}
-}
-
-// A failure at each statement of the upgrade from format 1 or 2 leaves the
-// database in its old format, whole.
-func TestAnUpgradeFailsAtEachStatementAndLeavesTheOldFormat(t *testing.T) {
-	ctx := context.Background()
-	for _, format := range []int64{1, 2} {
-		objects := runRecordSchema
-		if format == 1 {
-			objects = append(append([]schemaObject(nil), decisionSchema...), runRecordSchema...)
-		}
-		makeDir := formatOne
-		if format == 2 {
-			makeDir = formatTwo
-		}
-		for _, object := range objects {
-			t.Run(fmt.Sprintf("format %d: %s %s", format, object.kind, object.name), func(t *testing.T) {
-				dir := makeDir(t)
-				path := filepath.Join(dir, FileName)
-				before, err := os.ReadFile(path)
-				if err != nil {
-					t.Fatal(err)
-				}
-				store := failingUpgradeStore(t, dir, object.sql)
-				err = store.upgrade(ctx)
-				t.Logf("an upgrade failing at %s %s: %v", object.kind, object.name, err)
-				if err == nil || errors.Is(err, ErrCommitUnknown) {
-					t.Fatalf("an upgrade failing at %s %s: %v", object.kind, object.name, err)
-				}
-				if err := store.Close(); err != nil {
-					t.Fatal(err)
-				}
-				requireOldFormat(t, dir, format)
-				if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
-					t.Fatalf("an upgrade failing at %s changed the database (%v)", object.name, err)
-				}
-			})
-		}
-		t.Run(fmt.Sprintf("format %d: the format number", format), func(t *testing.T) {
-			dir := makeDir(t)
-			path := filepath.Join(dir, FileName)
-			before, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			failQuery := fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)
-			store := failingUpgradeStore(t, dir, failQuery)
-			err = store.upgrade(ctx)
-			t.Logf("an upgrade failing at %q: %v", failQuery, err)
-			if err == nil || errors.Is(err, ErrCommitUnknown) {
-				t.Fatalf("an upgrade failing at %q: %v", failQuery, err)
-			}
-			if err := store.Close(); err != nil {
-				t.Fatal(err)
-			}
-			requireOldFormat(t, dir, format)
-			if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
-				t.Fatalf("an upgrade failing at the format number changed the database (%v)", err)
-			}
-		})
-	}
-}
-
-// A database of format 3 is refused when the run table or one of its triggers
-// is missing or changed, and an unknown format 4 is refused.
-func TestADatabaseOfFormatThreeRefusesChangedRunSchemaAndFormatFour(t *testing.T) {
+// A database is refused when the run table or one of its triggers is missing or
+// changed.
+func TestADatabaseWithAChangedRunSchemaIsNotOpened(t *testing.T) {
 	ctx := context.Background()
 	t.Run("a new database has the run table and its triggers", func(t *testing.T) {
 		dir := newFolder(t)
@@ -439,18 +171,6 @@ func TestADatabaseOfFormatThreeRefusesChangedRunSchemaAndFormatFour(t *testing.T
 		t.Logf("open with a changed table: %v", err)
 		if !errors.Is(err, ErrCorrupt) {
 			t.Fatalf("open with a changed table: %v, want ErrCorrupt", err)
-		}
-	})
-	t.Run("an unknown format 4", func(t *testing.T) {
-		dir := newFolder(t)
-		initAt(t, dir, 0)
-		if err := rawExec(t, dir, `PRAGMA user_version = 4`); err != nil {
-			t.Fatal(err)
-		}
-		_, err := Open(ctx, dir)
-		t.Logf("open of format 4: %v", err)
-		if !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "format 4") {
-			t.Fatalf("open of format 4: %v, want ErrUnsupported naming format 4", err)
 		}
 	})
 	t.Run("a run row that breaks the table's rules", func(t *testing.T) {
@@ -898,7 +618,7 @@ func TestAdmitRunNamesTheNewEpochAfterARestore(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := Restore(ctx, dir, 0); err != nil {
+	if _, _, _, err := Restore(ctx, dir, 0, 0, [32]byte{}); err != nil {
 		t.Fatal(err)
 	}
 	reopened := openAt(t, dir)
@@ -1683,7 +1403,7 @@ func TestADatabaseWhoseRunRecordsCannotBeReadIsNotOpened(t *testing.T) {
 	ctx := context.Background()
 	store, fail := failingStore(t)
 	fail.query, fail.queryErr = loadRunsSQL, errors.New("the run records cannot be read")
-	if err := store.verify(ctx, schemaVersion, schema); err == nil || !strings.Contains(err.Error(), "the run records cannot be read") {
+	if err := store.verify(ctx); err == nil || !strings.Contains(err.Error(), "the run records cannot be read") {
 		t.Fatalf("opening without the run records: %v, want the error of the read", err)
 	}
 	fail.queryErr = nil
@@ -1691,11 +1411,11 @@ func TestADatabaseWhoseRunRecordsCannotBeReadIsNotOpened(t *testing.T) {
 		admitRunTo(t, store, admitted(runID), runOpening(admitted(runID)))
 	}
 	fail.rowsErr = errors.New("the disk failed after the first run record")
-	if err := store.verify(ctx, schemaVersion, schema); err == nil || !strings.Contains(err.Error(), "the disk failed after the first run record") {
+	if err := store.verify(ctx); err == nil || !strings.Contains(err.Error(), "the disk failed after the first run record") {
 		t.Fatalf("opening with a part of the run records: %v, want the error of the read", err)
 	}
 	fail.rowsErr = nil
-	if err := store.verify(ctx, schemaVersion, schema); err != nil {
+	if err := store.verify(ctx); err != nil {
 		t.Fatalf("control: opening with the run records: %v", err)
 	}
 	requireRunsAsStored(t, store)
@@ -1772,9 +1492,9 @@ func TestRunRecordFunctionsAfterCloseAndOnAnEndedContext(t *testing.T) {
 	}
 }
 
-// A trim of the record of decisions does not look at or change the runs, and
-// a run's record goes on naming an entry that was trimmed.
-func TestTrimDecisionsDoesNotLookAtRunRecords(t *testing.T) {
+// A trim of the record of decisions does not change the runs, and a run's record
+// goes on naming an entry that was trimmed.
+func TestTrimDecisionsLeavesTheRunRecords(t *testing.T) {
 	ctx := context.Background()
 	t.Run("a run's record names a trimmed entry", func(t *testing.T) {
 		dir := newFolder(t)
@@ -1799,7 +1519,7 @@ func TestTrimDecisionsDoesNotLookAtRunRecords(t *testing.T) {
 		reopened := openAt(t, dir)
 		requireSameRunRecord(t, runRecordOf(t, reopened, admit.Run.ID), before)
 	})
-	t.Run("a trim does not look at the runs", func(t *testing.T) {
+	t.Run("a trim is not done in a database without its runs", func(t *testing.T) {
 		dir := newFolder(t)
 		initAt(t, dir, 0)
 		store := openAt(t, dir).(*sqliteStore)
@@ -1809,8 +1529,9 @@ func TestTrimDecisionsDoesNotLookAtRunRecords(t *testing.T) {
 		if _, err := store.conn.ExecContext(ctx, `ALTER TABLE es_run RENAME TO gone`); err != nil {
 			t.Fatal(err)
 		}
+		store.file.note()
 		held, err := store.TrimDecisions(ctx, 1, first.Hash)
-		if err != nil || held != (DecisionRange{First: 2, Last: 2}) {
+		if !errors.Is(err, ErrStoredUnconfirmed) || !errors.Is(err, ErrCorrupt) || held != (DecisionRange{}) {
 			t.Fatalf("trim without the run table: %+v %v", held, err)
 		}
 	})

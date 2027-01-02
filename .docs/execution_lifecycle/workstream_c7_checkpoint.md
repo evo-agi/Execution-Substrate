@@ -83,7 +83,8 @@ Workstream C0-C6 are present.
   Status remains Nomad-backed projection/evidence, logs remain bounded current
   compatibility/evidence, result remains opaque ES-retained output delivery,
   and cancel remains a bounded ES/Nomad cancellation handoff.
-- C6: ES Admission Policy Layer v0 and its configurable-input follow-up. ES
+- C6: ES's admission policy, at this checkpoint ES Admission Policy Layer v0,
+  which the owner policy has replaced ([contracts](contracts.md), section 5D). ES
   remains the final ES-bound admission-policy gate; CP may later preflight or
   render ES policy decisions, but CP is not the final ES admission gate. IM
   remains readiness, provenance, and diagnostics only.

@@ -1,6 +1,7 @@
 package admission
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -16,10 +17,12 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
+	"execution-substrate/es/controlstate/controlstatetest"
+	"execution-substrate/es/ownerpolicy/ownerpolicytest"
 )
 
-// newTestStateDir makes a folder with a new installation database, its
-// trust floor at 0, for one Service.
+// newTestStateDir makes a folder with a new installation database for one
+// Service: its trust floor at 0, and an owner policy that permits everything.
 func newTestStateDir(t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "state")
@@ -29,6 +32,7 @@ func newTestStateDir(t *testing.T) string {
 	if _, _, err := controlstate.Init(context.Background(), dir, 0); err != nil {
 		t.Fatalf("make the test installation database: %v", err)
 	}
+	ownerpolicytest.Install(t, dir, ownerpolicytest.PermitEverything)
 	return dir
 }
 
@@ -597,6 +601,26 @@ func TestNewServiceStartsOnlyOverItsInstallationDatabase(t *testing.T) {
 	if _, _, err := controlstate.Init(context.Background(), dir, 12); err != nil {
 		t.Fatal(err)
 	}
+	refused(t, dir, "state.dir "+dir+" has no owner policy, and ES runs nothing that the owner's rules do not permit: install revision 1 with es policy install")
+	// An ES that does not start for want of a policy leaves the database as it
+	// was, so on a host from before the owner policy the older ES starts again.
+	for _, format := range []int64{1, 2, 3} {
+		older := filepath.Join(workspace, fmt.Sprint("format-", format))
+		if err := os.Mkdir(older, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		database := filepath.Join(older, controlstate.FileName)
+		controlstatetest.Write(t, database, format)
+		before, err := os.ReadFile(database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refused(t, older, "state.dir "+older+" has no owner policy, and ES runs nothing that the owner's rules do not permit: install revision 1 with es policy install")
+		if after, err := os.ReadFile(database); err != nil || !bytes.Equal(after, before) {
+			t.Fatalf("an ES that did not start changed the database of format %d (%v)", format, err)
+		}
+	}
+	ownerpolicytest.Install(t, dir, ownerpolicytest.PermitEverything)
 	cfg.State.Dir = dir
 	service, err := NewService(cfg)
 	if err != nil {
@@ -712,7 +736,7 @@ func TestOperationalAdmissionConfirmationUnderAnUnconfirmedFloorConfirmsNothing(
 	}
 }
 
-// After es state restore -trust-floor n over a backup whose floor named
+// After es state mark-restored -highest-egs-revision n over a backup whose floor named
 // lists, an EGS that serves those lists under exactly n is refused: the
 // restored floor names no lists, so an EGS put back with the backup's
 // egs.json and update_revision n starts nothing, and only a higher sequence
@@ -727,11 +751,11 @@ func TestARestoredESRefusesTheBackupsListsUnderTheRestoredFloor(t *testing.T) {
 		t.Fatalf("control: an admission under sequence 6: %+v", err)
 	}
 	stopped(t, f.service)
-	before, after, _, err := controlstate.Restore(ctx, dir, 9)
+	before, after, _, err := controlstate.Restore(ctx, dir, 9, 0, [32]byte{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if before.Value != 6 || !before.DigestKnown || after.Value != 9 || after.DigestKnown {
+	if before.Trust.Value != 6 || !before.Trust.DigestKnown || after.Trust.Value != 9 || after.Trust.DigestKnown {
 		t.Fatalf("the restore went from %+v to %+v, want 6 with lists to 9 with none", before, after)
 	}
 

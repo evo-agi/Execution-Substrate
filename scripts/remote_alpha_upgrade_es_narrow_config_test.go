@@ -16,9 +16,9 @@ import (
 )
 
 // narrowESConfig is the es.json of a host with all that narrow-config may take
-// out of it, and with the limits that it may not: the operator with the
+// out of it, and with the limit that it may not: the operator with the
 // network, user/alice on the agent runtime profile, user/bob with the network,
-// the binding of the users' CA and an entry of the deny list.
+// and the binding of the users' CA.
 func narrowESConfig(t *testing.T) map[string]any {
 	t.Helper()
 	doc := httpsBoxESConfig(t)
@@ -27,9 +27,6 @@ func narrowESConfig(t *testing.T) map[string]any {
 	alice := policy["workload_grants"].(map[string]any)["rules"].([]any)[1].(map[string]any)
 	alice["runtime_profile"] = "agent/v1"
 	delete(alice, "egress_lane")
-	policy["configured_static_script_literal_deny"] = map[string]any{"mode": "enforce", "entries": []any{
-		map[string]any{"id": "no-curl", "input_class": "static_script_payload_text", "literal": "curl"},
-	}}
 	doc["admission_policy"] = policy
 	addAgentRuntimeProfile(doc)
 	return doc
@@ -293,10 +290,6 @@ func TestRemoteAlphaUpgradeESNarrowConfigRefusesAnOlderESConfig(t *testing.T) {
 			at(doc, "security")["namespace_issuers"] = append(at(doc, "security")["namespace_issuers"].([]any),
 				map[string]any{"path_prefix": "service", "issuer_certificate_sha256": strings.Repeat("d", 64)})
 		}, "security.namespace_issuers (changed)"},
-		{"the deny list got an entry", func(doc map[string]any) {
-			deny := at(doc, "admission_policy", "configured_static_script_literal_deny")
-			deny["entries"] = append(deny["entries"].([]any), map[string]any{"id": "no-wget", "input_class": "static_script_payload_text", "literal": "wget"})
-		}, "admission_policy.configured_static_script_literal_deny.entries (changed)"},
 		{"the agent profile got a lower limit", func(doc map[string]any) {
 			at(doc, "execution", "runtime_profiles", "agent")["max_processes"] = 10
 		}, "execution.runtime_profiles.agent.max_processes (changed)"},
@@ -523,7 +516,7 @@ func TestRemoteAlphaUpgradeESNarrowConfigRefusals(t *testing.T) {
 		}, "admission_policy.workload_grants.egress_lanes (changed)"},
 		{"an empty copy", func(t *testing.T, _ *upgradeHost, _ string) string {
 			return narrowConfigCopy(t, "{}")
-		}, "taken out: admission_policy.configured_static_script_literal_deny (left out), dependencies (left out), execution.base_image (left out), " +
+		}, "taken out: dependencies (left out), execution.base_image (left out), " +
 			"execution.results_root_dir (left out), execution.retained_result_auth (left out), execution.runtime_support_binary (left out), " +
 			"execution.spire_workload_api_socket_path (left out), execution.staging_root_dir (left out), http (left out), nomad (left out), " +
 			"runtime_config (left out), security (left out), state (left out), tls (left out), verification (left out), workload_vault_auth (left out); nothing"},

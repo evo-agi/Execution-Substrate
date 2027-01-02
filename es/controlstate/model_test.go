@@ -15,7 +15,7 @@ import (
 )
 
 // modelMaxTrustFloor is the highest floor that Init and Restore accept.
-// .docs/system_overview/configuration.md, ES, "state": "-trust-floor takes
+// .docs/system_overview/configuration.md, ES, "state": "-highest-egs-revision takes
 // a whole number from 0 to 9007199254740990, one below the highest
 // sequence EGS can sign, so that EGS can always publish above the floor."
 const modelMaxTrustFloor int64 = 9007199254740990
@@ -163,7 +163,7 @@ func (m *stateModel) init(trustFloor int64, ended bool) (Installation, Floor, er
 // database open."
 // .docs/system_overview/configuration.md, ES, "state": "One ES at a time:
 // ES holds the database's lock while it runs, and a second ES, es state
-// init or es state restore on the same folder is refused."
+// init or es state mark-restored on the same folder is refused."
 // sqlite.go, uncancelable: "uncancelable refuses a context that has
 // already ended and returns one that its end does not reach, for a
 // transaction." An ended context is refused as ErrUnavailable before a
@@ -1011,23 +1011,29 @@ func (r *modelRunner) step(rng *rand.Rand, index int) error {
 		ended := modelEnded(rng)
 		r.record(index, "restore(trustFloor=%d, ctx=%s)", trustFloor, contextName(ended))
 		wantBefore, wantAfter, wantInstallation, wantErr := r.m.restore(trustFloor, ended)
-		gotBefore, gotAfter, gotInstallation, err := Restore(r.contextFor(ended), r.dir, trustFloor)
+		gotBefore, gotAfter, gotInstallation, err := Restore(r.contextFor(ended), r.dir, trustFloor, 0, [32]byte{})
 		if err := modelMatchError(err, wantErr); err != nil {
 			return fmt.Errorf("restore: %v", err)
 		}
 		r.counts.add(kind, wantErr)
 		if wantErr != nil {
-			if gotBefore != (Floor{}) || gotAfter != (Floor{}) || gotInstallation != (Installation{}) {
-				return fmt.Errorf("restore refused but returned before %s after %s installation %+v",
-					floorText(gotBefore), floorText(gotAfter), gotInstallation)
+			if gotBefore != (Floors{}) || gotAfter != (Floors{}) || gotInstallation != (Installation{}) {
+				return fmt.Errorf("restore refused but returned before %+v after %+v installation %+v",
+					gotBefore, gotAfter, gotInstallation)
 			}
 			return nil
 		}
-		if err := checkFloor(gotBefore, wantBefore); err != nil {
+		if err := checkFloor(gotBefore.Trust, wantBefore); err != nil {
 			return fmt.Errorf("restore before: %v", err)
 		}
-		if err := checkFloor(gotAfter, wantAfter); err != nil {
+		if err := checkFloor(gotAfter.Trust, wantAfter); err != nil {
 			return fmt.Errorf("restore after: %v", err)
+		}
+		// The model installs no owner policy, so that floor stays at no revision.
+		for _, floor := range []Floor{gotBefore.OwnerPolicy, gotAfter.OwnerPolicy} {
+			if floor.Value != 0 || floor.DigestKnown || floor.Digest != ([32]byte{}) {
+				return fmt.Errorf("restore gave the owner policy the floor %s", floorText(floor))
+			}
 		}
 		if err := r.checkInstallation(gotInstallation, wantInstallation.Epoch, false); err != nil {
 			return fmt.Errorf("restore: %v", err)

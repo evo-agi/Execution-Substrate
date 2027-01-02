@@ -11,6 +11,7 @@ import (
 	"execution-substrate/es/admission/internal/grantcaller"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
+	"execution-substrate/es/ownerpolicy"
 	"execution-substrate/internal/observability"
 )
 
@@ -30,7 +31,8 @@ const (
 	stageArtifact      = "artifact"
 	stageWorkloadVault = "workload_vault"
 	stageNetworkGrant  = "network_grant"
-	stageContentPolicy = "content_policy"
+	stageOwnerPolicy   = "owner_policy"
+	stagePayload       = "payload"
 	stageExecution     = "execution"
 	stageMounts        = "mounts"
 	stageNomadAccess   = "nomad_access"
@@ -209,6 +211,31 @@ func (d *decision) lane(name string) {
 	}
 }
 
+// askOwner names the revision of the owner's policy that ES asks about the run.
+func (d *decision) askOwner(policy *ownerpolicy.Policy) {
+	if d == nil {
+		return
+	}
+	d.stage = stageOwnerPolicy
+	if policy != nil {
+		d.known.Policy = &controlstate.DecisionPolicy{Revision: policy.Revision, Digest: controlstate.DigestText(policy.Digest)}
+	}
+}
+
+// permitted names the rules that permitted effect, and for a mount the digest
+// of the mounted artifact. askOwner has named the policy before: without one
+// nothing is permitted.
+func (d *decision) permitted(effect, mount string, rules []string) {
+	if d == nil {
+		return
+	}
+	permit := controlstate.DecisionPermit{Effect: effect, Mount: mount, Rules: rules}
+	if more := len(rules) - controlstate.MaxDecisionRules; more > 0 {
+		permit.Rules, permit.MoreRules = rules[:controlstate.MaxDecisionRules], more
+	}
+	d.known.Policy.Permits = append(d.known.Policy.Permits, permit)
+}
+
 // askTrust says that ES asks EGS for its trust model. After the admit it is
 // the last check before the run's job is registered. The entry names no trust
 // until ES accepts the answer, so that a refusal never names an older one.
@@ -301,12 +328,12 @@ func logDecisionEntry(entry controlstate.Decision, stored controlstate.StoredDec
 		stored.Sequence, controlstate.DigestText(stored.Hash), entry.Operation, entry.Outcome, entry.Request.TraceID)
 	if room.Record < decisionRoomWarning && room.Record%decisionRoomStep == 0 {
 		log.Printf("es decision: the record has room for %d more entries, and without room ES admits nothing: "+
-			"copy the oldest entries elsewhere and remove them with es state trim-decisions "+
+			"copy the oldest entries elsewhere and remove them with es decisions trim "+
 			"(.docs/system_overview/configuration.md, \"state\")", max(room.Record, 0))
 	}
 	if room.Caller < callerRoomWarning && room.Caller%decisionRoomStep == 0 {
 		log.Printf("es decision: the record has room for %d more entries of the caller %s, and without room ES refuses that caller: "+
-			"check why it sends so many requests, and trim the record with es state trim-decisions "+
+			"check why it sends so many requests, and trim the record with es decisions trim "+
 			"(.docs/system_overview/configuration.md, \"state\")", max(room.Caller, 0), entry.Caller)
 	}
 }

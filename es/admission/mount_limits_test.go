@@ -8,6 +8,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"execution-substrate/es/ownerpolicy"
 )
 
 // The limits as callers meet them. The tests in this file spell them out
@@ -296,7 +298,7 @@ func TestRuntimeMountsShareOneFileAndFolderLimit(t *testing.T) {
 				targets = append(targets, fmt.Sprintf("/execution/mounts/m%d", index))
 			}
 			f := newTrustRecheckFixtureWithMountArchives(t, archives, targets...)
-			_, resolved, _, err := f.service.resolveRuntimeMounts(t.Context(), f.artifact.trustModel, f.request.Invocation.Mounts)
+			_, resolved, _, err := f.service.resolveRuntimeMounts(t.Context(), f.artifact.trustModel, ownerpolicy.Run{Caller: testGrantCaller}, f.request.Invocation.Mounts)
 			if test.want != "" {
 				assertAdmissionError(t, err, http.StatusConflict, codeMountArtifactInvalid)
 				if err.Message != test.want || resolved != nil {
@@ -323,7 +325,7 @@ func TestRuntimeMountsShareTheLimitWithFoldersNamedOnlyByAPath(t *testing.T) {
 	mount := func(files int) *Error {
 		f := newTrustRecheckFixtureWithMountArchives(t, [][]byte{deep, mustRuntimeMountArchiveBytes(t, numberedMountFiles(files)...)},
 			"/execution/mounts/a", "/execution/mounts/b")
-		_, _, _, err := f.service.resolveRuntimeMounts(t.Context(), f.artifact.trustModel, f.request.Invocation.Mounts)
+		_, _, _, err := f.service.resolveRuntimeMounts(t.Context(), f.artifact.trustModel, ownerpolicy.Run{Caller: testGrantCaller}, f.request.Invocation.Mounts)
 		return err
 	}
 	if err := mount(4096 - 64); err != nil {
@@ -340,7 +342,7 @@ func TestRuntimeMountsCountAnArchiveOnceForEachTarget(t *testing.T) {
 	archive := mustRuntimeMountArchiveBytes(t, numberedMountFiles(2048)...)
 	mount := func(targets ...string) *Error {
 		f := newTrustRecheckFixtureWithMountArchives(t, [][]byte{archive}, targets...)
-		_, _, _, err := f.service.resolveRuntimeMounts(t.Context(), f.artifact.trustModel, f.request.Invocation.Mounts)
+		_, _, _, err := f.service.resolveRuntimeMounts(t.Context(), f.artifact.trustModel, ownerpolicy.Run{Caller: testGrantCaller}, f.request.Invocation.Mounts)
 		return err
 	}
 	if err := mount("/execution/mounts/a", "/execution/mounts/b"); err != nil {

@@ -15,8 +15,15 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "state" {
-		os.Exit(app.RunState(os.Args[2:], os.Stdout, os.Stderr))
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "state":
+			os.Exit(app.RunState(os.Args[2:], os.Stdout, os.Stderr))
+		case "decisions":
+			os.Exit(app.RunDecisions(os.Args[2:], os.Stdout, os.Stderr))
+		case "policy":
+			os.Exit(app.RunPolicy(os.Args[2:], os.Stdout, os.Stderr))
+		}
 	}
 
 	configPath := flag.String("config", "", "absolute path to ES config JSON")

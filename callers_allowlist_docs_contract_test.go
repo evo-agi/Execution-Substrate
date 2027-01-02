@@ -48,7 +48,7 @@ var callersPointerLines = []struct{ path, line string }{
 
 // callersDefaultExamples are the default example configs: the list's
 // ["operator/local"] bullet names them so.
-var callersDefaultExamples = []string{".examples/config/ags.json", ".examples/config/es.json", ".examples/config/es.configured_literal_policy_demo.json"}
+var callersDefaultExamples = []string{".examples/config/ags.json", ".examples/config/es.json"}
 
 // callersDefaultClaims are the places outside the list that say the default
 // example configs allow only operator/local, each pinned whole. The check
@@ -71,7 +71,8 @@ var callersDefaultClaims = []struct{ path, text string }{
 var callersScriptDefaults = []struct {
 	path, line, bullet, says string
 }{
-	{"scripts/72_supported_local_setup.sh", `allowed_callers = ["operator/local"]`, `["operator/local"]`, "the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`\n    writes.\n"},
+	{"scripts/72_supported_local_setup.sh", `allowed_callers = ["operator/local"]`, `["operator/local"]`, "the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`\n    writes. "},
+	{"scripts/72_supported_local_setup.sh", `    prefixes = json.load(handle)["authorization"]["allowed_spiffe_path_prefixes"]`, `["operator/local"]`, "writes. The setup also names each caller of ES's config in the rules of the\n    owner policy that it signs.\n"},
 	{"scripts/internal/remote_alpha_upgrade_service.py", `ALLOWLIST_MOVES = {"operator": "operator/local"}`, "", "the service upgrade\nchanges only a single-segment `operator` entry of AGS's or ARS's, which it\nturns into `operator/local`"},
 }
 
@@ -91,6 +92,7 @@ var callersDecidingLines = map[string]map[string]int{
 		`    "authorization": {"allowed_spiffe_path_prefixes": ["service/execution", "service/artifact-governance", "operator/local"]},`: 1, // ARS's own allowlist
 		`    "authorization": {"allowed_spiffe_path_prefixes": allowed_callers},`:                                                        2, // AGS and ES
 		`        for prefix in allowed_callers`:                                                                                          1, // ES's workload grants
+		`    prefixes = json.load(handle)["authorization"]["allowed_spiffe_path_prefixes"]`:                                              1, // the callers of ES's config, for the owner policy's rules
 	},
 }
 
@@ -144,7 +146,7 @@ var callersAllowlistMentions = map[string]struct {
 	count int
 	why   string
 }{
-	"scripts/72_supported_local_setup.sh":                                    {3, "listed: the supported-local setup"},
+	"scripts/72_supported_local_setup.sh":                                    {4, "listed: the supported-local setup, which also reads ES's allowlist back for the rules it signs"},
 	"scripts/internal/client_failures.sh":                                    {1, "an error message that names the setting"},
 	"scripts/internal/remote_alpha_upgrade_service.py":                       {5, "listed: moves `operator` to `operator/local` (ALLOWLIST_MOVES)"},
 	"scripts/internal/remote_alpha_upgrade_es.py":                            {6, "listed: reads the allowlist for today's workload grants, checks its keys and lets a caller be taken out of it; writes no entry"},
@@ -585,14 +587,14 @@ func TestCallersListCheckRefusesEachDrift(t *testing.T) {
 	}
 	const operatorBullet = "- `[\"operator/local\"]`, the operator alone:"
 	const setupScript = "scripts/72_supported_local_setup.sh"
-	const policyDemo = ".examples/config/es.configured_literal_policy_demo.json"
+	const example = ".examples/config/es.json"
 	widened := func(path string) string {
 		return replaced(examples[path], `"operator/local"`, `"operator/local", "service/release-bot"`)
 	}
-	// The list with the policy demo config moved to a bullet of its own.
-	demoMoved := replaced(replaced(doc,
-		"    `.examples/config/es.json` and\n    `.examples/config/es.configured_literal_policy_demo.json`, and the\n", "    `.examples/config/es.json`, and the\n"),
-		"- `user/<name>`, ", "- `[\"operator/local\", \"service/release-bot\"]`, the operator and one service:\n  - the policy demo config\n    `.examples/config/es.configured_literal_policy_demo.json`.\n- `user/<name>`, ")
+	// The list with one default example config moved to a bullet of its own.
+	exampleMoved := replaced(replaced(doc,
+		"`.examples/config/ags.json` and\n    `.examples/config/es.json`, and the bring-up", "`.examples/config/ags.json`, and the bring-up"),
+		"- `user/<name>`, ", "- `[\"operator/local\", \"service/release-bot\"]`, the operator and one service:\n  - the ES example config `.examples/config/es.json`.\n- `user/<name>`, ")
 	for _, test := range []struct {
 		name     string
 		doc      string
@@ -600,22 +602,23 @@ func TestCallersListCheckRefusesEachDrift(t *testing.T) {
 		scripts  map[string]string
 		want     string
 	}{
-		{"a default example config gains a caller", doc, withExample(".examples/config/es.json", widened(".examples/config/es.json")), scripts, "es.json allows [\"operator/local\", \"service/release-bot\"], and the callers list has no bullet for that allowlist"},
-		{"the policy demo config gains a caller, the list follows, the default claims do not", demoMoved, withExample(policyDemo, widened(policyDemo)), scripts, "say the default example configs allow only operator/local"},
-		{"the list says the policy demo config allows another caller", demoMoved, examples, scripts, "names " + policyDemo + " under another allowlist"},
+		{"a default example config gains a caller", doc, withExample(example, widened(example)), scripts, "es.json allows [\"operator/local\", \"service/release-bot\"], and the callers list has no bullet for that allowlist"},
+		{"a default example config gains a caller, the list follows, the default claims do not", exampleMoved, withExample(example, widened(example)), scripts, "say the default example configs allow only operator/local"},
+		{"the list says a default example config allows another caller", exampleMoved, examples, scripts, "names " + example + " under another allowlist"},
 		{"a new example config the list does not name", doc, withExample(".examples/config/es.user_demo.json", `{"authorization": {"allowed_spiffe_path_prefixes": ["operator/local"]}}`), scripts, "names .examples/config/es.user_demo.json 0 times"},
 		{"an example config without an allowlist", doc, withExample(".examples/config/ags.json", `{"authorization": {}}`), scripts, ".examples/config/ags.json: no authorization.allowed_spiffe_path_prefixes"},
-		{"a default example config is gone", replaced(doc, "    `.examples/config/es.json` and\n    `.examples/config/es.configured_literal_policy_demo.json`, and the\n", "    `.examples/config/es.json`, and the\n"), withoutExample(policyDemo), scripts, policyDemo + ": no such default example config"},
-		{"the list names an example config that does not exist", replaced(doc, "`.examples/config/es.json` and", "`.examples/config/es.json`, `.examples/config/es.gone.json` and"), examples, scripts, "es.gone.json, which is no AGS or ES example config"},
-		{"the list names an example config twice", replaced(doc, "`.examples/config/es.json` and", "`.examples/config/es.json`, `.examples/config/es.json` and"), examples, scripts, "names .examples/config/es.json 2 times"},
+		{"a default example config is gone", replaced(doc, "`.examples/config/ags.json` and\n    `.examples/config/es.json`, and the bring-up", "`.examples/config/ags.json`, and the bring-up"), withoutExample(example), scripts, example + ": no such default example config"},
+		{"the list names an example config that does not exist", replaced(doc, "configs `.examples/config/ags.json` and", "configs `.examples/config/ags.json`, `.examples/config/es.gone.json` and"), examples, scripts, "es.gone.json, which is no AGS or ES example config"},
+		{"the list names an example config twice", replaced(doc, "configs `.examples/config/ags.json` and", "configs `.examples/config/ags.json`, `.examples/config/es.json` and"), examples, scripts, "names .examples/config/es.json 2 times"},
 		{"the bullets swap their allowlists", replaced(replaced(replaced(doc, operatorBullet, "- `SWAP`, the operator alone:"), "- `user/<name>`, ", "- `[\"operator/local\"]`, "), "- `SWAP`, the operator alone:", "- `user/<name>`, the operator alone:"), examples, scripts, "does not say, under"},
 		{"the setup adds a caller", doc, examples, withScript(setupScript, `allowed_callers = ["operator/local"]`, `allowed_callers = ["operator/local", "user/demo"]`), setupScript + ": want the line"},
 		{"the setup sets its callers twice", doc, examples, withScript(setupScript, "allowed_callers = [\"operator/local\"]\n", "allowed_callers = [\"operator/local\"]\nallowed_callers = [\"operator/local\"]\n"), "found it 2 times"},
 		{"the setup appends a caller", doc, examples, withScript(setupScript, "allowed_callers = [\"operator/local\"]\n", "allowed_callers = [\"operator/local\"]\nallowed_callers.append(\"service/release-bot\")\n"), "is there 1 times, want 0"},
 		{"the AGS upgrade moves another entry", doc, examples, withScript("scripts/internal/remote_alpha_upgrade_service.py", `ALLOWLIST_MOVES = {"operator": "operator/local"}`, `ALLOWLIST_MOVES = {"operator": "operator/local", "service": "service/release-bot"}`), "remote_alpha_upgrade_service.py: want the line"},
-		{"the list stops naming the setup", replaced(doc, "    bring-up configs an operator copies from them;\n  - the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`\n    writes.\n", "    bring-up configs an operator copies from them.\n"), examples, scripts, "which " + setupScript + " does"},
-		{"the list says the setup writes the operator only on request", replaced(doc, "`scripts/72_supported_local_setup.sh setup`\n    writes.\n", "`scripts/72_supported_local_setup.sh setup`\n    writes when asked to.\n"), examples, scripts, "which " + setupScript + " does"},
-		{"the setup's line moved into a paragraph after the list's bullet", replaced(doc, "    bring-up configs an operator copies from them;\n  - the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`\n    writes.\n", "    bring-up configs an operator copies from them.\n\nAlso:\n  - the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`\n    writes.\n\n"), examples, scripts, "which " + setupScript + " does"},
+		{"the list stops naming the setup", replaced(doc, "    from them;\n  - the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`\n    writes. The setup also names each caller of ES's config in the rules of the\n    owner policy that it signs.\n", "    from them.\n"), examples, scripts, "which " + setupScript + " does"},
+		{"the list says the setup writes the operator only on request", replaced(doc, "`scripts/72_supported_local_setup.sh setup`\n    writes. The setup also names each caller of ES's config in the rules of the\n    owner policy that it signs.\n", "`scripts/72_supported_local_setup.sh setup`\n    writes when asked to.\n"), examples, scripts, "which " + setupScript + " does"},
+		{"the setup's line moved into a paragraph after the list's bullet", replaced(doc, "    from them;\n  - the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`\n    writes. The setup also names each caller of ES's config in the rules of the\n    owner policy that it signs.\n", "    from them.\n\nAlso:\n  - the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`\n    writes. The setup also names each caller of ES's config in the rules of the\n    owner policy that it signs.\n\n"), examples, scripts, "which " + setupScript + " does"},
+		{"the list stops saying the setup puts the callers in the owner policy", replaced(doc, " The setup also names each caller of ES's config in the rules of the\n    owner policy that it signs.", ""), examples, scripts, "which " + setupScript + " does"},
 		{"two bullets for one allowlist", replaced(doc, "- `user/<name>`, one entry more on the Remote Alpha box", "- `[\"operator/local\"]`, one entry more on the Remote Alpha box"), examples, scripts, "two bullets for [\"operator/local\"]"},
 		{"a bullet that names no allowlist", replaced(doc, "- `user/<name>`, one entry more on the Remote Alpha box", "- On the Remote Alpha box, one `user/<name>`"), examples, scripts, "does not start with its allowlist in backticks"},
 		{"no section", replaced(doc, callersSectionHeading, "## Callers\n"), examples, scripts, "want one"},

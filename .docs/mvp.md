@@ -88,28 +88,23 @@ The current MVP does not claim:
   runtime guarantees
 - that proof harnesses define ES admission, lifecycle, runtime-profile,
   runtime-identity, retained-result, or readiness contracts
-- ES Admission Policy Layer v0 as universal malware detection, complete command
-  sandboxing, proof that all destructive behavior is impossible, production
+- the owner policy, or anything else ES checks before a run, as universal malware
+  detection, complete command sandboxing, proof that all destructive behavior is impossible, production
   endpoint security proof, runtime identity or Vault proof, IM support-bundle
   proof, public/demo readiness proof, independent audit proof,
   cancel/failure/intervention proof, CP-owned final ES policy, IM-owned policy
   authority, or semantic understanding of all Control Plane prompts,
   workspaces, scripts, retained bundles, logs, model outputs, or generated
   artifacts
-- either content policy of ES Admission Policy Layer v0 as protection: each
-  compares text in one file, and a script that does the same with other text
-  passes
-- Cedar rules, or rules that the owner signs: the
-  [Workstream D decision record](standing_rules/workstream_decisions.md#workstream-d-decision-record)
-  accepts them, each in its own change, and neither is implemented
+- that a run the owner policy permits is harmless: the rules see who asks, whose
+  package it is, its limits, network and mounts, and not what is in the package
 - the record of ES's admission decisions as proof to anyone but the owner: the
   user ES runs as, and root, can write a new one, which only a hash kept
   elsewhere can show ([contracts](execution_lifecycle/contracts.md), section 5C)
-- configurable inputs for built-in ES admission policies as a broad policy
-  engine, evaluator injection hook, OPA/Rego, DSL, regex engine,
-  customer-authored policy bundles, external evaluator service, CP-defined ES
-  policy input, request-supplied policy entries, user-defined reason codes, or
-  user-defined API messages
+- the owner policy as a policy service for others, evaluator injection hook,
+  OPA/Rego, regex engine, customer policy bundles, external evaluator service,
+  CP-defined ES policy input, request-supplied rules, user-defined reason
+  codes, or user-defined API messages
 
 ## Surface classes
 
@@ -134,7 +129,7 @@ The current MVP does not claim:
 | Caller authentication and narrow SPIFFE allowlist on governed execution | `stable contract` | Keep authenticated caller identity and configured narrow allowlists as required governed-execution boundaries. | `.docs/execution_lifecycle/contracts.md`; `.docs/system_overview/contracts.md` |
 | `GET /v1/executions:contract` producer declaration | `compatibility edge` | Keep this as the current read-only producer compatibility declaration and early gate. Do not promote it into health, submit readiness, run authority, or a general capability registry. | `PLANS.md`; `.docs/execution_lifecycle/contracts.md` |
 | `POST /v1/executions:prepare` | `compatibility edge` | Keep this as the current bounded preflight surface. It proves preflight success only and creates no run object or scheduler handoff. | `PLANS.md`; `.docs/execution_lifecycle/contracts.md` |
-| ES Admission Policy Layer v0 | `stable contract` | ES remains the final admission-policy gate for ES-bound executions. The v0 implementation is intentionally small and replaceable, with redacted denials and one bounded selected-pattern static-script content policy, plus one built-in configured static-script literal-deny policy whose inputs come only from ES deployment/admin config. Neither content policy is protection. A client may preflight or render ES decisions, but no client becomes the final ES gate; IM remains readiness/provenance/diagnostics only. This is not a broad policy engine, OPA/Rego, DSL, regex policy config, customer-authored policy bundle path, external evaluator service, CP-defined ES policy input, or request-supplied policy entry path. | `.docs/standing_rules/workstream_decisions.md`; `.docs/execution_lifecycle/es_execution_admission_model.md`; `.docs/execution_lifecycle/contracts.md` |
+| ES owner policy | `stable contract` | ES remains the final admission-policy gate for ES-bound executions, and runs only what a rule of the owner policy permits: Cedar rules that the owner signs with their own keys, and that ES verifies when it starts and evaluates itself. A rule can only permit, a rule that fails refuses the request, and ES's fixed checks stay in Go, where no rule reaches them. Denials are redacted. A client may preflight or render ES decisions, but no client becomes the final ES gate; IM remains readiness/provenance/diagnostics only. This is not OPA/Rego, regex policy config, a customer policy bundle path, an external evaluator service, CP-defined ES policy input, or a request-supplied rule path. | `.docs/standing_rules/workstream_decisions.md`; `.docs/execution_lifecycle/es_execution_admission_model.md`; `.docs/execution_lifecycle/contracts.md` |
 | `POST /v1/executions:submit` | `stable contract` | Freeze this as the MVP execution handoff surface: async, bounded receipt, and Nomad submission through ES. The long-term request or receipt shape stays open elsewhere in this document. | `.docs/execution_lifecycle/contracts.md`; `.docs/system_overview/boundaries.md` |
 | `GET /v1/executions/{run_id}/status` and minimal Nomad-backed status projection | `stable contract` | Keep status as a Nomad-backed projection only. Do not widen it into an ES-owned lifecycle model. The accepted [run record](execution_lifecycle/run_record.md) decides who may read it. Once ES also records how a run ended, which is not implemented, status answers from the record only for a run that has ended, never started, or is no longer held by the runtime. | `.docs/execution_lifecycle/contracts.md`; `.docs/system_overview/boundaries.md` |
 | `lifecycle_projection` | `stable contract` | Keep `source=nomad` and `revision` as an opaque same-run read-coordination token, not a scheduler id or write guard. | `PLANS.md`; `.docs/execution_lifecycle/contracts.md` |

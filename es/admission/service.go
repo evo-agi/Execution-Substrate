@@ -33,8 +33,10 @@ import (
 	arscontract "execution-substrate/ars/contract"
 	egscontract "execution-substrate/egs/contract"
 	"execution-substrate/es/admission/internal/admissionstate"
+	"execution-substrate/es/admission/internal/grantcaller"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
+	"execution-substrate/es/ownerpolicy"
 	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/observability"
@@ -456,10 +458,13 @@ type Service struct {
 	arsClient                  *dependencyClient
 	egsClient                  *dependencyClient
 
-	trustModelVerifier       *ed25519Verifier
-	provenanceVerifier       *ed25519Verifier
-	nomadClient              *nomadClient
-	admissionPolicyEvaluator AdmissionPolicyEvaluator
+	trustModelVerifier *ed25519Verifier
+	provenanceVerifier *ed25519Verifier
+	nomadClient        *nomadClient
+	// ownerPolicy is the owner's signed policy that ES decides by
+	// (owner_policy.go). NewService reads it once, at start-up. A Service
+	// without one permits nothing.
+	ownerPolicy *ownerpolicy.Policy
 	// operationalRelease names this ES build in the admission digest
 	// (operationalReleaseOf): its build information and the SHA-256 of its
 	// executable. NewService sets it once, at start-up. Empty means the build
@@ -582,14 +587,18 @@ type preparedArtifact struct {
 
 type preparedAdmission struct {
 	privateExecutionValue
-	admittedRequest             PrepareRequest
-	result                      PrepareResult
-	artifact                    preparedArtifact
-	workloadVaultPlan           esconfig.ResolvedWorkloadVaultAuthPlan
-	workloadZoneVaultConfigRef  runtimeconfig.WorkloadZoneVaultConfigRef
-	trustModel                  egscontract.RuntimeTrustPolicy
-	policyPayloadBytes          []byte
-	policyPayloadBytesAvailable bool
+	admittedRequest            PrepareRequest
+	result                     PrepareResult
+	artifact                   preparedArtifact
+	workloadVaultPlan          esconfig.ResolvedWorkloadVaultAuthPlan
+	workloadZoneVaultConfigRef runtimeconfig.WorkloadZoneVaultConfigRef
+	trustModel                 egscontract.RuntimeTrustPolicy
+	// ownerRun is the run as the owner's rules permitted it. :submit takes the
+	// run's limits from it and asks about its mounts with it.
+	ownerRun ownerpolicy.Run
+	// payloadBytes is the checked payload of a static-script, and nil for an
+	// artifact of another type, which no :submit runs.
+	payloadBytes []byte
 }
 
 type admissionIntent uint8
@@ -674,6 +683,11 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	ownerPolicy, err := openOwnerPolicy(context.Background(), trustFloor, cfg.State.Dir)
+	if err != nil {
+		_ = trustFloor.Close()
+		return nil, err
+	}
 
 	service := &Service{
 		cfg:                        cfg,
@@ -684,7 +698,7 @@ func NewService(cfg esconfig.Config) (*Service, error) {
 		trustModelVerifier:         trustModelVerifier,
 		provenanceVerifier:         provenanceVerifier,
 		nomadClient:                nomadClient,
-		admissionPolicyEvaluator:   admissionPolicyEvaluatorFromConfig(cfg.AdmissionPolicy),
+		ownerPolicy:                ownerPolicy,
 		operationalRelease:         operationalReleaseOf(debug.ReadBuildInfo, runningExecutableSHA256),
 		trustFloor:                 trustFloor,
 		decisions:                  trustFloor,
@@ -1035,18 +1049,26 @@ func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, inte
 		}
 	}
 
-	// Until named identities land, nothing acts on the decision itself: the
-	// only egress lane is realized as the network mode the signed
-	// network_access already selects.
+	// Only the owner's rules and the decision record read the egress lane that
+	// the grant gives: ES realizes the one lane there is as the network mode
+	// that the signed network_access already selects.
 	decision.at(stageNetworkGrant)
-	if _, grantErr := s.decideWorkloadGrants(ctx, req, artifact); grantErr != nil {
-		return preparedAdmission{}, grantErr
+	runtimeProfile, grant, err := s.decideWorkloadGrants(ctx, req, artifact)
+	if err != nil {
+		return preparedAdmission{}, err
 	}
 
-	decision.at(stageContentPolicy)
-	policyPayloadBytes, policyPayloadBytesAvailable, policyErr := s.enforceAdmissionPolicy(ctx, req, artifact)
-	if policyErr != nil {
-		return preparedAdmission{}, policyErr
+	ownerRun := newOwnerRun(grantcaller.From(ctx), runtimeProfile, artifact, req)
+	if err := s.permitRun(ctx, ownerRun, artifact.networkAccess, grant.egressLane); err != nil {
+		return preparedAdmission{}, err
+	}
+
+	decision.at(stagePayload)
+	var payloadBytes []byte
+	if artifact.manifest.ArtifactType == "static-script" {
+		if payloadBytes, err = s.readStaticScriptPayload(ctx, artifact.payloadDigest); err != nil {
+			return preparedAdmission{}, err
+		}
 	}
 
 	return preparedAdmission{
@@ -1054,12 +1076,12 @@ func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, inte
 		result: PrepareResult{
 			Success: true,
 		},
-		artifact:                    artifact,
-		workloadVaultPlan:           plan,
-		workloadZoneVaultConfigRef:  workloadVaultRef,
-		trustModel:                  trustModel,
-		policyPayloadBytes:          policyPayloadBytes,
-		policyPayloadBytesAvailable: policyPayloadBytesAvailable,
+		artifact:                   artifact,
+		workloadVaultPlan:          plan,
+		workloadZoneVaultConfigRef: workloadVaultRef,
+		trustModel:                 trustModel,
+		ownerRun:                   ownerRun,
+		payloadBytes:               payloadBytes,
 	}, nil
 }
 

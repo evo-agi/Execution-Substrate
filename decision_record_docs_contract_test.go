@@ -23,7 +23,7 @@ var decisionRecordContract = []string{
 		"ES admits or refuses no request, and answers no resent one, by what an entry says, so a recorded admit permits nothing, and no delivery of a keyed submit is judged by it. " +
 		"ES only counts the entries, in all and for each caller, to know whether the record has room for one more.",
 	"- It says what ES decided and nothing about what the run did afterwards. It is no lifecycle store: Nomad stays the authority on a run.",
-	"- Today it records the decisions of ES Admission Policy Layer v0 and of ES's fixed checks.",
+	"- It records the decisions of the owner policy (section 5D) and of ES's fixed checks.",
 	"### What gets an entry",
 	"- ES stores an entry for each `:prepare` and each `:submit` of a caller that section 4 accepts, once ES's own code judges it: for a body that ES cannot read as a request, a refusal at any check, a dependency that does not answer, and an admit. " +
 		"\"Without a record there is no admission\" and \"Limits\" below say when an entry is missing all the same.",
@@ -41,7 +41,7 @@ var decisionRecordContract = []string{
 	"An entry is one JSON object. Its fields come in this order, and a field that does not apply is left out:",
 	"| Field | What it holds |",
 	"| --- | --- |",
-	"| `schema` | `name`, `execution-substrate.admission-decision`, and `version`, `v1`. A reader compares both for equality. |",
+	"| `schema` | `name`, `execution-substrate.admission-decision`, and `version`, `v2`. A reader compares both for equality. |",
 	"| `sequence` | The number of the entry: 1 for the first, and one more for each next one. |",
 	"| `previous` | The SHA-256 of the exact bytes of the entry before, written as `sha256:` and 64 hexadecimal digits; 64 zeros in entry 1. |",
 	"| `installation` | `id` and `epoch` of the installation that wrote the entry (`.docs/system_overview/configuration.md`, ES, \"state\"). |",
@@ -66,6 +66,9 @@ var decisionRecordContract = []string{
 	"| `limits` | The limits of the run on that profile, also where the request leaves them out: `cpu_mhz`, `memory_mb` and, when the run has a time limit, `timeout_seconds`. " +
 		"A run without a time limit has no `timeout_seconds` here, and never 0. |",
 	"| `egress_lane` | The egress lane that a workload grant gives the run (section 5B). Left out when the run gets no network. |",
+	"| `policy` | The owner policy, once ES has asked it about the run: its `revision` and `digest` (section 5D), and `permits`, what its rules permitted, in the order ES asked. " +
+		"Each of these has `effect`, which is `run`, `use_network` or `mount`; for a mount `mount`, the digest of the mounted artifact; and `rules`, the ids of the rules that permitted it, at most 4, with the number of the others in `more_rules`. " +
+		"An effect that ES refused is not in it. |",
 	"| `trust` | The EGS trust model that ES judged by: its `sequence`, and `lists_digest`, the digest of its lists as ES's trust floor keeps it. " +
 		"Left out when ES accepted no answer of EGS for that check. |",
 	"| `config` | `digest`, the SHA-256 of the exact bytes of the `es.json` that ES started with, written as in `previous`. " +
@@ -81,10 +84,11 @@ var decisionRecordContract = []string{
 	"| `artifact` | Reading the artifact's discovery record and evidence, verifying them, judging the signer and the artifact by the trust model, and checking the request against what the evidence declares. |",
 	"| `workload_vault` | Reading the workload-zone Vault configuration. |",
 	"| `network_grant` | Resolving the runtime profile the request names, and deciding the workload grants (section 5B). |",
-	"| `content_policy` | Reading the payload for the content policies and deciding them. |",
+	"| `owner_policy` | Asking the owner policy whether the run may run and, for a run that gets a network, whether it may use it (section 5D). |",
+	"| `payload` | Reading the payload of a `static-script` and checking its shape. |",
 	"| `execution` | Working out how to run the artifact. " +
 		"On a `:submit` this includes its type, capabilities and platform, its payload, and the files and folders on ES's host. |",
-	"| `mounts` | `:submit` only: reading and judging each mount artifact, and checking the target paths. |",
+	"| `mounts` | `:submit` only: reading and judging each mount artifact, asking the owner policy about it, and checking the target paths. |",
 	"| `nomad_access` | `:submit` only: checking that Nomad enforces access control, and making the run ID. |",
 	"| `staging` | After the admit: making the run's folder in the staging folder, and writing and checking its files. |",
 	"| `trust_recheck` | After the admit: asking EGS again and judging every artifact of the run by the new answer. " +
@@ -96,9 +100,10 @@ var decisionRecordContract = []string{
 	"An admit holds the caller, the artifact, the runtime profile, the limits, each mount with its target path and, for a run that gets a network, the egress lane. " +
 		"So a new rule that compares only these can be tried on what ES has admitted. " +
 		"The entry of a refusal holds them as far as ES had got, and no entry holds the rest of the request, such as its arguments.",
-	"These fields and stages are all of `v1`. " +
-		"A change of ES that adds one, removes one or gives one another meaning must write entries of a new version and give the database a new format, so that an older ES refuses the database instead of calling its record damaged. " +
-		"The entries already written keep their version, so one record can then have entries of more than one.",
+	"These fields and stages are all of `v2`. " +
+		"Entries of `v1` are from before the owner policy: they have no `policy`, and in place of the stages `owner_policy` and `payload` they have `content_policy`, for two checks that searched the script's text. " +
+		"A change of ES that adds a field or a stage, removes one or gives one another meaning must write entries of a new version and give the database a new format, so that an older ES refuses the database instead of calling its record damaged. " +
+		"The entries already written keep their version, so one record can have entries of more than one.",
 	"### How the record is kept",
 	"- The record is part of ES's installation database (`.docs/system_overview/configuration.md`, ES, \"state\"). " +
 		"ES syncs an entry to the disk before it answers the request.",
@@ -109,15 +114,16 @@ var decisionRecordContract = []string{
 	"- ES writes one log line for each entry that it stored: `es decision: entry <n>, <hash>: <operation>, <outcome>, trace <trace ID>`. " +
 		"The hash is the one the next entry names, so a log kept on another host can show that the record was changed or cut later.",
 	"- ES deletes no entry. " +
-		"The record takes 1,000,000 entries, of at most 64 KiB each: about 1.4 KB for a run without mounts, and about 4 KB for one with eight mounts at short target paths. " +
+		"The record takes 1,000,000 entries, of at most 64 KiB each: about 1.6 KB for a run without mounts, and about 5.5 KB for one with eight mounts at short target paths. " +
 		"Once it has room for fewer than 100,000 more, ES says in its log, every 1,000 entries, how much room is left.",
 	"- At most 100,000 of them are of one caller, so that no caller can fill the record alone. " +
 		"Once a caller has room for fewer than 10,000 more, ES says in its log, every 1,000 entries of that caller, which caller it is and how much room it has left. " +
 		"The second entry of an admitted run counts, but does not need room: a caller and the record can go past their limits by the second entries of the runs that ES had already admitted.",
 	"- Nothing that a caller or a publisher chooses makes an entry too long. " +
 		"Of that, an entry holds digests, a trace ID and the limits, whose form bounds their length, for each artifact whether it asks for the network and a type of at most 128 characters, and for each of at most eight mounts a target path of at most 512 bytes, which JSON can make up to six times as long. " +
+		"Of the owner's rules it holds at most 4 ids for each effect. " +
 		"It also holds names that the owner gives, and ES does not check their length for the record: SPIFFE IDs must keep to the 2,048 bytes that the SPIFFE standard allows, and the signer's key ID to the 256 bytes that a workload grant takes.",
-	"- The owner reads and trims the record with `es state decisions` and `es state trim-decisions`, with ES stopped (`.docs/system_overview/configuration.md`, ES, \"state\"). " +
+	"- The owner reads and trims the record with `es decisions export` and `es decisions trim`, with ES stopped (`.docs/system_overview/configuration.md`, ES, \"state\"). " +
 		"Only the user ES runs as, and root, can read it: no route serves it, and `GET /health` says of it only whether it takes entries, as far as ES knows.",
 	"### Without a record there is no admission",
 	"- When ES cannot store the entry of a decision, it answers `503` `decision_record_unavailable` in place of that decision, admits nothing, and writes the reason to its log. " +
@@ -150,7 +156,7 @@ var decisionRecordContract = []string{
 		"Only a hash that they cannot change, in a printed copy or in logs on another host, can show that, to someone who compares it with the record, and only for the entries up to that one.",
 	"- A record adds up as well when its newest entries are gone, as after the database was restored from a copy, or its oldest, as after a trim. " +
 		"ES cannot tell either from a cut by someone else: that shows only beside a longer copy or a log. " +
-		"After `es state restore` the numbers go on from the restored record under a higher epoch, so the same `sequence` can be in two copies with two epochs. " +
+		"After `es state mark-restored` the numbers go on from the restored record under a higher epoch, so the same `sequence` can be in two copies with two epochs. " +
 		"Two restores from one copy give the same epoch: then only the hash tells the entries apart.",
 	"- An ES that is killed, or whose code panics, while it judges a request can leave no entry for it, or only the admit.",
 	"- An entry whose write had an unknown outcome can be in the record although ES answered its caller `decision_record_unavailable`. " +
@@ -164,12 +170,13 @@ var decisionRecordContract = []string{
 	"- A caller that section 4 accepts can use up its own room in the record with requests, and ten such callers together can fill the record for everyone. " +
 		"A caller is one SPIFFE ID, so whoever can issue client certificates below an allowed path prefix can be all ten. " +
 		"Many requests of one caller also slow the others down, because ES stores one entry at a time.",
-	"- With a publisher that declares the longest target paths, one caller can make entries of about 28 KB, more with long SPIFFE IDs. " +
+	"- With a publisher that declares the longest target paths, one caller can make entries of about 29 KB, more with long SPIFFE IDs. " +
 		"At 100,000 entries they take about 3 GB of the disk.",
 	"- The request digest lets a person who has the record and a guess of a whole request body check that guess.",
 	"- A trim leaves the file of the database at its size, and ES uses the room again.",
 	"### Guardrails",
-	"- ES puts no secret, payload text, configured literal or matched content into an entry. " +
+	"- ES puts no secret and no payload text into an entry. " +
+		"Of the owner policy it takes only the revision, the digest and the ids of rules, and not what a rule says. " +
 		"Of the request it takes only the digest of its body, the artifact digests, the trace ID, one of the fixed runtime profile names, the limits, and mount target paths that the artifact's evidence declares. " +
 		"It takes no other text: no environment key or value, argument, annotation, other path or unknown field. " +
 		"A message of ES that quotes the request is recorded without the quote.",
@@ -185,22 +192,22 @@ var decisionRecordContract = []string{
 // decisionRecordProcedures are the bullets on the record in the operator's
 // section on the installation database.
 var decisionRecordProcedures = []string{
-	"- Read the record of admission decisions with ES stopped, as the user ES runs as: `es state decisions -config <es.json> > <file>`. " +
+	"- Read the record of admission decisions with ES stopped, as the user ES runs as: `es decisions export -config <es.json> > <file>`. " +
 		"It writes the entries to standard output as they are stored, the oldest first, one JSON object on each line, and then one line to standard error that names the installation, its epoch, the first and the last entry, and the hash of the last. " +
 		"With `-after <n>` it writes only the entries after number `<n>`, and fails when the record ends before `<n>`. " +
 		"It checks the whole record as it reads, and fails on one that does not add up. Keep the file where only you can read it: it is as private as the record.",
-	"- Remove old entries only from a record you have printed, and keep that copy on another host. " +
-		"With ES stopped, run `es state trim-decisions -config <es.json> -through <n> -hash <hash>`, which removes the entries up to number `<n>`. " +
+	"- Remove old entries only from a record you have exported, and keep that copy on another host. " +
+		"With ES stopped, run `es decisions trim -config <es.json> -through <n> -hash <hash>`, which removes the entries up to number `<n>`. " +
 		"`<hash>` is the `previous` value of the entry after `<n>` in your copy. " +
 		"The command removes nothing when entry `<n>` of the record has another hash, so it removes no entry that differs from your copy. " +
 		"The newest entry always stays, because the next one names its hash: to remove all others, give the number before the newest entry and the newest entry's `previous` value. " +
 		"The command needs a little free space on the disk: free some first when the disk is full. " +
 		"ES uses the room of the removed entries again, but the file does not get smaller, and until then their text can still be read in it.",
 	"- The record has room for 1,000,000 entries, and ES deletes none. " +
-		"Full, it takes about 2 GB on the disk that holds `state.dir`, and about 5 GB when most entries are of runs with eight mounts. " +
+		"Full, it takes about 2 GB on the disk that holds `state.dir`, and about 6 GB when most entries are of runs with eight mounts. " +
 		"When their target paths are as long as they can be, the entries of one caller alone can take about 3 GB. " +
-		"Each start of ES and each `es state` command but `init` reads all of it. " +
-		"For a full record that can take a minute or more after a reboot of the host, when the file is not in memory. `es state decisions` and `es state restore` read it twice. " +
+		"Each start of ES, `es state mark-restored`, both `es decisions` commands, `es policy install` and `es policy show` read all of it. " +
+		"For a full record that can take a minute or more after a reboot of the host, when the file is not in memory. `es decisions export` and `es state mark-restored` read it twice. " +
 		"`scripts/01_bringup.sh` and `scripts/10_health_check.sh` wait 30 seconds for ES: give them a higher `READY_TIMEOUT_SECONDS` when the record is large. " +
 		"Once there is room for fewer than 100,000 more entries, ES says so in its log, every 1,000 entries. " +
 		"A full record stops every admission until you trim it.",
@@ -219,16 +226,21 @@ var decisionRecordProcedures = []string{
 	"- `GET /health` says that ES is not ready, with `\"decision_record\": \"unavailable\"`, once ES knows that the record takes no entry from any caller, and ES then logs the cause on a line that starts with `es health: the record of admission decisions takes no entry`. " +
 		"ES learns that the disk is full only from an entry that it cannot store, and it can say that it is ready while it still refuses every request (`.docs/execution_lifecycle/contracts.md`, section 5C). " +
 		"So look for the `503` and its line in the log too.",
-	"- The run records are one row for each run that ES admits, written with the entry of its admit. `es state decisions` does not print them, `es state trim-decisions` leaves them, and no command trims them yet. ES reads them all when it starts and keeps them in memory: for each run about 300 bytes and the length of its submitter's SPIFFE ID.",
-	"- The database has a format, 3 since it holds the run records. " +
-		"The first ES or `es state` command that reads the record and opens a database of format 1 or 2 brings it to format 3, " +
-		"and keeps the installation, the floor and any entries of the record of admission decisions. " +
-		"An older ES refuses a database of format 3. So before you upgrade ES on a host where you may go back, stop ES and copy the folder. " +
-		"To go back, stop ES, keep the folder of format 3 elsewhere for its record, put the copy in its place, and apply the restore rule above with the older ES. On a Remote Alpha box, `sudo scripts/remote_alpha_upgrade_es.sh put-back-state` does this in an order in which ES can't start on the copy before the rule is applied (`.docs/system_overview/remote_supported_host_alpha.md`, \"Putting a copy of the installation database back\").",
+	"- The run records are one row for each run that ES admits, written with the entry of its admit. `es decisions export` does not print them, `es decisions trim` leaves them, and no command trims them yet. ES reads them all when it starts and keeps them in memory: for each run about 300 bytes and the length of its submitter's SPIFFE ID.",
+	"- The database has a format, 4 since it holds the owner policy. " +
+		"ES and its commands leave a database of an older format as it is until there is a policy to store: " +
+		"`es policy install` brings it to format 4 with the first revision, and `es state mark-restored` does with a `-highest-policy-revision` above 0. " +
+		"Both keep the installation, the floors, the record and the run records. " +
+		"An older ES refuses a database of format 4. " +
+		"So before you install the first policy on a host where you may go back, stop ES and copy the folder. " +
+		"To go back, stop ES, keep the folder of format 4 elsewhere for its record, put the copy in its place, and apply the restore rule above with the older ES. " +
+		"On a Remote Alpha box, `sudo scripts/remote_alpha_upgrade_es.sh put-back-state` does this in an order in which ES can't start on the copy before the rule is applied (`.docs/system_overview/remote_supported_host_alpha.md`, \"Putting a copy of the installation database back\"). " +
+		"An ES from before the owner policy does not know it: it admits whatever its `es.json` allows, and keeps no floor for the policy. " +
+		"So when you upgrade it again, apply the restore rule with the new ES as well, before you install a policy: without `-highest-policy-revision` and `-policy-digest` from your record, the new ES would also start under a revision older than your newest.",
 }
 
 func TestTheDecisionRecordContractIsPinned(t *testing.T) {
-	section := compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/contracts.md"), "\n## 5C. ", "\n## 6. ")
+	section := compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/contracts.md"), "\n## 5C. ", "\n## 5D. ")
 	rest := section
 	for _, want := range decisionRecordContract {
 		after, found := strings.CutPrefix(rest, want)
@@ -243,7 +255,7 @@ func TestTheDecisionRecordContractIsPinned(t *testing.T) {
 }
 
 func TestTheOperatorsProceduresForTheDecisionRecordArePinned(t *testing.T) {
-	state := compactDocSection(t, mustRead(t, ".docs/system_overview/configuration.md"), "\n### state\n", "\n### Folders that runs reach\n")
+	state := compactDocSection(t, mustRead(t, ".docs/system_overview/configuration.md"), "\n### state\n", "\n### The owner policy\n")
 	if want := " " + strings.Join(decisionRecordProcedures, " "); !strings.HasSuffix(state, want) {
 		t.Fatalf("the ES state section ends with\n%s\nwant\n%s", state[max(0, len(state)-len(want)):], want)
 	}
@@ -284,8 +296,8 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 	)
 	assertContainsAll(t, "lock inventory", compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")),
 		"| Lock | `es/controlstate:sqliteStore.mu:sync.Mutex` | The one connection to the installation database, which holds the database's lock for as long as it is open, its closed state, `decisionFailure error`, why the last entry of the record of admission decisions or the last handoff of a run was not stored, which stops further entries and handoffs after one of unknown outcome, and `entriesOf map[string]int64`, how many entries of that record each caller has | `sqliteStore.Close`; "+
-			"`sqliteStore.AppendDecision` and `sqliteStore.AdmitRun`, which write `decisionFailure` and `entriesOf`; `sqliteStore.SetHandoff` and `sqliteStore.CheckDecisionRecord`, which write `decisionFailure`; `sqliteStore.TrimDecisions` and `sqliteStore.verify`, which write `entriesOf` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.ConfirmFloor`, `sqliteStore.AppendDecision`, `sqliteStore.AdmitRun`, `sqliteStore.SetHandoff`, `sqliteStore.CheckDecisionRecord`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.upgrade`, `sqliteStore.verify` | One open installation database, one ES process |",
-		"| Lock | `es/controlstate:sqliteStore.runsMu:sync.RWMutex` | `runs map[string]RunRecord`, the run records that ES knows to be stored in the installation database | `sqliteStore.keepRuns`, called by `sqliteStore.verifyLocked` and `sqliteStore.Close`; `sqliteStore.keepRun`, called by `sqliteStore.AdmitRun` and `sqliteStore.SetHandoff` once their transaction is stored | `sqliteStore.Run` | "+
+			"`sqliteStore.AppendDecision` and `sqliteStore.AdmitRun`, which write `decisionFailure` and `entriesOf`; `sqliteStore.SetHandoff` and `sqliteStore.CheckDecisionRecord`, which write `decisionFailure`; `sqliteStore.TrimDecisions` and `sqliteStore.verify`, which write `entriesOf` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.ConfirmFloor`, `sqliteStore.AddOwnerPolicy`, `sqliteStore.OwnerPolicyRevisions`, `sqliteStore.AppendDecision`, `sqliteStore.AdmitRun`, `sqliteStore.SetHandoff`, `sqliteStore.CheckDecisionRecord`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.verify` | One open installation database, one ES process |",
+		"| Lock | `es/controlstate:sqliteStore.runsMu:sync.RWMutex` | `runs map[string]RunRecord`, the run records that ES knows to be stored in the installation database | `sqliteStore.keepRuns`, called by `sqliteStore.verify` and `sqliteStore.Close`; `sqliteStore.keepRun`, called by `sqliteStore.AdmitRun` and `sqliteStore.SetHandoff` once their transaction is stored | `sqliteStore.Run` | "+
 			"One open installation database, one ES process. No call holds it while it waits for the disk, and a call that holds both locks took `sqliteStore.mu` first. |",
 	)
 	assertContainsAll(t, "map beside a lock", compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")),
@@ -293,7 +305,7 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 			"The stored record is what counts: `sqliteStore.verify` counts it anew each time the database is opened, and ES holds the database's lock while it is open. "+
 			"The map says only whether the record has room for one more entry of a caller, and is no claim, lease or run state. "+
 			"`sqliteStore.runs` holds the run records, so that what a run record says is known without waiting for the disk. "+
-			"The stored rows are what counts here too: `sqliteStore.verifyLocked` reads them each time the database is opened, and a write reaches the map only once it is stored. "+
+			"The stored rows are what counts here too: `sqliteStore.verify` reads them each time the database is opened, and a write reaches the map only once it is stored. "+
 			"`runHandoffs.waiting` names the runs whose handoff is being stored, so that each has one write at a time. "+
 			"It decides nothing about a run, and what it held is gone when ES stops. "+
 			"The scan reaches it through `Service.handoffs` and `decision.handoffs`, and through the two fields that name a Service, `Service.trustModelOwner` and `handoffOwner.service`.",
@@ -311,17 +323,39 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 			"The lines carry nothing else of the request or the decision: the record is where the decision is kept, and a log line is no decision.",
 	)
 	assertContainsAll(t, "deployment of the binaries to the Remote Alpha host", compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")),
-		"The backup that apply makes holds the two binaries and not the installation database, and a new ES can bring that database to a format that the old ES refuses (`.docs/system_overview/configuration.md`, ES, \"state\"). "+
-			"So before apply, stop `es.service`, copy the folder that `state.dir` in `es.json` names, and start `es.service` again: going back to the old binaries needs that copy.",
+		"The new ES does not start without an owner policy either, so check-only and apply look for one in that database. "+
+			"A database without one is the blocker `owner_policy`, unless an ES is just starting on it (below), and apply then installs nothing and restarts nothing. "+
+			"The way out is the first policy, installed with the new `es` as `.docs/system_overview/configuration.md` says (ES, \"The owner policy\", \"On a host with an ES from before the owner policy\"). "+
+			"An old ES that uses the database is stopped for that and refuses the database after it, so leave `es.service` stopped and run check-only and apply again: apply installs the new ES and starts it. "+
+			"A stopped `es.service` is a blocker otherwise. "+
+			"It is only a warning when nothing else is wrong with the unit, there is something to install, and the payload's `es policy show`, which the check then runs as the user `es`, names a policy that the new ES takes. "+
+			"That program starts in a new, empty session keyring, so it gets no key of root's, and only once the process has the rights of `es` and no others. "+
+			"When one of the two fails, the check is a blocker. "+
+			"An ES that uses the database holds it while it runs, and nothing else can read the policy then. "+
+			"The check then passes only when the unit's main process has this database open, in a format that holds the owner policy, because an ES does not run on such a database without a policy. "+
+			"It does not tell whether the new ES takes the rules. "+
+			"A running ES that does not have this database open is the blocker `owner_policy` too. "+
+			"An ES that has just started does not have it open yet, so run the check again first. "+
+			"If the blocker stays, that ES does not use this database. "+
+			"Do not stop it yet: it may not start again with this `es.json`. "+
+			"One from before the installation database moves only together with AGS and EGS, as above. "+
+			"Any other one does not hold this database, so while it runs the first policy can be installed there, and the new `es policy show` says whether the new ES takes it. "+
+			"Stop `es.service` only once it says that the new ES does, and run the check again. "+
+			"An ES that is still starting opens the database before it looks for a policy, and with a long record of admission decisions it can take a minute or more after a reboot of the host to get there. "+
+			"Until that ES refuses to start, the check can pass. "+
+			"Apply then replaces an ES that did not work either. "+
+			"A database of a format that the new ES does not read is the blocker `owner_policy`, whether ES runs or not. "+
+			"They look no further. "+
+			"Whether the new ES starts only ES says. "+
+			"It also needs a database that it can use (its owner and modes, the folders above it, the file system, its content) on a disk that takes a write, an `es.service` whose own mounts and sandbox settings let ES see and write the folder, and an EGS whose signatures the new ES verifies and whose trust the database's floor accepts (`.docs/system_overview/contracts.md`, section 8, \"Trust floor\").",
 	)
 	for _, script := range []string{"scripts/01_bringup.sh", "scripts/10_health_check.sh"} {
 		assertContainsAll(t, script+", which the operator's procedures say waits 30 seconds", mustRead(t, script), `READY_TIMEOUT_SECONDS="${READY_TIMEOUT_SECONDS:-30}"`)
 	}
 	assertContainsAll(t, "bring-up runbook", compactText(mustRead(t, ".runbooks/system/Governed Execution ES System Bring-Up.md")),
 		"ES keeps its record of admission decisions in the same database: which `:prepare` and `:submit` requests it admitted and refused, and why. "+
-			"Read it with ES stopped, as the account that runs ES: ```bash go run ./cmd/es state decisions -config \"${ES_CONFIG}\" > /abs/path/es-decisions.jsonl ``` Expect one JSON object on each line of the file, and on the terminal `es state decisions: installation <id>, epoch <n>: the record has entries 1 to <last> and each names the one before it; printed <count>; entry <last> has the hash sha256:<hash>`, or `the record has no entry` before the first request. "+
-			"ES deletes no entry; [configuration.md](../../.docs/system_overview/configuration.md), ES, \"state\", says how to remove old ones. "+
-			"The first start of an ES that keeps this record changes the format of a database made before it, and an older ES then refuses the database: if you may go back, stop ES and copy the folder before you upgrade.",
+			"Read it with ES stopped, as the account that runs ES: ```bash go run ./cmd/es decisions export -config \"${ES_CONFIG}\" > /abs/path/es-decisions.jsonl ``` Expect one JSON object on each line of the file, and on the terminal `es decisions export: installation <id>, epoch <n>: the record has entries 1 to <last> and each names the one before it; printed <count>; entry <last> has the hash sha256:<hash>`, or `the record has no entry` before the first request. "+
+			"ES deletes no entry; [configuration.md](../../.docs/system_overview/configuration.md), ES, \"state\", says how to remove old ones.",
 		"- **2026-12-23:** step 1 says that ES keeps its record of admission decisions in the installation database, how to read it with `es state decisions`, and to copy the folder before an upgrade that may be undone; the readiness row files `503 decision_record_unavailable`, after which nothing was started, under readiness, as the helpers do. "+
 			"No existing command changed. The new command is tested against a running ES (`TestARunningESRecordsItsAnswersToPrepareAndSubmit`); step 1 was not run end to end",
 	)

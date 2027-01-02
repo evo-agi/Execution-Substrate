@@ -274,8 +274,8 @@ func TestInitMakesANewInstallationWithTheGivenFloor(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if storedApplicationID != 0x45535354 || storedVersion != 3 {
-		t.Fatalf("the database has application ID 0x%x and format %d, want 0x45535354 and format 3", storedApplicationID, storedVersion)
+	if storedApplicationID != 0x45535354 || storedVersion != 4 {
+		t.Fatalf("the database has application ID 0x%x and format %d, want 0x45535354 and format 4", storedApplicationID, storedVersion)
 	}
 	store := openAt(t, dir)
 	stored, err := store.Installation(context.Background())
@@ -764,7 +764,7 @@ func TestOpenInitAndRestoreRefuseAFolderOrFileOfAnotherUser(t *testing.T) {
 		}
 		_, err := Open(ctx, dir)
 		refused(t, "open", err)
-		_, _, _, err = Restore(ctx, dir, 5)
+		_, _, _, err = Restore(ctx, dir, 5, 0, [32]byte{})
 		refused(t, "restore", err)
 	})
 	t.Run("a file beside the database", func(t *testing.T) {
@@ -797,7 +797,7 @@ func TestOpenInitAndRestoreRefuseAFolderOrFileOfAnotherUser(t *testing.T) {
 		}
 		_, err = Open(ctx, held)
 		refused(t, "open", err)
-		_, _, _, err = Restore(ctx, held, 5)
+		_, _, _, err = Restore(ctx, held, 5, 0, [32]byte{})
 		refused(t, "restore", err)
 	})
 }
@@ -861,7 +861,7 @@ func TestAReaderInAnotherProcessMakesOpenAndRestoreReportTheDatabaseHeld(t *test
 	before, _ := fileAlone(t, dir)
 	reader := startChild(t, "read", dir)
 	_, err := Open(ctx, dir)
-	_, _, _, restoreErr := Restore(ctx, dir, 9)
+	_, _, _, restoreErr := Restore(ctx, dir, 9, 0, [32]byte{})
 	_, lines := reader.kill(t)
 	for name, err := range map[string]error{"open": err, "restore": restoreErr} {
 		if !errors.Is(err, ErrHeld) || errors.Is(err, ErrCommitUnknown) {
@@ -886,7 +886,7 @@ func TestASecondProcessCannotOpenAHeldDatabase(t *testing.T) {
 	if _, err := Open(ctx, dir); !errors.Is(err, ErrHeld) {
 		t.Fatalf("a second open while the first is open: %v", err)
 	}
-	if _, _, _, err := Restore(ctx, dir, 5); !errors.Is(err, ErrHeld) {
+	if _, _, _, err := Restore(ctx, dir, 5, 0, [32]byte{}); !errors.Is(err, ErrHeld) {
 		t.Fatalf("a restore while ES has the database open: %v", err)
 	}
 	if err := first.Close(); err != nil {
@@ -910,7 +910,7 @@ func rawExec(t *testing.T, dir, statement string) error {
 
 func schemaSQL(t *testing.T, name string) string {
 	t.Helper()
-	for _, object := range schema {
+	for _, object := range schemaOf(schemaVersion) {
 		if object.name == name {
 			return object.sql
 		}
@@ -931,7 +931,7 @@ func TestTheDatabaseRefusesWritesThatBreakItsRules(t *testing.T) {
 	}
 	// A restore moves the installation to epoch 2, so that a lower epoch is
 	// one the epoch's own CHECK allows.
-	if _, _, _, err := Restore(context.Background(), dir, 0); err != nil {
+	if _, _, _, err := Restore(context.Background(), dir, 0, 0, [32]byte{}); err != nil {
 		t.Fatal(err)
 	}
 	for name, statement := range map[string]string{
@@ -1000,7 +1000,7 @@ func TestOpenRefusesADatabaseOfAnotherKindFormatOrSchema(t *testing.T) {
 		want      error
 	}{
 		"another application ID":          {`PRAGMA application_id = 1`, ErrUnsupported},
-		"a newer format":                  {`PRAGMA user_version = 4`, ErrUnsupported},
+		"a newer format":                  {`PRAGMA user_version = 5`, ErrUnsupported},
 		"an older format than its schema": {`PRAGMA user_version = 1`, ErrCorrupt},
 		"a dropped trigger of the record": {`DROP TRIGGER es_decision_kept`, ErrCorrupt},
 		"no format":                       {`PRAGMA user_version = 0`, ErrUnsupported},
@@ -1021,32 +1021,6 @@ func TestOpenRefusesADatabaseOfAnotherKindFormatOrSchema(t *testing.T) {
 			}
 		})
 	}
-	t.Run("a file that is not a database", func(t *testing.T) {
-		dir := newFolder(t)
-		if err := os.WriteFile(filepath.Join(dir, FileName), []byte(strings.Repeat("not a database ", 400)), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := Open(ctx, dir); !errors.Is(err, ErrCorrupt) && !errors.Is(err, ErrUnsupported) {
-			t.Fatalf("open: %v", err)
-		}
-	})
-	t.Run("a floor above the installation's epoch", func(t *testing.T) {
-		dir := newFolder(t)
-		initAt(t, dir, 0)
-		// The trigger is put back exactly as it was, so only the row is wrong.
-		var forward string
-		for _, object := range schema {
-			if object.name == "es_floor_forward" {
-				forward = object.sql
-			}
-		}
-		if err := rawExec(t, dir, `DROP TRIGGER es_floor_forward; UPDATE es_floor SET epoch = 3; `+forward); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := Open(ctx, dir); !errors.Is(err, ErrCorrupt) {
-			t.Fatalf("open: %v", err)
-		}
-	})
 	t.Run("no installation row", func(t *testing.T) {
 		dir := newFolder(t)
 		initAt(t, dir, 0)
@@ -1081,6 +1055,67 @@ func TestOpenRefusesADatabaseOfAnotherKindFormatOrSchema(t *testing.T) {
 			}
 		}
 	})
+	t.Run("a file that is not a database", func(t *testing.T) {
+		dir := newFolder(t)
+		if err := os.WriteFile(filepath.Join(dir, FileName), []byte(strings.Repeat("not a database ", 400)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(ctx, dir); !errors.Is(err, ErrCorrupt) && !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("open: %v", err)
+		}
+	})
+	// One floor is wrong and the other as ES wrote it. The trigger is put back
+	// exactly as it was, so only the row is wrong.
+	trigger := func(name string) string {
+		for _, object := range schemaOf(schemaVersion) {
+			if object.name == name {
+				return object.sql
+			}
+		}
+		t.Fatalf("the schema has no %s", name)
+		return ""
+	}
+	for _, floor := range []FloorName{FloorTrustSequence, FloorOwnerPolicy} {
+		for name, c := range map[string]struct{ change, want string }{
+			"above the installation's epoch": {fmt.Sprintf(`DROP TRIGGER es_floor_forward; UPDATE es_floor SET epoch = 3 WHERE name = '%s'; %s`, floor, trigger("es_floor_forward")),
+				fmt.Sprintf("the %s floor names epoch 3, after the installation's 1", floor)},
+			"missing": {fmt.Sprintf(`DROP TRIGGER es_floor_kept; DELETE FROM es_floor WHERE name = '%s'; %s`, floor, trigger("es_floor_kept")), string(floor)},
+		} {
+			t.Run(fmt.Sprintf("the floor %s %s", floor, name), func(t *testing.T) {
+				dir := newFolder(t)
+				initAt(t, dir, 0)
+				if err := rawExec(t, dir, c.change); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := Open(ctx, dir); !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), c.want) {
+					t.Fatalf("open: %v, want a corrupt database and %q", err, c.want)
+				}
+			})
+		}
+	}
+}
+
+// A restore that cannot take a new epoch says so and changes no floor.
+func TestARestoreThatFailsIsNotReportedAsDone(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 3)
+	var forward string
+	for _, object := range schemaOf(schemaVersion) {
+		if object.name == "es_installation_forward" {
+			forward = object.sql
+		}
+	}
+	if err := rawExec(t, dir, `DROP TRIGGER es_installation_forward; UPDATE es_installation SET epoch = 9223372036854775807; `+forward); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := Restore(ctx, dir, 5, 5, [32]byte{5}); err == nil {
+		t.Fatal("a restore without a new epoch was reported as done")
+	}
+	store := openAt(t, dir)
+	if trust, policy := floorOf(t, store), policyFloorOf(t, store); trust.Value != 3 || policy.Value != 0 {
+		t.Fatalf("a restore that failed left the floors %+v and %+v", trust, policy)
+	}
 }
 
 func TestRestoreStartsANewEpochAndNeverLowersTheFloor(t *testing.T) {
@@ -1097,14 +1132,14 @@ func TestRestoreStartsANewEpochAndNeverLowersTheFloor(t *testing.T) {
 
 	// The off-host value is lower: the restored floor stays, without its
 	// digest.
-	before, after, restored, err := Restore(ctx, dir, 3)
+	before, after, restored, err := Restore(ctx, dir, 3, 0, [32]byte{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (Floor{Value: 5, Digest: [32]byte{1}, DigestKnown: true, Revision: 2, Epoch: 1}); before != want {
+	if want := (Floor{Value: 5, Digest: [32]byte{1}, DigestKnown: true, Revision: 2, Epoch: 1}); before.Trust != want {
 		t.Fatalf("before the restore: %+v, want %+v", before, want)
 	}
-	if want := (Floor{Value: 5, Revision: 3, Epoch: 2}); after != want {
+	if want := (Floor{Value: 5, Revision: 3, Epoch: 2}); after.Trust != want {
 		t.Fatalf("after the restore: %+v, want %+v", after, want)
 	}
 	if restored.ID != installation.ID || restored.Epoch != 2 {
@@ -1112,11 +1147,11 @@ func TestRestoreStartsANewEpochAndNeverLowersTheFloor(t *testing.T) {
 	}
 
 	// The off-host value is higher: it becomes the floor.
-	_, after, restored, err = Restore(ctx, dir, 9)
+	_, after, restored, err = Restore(ctx, dir, 9, 0, [32]byte{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (Floor{Value: 9, Revision: 4, Epoch: 3}); after != want || restored.Epoch != 3 {
+	if want := (Floor{Value: 9, Revision: 4, Epoch: 3}); after.Trust != want || restored.Epoch != 3 {
 		t.Fatalf("after the second restore: %+v epoch %d, want %+v epoch 3", after, restored.Epoch, want)
 	}
 
@@ -1137,18 +1172,18 @@ func TestRestoreStartsANewEpochAndNeverLowersTheFloor(t *testing.T) {
 	// The off-host value is higher than a floor that names lists: the
 	// floor takes the value and loses the lists, so the lists it named are
 	// not accepted under the new value either.
-	before, after, restored, err = Restore(ctx, dir, 20)
+	before, after, restored, err = Restore(ctx, dir, 20, 0, [32]byte{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (Floor{Value: 10, Digest: [32]byte{2}, DigestKnown: true, Revision: 5, Epoch: 3}); before != want {
+	if want := (Floor{Value: 10, Digest: [32]byte{2}, DigestKnown: true, Revision: 5, Epoch: 3}); before.Trust != want {
 		t.Fatalf("before the third restore: %+v, want %+v", before, want)
 	}
-	if want := (Floor{Value: 20, Revision: 6, Epoch: 4}); after != want || restored.Epoch != 4 {
+	if want := (Floor{Value: 20, Revision: 6, Epoch: 4}); after.Trust != want || restored.Epoch != 4 {
 		t.Fatalf("after the third restore: %+v epoch %d, want %+v epoch 4", after, restored.Epoch, want)
 	}
 	store = openAt(t, dir)
-	if floor := floorOf(t, store); floor != after {
+	if floor := floorOf(t, store); floor != after.Trust {
 		t.Fatalf("the reopened floor is %+v, want %+v", floor, after)
 	}
 	if _, err := store.RaiseFloor(ctx, FloorTrustSequence, 6, 20, [32]byte{2}); !errors.Is(err, ErrNotHigher) {
@@ -1159,10 +1194,10 @@ func TestRestoreStartsANewEpochAndNeverLowersTheFloor(t *testing.T) {
 		t.Fatalf("a confirm in epoch 4: %+v %v, want %+v", confirmed, err, want)
 	}
 
-	if _, _, _, err := Restore(ctx, newFolder(t), 0); !errors.Is(err, ErrNotFound) {
+	if _, _, _, err := Restore(ctx, newFolder(t), 0, 0, [32]byte{}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("a restore of a missing database: %v", err)
 	}
-	if _, _, _, err := Restore(ctx, dir, -1); err == nil {
+	if _, _, _, err := Restore(ctx, dir, -1, 0, [32]byte{}); err == nil {
 		t.Fatal("a restore accepted a negative floor")
 	}
 }
@@ -1262,14 +1297,14 @@ func TestTheDatabaseFileAloneHoldsEveryStoredFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireAbsent(t, dir, "-wal", "-shm", "-journal")
-	_, after, restored, err := Restore(ctx, dir, 45)
+	_, after, restored, err := Restore(ctx, dir, 45, 0, [32]byte{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.Value != 45 || after.DigestKnown || restored.Epoch != installation.Epoch+1 {
+	if after.Trust.Value != 45 || after.Trust.DigestKnown || restored.Epoch != installation.Epoch+1 {
 		t.Fatalf("restore: %+v %+v", after, restored)
 	}
-	if got, gotInstallation := fileAlone(t, dir); got != after || gotInstallation != restored {
+	if got, gotInstallation := fileAlone(t, dir); got != after.Trust || gotInstallation != restored {
 		t.Fatalf("after the restore the file alone holds %+v %+v, want %+v %+v", got, gotInstallation, after, restored)
 	}
 }
@@ -1296,11 +1331,12 @@ func TestControlStateChildProcess(t *testing.T) {
 // again, writing "ok <value>" after each raise that RaiseFloor reported
 // stored. "confirm" does the same with ConfirmFloor, writing "ok
 // <revision>", and "append" with AppendDecision, writing "ok <sequence>".
-// "upgrade" writes "start" and opens dir, which brings a database of format 1
-// to the current format. "init" writes "start" and makes the installation database in dir
-// with the trust floor at 7. "read" opens the database file with SQLite
-// itself, as another program would, reads the floor in a transaction it
-// keeps open, writes "start", and holds that read until it is killed.
+// "policy" opens dir, writes "start" and installs revision 1 of the owner's
+// policy, which brings a database of format 1 to the current format. "init"
+// writes "start" and makes the installation database in dir with the trust
+// floor at 7. "open" writes "start" and opens and closes dir. "read" opens the database file with SQLite itself, as another
+// program would, reads the floor in a transaction it keeps open, writes
+// "start", and holds that read until it is killed.
 func runChild(mode, dir string) int {
 	ctx := context.Background()
 	switch mode {
@@ -1379,7 +1415,22 @@ func runChild(mode, dir string) int {
 			}
 			fmt.Printf("ok %d\n", stored.Sequence)
 		}
-	case "upgrade":
+	case "policy":
+		store, err := Open(ctx, dir)
+		if err != nil {
+			fmt.Printf("open: %v\n", err)
+			return 3
+		}
+		fmt.Println("start")
+		first, digest := policyRevision(1)
+		if err := store.AddOwnerPolicy(ctx, first, digest); err != nil {
+			fmt.Printf("policy: %v\n", err)
+			return 4
+		}
+		_ = store.Close()
+		fmt.Println("ok 1")
+		return 0
+	case "open":
 		fmt.Println("start")
 		store, err := Open(ctx, dir)
 		if err != nil {
@@ -1387,7 +1438,7 @@ func runChild(mode, dir string) int {
 			return 3
 		}
 		_ = store.Close()
-		fmt.Println("ok 3")
+		fmt.Println("done")
 		return 0
 	case "init":
 		fmt.Println("start")
@@ -1451,6 +1502,12 @@ func startChild(t *testing.T, mode, dir string) *child {
 func (c *child) kill(t *testing.T) (last int64, lines []string) {
 	t.Helper()
 	_ = c.cmd.Process.Signal(syscall.SIGKILL)
+	return c.wait(t)
+}
+
+// wait returns the same once the child has ended by itself.
+func (c *child) wait(t *testing.T) (last int64, lines []string) {
+	t.Helper()
 	last = -1
 	for line := range c.lines {
 		lines = append(lines, line)
@@ -1540,41 +1597,50 @@ func TestAConfirmKilledAtAnyMomentLeavesTheFloorItConfirmed(t *testing.T) {
 	}
 }
 
-// RT160-6. es state init killed at a random moment leaves nothing, a
-// complete database, or a file that holds no installation. Open of that
-// file says how to go on.
-func TestAnInterruptedInitLeavesADatabaseOrARefusalThatNamesTheNextAction(t *testing.T) {
+// RT160-6. es state init killed at a random moment leaves the whole database
+// or none, and nothing else that has the name of one of its files. After that
+// es state init runs again.
+func TestAnInterruptedInitLeavesTheWholeDatabaseOrNone(t *testing.T) {
 	ctx := context.Background()
 	rng := rand.New(rand.NewSource(1606))
 	seen := map[string]int{}
-	for round := 0; round < 30; round++ {
+	for round := 0; round < 60; round++ {
 		dir := newFolder(t)
 		running := startChild(t, "init", dir)
-		time.Sleep(time.Duration(rng.Intn(6_000)) * time.Microsecond)
+		time.Sleep(time.Duration(rng.Intn(30_000)) * time.Microsecond)
 		_, lines := running.kill(t)
+		names, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range names {
+			if name.Name() != FileName && !strings.HasPrefix(name.Name(), FileName+".init-") {
+				t.Fatalf("round %d: an interrupted init left %s", round, name.Name())
+			}
+		}
 		store, err := Open(ctx, dir)
 		switch {
 		case err == nil:
-			if floor := floorOf(t, store); floor.Value != 7 {
-				t.Fatalf("round %d: a database an interrupted init left holds floor %d", round, floor.Value)
-			}
-			_ = store.Close()
-			seen["complete"]++
+			seen["the whole database"]++
 		case errors.Is(err, ErrNotFound):
-			seen["nothing"]++
-		case errors.Is(err, ErrUnsupported) && strings.Contains(err.Error(), interruptedInitAdvice):
-			seen["no installation"]++
+			seen[fmt.Sprintf("none, and %t that files are left", len(names) > 0)]++
+			initAt(t, dir, 7)
+			store = openAt(t, dir)
 		default:
 			t.Fatalf("round %d: open after an interrupted init: %v (child: %v)", round, err, lines)
 		}
+		if floor := floorOf(t, store); floor.Value != 7 {
+			t.Fatalf("round %d: the database holds floor %d", round, floor.Value)
+		}
+		_ = store.Close()
 	}
 	t.Logf("what an interrupted init left: %v", seen)
 }
 
-const interruptedInitAdvice = "as an interrupted es state init leaves it: remove the files in the state folder and run es state init again"
+const interruptedInitAdvice = "as an interrupted es state init of an older ES leaves it: remove the files in the state folder and run es state init again"
 
 // RT160-6. Open and Restore of a file with no installation in it, what an
-// interrupted es state init leaves, say what to do next; a database of
+// interrupted es state init of an older ES left, say what to do next; a database of
 // another kind is refused as such.
 func TestOpenOfAFileWithNoInstallationNamesTheNextAction(t *testing.T) {
 	ctx := context.Background()
@@ -1597,7 +1663,7 @@ func TestOpenOfAFileWithNoInstallationNamesTheNextAction(t *testing.T) {
 				}
 			}
 			_, openErr := Open(ctx, dir)
-			_, _, _, restoreErr := Restore(ctx, dir, 5)
+			_, _, _, restoreErr := Restore(ctx, dir, 5, 0, [32]byte{})
 			for name, err := range map[string]error{"open": openErr, "restore": restoreErr} {
 				if !errors.Is(err, ErrUnsupported) || strings.Contains(err.Error(), interruptedInitAdvice) != test.advice {
 					t.Fatalf("%s: %v (advice wanted: %t)", name, err, test.advice)
@@ -1711,7 +1777,7 @@ func TestOpenInitAndRestoreRefuseAParentOthersCanWriteOrALink(t *testing.T) {
 				want := fmt.Sprintf("%s, above the state folder, has mode %04o", open, test.mode)
 				_, openErr := Open(ctx, dir)
 				_, _, initErr := Init(ctx, fresh, 0)
-				_, _, _, restoreErr := Restore(ctx, dir, 6)
+				_, _, _, restoreErr := Restore(ctx, dir, 6, 0, [32]byte{})
 				for name, err := range map[string]error{"open": openErr, "init": initErr, "restore": restoreErr} {
 					if !errors.Is(err, ErrUnsafe) || !strings.Contains(err.Error(), want) {
 						t.Fatalf("%s: %v, want ErrUnsafe naming %q", name, err, want)
@@ -1765,7 +1831,7 @@ func TestOpenInitAndRestoreRefuseAParentOthersCanWriteOrALink(t *testing.T) {
 		}
 		want := link + ", above the state folder, is a link: name the state folder by a path with no link"
 		_, openErr := Open(ctx, filepath.Join(link, "state"))
-		_, _, _, restoreErr := Restore(ctx, filepath.Join(link, "state"), 6)
+		_, _, _, restoreErr := Restore(ctx, filepath.Join(link, "state"), 6, 0, [32]byte{})
 		for name, err := range map[string]error{"open": openErr, "restore": restoreErr} {
 			if !errors.Is(err, ErrUnsafe) || !strings.Contains(err.Error(), want) {
 				t.Fatalf("%s: %v, want ErrUnsafe naming %q", name, err, want)
@@ -1828,7 +1894,7 @@ func TestOpenInitAndRestoreRefuseAParentOfAnotherUser(t *testing.T) {
 		want := fmt.Sprintf("%s, above the state folder, belongs to user %d: every folder above it must belong to root or to ES's user", owned, nobody)
 		_, openErr := Open(ctx, dir)
 		_, _, initErr := Init(ctx, fresh, 0)
-		_, _, _, restoreErr := Restore(ctx, dir, 0)
+		_, _, _, restoreErr := Restore(ctx, dir, 0, 0, [32]byte{})
 		for name, err := range map[string]error{"open": openErr, "init": initErr, "restore": restoreErr} {
 			if !errors.Is(err, ErrUnsafe) || !strings.Contains(err.Error(), want) {
 				t.Fatalf("%s with %s given away: %v, want ErrUnsafe naming %q", name, owned, err, want)
@@ -1868,7 +1934,7 @@ func TestInitAndRestoreRefuseAFloorWithNoSequenceAboveIt(t *testing.T) {
 	}
 	_, floor := initAt(t, dir, 5)
 	for _, value := range []int64{-1, maxTrustFloor + 1} {
-		if _, _, _, err := Restore(ctx, dir, value); !outOfRange(err) {
+		if _, _, _, err := Restore(ctx, dir, value, 0, [32]byte{}); !outOfRange(err) {
 			t.Fatalf("restore at %d: %v, want only %q", value, err, want)
 		}
 	}
@@ -2086,7 +2152,7 @@ func TestMapErrorGivesEachFailureItsKind(t *testing.T) {
 		t.Fatalf("mapError(nil) = %v, want nil", got)
 	}
 	for _, own := range []error{ErrNotFound, ErrExists, ErrHeld, ErrStale, ErrNotHigher, ErrCommitUnknown,
-		ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed} {
+		ErrUnsafe, ErrUnsupported, ErrCorrupt, ErrUnavailable, ErrClosed, ErrReplaced, ErrStoredUnconfirmed} {
 		if got := mapError(fmt.Errorf("wrapped: %w", own)); !errors.Is(got, own) {
 			t.Errorf("mapError of %v = %v, want its kind kept", own, got)
 		}

@@ -382,10 +382,10 @@ func TestSubmitLogsTheAdmitEntryAndRoomThroughRunRecords(t *testing.T) {
 	sum := sha256.Sum256(stored.Entry)
 	entryLine := fmt.Sprintf("es decision: entry %d, sha256:%s: submit, admit, trace %s", stored.Sequence, hex.EncodeToString(sum[:]), testTraceID)
 	recordLine := "es decision: the record has room for 99000 more entries, and without room ES admits nothing: " +
-		"copy the oldest entries elsewhere and remove them with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")"
+		"copy the oldest entries elsewhere and remove them with es decisions trim (.docs/system_overview/configuration.md, \"state\")"
 	callerLine := "es decision: the record has room for 9000 more entries of the caller " + testGrantCaller +
 		", and without room ES refuses that caller: check why it sends so many requests, and trim the record with " +
-		"es state trim-decisions (.docs/system_overview/configuration.md, \"state\")"
+		"es decisions trim (.docs/system_overview/configuration.md, \"state\")"
 	requireLogLine(t, logs.String(), entryLine)
 	requireLogLine(t, logs.String(), recordLine)
 	requireLogLine(t, logs.String(), callerLine)
@@ -1409,7 +1409,7 @@ func TestSubmitWithoutRunRecordsUsesDecisionRecordAsBefore(t *testing.T) {
 		if calls[0].entry.Run == nil || calls[0].entry.Run.ID != result.RunID {
 			t.Fatalf("admit entry %+v, want run %q", calls[0].entry, result.RunID)
 		}
-		want := f.entry(OperationSubmit, knowsMountPublisher)
+		want := f.entry(OperationSubmit, knowsMountPermitted)
 		want.Run = &controlstate.DecisionRun{ID: result.RunID}
 		requireEntries(t, f.record, want)
 	})
@@ -1441,7 +1441,7 @@ func TestPrepareAndRefusalsNeverWriteRunRecords(t *testing.T) {
 			calls[0].entry.Operation != OperationPrepare || calls[0].entry.Outcome != controlstate.DecisionAdmit {
 			t.Fatalf("record calls %+v, want one prepare admit append", calls)
 		}
-		want := f.entry(OperationPrepare, knowsLane)
+		want := f.entry(OperationPrepare, knowsPermitted)
 		requireEntries(t, f.record, want)
 	})
 	t.Run("submit refusal", func(t *testing.T) {

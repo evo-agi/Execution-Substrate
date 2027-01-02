@@ -189,9 +189,9 @@ What the rule does not cover:
 - `execution.spire_workload_api_socket_path` is not on the list: ES does not
   open the socket, and the SPIRE agent may run as another user. Let only root
   and the agent's user write the folders above it.
-- `es state init` and `es state restore` hold `state.dir` to the rule, and not
-  the config file they read, because an operator may run them as root over a
-  config of their own.
+- `es state init` and `es state mark-restored` hold `state.dir` to the rule,
+  and not the config file they read, because an operator may run them as root
+  over a config of their own.
 - The check is made when the service starts, and later only for the two files
   that ES reads again and for ARS's blobs. On a path it accepted, only root and
   the service's user can put something else there later, as long as what is
@@ -551,12 +551,12 @@ docs point here. `callers_allowlist_docs_contract_test.go` ties it to the
 example configs and to the scripts' defaults.
 
 - `["operator/local"]`, the operator alone:
-  - the default example configs `.examples/config/ags.json`,
-    `.examples/config/es.json` and
-    `.examples/config/es.configured_literal_policy_demo.json`, and the
-    bring-up configs an operator copies from them;
+  - the default example configs `.examples/config/ags.json` and
+    `.examples/config/es.json`, and the bring-up configs an operator copies
+    from them;
   - the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`
-    writes.
+    writes. The setup also names each caller of ES's config in the rules of the
+    owner policy that it signs.
 - `user/<name>`, one entry more on the Remote Alpha box: step 6 of the Remote
   Alpha User Identity runbook (`scripts/remote_alpha_user_identity.sh allow`)
   adds it to the box's AGS and ES allowlists, and its step 9
@@ -597,6 +597,7 @@ turns into `operator/local`.
 - `verification.workload_identity_binding.*`
 - `workload_vault_auth.default_mode`
 - `state.dir`: ES loads a config without it, and does not start without it (see "state" below)
+- no field for the owner policy: it is in the installation database, and ES does not start without one (see "The owner policy" below)
 - `nomad.base_url`, `nomad.server_name`, `nomad.root_ca_file`, `nomad.server_spki_sha256`, `nomad.datacenter`, `nomad.timeout_seconds`, `nomad.token_file` when submit is enabled (see [Nomad HTTPS](#nomad-https))
 - `execution.staging_root_dir`, `execution.results_root_dir`, `execution.base_image`, `execution.runtime_support_binary`, `execution.spire_workload_api_socket_path` and `execution.retained_result_auth.*` when submit is enabled (each is listed for full execution under this section's Minimal valid configuration below); ES refuses to start if any of them is missing
 - `execution.runtime_profiles.agent.*` only when the agent runtime profile is enabled
@@ -658,32 +659,10 @@ turns into `operator/local`.
 - `workload_vault_auth` no longer carries per-workload selectors in the current slice; ES consumes workload-zone vault runtime fields directly and applies only the configured default auth mode
 - `workload_vault_auth.default_mode` is current ES config residue and bounded
   current behavior, not a generalized runtime-auth-plan contract
-- optional `admission_policy.configured_static_script_literal_deny` is ES
-  deployment/admin configuration for one built-in ES admission policy only
-  - supported `mode` values are `disabled` and `enforce`
-  - entries are bounded literal deny entries only; each entry has a safe `id`,
-    `input_class`, and `literal`
-  - `enforce` mode requires at least one entry; `disabled` mode does not
-    enforce entries
-  - the only supported `input_class` is `static_script_payload_text`
-  - current validation limits are at most 32 entries, at most 256 bytes per
-    literal, and at most 64 bytes per entry ID
-  - entry IDs must be unique, start and end with an ASCII letter or digit, and
-    contain only ASCII letters, digits, dot, underscore, or hyphen
-  - literals must be non-empty, not whitespace-only, valid UTF-8 printable text
-    and must not contain NUL, control, format/invisible, or other non-printable
-    characters
-  - regex-looking text is treated as literal text; there is no regex, glob,
-    shell expression, Boolean policy language, OPA/Rego, DSL, customer policy
-    bundle, external evaluator service, user-defined reason code,
-    user-defined API message, request-supplied policy entry, or
-    CP-supplied policy input
-  - this policy compares exact text in one file, the package's top-level
-    `entrypoint`, and is not protection: a script that does the same with other
-    text, or from another file, passes
-  - configured literals and matched content must not be exposed through API
-    responses, the producer contract, logs, retained bundles, support bundles,
-    docs examples other than harmless placeholder markers, or test output
+- `admission_policy.configured_static_script_literal_deny` is retired, and ES
+  refuses to start with it: remove it from the config. It compared text in one
+  file of a script and protected nothing. What ES may run is decided by the
+  owner policy (below)
 - `admission_policy.workload_grants` is ES deployment/admin configuration
   for the owner's workload grants (Workstream F slice F1): the list of egress
   lanes and at most 32 exact-match rules, each keyed on publisher principal
@@ -748,12 +727,6 @@ turns into `operator/local`.
 - no repo-owned config adds a caller other than the operator; prefer a narrow allowlist such as `["operator/local", "service/release-bot"]` over a broad `service/` prefix
 - a named person or agent gets an exact `user/<name>` entry, never a bare `user` prefix; on the Remote Alpha box only `scripts/remote_alpha_user_identity.sh` adds and removes these entries (`.docs/system_overview/remote_supported_host_alpha.md`, section "Remote Alpha User Caller Identities")
 - optional `security.namespace_issuers`: a list of `{"path_prefix": "<namespace>", "issuer_certificate_sha256": "<64 lower-case hex>"}` bindings that tie a caller namespace and one client CA to each other, so that CA vouches for no path outside the namespace and no other CA vouches for a path in it (`contracts.md` section 3A); startup refuses a malformed entry, a `workload` namespace, one CA bound twice, and equal or nested namespaces; on the Remote Alpha box the user identity helper writes `user` bound to the user CA with every `allow` and removes it with `revoke --remove-ca`
-- `.examples/config/es.configured_literal_policy_demo.json` is a separate
-  non-default full ES config template for the harmless configured-literal
-  prepare-denial demo. Its configured literal is a public inert replace-me
-  placeholder; real filming/demo literals must be installed only in the actual
-  ES runtime config selected by `$ES_CONFIG` for supported-local runs or
-  `/etc/execution-substrate/es.json` on Remote Alpha/systemd hosts.
 - for full end-to-end execution verification, include:
   - `nomad.base_url` (`https://<loopback IP>:<port>`)
   - `nomad.server_name`, `nomad.root_ca_file` and `nomad.server_spki_sha256`
@@ -951,7 +924,8 @@ Minimal vault-auth example:
 `state.dir` names the folder of ES's installation database,
 `es-state.sqlite3`. Today it holds the installation (a random 32-byte ID and
 an epoch), ES's trust floor (`.docs/system_overview/contracts.md`, section 8,
-"Trust floor"), the record of ES's admission decisions
+"Trust floor"), the owner policy with its own floor ("The owner policy" below),
+the record of ES's admission decisions
 (`.docs/execution_lifecycle/contracts.md`, section 5C) and the run records
 (`.docs/execution_lifecycle/run_record.md`); further control state of the
 installation is to join this database rather than a second store.
@@ -967,16 +941,15 @@ installation is to join this database rather than a second store.
   other permission bits (mode `0700`). The database and its `-wal`, `-shm`
   and `-journal` files must be regular files of that user with one link and
   no group or other bits. ES refuses to start on anything else.
-- Every folder above it, up to `/`, must be a folder, not a symbolic link,
-  that belongs to root or to the user ES runs as, and that group and others
-  cannot write unless it has the sticky bit, as `/tmp` has: anyone else who
-  could write one could put an older copy of the database in the folder's
-  place. Name `state.dir` by a path with no link in it. ES,
-  `es state init` and `es state restore` refuse anything else among the
-  folders they can see. ES in a container sees only the folders bound into
-  it, so `scripts/05_start_es.sh` checks `state.dir` and the host's folders
-  above it by the same rule, for the user ES runs as, before every start,
-  and does not start ES otherwise.
+- Every folder above it, up to `/`, must be a folder, not a symbolic link, that
+  belongs to root or to the user ES runs as, and that group and others cannot
+  write unless it has the sticky bit, as `/tmp` has: anyone else who could
+  write one could put an older copy of the database in the folder's place. Name
+  `state.dir` by a path with no link in it. ES, `es state init` and `es state
+  mark-restored` refuse anything else among the folders they can see. ES in a
+  container sees only the folders bound into it, so `scripts/05_start_es.sh`
+  checks `state.dir` and the host's folders above it by the same rule, for the
+  user ES runs as, before every start, and does not start ES otherwise.
 - When `state.dir` lies on a volume of its own, start ES only after that
   volume is mounted, and keep no database under its mount point: ES would
   open that one instead, and no check of ES can tell.
@@ -986,6 +959,17 @@ installation is to join this database rather than a second store.
   holds what the next open needs to undo a write that a crash cut short. Copy
   or move the folder only while ES is stopped, and after a crash leave
   `es-state.sqlite3-journal` where it is.
+- Move nothing either, and copy nothing onto these files, while `es policy
+  install`, `es state init`, `es state mark-restored` or `es decisions trim`
+  runs. After its write, each reads the whole database at its path again, and
+  says that it is done only when the change is there. Those that change a
+  database also look right before the write whether the one that they opened is
+  still at its path and nothing else wrote to it. Otherwise a command ends with an
+  error. When that error says `the write was stored`, the database at the path may
+  not have the change, or not any more: find out what changed there, put the
+  right database back, and run the command again when the change is not in it. A
+  command may miss what is moved or copied there while it reads the database
+  again, and cannot see what comes later.
 - When ES cannot tell whether a new floor reached the disk, as after a disk
   error at the last sync of a write, it refuses every EGS answer under the
   floor it then reads back until it has stored a higher one: check the disk
@@ -996,22 +980,24 @@ installation is to join this database rather than a second store.
   `ES could not write its trust floor, sequence <n>, again at start` and
   refuses the same.
 - ES never creates the database itself: a database made again after a loss
-  would start at the lowest floor and accept trust ES had already left
-  behind. On a new host, run once, before ES first starts:
-  `es state init -config <es.json> -trust-floor 0`. On a host where ES ran
-  before without this database, give `-trust-floor` the highest
-  `publication.update_revision` EGS ever published there. The new floor
-  names no lists, so ES accepts EGS trust only under a higher sequence: set
+  would start at the lowest floor and accept trust ES had already left behind.
+  On a new host, run once, before ES first starts: `es state init -config
+  <es.json> -highest-egs-revision 0`. On a host where ES ran before without
+  this database, give the highest `publication.update_revision` EGS ever
+  published there. It becomes ES's trust floor. The new floor names no lists,
+  so ES accepts EGS trust only under a higher sequence: set
   `publication.update_revision` above that value and restart EGS before you
-  start ES. `-trust-floor` takes a whole number from 0 to 9007199254740990,
-  one below the highest sequence EGS can sign, so that EGS can always
-  publish above the floor.
+  start ES. `-highest-egs-revision` takes a whole number from 0 to
+  9007199254740990, one below the highest sequence EGS can sign, so that EGS
+  can always publish above the floor. It prints the installation's ID, which
+  the owner policy needs.
 - One ES at a time: ES holds the database's lock while it runs, and a second
-  ES or any `es state` command on the same folder is refused.
+  ES, any `es state` or `es decisions` command and `es policy install` and `es
+  policy show` on the same folder are refused.
 - That lock holds only among the processes of one kernel, so keep `state.dir`
   on storage that only the host ES runs on writes, and that no sync tool
   copies. To tell local storage from shared storage, ES checks only the type
-  of file system: ES, `es state init` and `es state restore` accept ext4,
+  of file system: ES, `es state init` and `es state mark-restored` accept ext4,
   xfs, btrfs and tmpfs, and APFS on macOS, and refuse any other, and a
   database file mounted from one. That refuses the common shared file
   systems, NFS, SMB, sshfs, 9p, virtiofs and other FUSE file systems, and
@@ -1029,46 +1015,68 @@ installation is to join this database rather than a second store.
   that ES cannot see, so never keep `state.dir` on one. On tmpfs, which a
   reboot empties, ES then finds no database and refuses to start.
 - Keep a record of the highest `publication.update_revision` off the host,
-  with each change of EGS's `runtime_trust`: the restore rule below needs it.
-- Restore rule: after the database is restored from a copy, or the host is
-  rebuilt with one, or a snapshot of the host or of its VM is reverted, stop
-  ES and run
-  `es state restore -config <es.json> -trust-floor <n>`, where `<n>` is the
-  highest `publication.update_revision` from that record. It raises the
-  installation's epoch by one and sets the trust floor to the higher of the
-  restored floor and `<n>`, with no lists, so ES then accepts EGS trust only
-  under a higher sequence: set `publication.update_revision` above the floor
-  that `es state restore` prints and restart EGS before you start ES. When
-  `es state restore` fails, it names the cause on one line: fix it and run
-  `es state restore` again before you start ES, which would otherwise run
-  on the restored floor. The record of admission decisions goes on after the
-  copy's newest entry; what ES recorded after the copy was made is only in the
-  database you replaced and in what you printed. A run that ES admitted after
-  the copy was made has no run record then: its Nomad job and its kept result
-  say who submitted it, as long as they are there. When the database is lost
-  with no copy, run `es state init` with `<n>` instead, and raise EGS the same
-  way.
-- No tool lowers the floor. When `es state init` or `es state restore` was
-  given too high a value, raise EGS's `publication.update_revision` above
-  it, or stop ES, remove the files in `state.dir` and run `es state init`
-  with the right value, which makes a new installation. An `es state init`
-  stopped part-way can leave a file that ES and `es state init` both
-  refuse; remove the files in `state.dir` and run `es state init` again.
-  Removing them removes the record of admission decisions too: print it first,
-  as below. It also removes the run records, and then a run's Nomad job and its
-  kept result say who submitted it, as long as they are there.
+  with each change of EGS's `runtime_trust`, and of each revision of the owner
+  policy: the restore rule below needs both.
+- Restore rule: after you have put a copy of the database in place, or rebuilt
+  the host with one, or reverted a snapshot of the host or of its VM, stop ES
+  and tell it that its database is an old copy: `es state mark-restored -config
+  <es.json> -highest-egs-revision <n> -highest-policy-revision <p>
+  -policy-digest <d>`. The command copies nothing back. From that record, `<n>`
+  is the highest `publication.update_revision`, `<p>` the number of the newest
+  revision of the owner policy, and `<d>` its digest: `sha256:` and what
+  `sha256sum policy-<p>.json` prints. When there never was an owner policy,
+  `<p>` is 0 and `-policy-digest` is left out. It raises the installation's
+  epoch by one and sets the trust floor to the higher of the restored floor and
+  `<n>`, with no lists, so ES then accepts EGS trust only under a higher
+  sequence: set `publication.update_revision` above the floor that `es state
+  mark-restored` prints and restart EGS before you start ES. When `es state
+  mark-restored` fails, it names the cause on one line: fix it and run it again
+  before you start ES, which would otherwise run on the restored floor. The
+  record of admission decisions goes on after the copy's newest entry; what ES
+  recorded after the copy was made is only in the database you replaced and in
+  what you exported. A run that ES admitted after the copy was made has no run
+  record then: its Nomad job and its kept result say who submitted it, as long
+  as they are there. When the database is lost with no copy, run `es state
+  init` with `<n>` instead, and raise EGS the same way. That makes a new
+  installation with a new ID, so it needs a new revision 1 of the owner policy.
+- `es state mark-restored` sets the owner policy's floor in the same way, with
+  the digest, and ES does not start under an older revision: install the
+  revisions that the copy does not have, in order, with `es policy install`.
+  Take them only from your record. The copy does not know which keys a later
+  revision took out, so it still accepts what a stolen one signs. ES refuses a
+  revision `<p>` with another digest than `<d>`. A wrong revision before it is
+  only seen at the next one, which then does not fit: put the same copy in
+  place again and start over. At the end, `es policy show -config <es.json>` says
+  whether this ES takes the newest one.
+- No tool lowers the floor. When `es state init` or `es state mark-restored`
+  was given too high a value, raise EGS's `publication.update_revision` above
+  it, or stop ES, remove the files in `state.dir` and run `es state init` with
+  the right value, which makes a new installation. Removing them removes the
+  owner policy and the record of admission decisions too: export the record
+  first, as below. It also removes the run records, and then a run's Nomad job
+  and its kept result say who submitted it, as long as they are there. When
+  `-highest-policy-revision` was too high or `-policy-digest` was wrong, ES does
+  not start: put the same copy in place again and run `es state mark-restored`
+  with the right ones.
+- `es state init` makes the database under a name of its own,
+  `es-state.sqlite3.init-` and 32 hexadecimal digits, and names it
+  `es-state.sqlite3` once it is complete, and only while nothing has that name.
+  So it never changes or removes a database that is there or comes there
+  meanwhile. Stopped part-way, it leaves the whole database or none. Files whose
+  names begin with `es-state.sqlite3.init-` are what it did not finish: remove
+  them when no `es state init` runs.
 - Read the record of admission decisions with ES stopped, as the user ES runs
-  as: `es state decisions -config <es.json> > <file>`. It writes the entries to
-  standard output as they are stored, the oldest first, one JSON object on each
-  line, and then one line to standard error that names the installation, its
-  epoch, the first and the last entry, and the hash of the last. With
+  as: `es decisions export -config <es.json> > <file>`. It writes the entries
+  to standard output as they are stored, the oldest first, one JSON object on
+  each line, and then one line to standard error that names the installation,
+  its epoch, the first and the last entry, and the hash of the last. With
   `-after <n>` it writes only the entries after number `<n>`, and fails when
   the record ends before `<n>`. It checks the whole record as it reads, and
   fails on one that does not add up. Keep the file where only you can read it:
   it is as private as the record.
-- Remove old entries only from a record you have printed, and keep that copy on
+- Remove old entries only from a record you have exported, and keep that copy on
   another host. With ES stopped, run
-  `es state trim-decisions -config <es.json> -through <n> -hash <hash>`, which
+  `es decisions trim -config <es.json> -through <n> -hash <hash>`, which
   removes the entries up to number `<n>`. `<hash>` is the `previous` value of
   the entry after `<n>` in your copy. The command removes nothing when entry
   `<n>` of the record has another hash, so it removes no entry that differs from
@@ -1078,17 +1086,18 @@ installation is to join this database rather than a second store.
   disk: free some first when the disk is full. ES uses the room of the removed
   entries again, but the file does not get smaller, and until then their text can
   still be read in it.
-- The record has room for 1,000,000 entries, and ES deletes none. Full, it takes
-  about 2 GB on the disk that holds `state.dir`, and about 5 GB when most entries
-  are of runs with eight mounts. When their target paths are as long as they can
-  be, the entries of one caller alone can take about 3 GB. Each start of ES and
-  each `es state` command but `init` reads all of it. For a full record that can
-  take a minute or more after a reboot of the host, when the file is not in
-  memory. `es state decisions` and `es state restore` read it twice.
+- The record has room for 1,000,000 entries, and ES deletes none. Full, it
+  takes about 2 GB on the disk that holds `state.dir`, and about 6 GB when most
+  entries are of runs with eight mounts. When their target paths are as long as
+  they can be, the entries of one caller alone can take about 3 GB. Each start
+  of ES, `es state mark-restored`, both `es decisions` commands, `es policy
+  install` and `es policy show` read all of it. For a full record that can take
+  a minute or more after a reboot of the host, when the file is not in memory.
+  `es decisions export` and `es state mark-restored` read it twice.
   `scripts/01_bringup.sh` and `scripts/10_health_check.sh` wait 30 seconds for
   ES: give them a higher `READY_TIMEOUT_SECONDS` when the record is large. Once
-  there is room for fewer than 100,000 more entries, ES says so in its log, every
-  1,000 entries. A full record stops every admission until you trim it.
+  there is room for fewer than 100,000 more entries, ES says so in its log,
+  every 1,000 entries. A full record stops every admission until you trim it.
 - At most 100,000 entries of the record are of one caller, which is one SPIFFE ID.
   Once a caller has room for fewer than 10,000 more, ES says so in its log, every
   1,000 entries of that caller, and names it. ES refuses a caller that has no
@@ -1117,22 +1126,180 @@ installation is to join this database rather than a second store.
   still refuses every request (`.docs/execution_lifecycle/contracts.md`, section
   5C). So look for the `503` and its line in the log too.
 - The run records are one row for each run that ES admits, written with the
-  entry of its admit. `es state decisions` does not print them, `es state
-  trim-decisions` leaves them, and no command trims them yet. ES reads them all
-  when it starts and keeps them in memory: for each run about 300 bytes and the
-  length of its submitter's SPIFFE ID.
-- The database has a format, 3 since it holds the run records. The first ES or
-  `es state` command that reads the record and opens a database of format 1
-  or 2 brings it to format 3, and keeps the installation, the floor and any
-  entries of the record of admission decisions. An older ES refuses a database
-  of format 3. So before you upgrade ES on a host where you may go back, stop
-  ES and copy the folder. To go back, stop ES, keep the folder of format 3
-  elsewhere for its record, put the copy in its place, and apply the restore
-  rule above with the older ES. On a Remote Alpha box,
-  `sudo scripts/remote_alpha_upgrade_es.sh put-back-state` does this in an order
-  in which ES can't start on the copy before the rule is applied
-  (`.docs/system_overview/remote_supported_host_alpha.md`, "Putting a copy of the
-  installation database back").
+  entry of its admit. `es decisions export` does not print them, `es decisions
+  trim` leaves them, and no command trims them yet. ES reads them all when it
+  starts and keeps them in memory: for each run about 300 bytes and the length of
+  its submitter's SPIFFE ID.
+- The database has a format, 4 since it holds the owner policy. ES and its
+  commands leave a database of an older format as it is until there is a policy
+  to store: `es policy install` brings it to format 4 with the first revision,
+  and `es state mark-restored` does with a `-highest-policy-revision` above 0.
+  Both keep the installation, the floors, the record and the run records. An
+  older ES refuses a database of format 4. So before you install the first
+  policy on a host where you may go back, stop ES and copy the folder. To go
+  back, stop ES, keep the folder of format 4 elsewhere for its record, put the
+  copy in its place, and apply the restore rule above with the older ES. On a
+  Remote Alpha box, `sudo scripts/remote_alpha_upgrade_es.sh put-back-state`
+  does this in an order in which ES can't start on the copy before the rule is
+  applied (`.docs/system_overview/remote_supported_host_alpha.md`, "Putting a
+  copy of the installation database back"). An ES from before the owner policy
+  does not know it: it admits whatever its `es.json` allows, and keeps no floor
+  for the policy. So when you upgrade it again, apply the restore rule with the
+  new ES as well, before you install a policy: without
+  `-highest-policy-revision` and `-policy-digest` from your record, the new ES
+  would also start under a revision older than your newest.
+
+### The owner policy
+
+The owner policy says what this ES may run: Cedar rules that the owner signs
+(`.docs/execution_lifecycle/contracts.md`, section 5D, has the facts a rule can
+use and what each refusal means). ES does not start without one, and it runs
+nothing that no rule permits. `es policy` makes, installs and shows it. It holds
+no private key: the owner signs with a tool of their own.
+
+**The keys.** The owner has two to eight ECDSA P-384 keys of their own, each
+`everyday` or `spare`. One everyday key signs new rules. Two keys together change
+the keys. Have at least three, and keep a spare where a thief or a fire that takes
+the others does not reach it: with only two, one lost key means that the keys can
+never change again. ES needs only the public halves. Do not keep a private key on
+ES's host. Whoever has an everyday key can change what ES runs.
+
+A key made with OpenSSL, where its private half is a file:
+
+```bash
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -aes256 -out desk.key.pem
+openssl pkey -in desk.key.pem -pubout -out desk.pub.pem
+```
+
+A key that never leaves a hardware token is safer. ES takes any ECDSA P-384
+signature in ASN.1 form over the SHA-384 of the signing input below, however it
+was made. ES takes no other kind of key yet. A policy names the algorithm of each
+key, so a later ES can take another one beside this.
+
+**The first policy.** `draft` and `signing-input` read only the files they name, so
+they also run on a machine without an ES, such as the one with the keys.
+
+1. On ES's host, make the installation database (`es state init`, above) and note
+   the installation ID it prints. On a host that already has one,
+   `es policy show -config <es.json>` prints the ID.
+2. Write the rules. `.examples/config/owner_policy.cedar` is a start. ES refuses a
+   rule that names a fact it does not give, or a caller or a package in a form it
+   never gives, but it cannot see a wrong value, or a condition that says
+   something else than you mean. Try every rule on runs that it must refuse, and
+   a rule that limits the time also on a run without a time limit, with Cedar's
+   own tools and the schema in section 5D.
+3. Make revision 1 and read it, because that file is what you sign:
+
+   ```bash
+   es policy draft -installation <id> -rules rules.cedar \
+     -owner-key everyday:desk:desk.pub.pem \
+     -owner-key everyday:laptop:laptop.pub.pem \
+     -owner-key spare:safe:safe.pub.pem > policy-1.json
+   ```
+
+   It prints the fingerprint of each key. Compare each with the one that the key's
+   own file gives, and write them into your own record:
+
+   ```bash
+   openssl pkey -pubin -in desk.pub.pem -outform DER | openssl dgst -sha256
+   ```
+
+4. Every key that the first revision names signs it, in the role `new`. A key does
+   not sign the policy file itself, but its signing input, five lines with the
+   digest of that file:
+
+   ```bash
+   es policy signing-input -policy policy-1.json -role new > policy-1.new
+   openssl dgst -sha384 -sign desk.key.pem -out policy-1.desk.sig policy-1.new
+   ```
+
+5. On ES's host, with ES stopped, as the user ES runs as, install it. Give the
+   fingerprint of each key from your record, not from the policy file: nothing
+   else tells ES that these are your keys.
+
+   ```bash
+   es policy install -config <es.json> -policy policy-1.json \
+     -signature new:policy-1.desk.sig \
+     -signature new:policy-1.laptop.sig \
+     -signature new:policy-1.safe.sig \
+     -trust-owner-key sha256:<desk> \
+     -trust-owner-key sha256:<laptop> \
+     -trust-owner-key sha256:<safe>
+   ```
+
+6. Start ES. Its log names the revision, its digest and the keys on a line that
+   starts with `es policy: ES decides by revision`. Compare the revision and the
+   digest with what `es policy install` printed: that line says what ES decides
+   by, and the command only what it stored.
+
+**On a host with an ES from before the owner policy**, install the first policy
+before you replace that ES. A new ES without a policy does not start, but it leaves
+the database as it was, so until the install an older ES that uses the database can
+start again:
+
+1. Remove `admission_policy.configured_static_script_literal_deny` from `es.json`
+   if it is there, because the new ES and its commands refuse it. The older ES
+   starts without it, and then no longer looks for those texts in scripts.
+2. Put the new `es` on the host beside the older one. Stop ES, run
+   `es policy show -config <es.json>` with the new one, as the user ES runs as,
+   and start the older ES again. The command prints the installation ID.
+3. Write the rules, make revision 1 and sign it, as in steps 2 to 4 above.
+4. Stop ES, copy the folder that `state.dir` names, and install the policy with the
+   new `es`, as in step 5 above. From then on the older ES does not start on this
+   database.
+5. Replace the older `es` with the new one, and start it. On a Remote Alpha host
+   `scripts/remote_alpha_deploy_es_binaries.sh` does both.
+
+Where the new ES is already in place and does not start, leave it stopped and go
+through the same steps, or put the older `es` back first.
+
+These steps are not for an ES from before the installation database ("state",
+above). It refuses an `es.json` that has `state`, and it moves only together with
+AGS and EGS (`.docs/system_overview/remote_supported_host_alpha.md`, "Remote ES
+Binary Deployment Surface", step 3).
+
+**New rules.** Draft the next revision from the newest one, sign it with one
+everyday key, and install it with ES stopped:
+
+```bash
+es policy draft -previous policy-1.json -rules rules.cedar > policy-2.json
+es policy signing-input -policy policy-2.json -role everyday > policy-2.everyday
+openssl dgst -sha384 -sign desk.key.pem -out policy-2.desk.sig policy-2.everyday
+es policy install -config <es.json> -policy policy-2.json -signature everyday:policy-2.desk.sig
+```
+
+Then start ES and look for the new revision and its digest in its log, as in step
+6 above. Until the log names them, ES does not decide by the new rules.
+
+A revision that takes a permission away does not stop a run that ES has already
+admitted. ES cancels a run only for the caller that submitted it. A run of another
+caller is stopped in Nomad, as in step 5 of
+`.runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md`. To go
+back to earlier rules, draft them as a new revision.
+
+**A lost or stolen key.** Draft a revision with the keys you want from now on: give
+`-owner-key` for each of them, and no `-rules`. Two different present keys sign it,
+each in its own role, and each key that is not in the present revision signs it in
+the role `new`:
+
+```bash
+es policy draft -previous policy-2.json \
+  -owner-key everyday:laptop:laptop.pub.pem \
+  -owner-key everyday:desk2:desk2.pub.pem \
+  -owner-key spare:safe:safe.pub.pem > policy-3.json
+es policy signing-input -policy policy-3.json -role everyday > policy-3.everyday
+es policy signing-input -policy policy-3.json -role spare > policy-3.spare
+es policy signing-input -policy policy-3.json -role new > policy-3.new
+```
+
+When a key was stolen, look at the installed revision as well: `es policy show
+-config <es.json>` prints it. Whoever had the key and could reach ES's host may have
+installed rules of their own.
+
+**Your record.** Keep the policy file and the signatures of every revision, and the
+fingerprints of the keys, off ES's host. The restore rule above needs them. The
+record also shows whether ES runs what you signed: compare the digest in ES's log
+with `sha256sum policy-<n>.json`.
 
 ### Folders that runs reach
 
@@ -2571,5 +2738,5 @@ For operator diagnostics in the current bounded slice:
   - substrate failure (Docker / Nomad / runtime availability)
   - execution failure after successful submit
   - invalid input
-  - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted`)
+  - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted` and `owner_policy_refused`)
 - the compact troubleshooting matrix for those classes now lives in `.runbooks/system/Governed Execution ES System Bring-Up.md`; it maps each surfaced category to the authoritative check, the most relevant service logs, when retained staging is actually useful, and the next operator action

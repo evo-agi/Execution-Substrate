@@ -49,8 +49,8 @@ func TestSubmitOutOfTimeKeepsTheRefusalOfTheStepItCutOff(t *testing.T) {
 			client: func(f *trustRecheckFixture) *http.Client { return f.service.arsClient.client },
 		},
 		{
-			name: "ARS, the payload for the admission policy", status: http.StatusForbidden, // set below
-			code: codeAdmissionPolicyInputUnavailable, message: admissionPolicyInputUnavailableMessage,
+			name: "ARS, the payload", status: http.StatusServiceUnavailable, // set below
+			code: codePayloadUnavailable, message: "artifact payload read failed",
 			client: func(f *trustRecheckFixture) *http.Client { return f.service.arsClient.client },
 		},
 		{
@@ -65,9 +65,7 @@ func TestSubmitOutOfTimeKeepsTheRefusalOfTheStepItCutOff(t *testing.T) {
 			switch step.name {
 			case "ARS":
 				path = "/v1/artifacts/" + f.artifact.discovery.Artifact.ArtifactDigest + "/discovery"
-			case "ARS, the payload for the admission policy":
-				// The fixture's own policy reads no payload. This is ES's default one.
-				f.service.admissionPolicyEvaluator = nil
+			case "ARS, the payload":
 				path = "/v1/blobs/" + f.artifact.discovery.Payload.Digest + ":bytes"
 			}
 			ctx, end := context.WithCancelCause(testCallerContext())

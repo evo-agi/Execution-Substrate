@@ -474,14 +474,14 @@ Purpose:
 - Re-derive policy ownership across EGS and the other services.
 - Decide what belongs to trust publication, what belongs to authorization, and what belongs nowhere in the long-term architecture.
 - Reassess the remaining policy/trust ownership seams.
-- Give ES an admission policy the owner sets: rules in Cedar that the owner signs and ES evaluates itself, and an ES-owned record of its admission decisions. Only the record is implemented; its conditions, and what stays excluded, are in the Workstream D decision record.
+- Give ES an admission policy the owner sets: rules in Cedar that the owner signs and ES evaluates itself, and an ES-owned record of its admission decisions. Both are implemented (`.docs/execution_lifecycle/contracts.md`, sections 5D and 5C); the conditions, and what stays excluded, are in the Workstream D decision record.
 
 Target files and packages:
 
 - `egs/api/`
 - `egs/contract/`
 - `egs/sign/`
-- `es/admission/`, for ES's own admission policy
+- `es/ownerpolicy/`, `es/controlstate/` and `es/admission/`, for ES's own admission policy
 
 Success condition:
 

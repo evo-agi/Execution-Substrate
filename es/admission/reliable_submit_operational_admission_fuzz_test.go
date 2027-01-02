@@ -177,7 +177,7 @@ func composeRetainedOriginal(t *testing.T) composedOriginal {
 		if err != nil {
 			t.Fatal(err)
 		}
-		original, err := f.service.composeOperationalOriginal(context.Background(), request, f.domain.keys, f.domain.realm)
+		original, err := f.service.composeOperationalOriginal(deliveredBy(context.Background(), f.domain), request, f.domain.keys, f.domain.realm)
 		if err != nil {
 			t.Fatal(err)
 		}

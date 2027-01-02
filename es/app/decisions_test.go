@@ -31,7 +31,7 @@ func digestOf(content []byte) string {
 
 // A running ES records what it answers to every :prepare and :submit of a
 // caller it serves, and to nothing else: whole requests over mTLS, then the
-// record as `es state decisions` prints it once ES has stopped.
+// record as `es decisions export` prints it once ES has stopped.
 func TestARunningESRecordsItsAnswersToPrepareAndSubmit(t *testing.T) {
 	stack := startStack(t, stackOptions{})
 	// The digest is of the bytes as sent, white space around the JSON too.
@@ -121,13 +121,13 @@ func TestARunningESRecordsItsAnswersToPrepareAndSubmit(t *testing.T) {
 			t.Fatalf("%.30s: %+v, %v; want %d", header, response, err, status)
 		}
 	}
-	if _, err := esapp.PrintDecisions(context.Background(), stack.esConfig, 0, io.Discard); !errors.Is(err, controlstate.ErrHeld) || !strings.HasSuffix(err.Error(), ": stop ES first") {
+	if _, err := esapp.ExportDecisions(context.Background(), stack.esConfig, 0, io.Discard); !errors.Is(err, controlstate.ErrHeld) || !strings.HasSuffix(err.Error(), ": stop ES first") {
 		t.Fatalf("the record was read while ES runs: %v", err)
 	}
 	stack.shutdownAll(t)
 
 	var printed bytes.Buffer
-	line, err := esapp.PrintDecisions(context.Background(), stack.esConfig, 0, &printed)
+	line, err := esapp.ExportDecisions(context.Background(), stack.esConfig, 0, &printed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +145,12 @@ func TestARunningESRecordsItsAnswersToPrepareAndSubmit(t *testing.T) {
 		}
 		// What the entry says about the artifact and the trust is checked in
 		// es/admission, against fixtures that fix each value.
+		if got.Outcome == "admit" {
+			if want := (&controlstate.DecisionPolicy{Revision: 1, Digest: digestOf(installedOwnerPolicy(t, stack.esConfig.State.Dir)), Permits: []controlstate.DecisionPermit{{Effect: "run", Rules: []string{"everything"}}}}); !reflect.DeepEqual(got.Policy, want) {
+				t.Errorf("entry %d names the owner policy %+v, want %+v", i+1, got.Policy, want)
+			}
+			got.Policy = nil
+		}
 		if (got.Trust != nil) != (got.Artifact != nil) || (got.Artifact != nil) != (got.Outcome == "admit" || got.Stage == "artifact") {
 			t.Errorf("entry %d: %s", i+1, text)
 		}
@@ -161,28 +167,47 @@ func TestARunningESRecordsItsAnswersToPrepareAndSubmit(t *testing.T) {
 	}
 }
 
-// A command of `es state` runs until it is done. es state restore reads the
-// whole record twice, which takes minutes for a full one on a slow disk: with a
-// limit of one minute it failed, each time that the file was not in memory.
-func TestNoStateCommandHasATimeLimit(t *testing.T) {
-	file, err := parser.ParseFile(token.NewFileSet(), "state.go", nil, parser.SkipObjectResolution)
+// installedOwnerPolicy is the policy document of the newest revision in dir.
+func installedOwnerPolicy(t *testing.T, dir string) []byte {
+	t.Helper()
+	database, err := controlstate.Open(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer database.Close()
+	chain, err := controlstate.OwnerPolicyChain(context.Background(), database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, document, _ := chain.Current()
+	return document
+}
+
+// A command of `es state`, `es decisions` or `es policy` runs until it is done.
+// Each but init reads the whole record, es state mark-restored twice, which
+// takes minutes for a full one on a slow disk: with a limit of one minute
+// mark-restored failed, each time that the file was not in memory.
+func TestNoCommandHasATimeLimit(t *testing.T) {
 	background := 0
-	ast.Inspect(file, func(node ast.Node) bool {
-		if selector, ok := node.(*ast.SelectorExpr); ok {
-			switch name := selector.Sel.Name; {
-			case strings.HasPrefix(name, "WithTimeout"), strings.HasPrefix(name, "WithDeadline"), name == "AfterFunc", name == "NewTimer":
-				t.Errorf("state.go uses %s", name)
-			case name == "Background":
-				background++
-			}
+	for _, name := range []string{"commands.go", "decisions.go", "policy.go", "state.go"} {
+		file, err := parser.ParseFile(token.NewFileSet(), name, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return true
-	})
+		ast.Inspect(file, func(node ast.Node) bool {
+			if selector, ok := node.(*ast.SelectorExpr); ok {
+				switch used := selector.Sel.Name; {
+				case strings.HasPrefix(used, "WithTimeout"), strings.HasPrefix(used, "WithDeadline"), used == "AfterFunc", used == "NewTimer":
+					t.Errorf("%s uses %s", name, used)
+				case used == "Background":
+					background++
+				}
+			}
+			return true
+		})
+	}
 	if background != 1 {
-		t.Errorf("control: state.go makes %d contexts, want the one that RunState hands each command", background)
+		t.Errorf("control: the commands make %d contexts, want the one that runCommand hands each command", background)
 	}
 }
 
@@ -210,9 +235,9 @@ func decisionStateDir(t *testing.T, count int) (configPath string, entries []con
 	return configPath, entries
 }
 
-func runState(args ...string) (int, string, string) {
+func runDecisions(args ...string) (int, string, string) {
 	var stdout, stderr bytes.Buffer
-	code := esapp.RunState(args, &stdout, &stderr)
+	code := esapp.RunDecisions(args, &stdout, &stderr)
 	return code, stdout.String(), stderr.String()
 }
 
@@ -225,36 +250,36 @@ func entryLines(entries []controlstate.StoredDecision) string {
 	return lines.String()
 }
 
-// `es state decisions` prints the entries as stored on stdout, so that
+// `es decisions export` prints the entries as stored on stdout, so that
 // sha256sum of a line gives the hash the next entry names, and what it says
 // about the record on stderr.
-func TestRunStatePrintsTheRecord(t *testing.T) {
+func TestDecisionsExportPrintsTheRecord(t *testing.T) {
 	configPath, entries := decisionStateDir(t, 3)
 	newest := controlstate.DigestText(entries[2].Hash)
 	for after, first := range map[string]int{"": 0, "0": 0, "1": 1, "2": 2, "3": 3} {
-		args := []string{"decisions", "-config", configPath}
+		args := []string{"export", "-config", configPath}
 		if after != "" {
 			args = append(args, "-after", after)
 		}
-		code, stdout, stderr := runState(args...)
+		code, stdout, stderr := runDecisions(args...)
 		if code != 0 || stdout != entryLines(entries[first:]) {
 			t.Fatalf("-after %q: exit %d, stdout %q, stderr %q", after, code, stdout, stderr)
 		}
-		want := fmt.Sprintf("es state decisions: installation %s, epoch 1: the record has entries 1 to 3 and each names the one before it; printed %d; entry 3 has the hash %s\n", installationIn(t, entries[0]), 3-first, newest)
+		want := fmt.Sprintf("es decisions export: installation %s, epoch 1: the record has entries 1 to 3 and each names the one before it; printed %d; entry 3 has the hash %s\n", installationIn(t, entries[0]), 3-first, newest)
 		if stderr != want {
 			t.Fatalf("-after %q: stderr %q, want %q", after, stderr, want)
 		}
 	}
 	// An entry that was read once and is gone is an error, not an empty list.
 	for _, after := range []string{"4", "10"} {
-		want := fmt.Sprintf("es state decisions: the record ends at entry 3, before entry %s: if you have read entry %s of installation %s, entries were taken away since\n", after, after, installationIn(t, entries[0]))
-		if code, stdout, stderr := runState("decisions", "-config", configPath, "-after", after); code != 1 || stdout != "" || stderr != want {
+		want := fmt.Sprintf("es decisions export: the record ends at entry 3, before entry %s: if you have read entry %s of installation %s, entries were taken away since\n", after, after, installationIn(t, entries[0]))
+		if code, stdout, stderr := runDecisions("export", "-config", configPath, "-after", after); code != 1 || stdout != "" || stderr != want {
 			t.Fatalf("-after %s: exit %d, stdout %q, stderr %q", after, code, stdout, stderr)
 		}
 	}
 
 	empty, _ := decisionStateDir(t, 0)
-	if code, stdout, stderr := runState("decisions", "-config", empty); code != 0 || stdout != "" || !regexp.MustCompile(`^es state decisions: installation [0-9a-f]{16}, epoch 1: the record has no entry\n$`).MatchString(stderr) {
+	if code, stdout, stderr := runDecisions("export", "-config", empty); code != 0 || stdout != "" || !regexp.MustCompile(`^es decisions export: installation [0-9a-f]{16}, epoch 1: the record has no entry\n$`).MatchString(stderr) {
 		t.Fatalf("an empty record: exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 }
@@ -277,17 +302,17 @@ type fullDisk struct{}
 func (fullDisk) Write([]byte) (int, error) { return 0, fmt.Errorf("no space left") }
 
 // Entries that did not reach their file are not reported as printed.
-func TestRunStateSaysWhenTheEntriesCouldNotBeWritten(t *testing.T) {
+func TestDecisionsExportSaysWhenTheEntriesCouldNotBeWritten(t *testing.T) {
 	configPath, _ := decisionStateDir(t, 1)
 	var stderr bytes.Buffer
-	if code := esapp.RunState([]string{"decisions", "-config", configPath}, fullDisk{}, &stderr); code != 1 || stderr.String() != "es state decisions: write the entries: no space left\n" {
+	if code := esapp.RunDecisions([]string{"export", "-config", configPath}, fullDisk{}, &stderr); code != 1 || stderr.String() != "es decisions export: write the entries: no space left\n" {
 		t.Fatalf("exit %d, stderr %q", code, stderr.String())
 	}
 }
 
-// `es state trim-decisions` removes the oldest entries up to the one whose
+// `es decisions trim` removes the oldest entries up to the one whose
 // number and hash it is given, and only then.
-func TestRunStateTrimsTheRecordUpToAnEntryItIsShown(t *testing.T) {
+func TestDecisionsTrimRemovesTheEntriesUpToTheOneItIsShown(t *testing.T) {
 	configPath, entries := decisionStateDir(t, 4)
 	hash := func(i int) string { return controlstate.DigestText(entries[i-1].Hash) }
 	for _, refused := range []struct {
@@ -304,19 +329,19 @@ func TestRunStateTrimsTheRecordUpToAnEntryItIsShown(t *testing.T) {
 		{"2", "", 2, `-hash: "" is not a digest written as sha256: and 64 lowercase hexadecimal digits`},
 		{"2", strings.TrimPrefix(hash(2), "sha256:"), 2, fmt.Sprintf("-hash: %q is not a digest written as sha256: and 64 lowercase hexadecimal digits", strings.TrimPrefix(hash(2), "sha256:"))},
 	} {
-		code, stdout, stderr := runState("trim-decisions", "-config", configPath, "-through", refused.through, "-hash", refused.hash)
-		if code != refused.code || stdout != "" || stderr != "es state trim-decisions: "+refused.says+"\n" {
+		code, stdout, stderr := runDecisions("trim", "-config", configPath, "-through", refused.through, "-hash", refused.hash)
+		if code != refused.code || stdout != "" || stderr != "es decisions trim: "+refused.says+"\n" {
 			t.Fatalf("-through %q -hash %q: exit %d, stdout %q, stderr %q, want %d %q", refused.through, refused.hash, code, stdout, stderr, refused.code, refused.says)
 		}
 	}
-	if code, stdout, _ := runState("decisions", "-config", configPath); code != 0 || stdout != entryLines(entries) {
+	if code, stdout, _ := runDecisions("export", "-config", configPath); code != 0 || stdout != entryLines(entries) {
 		t.Fatalf("a refused trim changed the record: exit %d\n%s", code, stdout)
 	}
-	code, stdout, stderr := runState("trim-decisions", "-config", configPath, "-through", "2", "-hash", hash(2))
-	if code != 0 || stderr != "" || stdout != "es state trim-decisions: removed entries 1 to 2; the record has entries 3 to 4 and room for 999998 more\n" {
+	code, stdout, stderr := runDecisions("trim", "-config", configPath, "-through", "2", "-hash", hash(2))
+	if code != 0 || stderr != "" || stdout != "es decisions trim: removed entries 1 to 2; the record has entries 3 to 4 and room for 999998 more\n" {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
-	code, stdout, stderr = runState("decisions", "-config", configPath, "-after", "1")
+	code, stdout, stderr = runDecisions("export", "-config", configPath, "-after", "1")
 	if code != 0 || stdout != entryLines(entries[2:]) || !strings.Contains(stderr, "the record has entries 3 to 4 ") {
 		t.Fatalf("after the trim: exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
@@ -330,7 +355,7 @@ func TestATrimNamesNoNegativeRoom(t *testing.T) {
 		controlstate.MaxDecisions + 1: "0",
 		controlstate.MaxDecisions + 5: "0",
 	} {
-		want := fmt.Sprintf("es state trim-decisions: removed entries 1 to 1; the record has entries 2 to %d and room for %s more", last, room)
+		want := fmt.Sprintf("es decisions trim: removed entries 1 to 1; the record has entries 2 to %d and room for %s more", last, room)
 		if got := esapp.TrimmedMessage(1, 1, controlstate.DecisionRange{First: 2, Last: last}); got != want {
 			t.Errorf("got  %s\nwant %s", got, want)
 		}
@@ -341,8 +366,8 @@ func TestTheRecordCommandsNeedAnInstallationDatabase(t *testing.T) {
 	ctx := context.Background()
 	_, dir := exampleConfigWithStateDir(t)
 	for name, run := range map[string]func(esconfig.Config) error{
-		"decisions": func(cfg esconfig.Config) error { _, err := esapp.PrintDecisions(ctx, cfg, 0, io.Discard); return err },
-		"trim":      func(cfg esconfig.Config) error { _, err := esapp.TrimDecisions(ctx, cfg, 1, [32]byte{}); return err },
+		"export": func(cfg esconfig.Config) error { _, err := esapp.ExportDecisions(ctx, cfg, 0, io.Discard); return err },
+		"trim":   func(cfg esconfig.Config) error { _, err := esapp.TrimDecisions(ctx, cfg, 1, [32]byte{}); return err },
 	} {
 		if err := run(esconfig.Config{AdmissionPolicy: nil}); err == nil || err.Error() != "state.dir is not set in the config: set it to the folder of ES's installation database" {
 			t.Errorf("%s without state.dir: %v", name, err)
@@ -366,34 +391,38 @@ func TestTheRecordCommandsSayToStopES(t *testing.T) {
 	}
 	defer running.Close()
 	for _, args := range [][]string{
-		{"decisions", "-config", configPath},
-		{"trim-decisions", "-config", configPath, "-through", "1", "-hash", controlstate.DigestText(entries[0].Hash)},
+		{"export", "-config", configPath},
+		{"trim", "-config", configPath, "-through", "1", "-hash", controlstate.DigestText(entries[0].Hash)},
 	} {
-		code, stdout, stderr := runState(args...)
-		if code != 1 || stdout != "" || !strings.HasPrefix(stderr, "es state "+args[0]+": open the installation database in "+cfg.State.Dir+": ") || !strings.HasSuffix(stderr, ": stop ES first\n") {
-			t.Errorf("es state %s beside a running ES: exit %d, stdout %q, stderr %q", args[0], code, stdout, stderr)
+		code, stdout, stderr := runDecisions(args...)
+		if code != 1 || stdout != "" || !strings.HasPrefix(stderr, "es decisions "+args[0]+": open the installation database in "+cfg.State.Dir+": ") || !strings.HasSuffix(stderr, ": stop ES first\n") {
+			t.Errorf("es decisions %s beside a running ES: exit %d, stdout %q, stderr %q", args[0], code, stdout, stderr)
 		}
 	}
 }
 
+const decisionsUsage = "usage: es decisions export -config <es.json> [-after <n>]\n" +
+	"       es decisions trim -config <es.json> -through <n> -hash <sha256:...>\n"
+
 // A command takes only its own flags, and says what is wrong with a value.
-func TestRunStateTakesOnlyEachCommandsFlags(t *testing.T) {
+func TestDecisionsTakesOnlyEachCommandsFlags(t *testing.T) {
 	for _, test := range []struct {
 		args []string
 		says string
 	}{
-		{[]string{"decisions", "-trust-floor", "1"}, "flag provided but not defined: -trust-floor\n"},
-		{[]string{"trim-decisions", "-after", "1"}, "flag provided but not defined: -after\n"},
-		{[]string{"init", "-after", "1"}, "flag provided but not defined: -after\n"},
-		{[]string{"decisions", "-after", "-1"}, "es state decisions: -after \"-1\" is not the number of an entry: give a whole number from 0\n"},
-		{[]string{"decisions", "-after", "+1"}, "es state decisions: -after \"+1\" is not the number of an entry: give a whole number from 0\n"},
-		{[]string{"decisions", "extra"}, "usage: es state init|restore "},
+		{[]string{"export", "-hash", "1"}, "flag provided but not defined: -hash\n"},
+		{[]string{"trim", "-after", "1"}, "flag provided but not defined: -after\n"},
+		{[]string{"export", "-after", "-1"}, "es decisions export: -after \"-1\" is not the number of an entry: give a whole number from 0\n"},
+		{[]string{"export", "-after", "+1"}, "es decisions export: -after \"+1\" is not the number of an entry: give a whole number from 0\n"},
+		{[]string{"export", "extra"}, decisionsUsage},
+		{[]string{"init"}, decisionsUsage},
+		{nil, decisionsUsage},
 	} {
-		if code, stdout, stderr := runState(test.args...); code != 2 || stdout != "" || !strings.HasPrefix(stderr, test.says) {
-			t.Errorf("es state %q: exit %d, stdout %q, stderr %q, want %q", test.args, code, stdout, stderr, test.says)
+		if code, stdout, stderr := runDecisions(test.args...); code != 2 || stdout != "" || !strings.HasPrefix(stderr, test.says) {
+			t.Errorf("es decisions %q: exit %d, stdout %q, stderr %q, want %q", test.args, code, stdout, stderr, test.says)
 		}
 	}
-	if code, stdout, stderr := runState("decisions"); code != 1 || stdout != "" || !strings.HasPrefix(stderr, "es state decisions: load config: ") {
-		t.Errorf("es state decisions without a config: exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	if code, stdout, stderr := runDecisions("export"); code != 1 || stdout != "" || !strings.HasPrefix(stderr, "es decisions export: load config: ") {
+		t.Errorf("es decisions export without a config: exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 }

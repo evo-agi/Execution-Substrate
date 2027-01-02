@@ -16,8 +16,8 @@ import (
 // identity away, and then these sentences have to go in the same change.
 func TestPagesSayARunGetsTheSharedIdentityExactlyWhileItDoes(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
-	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	payload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, payload)
 	service, _, _ := newAdmissionTestService(t, fixture)

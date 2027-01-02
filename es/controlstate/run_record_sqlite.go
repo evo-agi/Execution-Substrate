@@ -9,7 +9,7 @@ import (
 	"unicode/utf8"
 )
 
-// runRecordSchema is the run records, which format 3 adds. A run has one row,
+// runRecordSchema is the run records, which runRecordFormat adds. A run has one row,
 // made before ES stages or sends anything for it. Triggers keep it: they refuse
 // a DELETE, a second row of a run, and every change but the one of a handoff
 // that is not confirmed.
@@ -168,6 +168,9 @@ func (s *sqliteStore) SetHandoff(ctx context.Context, runID string, handoff RunH
 	at := s.now().UnixMilli()
 	changed := false
 	err = s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if err := requireNewestFormat(ctx, tx); err != nil {
+			return err
+		}
 		var stored any
 		err := tx.QueryRowContext(ctx, loadHandoffSQL, runID).Scan(&stored)
 		if errors.Is(err, sql.ErrNoRows) {

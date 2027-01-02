@@ -56,7 +56,7 @@ func TestRetainedOriginalSealedOverTheRecordItselfIsDenied(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.confirm()
-	if reason := f.service.qualifyOperationalRetained(context.Background(), original, f.domain.realm); reason != reliablesubmit.OperationalReasonNone {
+	if reason := f.service.qualifyOperationalRetained(deliveredBy(context.Background(), f.domain), original, f.domain.realm); reason != reliablesubmit.OperationalReasonNone {
 		t.Fatalf("control: reason %d", reason)
 	}
 	var record evidence.ArtifactEvidence
@@ -68,7 +68,7 @@ func TestRetainedOriginalSealedOverTheRecordItselfIsDenied(t *testing.T) {
 		t.Fatal(err)
 	}
 	original.resolved.provenanceRecord = string(encoded)
-	if reason := f.service.qualifyOperationalRetained(context.Background(), original, f.domain.realm); reason != reliablesubmit.OperationalDenied {
+	if reason := f.service.qualifyOperationalRetained(deliveredBy(context.Background(), f.domain), original, f.domain.realm); reason != reliablesubmit.OperationalDenied {
 		t.Fatalf("a retained record sealed over the record itself: reason %d, want OperationalDenied", reason)
 	}
 }

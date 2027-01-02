@@ -22,6 +22,8 @@ import (
 
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
+
+	"execution-substrate/es/controlstate/controlstatetest"
 )
 
 // admitted is the admit of a :submit as run id.
@@ -147,7 +149,7 @@ func (c recordConformance) run(t *testing.T) {
 			if got.Hash != sha256.Sum256(got.Entry) {
 				t.Fatalf("entry %d has the hash %x", i+1, got.Hash)
 			}
-			start := fmt.Sprintf(`{"schema":{"name":"execution-substrate.admission-decision","version":"v1"},"sequence":%d,"previous":"sha256:%x","installation":{"id":"%x","epoch":1},"time":"`,
+			start := fmt.Sprintf(`{"schema":{"name":"execution-substrate.admission-decision","version":"v2"},"sequence":%d,"previous":"sha256:%x","installation":{"id":"%x","epoch":1},"time":"`,
 				i+1, previous, installation.ID)
 			if !strings.HasPrefix(string(got.Entry), start) {
 				t.Fatalf("entry %d is %s, want it to start with %s", i+1, got.Entry, start)
@@ -257,13 +259,14 @@ func (c recordConformance) run(t *testing.T) {
 		for name, trim := range map[string]struct {
 			through int64
 			hash    [32]byte
+			want    string
 		}{
-			"another entry's hash": {3, entries[1].Hash},
-			"an entry never made":  {9, entries[2].Hash},
-			"no entry":             {0, [32]byte{}},
-			"the newest entry":     {5, entries[4].Hash},
+			"another entry's hash": {3, entries[1].Hash, "entry 3 has the hash " + DigestText(entries[2].Hash)},
+			"an entry never made":  {9, entries[2].Hash, "no entry 9"},
+			"no entry":             {0, [32]byte{}, "no entry 0"},
+			"the newest entry":     {5, entries[4].Hash, "entry 5 is the newest"},
 		} {
-			if _, err := record.TrimDecisions(ctx, trim.through, trim.hash); !errors.Is(err, ErrNotInRecord) {
+			if _, err := record.TrimDecisions(ctx, trim.through, trim.hash); !errors.Is(err, ErrNotInRecord) || !strings.Contains(err.Error(), trim.want) {
 				t.Fatalf("%s: %v", name, err)
 			}
 		}
@@ -417,14 +420,16 @@ func TestAnEntryIsWrittenInTheDocumentedFormat(t *testing.T) {
 		RuntimeProfile: "default-static-script/v1",
 		Limits:         &DecisionLimits{CPUMHz: 500, MemoryMB: 256, TimeoutSeconds: 60},
 		EgressLane:     "unrestricted",
-		Trust:          &DecisionTrust{Sequence: 12, ListsDigest: digest("6")},
-		Config:         &DecisionConfig{Digest: digest("7")},
-		Release:        &DecisionRelease{Revision: strings.Repeat("8", 40), Executable: digest("9")},
+		Policy: &DecisionPolicy{Revision: 3, Digest: digest("a"), Permits: []DecisionPermit{
+			{Effect: "run", Rules: []string{"r1", "r2"}, MoreRules: 4}, {Effect: "mount", Mount: digest("4"), Rules: []string{"r3"}}}},
+		Trust:   &DecisionTrust{Sequence: 12, ListsDigest: digest("6")},
+		Config:  &DecisionConfig{Digest: digest("7")},
+		Release: &DecisionRelease{Revision: strings.Repeat("8", 40), Executable: digest("9")},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"schema":{"name":"execution-substrate.admission-decision","version":"v1"},"sequence":7,` +
+	want := `{"schema":{"name":"execution-substrate.admission-decision","version":"v2"},"sequence":7,` +
 		`"previous":"sha256:01` + strings.Repeat("0", 60) + `02",` +
 		`"installation":{"id":"ab` + strings.Repeat("0", 60) + `cd","epoch":2},"time":"2026-12-24T15:04:05.006Z",` +
 		`"salt":"a0` + strings.Repeat("0", 28) + `0b",` +
@@ -438,7 +443,9 @@ func TestAnEntryIsWrittenInTheDocumentedFormat(t *testing.T) {
 		`"publisher":"spiffe://example.org/publisher","signer_key_id":"ags-key-1","network_access":true,"target_path":"/execution/mounts/a"},` +
 		`{"digest":"` + digest("a") + `","target_path":"/execution/mounts/\u003cb\u003e"}],` +
 		`"runtime_profile":"default-static-script/v1","limits":{"cpu_mhz":500,"memory_mb":256,"timeout_seconds":60},` +
-		`"egress_lane":"unrestricted","trust":{"sequence":12,"lists_digest":"` + digest("6") + `"},` +
+		`"egress_lane":"unrestricted",` +
+		`"policy":{"revision":3,"digest":"` + digest("a") + `","permits":[{"effect":"run","rules":["r1","r2"],"more_rules":4},` +
+		`{"effect":"mount","mount":"` + digest("4") + `","rules":["r3"]}]},"trust":{"sequence":12,"lists_digest":"` + digest("6") + `"},` +
 		`"config":{"digest":"` + digest("7") + `"},"release":{"revision":"` + strings.Repeat("8", 40) + `","executable":"` + digest("9") + `"}}`
 	if string(full) != want {
 		t.Fatalf("the entry is\n%s\nwant\n%s", full, want)
@@ -447,7 +454,7 @@ func TestAnEntryIsWrittenInTheDocumentedFormat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want = `{"schema":{"name":"execution-substrate.admission-decision","version":"v1"},"sequence":1,` +
+	want = `{"schema":{"name":"execution-substrate.admission-decision","version":"v2"},"sequence":1,` +
 		`"previous":"sha256:` + strings.Repeat("0", 64) + `",` +
 		`"installation":{"id":"ab` + strings.Repeat("0", 60) + `cd","epoch":2},"time":"2026-12-24T15:04:05.006Z",` +
 		`"salt":"a0` + strings.Repeat("0", 28) + `0b",` +
@@ -575,7 +582,9 @@ func TestOpenRefusesARecordWhoseChainIsBroken(t *testing.T) {
 		{"a first entry that names one before it", 1, replaced("sha256:0", "sha256:1"), "entry 1 of the record of admission decisions names an entry before the first"},
 		{"an entry that names a digest in capitals", 3, func(entry string) string { return strings.Replace(entry, "sha256:", "SHA256:", 1) }, "entry 3 of the record of admission decisions names no entry before it"},
 		{"an entry with another sequence", 3, replaced(`"sequence":3`, `"sequence":4`), "entry 3 of the record of admission decisions does not begin as one"},
-		{"an entry of another schema", 3, replaced(`"version":"v1"`, `"version":"v2"`), "entry 3 of the record of admission decisions does not begin as one"},
+		// Databases of formats 2 and 3 took entries of the version before.
+		{"control: an entry of version v1", 3, replaced(`"version":"v2"`, `"version":"v1"`), ""},
+		{"an entry of a later version", 3, replaced(`"version":"v2"`, `"version":"v3"`), "entry 3 of the record of admission decisions does not begin as one"},
 		{"an entry cut short", 3, func(entry string) string { return entry[:120] }, "entry 3 of the record of admission decisions does not begin as one"},
 		{"an entry cut right after the digest it names", 3, func(entry string) string {
 			return entry[:strings.Index(entry, "sha256:")+len("sha256:")+64]
@@ -594,7 +603,7 @@ func TestOpenRefusesARecordWhoseChainIsBroken(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			dir := newFolder(t)
 			initAt(t, dir, 0)
-			if _, _, _, err := Restore(ctx, dir, 0); err != nil {
+			if _, _, _, err := Restore(ctx, dir, 0, 0, [32]byte{}); err != nil {
 				t.Fatal(err)
 			}
 			store := openAt(t, dir)
@@ -644,7 +653,7 @@ func TestARestoreKeepsTheRecordAndLaterEntriesNameTheNewEpoch(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := Restore(context.Background(), dir, 0); err != nil {
+	if _, _, _, err := Restore(context.Background(), dir, 0, 0, [32]byte{}); err != nil {
 		t.Fatal(err)
 	}
 	store = openAt(t, dir)
@@ -658,7 +667,7 @@ func TestARestoreKeepsTheRecordAndLaterEntriesNameTheNewEpoch(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 8 {
-		if _, _, _, err := Restore(context.Background(), dir, 0); err != nil {
+		if _, _, _, err := Restore(context.Background(), dir, 0, 0, [32]byte{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1003,22 +1012,33 @@ func (f *failures) step(step string) {
 	}
 }
 
-// failingStore opens the record in a fresh folder over a driver that fails as
-// the failures say.
+// failingStore opens a new database in a fresh folder over a driver that fails
+// as the failures say.
 func failingStore(t *testing.T) (*sqliteStore, *failures) {
 	t.Helper()
-	ctx := context.Background()
 	dir := newFolder(t)
 	initAt(t, dir, 0)
+	return failingStoreAt(t, dir)
+}
+
+// failingStoreAt opens the database in dir over such a driver.
+func failingStoreAt(t *testing.T, dir string) (*sqliteStore, *failures) {
+	t.Helper()
+	ctx := context.Background()
 	fail := &failures{}
 	db := sql.OpenDB(failingDriver{filepath.Join(dir, FileName), fail})
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := &sqliteStore{dir: dir, db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
+	path := filepath.Join(dir, FileName)
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &sqliteStore{dir: dir, file: databaseFile{path, info}, db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
 	t.Cleanup(func() { _ = store.Close() })
-	if err := store.verify(ctx, schemaVersion, schema); err != nil {
+	if err := store.verify(ctx); err != nil {
 		t.Fatal(err)
 	}
 	return store, fail
@@ -1501,34 +1521,23 @@ func TestTheDatabaseFileAloneHoldsEveryStoredEntry(t *testing.T) {
 // admission decisions: the installation at epoch 3 and the trust floor at 41.
 func formatOne(t *testing.T) string {
 	t.Helper()
-	// Format 1 is what installed databases hold, so its definition is fixed.
+	requireSchemaKept(t, 1, formatOneSHA256)
+	dir := newFolder(t)
+	controlstatetest.Write(t, filepath.Join(dir, FileName), 1)
+	return dir
+}
+
+// requireSchemaKept refuses a change of an earlier format: installed databases
+// hold it, so its definition is fixed.
+func requireSchemaKept(t *testing.T, format int64, want string) {
+	t.Helper()
 	var text strings.Builder
-	for _, object := range floorSchema {
+	for _, object := range schemaOf(format) {
 		fmt.Fprintf(&text, "%s %s %s\n", object.kind, object.name, object.sql)
 	}
-	if got := sha256.Sum256([]byte(text.String())); hex.EncodeToString(got[:]) != formatOneSHA256 {
-		t.Fatalf("the schema of format 1 changed (%x): databases that hold it would no longer open", got)
+	if got := sha256.Sum256([]byte(text.String())); hex.EncodeToString(got[:]) != want {
+		t.Fatalf("the schema of format %d changed (%x): databases that hold it would no longer open", format, got)
 	}
-	dir := newFolder(t)
-	file, err := os.OpenFile(filepath.Join(dir, FileName), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
-	for _, object := range floorSchema {
-		if err := rawExec(t, dir, object.sql); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := rawExec(t, dir, fmt.Sprintf(`INSERT INTO es_installation (singleton, installation_id, epoch) VALUES (1, x'%s', 3);
-INSERT INTO es_floor (name, value, digest, revision, epoch) VALUES ('egs_trust_sequence', 0, NULL, 1, 3);
-UPDATE es_floor SET value = 41, digest = x'%s', revision = 2;
-PRAGMA application_id = %d; PRAGMA user_version = 1`, strings.Repeat("5a", 32), strings.Repeat("c3", 32), applicationID)); err != nil {
-		t.Fatal(err)
-	}
-	return dir
 }
 
 const formatOneSHA256 = "7dc2f452f51e464ba6dd3dc380d6d07033b02cd7671bd619cf7fedd79e47e64d"
@@ -1537,49 +1546,15 @@ func requireFormatOneKept(t *testing.T, store Database) {
 	t.Helper()
 	installation, err := store.Installation(context.Background())
 	if err != nil || installation.ID != [32]byte([]byte(strings.Repeat("\x5a", 32))) || installation.Epoch != 3 {
-		t.Fatalf("the upgraded database holds %+v (%v)", installation, err)
+		t.Fatalf("the database holds %+v (%v)", installation, err)
 	}
 	if floor := floorOf(t, store); floor != (Floor{Value: 41, Digest: [32]byte([]byte(strings.Repeat("\xc3", 32))), DigestKnown: true, Revision: 2, Epoch: 3}) {
-		t.Fatalf("the upgraded database holds the floor %+v", floor)
+		t.Fatalf("the database holds the floor %+v", floor)
 	}
-}
-
-// Open brings a database of format 1 to format 3 and changes nothing it held.
-func TestOpenUpgradesADatabaseOfFormatOne(t *testing.T) {
-	ctx := context.Background()
-	dir := formatOne(t)
-	store := openAt(t, dir).(*sqliteStore)
-	requireFormatOneKept(t, store)
-	if held, err := store.DecisionRange(ctx); err != nil || held != (DecisionRange{}) {
-		t.Fatalf("the upgraded record: %+v %v", held, err)
-	}
-	appendTo(t, store, refused("first"))
-	// An ES that reads format 1 only judges the database like this.
-	if err := store.verify(ctx, 1, floorSchema); !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "format 3") {
-		t.Fatalf("an older ES would answer %v", err)
-	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
-	reopened := openAt(t, dir)
-	requireFormatOneKept(t, reopened)
-	if got := sequencesOf(decisionsOf(t, reopened, 0)); got != "1" {
-		t.Fatalf("a second open left the entries %q", got)
-	}
-}
-
-// Restore upgrades too: a copy to restore can be older than ES.
-func TestRestoreUpgradesADatabaseOfFormatOne(t *testing.T) {
-	dir := formatOne(t)
-	_, after, installation, err := Restore(context.Background(), dir, 50)
-	if err != nil || after != (Floor{Value: 50, Revision: 3, Epoch: 4}) || installation.Epoch != 4 {
-		t.Fatalf("restore of format 1: %+v %+v %v", after, installation, err)
-	}
-	appendTo(t, openAt(t, dir), refused("first"))
 }
 
 // A database of format 1 that breaks format 1's rules is refused and stays
-// as it was: an upgrade never repairs or hides damage.
+// as it was.
 func TestADamagedDatabaseOfFormatOneIsRefusedUnchanged(t *testing.T) {
 	for name, statement := range map[string]string{
 		"a dropped trigger":           `DROP TRIGGER es_floor_kept`,
@@ -1603,69 +1578,16 @@ func TestADamagedDatabaseOfFormatOneIsRefusedUnchanged(t *testing.T) {
 				}
 			}
 			if after, err := os.ReadFile(filepath.Join(dir, FileName)); err != nil || string(after) != string(before) {
-				t.Fatalf("a refused upgrade changed the database (%v)", err)
+				t.Fatalf("a refused open changed the database (%v)", err)
 			}
 		})
-	}
-}
-
-// An upgrade that finds no room leaves format 1 as it was, and says so.
-func TestAnUpgradeWithNoRoomLeavesFormatOne(t *testing.T) {
-	ctx := context.Background()
-	dir := formatOne(t)
-	path := filepath.Join(dir, FileName)
-	before, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	store, err := openSQLite(ctx, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// SQLite answers "database or disk is full" at this size.
-	if _, err := store.conn.ExecContext(ctx, "PRAGMA max_page_count = 1"); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.upgrade(ctx); err == nil || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrCommitUnknown) {
-		t.Fatalf("an upgrade with no room: %v", err)
-	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
-		t.Fatalf("an upgrade with no room changed the database (%v)", err)
-	}
-	requireFormatOneKept(t, openAt(t, dir))
-}
-
-// ES killed at a random moment of an upgrade leaves format 1 or format 3,
-// each whole: the next open finishes.
-func TestAnUpgradeKilledAtAnyMomentIsFinishedByTheNextOpen(t *testing.T) {
-	ctx := context.Background()
-	rng := rand.New(rand.NewSource(7002))
-	for round := range 20 {
-		dir := formatOne(t)
-		running := startChild(t, "upgrade", dir)
-		time.Sleep(time.Duration(rng.Intn(6_000)) * time.Microsecond)
-		_, lines := running.kill(t)
-		store, err := Open(ctx, dir)
-		if err != nil {
-			t.Fatalf("round %d: open after an interrupted upgrade: %v (child: %v)", round, err, lines)
-		}
-		requireFormatOneKept(t, store)
-		if stored := appendTo(t, store, refused("first")); stored.Sequence != 1 {
-			t.Fatalf("round %d: the first entry is %d", round, stored.Sequence)
-		}
-		if err := store.Close(); err != nil {
-			t.Fatal(err)
-		}
 	}
 }
 
 // A record that ES cannot read or write takes no entry, and says so: an error
 // that is passed over here would admit a request that nothing records, or
 // report a trim that removed nothing. Each case breaks one step on the open
-// database.
+// database. A trim also reads the database again, and is done only in a whole one.
 func TestARecordThatCannotBeReadOrWrittenTakesNoEntry(t *testing.T) {
 	ctx := context.Background()
 	const view = `ALTER TABLE es_decision RENAME TO kept; CREATE VIEW es_decision AS SELECT `
@@ -1675,14 +1597,14 @@ func TestARecordThatCannotBeReadOrWrittenTakesNoEntry(t *testing.T) {
 		// works names the calls that do not need the broken step.
 		works string
 	}{
-		{"no installation", `ALTER TABLE es_installation RENAME TO gone`, "range trim"},
+		{"no installation", `ALTER TABLE es_installation RENAME TO gone`, "range"},
 		{"no record", `ALTER TABLE es_decision RENAME TO gone`, ""},
 		{"a newest entry that cannot be read", view + `sequence, CASE sequence WHEN 3 THEN abs(-9223372036854775807 - 1) ELSE entry END AS entry FROM kept`, "range"},
 		{"a sequence that is not a number", view + `CASE sequence WHEN 3 THEN 'x' ELSE sequence END AS sequence, entry FROM kept`, ""},
 		{"a sequence that is not a number once entries were removed", `CREATE TABLE removed (x INTEGER); ` +
 			view + `CASE WHEN sequence = 3 AND EXISTS (SELECT 1 FROM removed) THEN 'x' ELSE sequence END AS sequence, entry FROM kept;
 CREATE TRIGGER removal INSTEAD OF DELETE ON es_decision BEGIN INSERT INTO removed VALUES (1); END`, "read range"},
-		{"an entry that cannot be added", `CREATE TRIGGER refused BEFORE INSERT ON es_decision BEGIN SELECT RAISE(ABORT, 'refused'); END`, "read range trim"},
+		{"an entry that cannot be added", `CREATE TRIGGER refused BEFORE INSERT ON es_decision BEGIN SELECT RAISE(ABORT, 'refused'); END`, "read range"},
 		{"entries that cannot be removed", `CREATE TRIGGER refused BEFORE DELETE ON es_decision BEGIN SELECT RAISE(ABORT, 'refused'); END`, "append read range"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

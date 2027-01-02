@@ -30,48 +30,10 @@ import (
 
 	"execution-substrate/es/admission/internal/admissionstate"
 	"execution-substrate/es/admission/internal/reliablesubmit"
+	"execution-substrate/es/ownerpolicy"
 	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/contracts/evidence/evidencetest"
 )
-
-func TestOperationalPolicyCopyAndEqualityRefuseUnnameableSets(t *testing.T) {
-	selected := selectedDestructiveShellCommandPolicy{}
-	configured := configuredStaticScriptLiteralDenyPolicy{
-		entries: []configuredStaticScriptLiteralDenyEntry{{id: "rule", literal: "literal"}},
-	}
-	emptyConfigured := configuredStaticScriptLiteralDenyPolicy{}
-	for name, set := range map[string]admissionPolicySet{
-		"no policy":                         {},
-		"duplicate selected policy":         {policies: []AdmissionPolicyEvaluator{selected, selected}},
-		"configured policy first":           {policies: []AdmissionPolicyEvaluator{configured, selected}},
-		"configured policy alone":           {policies: []AdmissionPolicyEvaluator{configured}},
-		"configured policy without entries": {policies: []AdmissionPolicyEvaluator{selected, emptyConfigured}},
-		"unsupported policy":                {policies: []AdmissionPolicyEvaluator{selected, &rejectAllPolicy{}}},
-		"nested policy set": {policies: []AdmissionPolicyEvaluator{selected,
-			admissionPolicySet{policies: []AdmissionPolicyEvaluator{selected}}}},
-		"two configured policies": {policies: []AdmissionPolicyEvaluator{selected, configured, configured}},
-		"three policies":          {policies: []AdmissionPolicyEvaluator{selected, configured, selected}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if copied, ok := copyOperationalPolicySet(set); ok {
-				t.Fatalf("copyOperationalPolicySet accepted %+v as %+v", set, copied)
-			}
-		})
-	}
-	if copied, ok := copyOperationalPolicySet(admissionPolicySet{policies: []AdmissionPolicyEvaluator{selected, configured}}); !ok ||
-		len(copied.policies) != 2 {
-		t.Fatal("valid selected and configured policy pair was not copied")
-	}
-	unknown := admissionPolicySet{policies: []AdmissionPolicyEvaluator{&rejectAllPolicy{}}}
-	if operationalPolicyEquals(unknown, unknown) {
-		t.Fatal("operationalPolicyEquals matched an unsupported policy")
-	}
-	configuredOnly := admissionPolicySet{policies: []AdmissionPolicyEvaluator{emptyConfigured}}
-	selectedOnly := admissionPolicySet{policies: []AdmissionPolicyEvaluator{selected}}
-	if operationalPolicyEquals(configuredOnly, selectedOnly) {
-		t.Fatal("operationalPolicyEquals matched a configured policy against the selected policy")
-	}
-}
 
 func TestOperationalReleaseRequiresEveryLowercaseHexDigit(t *testing.T) {
 	revision := "0123456789abcdef0123456789abcdef01234567"
@@ -310,34 +272,6 @@ func TestOperationalRequestFromIntentPreservesFrozenRequest(t *testing.T) {
 	if intent.argv.value[0] != "alpha" || intent.env.value["MODE"] != "x" ||
 		len(intent.annotations.value) != 1 || intent.resources.value.CPU != 3 {
 		t.Fatal("rebuilt request shares memory with the frozen intent")
-	}
-}
-
-func TestOperationalPolicyInputsEnforcePayloadBounds(t *testing.T) {
-	payloadClass := []AdmissionPolicyInputClass{AdmissionPolicyInputPayloadDigestAndByteCount}
-	exact := make([]byte, maxAdmissionPolicyPayloadBytes)
-	var policyCtx AdmissionPolicyContext
-	if !completeOperationalPolicyInputs(&policyCtx, payloadClass, exact) ||
-		policyCtx.PayloadByteCount != int64(len(exact)) {
-		t.Fatal("control: payload at the exact policy bound was refused")
-	}
-	over := make([]byte, maxAdmissionPolicyPayloadBytes+1)
-	for name, tc := range map[string]struct {
-		required []AdmissionPolicyInputClass
-		payload  []byte
-	}{
-		"empty payload for payload class": {payloadClass, nil},
-		"payload one byte over cap":       {payloadClass, over},
-		"invalid static script payload": {
-			[]AdmissionPolicyInputClass{AdmissionPolicyInputStaticScriptPayloadText}, []byte("not a static script archive")},
-	} {
-		t.Run(name, func(t *testing.T) {
-			var ctx AdmissionPolicyContext
-			if completeOperationalPolicyInputs(&ctx, tc.required, tc.payload) {
-				t.Fatalf("completeOperationalPolicyInputs accepted %s", name)
-			}
-			t.Logf("%s refused", name)
-		})
 	}
 }
 
@@ -1606,28 +1540,6 @@ func TestOperationalCreateStageConcurrentClaimReturnsOccupied(t *testing.T) {
 	})
 }
 
-func TestOperationalQualificationRequiredHookCannotChangeDecision(t *testing.T) {
-	f := makeOperationalFixture(t, "")
-	hooks := operationalHooks(f.service)
-	if hooks == nil {
-		t.Fatal("fixture view has no proof hooks")
-	}
-	oldRequired := hooks.required
-	mutated := false
-	hooks.required = func(classes []AdmissionPolicyInputClass) {
-		if len(classes) > 0 {
-			classes[0] = AdmissionPolicyInputClass("keyedAdmissionRuleInvalid")
-			mutated = true
-		}
-	}
-	t.Cleanup(func() { hooks.required = oldRequired })
-	out := f.submit()
-	if !mutated || out.kind != operationalAccepted || !out.receipt.Valid() {
-		t.Fatalf("required hook mutation affected decision: mutated=%t result=%s", mutated, operationalResultText(out))
-	}
-	assertOperationalCompleted(t, f, out, "control after required hook mutation")
-}
-
 func TestOperationalStageCreateFailureStopsBeforeMaterialize(t *testing.T) {
 	f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalIntent)
 	before := operationalPrestageStateAt(t, f)
@@ -2037,7 +1949,7 @@ func TestOperationalQualificationMissingViewAgainstZeroStoredToken(t *testing.T)
 	ctx := context.Background()
 	f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalIntent)
 	deniedService, _ := operationalProofServiceWithEGS(t, f, func(s *Service) {
-		configureConfiguredStaticScriptLiteralDenyService(s, "policy-fixture-ok")
+		s.ownerPolicy = runRefusingOwnerPolicy(t)
 	})
 	deniedView := operationalInstalledView(deniedService)
 	if !deniedView.Installed() {
@@ -2869,20 +2781,33 @@ func TestOperationalVerifyOriginalRejectsHeaderAndEvidenceEdits(t *testing.T) {
 func TestOperationalAdmissionRedundantChecksReachTheirChecks(t *testing.T) {
 	ctx := context.Background()
 	f := makeOperationalFixture(t, "")
-	t.Run("current evaluator wrong type", func(t *testing.T) {
+	t.Run("no owner policy", func(t *testing.T) {
 		service, _ := operationalUncommissionedService(t, f, nil)
-		service.admissionPolicyEvaluator = &rejectAllPolicy{}
+		service.ownerPolicy = nil
 		service.mu.Lock()
 		content, ok := service.operationalAdmissionContent()
 		service.mu.Unlock()
-		if ok || len(content.Policies) != 0 {
-			t.Fatalf("wrong type evaluator accepted: ok=%t", ok)
+		if ok || len(content.OwnerPolicy) != 0 {
+			t.Fatalf("content without an owner policy accepted: ok=%t", ok)
 		}
 	})
-	t.Run("unsupported policy content", func(t *testing.T) {
-		set := admissionPolicySet{policies: []AdmissionPolicyEvaluator{selectedDestructiveShellCommandPolicy{}, &rejectAllPolicy{}}}
-		if policies, ok := operationalPolicyContent(set); ok || policies != nil {
-			t.Fatalf("unsupported policy content accepted: ok=%t policies=%d", ok, len(policies))
+	t.Run("a held owner policy that ES cannot read", func(t *testing.T) {
+		f := makeOperationalFixture(t, "")
+		original := operationalV2Original(t, f)
+		for _, test := range []struct {
+			document []byte
+			want     reliablesubmit.OperationalReason
+		}{
+			{permissiveOwnerPolicy(t).Document, reliablesubmit.OperationalReasonNone},
+			{[]byte("not a policy"), reliablesubmit.OperationalUnavailable},
+		} {
+			service, _ := operationalProofServiceWithEGS(t, f, func(s *Service) {
+				s.ownerPolicy = &ownerpolicy.Policy{Document: test.document}
+			})
+			service.confirmOperationalAdmission(ctx)
+			if reason := service.qualifyOperationalRetained(deliveredBy(ctx, f.domain), original, f.domain.realm); reason != test.want {
+				t.Errorf("document %.12q: reason=%d, want %d", test.document, reason, test.want)
+			}
 		}
 	})
 	t.Run("unencodable trust sequencing", func(t *testing.T) {

@@ -546,7 +546,7 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesServicePostureChecksUnitIdent
 		{
 			name: "the pinned unit",
 			lines: func(f esBinaryDeploymentFixture) []string {
-				return []string{execStart(f), "User=es", "Group=es", "ActiveState=active", "SubState=running", "FragmentPath=" + f.ServiceUnitPath, "DropInPaths="}
+				return []string{execStart(f), "User=es", "Group=es", "ActiveState=active", "SubState=running", "MainPID=4242", "FragmentPath=" + f.ServiceUnitPath, "DropInPaths="}
 			},
 			wantUnit: "show es.service --property=ExecStart,User,Group,ActiveState,SubState,MainPID,FragmentPath,DropInPaths --no-pager",
 		},
@@ -1251,7 +1251,7 @@ if [ "$1" = "show" ]; then
     substate=running
   fi
   printf '%%s\n' 'ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }'
-  printf 'User=es\nGroup=es\nActiveState=%%s\nSubState=%%s\nFragmentPath=%s\nDropInPaths=\n' "$state" "$substate"
+  printf 'User=es\nGroup=es\nActiveState=%%s\nSubState=%%s\nMainPID=4242\nFragmentPath=%s\nDropInPaths=\n' "$state" "$substate"
   exit 0
 fi
 exit 1

@@ -75,3 +75,21 @@ func TestResolveExecutionRuntimeProfileRefusesEveryOtherName(t *testing.T) {
 		}
 	}
 }
+
+// A retained claim is compared with the profile its request asks for.
+func TestARequestAsksForTheDefaultRuntimeProfileWhenItNamesNone(t *testing.T) {
+	for named, want := range map[string]string{
+		"":            runtimeProfileDefaultStaticScript,
+		" \t ":        runtimeProfileDefaultStaticScript,
+		" agent/v1\n": runtimeProfileAgent,
+		" other/v1 ":  "other/v1",
+	} {
+		request := PrepareRequest{Invocation: ArtifactInvocation{Annotations: map[string]string{runtimeProfileAnnotationKey: named}}}
+		if got := requestedRuntimeProfileName(request); got != want {
+			t.Errorf("a request that names %q asks for %q, want %q", named, got, want)
+		}
+	}
+	if got := requestedRuntimeProfileName(PrepareRequest{}); got != runtimeProfileDefaultStaticScript {
+		t.Errorf("a request without annotations asks for %q", got)
+	}
+}

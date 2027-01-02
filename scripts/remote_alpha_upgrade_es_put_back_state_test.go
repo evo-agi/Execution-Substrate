@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 	"unicode"
+
+	"execution-substrate/es/controlstate/controlstatetest"
 )
 
 const (
@@ -75,21 +77,28 @@ func newPutBackStateHost(t *testing.T, es []byte) *putBackStateHost {
 
 	doc["state"] = map[string]any{"dir": h.path(putBackStateDir)}
 	h.config = narrowConfigCopy(t, jsonText(t, doc))
-	h.es("init", "3")
+	h.es("init", "-highest-egs-revision", "3")
 	if err := os.CopyFS(h.copy, os.DirFS(h.path(putBackStateDir))); err != nil {
 		t.Fatal(err)
 	}
-	h.es("restore", "9")
+	h.es("mark-restored", "-highest-egs-revision", "9", "-highest-policy-revision", "0")
 	return h
 }
 
 // setES makes the fake systemctl say that es.service is in this state.
 func (h *putBackStateHost) setES(state string) { h.mark("es-is", state+"\n") }
 
+// putBackStateFloors are the floors that an ES with the owner policy is given
+// where a test is about something else: this host never had a policy.
+var putBackStateFloors = []string{"--highest-egs-revision", "12", "--highest-policy-revision", "0"}
+
+// from is how the command is called with these floors and the copy in folder.
+func from(folder string) []string { return append([]string{"--from", folder}, putBackStateFloors...) }
+
 // es runs an `es state` command on the host's database.
-func (h *putBackStateHost) es(command, floor string) {
+func (h *putBackStateHost) es(command string, args ...string) {
 	h.t.Helper()
-	cmd := exec.Command(h.path(putBackStateESBinary), "state", command, "-config", h.config, "-trust-floor", floor)
+	cmd := exec.Command(h.path(putBackStateESBinary), append([]string{"state", command, "-config", h.config}, args...)...)
 	cmd.Dir = h.state
 	if out, err := cmd.CombinedOutput(); err != nil {
 		h.t.Fatalf("es state %s: %v\n%s", command, err, out)
@@ -211,8 +220,8 @@ func TestRemoteAlphaUpgradeESPutBackState(t *testing.T) {
 			inUse, copied := filesIn(t, h.path(putBackStateDir)), filesIn(t, h.copy)
 			config := mustRead(t, h.path(dropProfileESConfig))
 
-			report := h.putBack("--from", h.copy, "--trust-floor", "12")
-			if want := "epoch 1 to 2, trust floor sequence 12 (restored 3, given 12); "; !strings.HasPrefix(report.ES, "es state restore: installation ") ||
+			report := h.putBack(from(h.copy)...)
+			if want := "epoch 1 to 2, trust floor sequence 12 (restored 3, given 12), policy floor revision 0 (restored 0, given 0); "; !strings.HasPrefix(report.ES, "es state mark-restored: installation ") ||
 				!strings.Contains(report.ES, want) || !strings.Contains(report.ES, "restart EGS before you start ES") {
 				t.Errorf("ES said %q, want %q and what to do with EGS", report.ES, want)
 			}
@@ -243,7 +252,7 @@ func TestRemoteAlphaUpgradeESPutBackState(t *testing.T) {
 			}
 
 			// The newer ES's database goes back the same way.
-			again := h.putBack("--from", report.Replaced+"/", "--trust-floor", "13")
+			again := h.putBack("--from", report.Replaced+"/", "--highest-egs-revision", "13", "--highest-policy-revision", "0")
 			if got := stateOf(t, h.path(putBackStateDir)); got != "epoch 3, floor 13" {
 				t.Errorf("after the way back to the newer ES: %s (%s)", got, again.ES)
 			}
@@ -327,11 +336,14 @@ func TestRemoteAlphaUpgradeESPutBackStateRefusals(t *testing.T) {
 		}, "'systemctl'"},
 		{"a floor below the database's", func(_ *testing.T, h *putBackStateHost) []string {
 			h.write(putBackStateEGSConfig, `{"publication": {"update_revision": 1}}`, 0o640)
-			return []string{"--from", h.copy, "--trust-floor", "8"}
-		}, "--trust-floor 8 is below 9, the trust floor of the database in /var/lib/es-state: give the highest publication.update_revision that EGS ever had on this host"},
+			return []string{"--from", h.copy, "--highest-egs-revision", "8", "--highest-policy-revision", "0"}
+		}, "--highest-egs-revision 8 is below 9, the trust floor of the database in /var/lib/es-state: give the highest publication.update_revision that EGS ever had on this host"},
 		{"a floor below what EGS serves", func(_ *testing.T, h *putBackStateHost) []string {
-			return []string{"--from", h.copy, "--trust-floor", "11"}
-		}, "--trust-floor 11 is below 12, publication.update_revision in /etc/execution-substrate/egs.json"},
+			return []string{"--from", h.copy, "--highest-egs-revision", "11", "--highest-policy-revision", "0"}
+		}, "--highest-egs-revision 11 is below 12, publication.update_revision in /etc/execution-substrate/egs.json"},
+		{"a policy digest where there never was a policy", func(_ *testing.T, h *putBackStateHost) []string {
+			return append(from(h.copy), "--policy-digest", "sha256:"+strings.Repeat("a", 64))
+		}, "'es state mark-restored: -policy-digest is the digest of a revision, and -highest-policy-revision 0 says that there was none"},
 		{"no egs.json", func(t *testing.T, h *putBackStateHost) []string { remove(t, h.path(putBackStateEGSConfig)); return nil }, "cannot read /etc/execution-substrate/egs.json ("},
 		{"egs.json publishes nothing", setEGS(`{}`), noRevision},
 		{"egs.json's revision is text", setEGS(`{"publication": {"update_revision": "12"}}`), noRevision},
@@ -367,16 +379,16 @@ with sqlite3.connect(sys.argv[1]) as db:
     db.execute("INSERT INTO es_floor VALUES ('egs_trust_sequence', ?)", ("nine\x1b[2J\n",))
 `, filepath.Join(h.path(putBackStateDir), database))
 			return nil
-		}, "cannot read the trust floor of the database in /var/lib/es-state (\"invalid literal"},
+		}, "cannot read the floors of the database in /var/lib/es-state (\"invalid literal"},
 		{"a damaged database in use", func(t *testing.T, h *putBackStateHost) []string {
 			h.write(putBackStateDir+"/"+database, strings.Repeat("x", 5000), 0o600)
 			return nil
-		}, "cannot read the trust floor of the database in /var/lib/es-state ('file is not a database')"},
+		}, "cannot read the floors of the database in /var/lib/es-state ('file is not a database')"},
 		{"a database in use without a floor", func(t *testing.T, h *putBackStateHost) []string {
 			remove(t, filepath.Join(h.path(putBackStateDir), database))
 			python(t, `import sqlite3, sys; sqlite3.connect(sys.argv[1]).execute("CREATE TABLE es_floor (name, value)")`, filepath.Join(h.path(putBackStateDir), database))
 			return nil
-		}, "cannot read the trust floor of the database in /var/lib/es-state (\"'NoneType' object is not subscriptable\")"},
+		}, "cannot read the floors of the database in /var/lib/es-state (\"'NoneType' object is not subscriptable\")"},
 		{"a link beside the database in use", func(t *testing.T, h *putBackStateHost) []string {
 			if err := os.Symlink(h.path(dropProfileESConfig), filepath.Join(h.path(putBackStateDir), database+"-journal")); err != nil {
 				t.Fatal(err)
@@ -390,20 +402,20 @@ with sqlite3.connect(sys.argv[1]) as db:
 			return nil
 		}, database + "-wal is not a regular file"},
 		{"the folder in use as the copy", func(_ *testing.T, h *putBackStateHost) []string {
-			return []string{"--from", h.path("var/lib") + "/../lib/es-state", "--trust-floor", "12"}
+			return from(h.path("var/lib") + "/../lib/es-state")
 		}, "is state.dir itself"},
 		{"no copy", func(t *testing.T, h *putBackStateHost) []string { remove(t, h.copy); return nil }, "No such file or directory"},
 		{"the copy is a file", func(t *testing.T, h *putBackStateHost) []string {
-			return []string{"--from", filepath.Join(h.copy, database), "--trust-floor", "12"}
+			return from(filepath.Join(h.copy, database))
 		}, database + " is not a folder"},
 		{"the copy is a link", func(t *testing.T, h *putBackStateHost) []string { link(t, h.copy); return nil }, "es-state is not a folder"},
 		{"the copy is a link with a slash behind it", func(t *testing.T, h *putBackStateHost) []string {
 			link(t, h.copy)
-			return []string{"--from", h.copy + "/", "--trust-floor", "12"}
+			return from(h.copy + "/")
 		}, "es-state is not a folder"},
 		{"the copy is a link with more behind it", func(t *testing.T, h *putBackStateHost) []string {
 			link(t, h.copy)
-			return []string{"--from", h.copy + "//.//", "--trust-floor", "12"}
+			return from(h.copy + "//.//")
 		}, "es-state is not a folder"},
 		{"no database in the copy", func(t *testing.T, h *putBackStateHost) []string {
 			remove(t, filepath.Join(h.copy, database))
@@ -432,15 +444,15 @@ with sqlite3.connect(sys.argv[1]) as db:
 				t.Fatal(err)
 			}
 			return nil
-		}, "es state restore of the installed ES failed on a copy of "},
+		}, "the installed ES did not apply the restore rule to a copy of "},
 		// What ES starts ends with it, or this run would wait for it.
 		{"a signal", installES(`kill -TERM "$PPID"; sleep 60 & wait`), "signal 15 ended the command"},
 		{"a terminal that hangs up", installES(`kill -HUP "$PPID"; sleep 60 & wait`), "signal 1 ended the command"},
 		{"Ctrl-C", installES(`kill -INT "$PPID"; sleep 60 & wait`), "signal 2 ended the command"},
-		{"ES stops after the restore", installES(`"$real" "$@"; exit 7`), "es state restore of the installed ES failed on a copy of "},
+		{"ES stops after the restore", installES(`"$real" "$@"; exit 7`), "the installed ES did not apply the restore rule to a copy of "},
 		// At this moment the folder of state.dir is the one with the floor 9,
 		// and the copy is under no name that es.json knows.
-		{"ES looks around", installES(`[ "$1 $2 $3 $5 $6" = 'state restore -config -trust-floor 12' ]; test -s "$new/` + database + `"; ` +
+		{"ES looks around", installES(`[ "$1 $2 $3 $5 $6 $7 $8 $#" = 'state mark-restored -config -highest-egs-revision 12 -highest-policy-revision 0 8' ]; test -s "$new/` + database + `"; ` +
 			`test -d "$FAKE_HOST_ROOT/` + putBackStateDir + `"; ls "$FAKE_HOST_ROOT/var/lib" >&2; exit 1`), `'es-state\nes-state.putting-back-`},
 		// ES's messages can hold names out of the database, which ES's user can
 		// write: here one that clears the screen and looks like a report.
@@ -452,7 +464,7 @@ with sqlite3.connect(sys.argv[1]) as db:
 			h := newPutBackStateHost(t, es)
 			args := c.edit(t, h)
 			if args == nil {
-				args = []string{"--from", h.copy, "--trust-floor", "12"}
+				args = from(h.copy)
 			}
 			before := h.snapshot()
 			cmd := h.command(append([]string{"put-back-state"}, args...)...)
@@ -490,13 +502,123 @@ with sqlite3.connect(sys.argv[1]) as db:
 
 	for _, floor := range []string{"", "-1", "+12", "012", "1_2", "12.0", "twelve", "\u0661\u0662", "99999999999999999999"} {
 		h := newPutBackStateHost(t, es)
-		if _, stderr, code := h.run("put-back-state", "--from", h.copy, "--trust-floor="+floor); code != 2 || !strings.Contains(stderr, "is not a whole number from 0") {
-			t.Errorf("--trust-floor %q: exit %d, %q", floor, code, stderr)
+		for option, other := range map[string]string{"--highest-egs-revision": "--highest-policy-revision=0", "--highest-policy-revision": "--highest-egs-revision=12"} {
+			if _, stderr, code := h.run("put-back-state", "--from", h.copy, other, option+"="+floor); code != 2 || !strings.Contains(stderr, "is not a whole number from 0") {
+				t.Errorf("%s %q: exit %d, %q", option, floor, code, stderr)
+			}
 		}
 	}
 	h := newPutBackStateHost(t, es)
-	if _, stderr, code := h.run("put-back-state", "--from", h.copy); code != 2 || !strings.Contains(stderr, "--trust-floor") {
-		t.Errorf("without --trust-floor: exit %d, %q", code, stderr)
+	for _, digest := range []string{"", strings.Repeat("a", 64), "sha256:" + strings.Repeat("a", 63), "sha256:" + strings.Repeat("A", 64), "sha256:" + strings.Repeat("a", 65), "sha512:" + strings.Repeat("a", 64)} {
+		if _, stderr, code := h.run("put-back-state", "--from", h.copy, "--highest-egs-revision=12", "--highest-policy-revision=1", "--policy-digest="+digest); code != 2 || !strings.Contains(stderr, "is not sha256: and 64 lower-case hexadecimal digits") {
+			t.Errorf("--policy-digest %q: exit %d, %q", digest, code, stderr)
+		}
+	}
+	if _, stderr, code := h.run("put-back-state", "--from", h.copy, "--highest-policy-revision=0"); code != 2 || !strings.Contains(stderr, "--highest-egs-revision") {
+		t.Errorf("without --highest-egs-revision: exit %d, %q", code, stderr)
+	}
+}
+
+// policyFloorOf is the floor of the owner policy in the database of folder.
+func policyFloorOf(t *testing.T, folder string) string {
+	t.Helper()
+	return python(t, `
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+print(*(db.execute("SELECT value, lower(hex(digest)) FROM es_floor WHERE name = 'owner_policy_revision'").fetchone() or ["none"]))
+`, filepath.Join(folder, esStateDatabaseName(t)))
+}
+
+// An ES that has the owner policy would decide by the older rules of a copy. So
+// it is told the newest revision, and that is never one from before what the
+// database in use has had.
+func TestRemoteAlphaUpgradeESPutBackStateKeepsTheOwnerPolicy(t *testing.T) {
+	es := buildES(t)
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	const had = "revision 2 of the owner policy, which the database in /var/lib/es-state has had: give the "
+	for _, c := range []struct {
+		name    string
+		options []string
+		// floor is what the database in place has then, or refusal what the
+		// command says.
+		floor, refusal string
+	}{
+		{"the newest revision", []string{"--highest-policy-revision", "2", "--policy-digest", "sha256:" + a}, "2 " + a, ""},
+		{"a later revision", []string{"--highest-policy-revision", "3", "--policy-digest", "sha256:" + b}, "3 " + b, ""},
+		{"an older revision", []string{"--highest-policy-revision", "1", "--policy-digest", "sha256:" + a}, "", "--highest-policy-revision 1 is below " + had + "newest revision that this host ever had"},
+		{"no policy", []string{"--highest-policy-revision", "0"}, "", "--highest-policy-revision 0 is below " + had + "newest"},
+		{"another digest", []string{"--highest-policy-revision", "2", "--policy-digest", "sha256:" + b}, "",
+			"--policy-digest sha256:" + b + " is not sha256:" + a + ", the digest of " + had + "digest from your record"},
+		// Without a digest ES itself refuses, and without a revision it would
+		// get the command that leaves the digest out.
+		{"no digest", []string{"--highest-policy-revision", "2"}, "", "'es state mark-restored: -policy-digest is required: give the digest of revision 2 "},
+		{"a digest alone", []string{"--policy-digest", "sha256:" + a}, "", "--policy-digest is the digest of a revision: give --highest-policy-revision too"},
+		{"neither", nil, "", "; an ES that has the owner policy needs --highest-policy-revision and --policy-digest too; nothing was changed"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newPutBackStateHost(t, es)
+			h.es("mark-restored", "-highest-egs-revision", "9", "-highest-policy-revision", "2", "-policy-digest", "sha256:"+a)
+			args := append([]string{"--from", h.copy, "--highest-egs-revision", "12"}, c.options...)
+			if c.refusal == "" {
+				h.putBack(args...)
+				if got := policyFloorOf(t, h.path(putBackStateDir)); got != c.floor {
+					t.Errorf("the database in place has the policy floor %q, want %q", got, c.floor)
+				}
+				return
+			}
+			before := h.snapshot()
+			stdout, stderr, code := h.run(append([]string{"put-back-state"}, args...)...)
+			if code != 1 || stdout != "" || !strings.Contains(strings.ReplaceAll(stderr, h.root, ""), c.refusal) || !strings.HasSuffix(stderr, "nothing was changed\n") {
+				t.Errorf("exit %d, stdout %q, stderr %q, want the refusal %q", code, stdout, stderr, c.refusal)
+			}
+			after := h.snapshot()
+			for _, shared := range []string{"run", dropProfileLock} {
+				delete(before, shared)
+				delete(after, shared)
+			}
+			assertRestored(t, before, after)
+		})
+	}
+}
+
+// An ES from before the owner policy has the command under another name, with
+// the trust floor alone. Here a program that takes only that stands in for it,
+// and this tree's ES does the work. The copy is of that ES's format, with the
+// epoch 3 and the trust floor 41.
+func TestRemoteAlphaUpgradeESPutBackStateForAnESFromBeforeTheOwnerPolicy(t *testing.T) {
+	es := buildES(t)
+	h := newPutBackStateHost(t, es)
+	policy := []string{"-highest-policy-revision", "1", "-policy-digest", "sha256:" + strings.Repeat("a", 64)}
+	h.es("mark-restored", append([]string{"-highest-egs-revision", "9"}, policy...)...)
+	older := filepath.Join(h.copy, esStateDatabaseName(t))
+	if err := os.Remove(older); err != nil {
+		t.Fatal(err)
+	}
+	controlstatetest.Write(t, older, 3)
+	newer := filepath.Join(t.TempDir(), "es")
+	if err := os.WriteFile(newer, es, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h.write(putBackStateESBinary, `#!/bin/sh
+[ "$1 $2 $3 $5 $#" = 'state restore -config -trust-floor 6' ] || { echo 'usage: es state init|restore -config <es.json> -trust-floor <n>' >&2; exit 2; }
+exec '`+newer+`' state mark-restored -config "$4" -highest-egs-revision "$6" -highest-policy-revision 0
+`, 0o755)
+
+	withPolicy := []string{"--highest-egs-revision", "50", "-" + policy[0], policy[1], "-" + policy[2], policy[3]}
+	if _, stderr, code := h.run(append([]string{"put-back-state", "--from", h.copy}, withPolicy...)...); code != 1 ||
+		!strings.HasSuffix(stderr, `: 'usage: es state init|restore -config <es.json> -trust-floor <n>'; nothing was changed`+"\n") {
+		t.Errorf("with the options for the owner policy: exit %d, %q", code, stderr)
+	}
+	report := h.putBack("--from", h.copy, "--highest-egs-revision", "50")
+	if got, want := stateOf(t, h.path(putBackStateDir))+", policy "+policyFloorOf(t, h.path(putBackStateDir)), "epoch 4, floor 50, policy none"; got != want {
+		t.Errorf("the database in place has %s, want %s", got, want)
+	}
+
+	// The newer ES comes back, and the policy that it had with it.
+	h.write(putBackStateESBinary, string(es), 0o755)
+	again := h.putBack(append([]string{"--from", report.Replaced}, withPolicy...)...)
+	if got, want := stateOf(t, h.path(putBackStateDir))+", policy "+policyFloorOf(t, h.path(putBackStateDir)), "epoch 4, floor 50, policy 1 "+strings.Repeat("a", 64); got != want {
+		t.Errorf("after the way back to the newer ES: %s, want %s (%s)", got, want, again.ES)
 	}
 }
 
@@ -608,13 +730,15 @@ if how == "a signal at the end":
         real(path, **options)
     up.shutil.rmtree = slow
 if how == "a signal while the floor is read":
-    up.READ_TRUST_FLOOR = f"""
+    up.READ_FLOORS = f"""
 import os, signal, time
 with open({os.path.join(os.environ["FAKE_STATE"], "reader")!r}, "w") as out:
     out.write(str(os.getpid()))
 os.kill(os.getppid(), signal.SIGTERM)
 time.sleep(60)
 """
+if how == "another answer about the floors":
+    up.READ_FLOORS = "print('9 0 sha256:\\x1b[2J')"
 if how == "the held folder":
     source = sys.argv[sys.argv.index("--from") + 1]
 
@@ -656,8 +780,8 @@ func drivePutBackState(t *testing.T, h *putBackStateHost, how string) (string, i
 	if strings.HasPrefix(how, "with an account for ES") {
 		python = "/usr/bin/python3" // the one that the wrapper runs, with its SQLite
 	}
-	cmd := exec.Command(python, "-I", "-B", "-c", putBackStateDriver, repoPath(upgradeESPython), how,
-		"--host-root", h.root, "put-back-state", "--from", h.copy, "--trust-floor", "12")
+	cmd := exec.Command(python, append([]string{"-I", "-B", "-c", putBackStateDriver, repoPath(upgradeESPython), how,
+		"--host-root", h.root, "put-back-state"}, from(h.copy)...)...)
 	cmd.Dir, cmd.Env = h.state, h.environ()
 	out, _ := cmd.CombinedOutput()
 	return string(out), cmd.ProcessState.ExitCode()
@@ -691,8 +815,8 @@ func TestRemoteAlphaUpgradeESPutBackStateExchange(t *testing.T) {
 		h := newPutBackStateHost(t, es)
 		h.write(putBackStateESBinary, "#!/bin/sh\nexec sleep 60\n", 0o755)
 		before := h.snapshot()
-		if out, code := drivePutBackState(t, h, "short time limits"); code != 1 || !strings.HasSuffix(out, "/es state restore did not finish within 1 s; nothing was changed\n") ||
-			!strings.Contains(out, "refused: es state restore: ") {
+		if out, code := drivePutBackState(t, h, "short time limits"); code != 1 || !strings.HasSuffix(out, "/es state mark-restored did not finish within 1 s; nothing was changed\n") ||
+			!strings.Contains(out, "refused: applying the restore rule: ") {
 			t.Errorf("exit %d: %s", code, out)
 		}
 		assertRestored(t, before, h.snapshot())
@@ -712,11 +836,21 @@ func TestRemoteAlphaUpgradeESPutBackStateExchange(t *testing.T) {
 			t.Errorf("the program that reads the floor still runs: %v", err)
 		}
 	})
+	// ES's user can change what a program of that user says.
+	t.Run("another answer about the floors", func(t *testing.T) {
+		h := newPutBackStateHost(t, es)
+		before := h.snapshot()
+		if out, code := drivePutBackState(t, h, "another answer about the floors"); code != 1 ||
+			!strings.HasSuffix(out, `refused: cannot read the floors of the database in /var/lib/es-state ('9 0 sha256:\x1b[2J\n'); nothing was changed`+"\n") {
+			t.Errorf("exit %d: %q", code, out)
+		}
+		assertRestored(t, before, h.snapshot())
+	})
 	t.Run("a signal while a refusal cleans up", func(t *testing.T) {
 		h := newPutBackStateHost(t, es)
 		h.write(putBackStateESBinary, "#!/bin/sh\nexit 1\n", 0o755)
 		before := h.snapshot()
-		if out, code := drivePutBackState(t, h, "a signal at the end"); code != 1 || !strings.Contains(out, "es state restore of the installed ES failed") || !strings.HasSuffix(out, "nothing was changed\n") {
+		if out, code := drivePutBackState(t, h, "a signal at the end"); code != 1 || !strings.Contains(out, "the installed ES did not apply the restore rule") || !strings.HasSuffix(out, "nothing was changed\n") {
 			t.Errorf("exit %d: %s", code, out)
 		}
 		assertRestored(t, before, h.snapshot())
@@ -805,7 +939,7 @@ func TestRemoteAlphaUpgradeESPutBackStateExchange(t *testing.T) {
 		const account = "--reuid=65533 --regid=65534 --init-groups --inh-caps=-all -- "
 		const check = `\S*python\S* -I -c import os, sys; \S+ sys\.argv\[3:\]\) 65533 65534 `
 		want := regexp.MustCompile(`(?s)^` + account + check + `\S*python\S* -I -c \nimport contextlib, sqlite3, sys\n.*/in-use/es-state\.sqlite3\n` +
-			account + check + regexp.QuoteMeta(h.path(putBackStateESBinary)) + ` state restore -config \S+ -trust-floor 12\n$`)
+			account + check + regexp.QuoteMeta(h.path(putBackStateESBinary)) + ` state mark-restored -config \S+ -highest-egs-revision 12 -highest-policy-revision 0\n$`)
 		if got := mustRead(t, filepath.Join(h.state, "setpriv")); !want.MatchString(got) {
 			t.Errorf("setpriv got %q, want %q", got, want)
 		}
@@ -887,7 +1021,7 @@ import json, os, sqlite3, sys
 db = sqlite3.connect(json.load(open(sys.argv[4]))["state"]["dir"] + "/`+database+`")
 try:
     with db:
-        db.execute("UPDATE es_floor SET value = ?", sys.argv[6:])
+        db.execute("UPDATE es_floor SET value = ?", sys.argv[6:7])
 except sqlite3.Error as exc:
     sys.exit(str(exc))
 print("as", os.getuid(), os.getgid(), "in", os.getcwd(), "with", *sorted(os.environ))
@@ -908,8 +1042,8 @@ print("as", os.getuid(), os.getgid(), "in", os.getcwd(), "with", *sorted(os.envi
 					python(t, `
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
-    db.execute("CREATE TABLE es_floor (name, value)")
-    db.execute("INSERT INTO es_floor VALUES ('egs_trust_sequence', ?)", (int(sys.argv[2]),))
+    db.execute("CREATE TABLE es_floor (name, value, digest)")
+    db.execute("INSERT INTO es_floor VALUES ('egs_trust_sequence', ?, NULL)", (int(sys.argv[2]),))
 `, filepath.Join(folder, database), floor)
 					for _, path := range []string{filepath.Join(folder, database), folder} {
 						if err := os.Chown(path, esUser, esUser); err != nil {
@@ -963,7 +1097,7 @@ func TestRemoteAlphaUpgradeESPutBackStateHoldsTheUserIdentityLock(t *testing.T) 
 			t.Fatal(err)
 		}
 		before := h.snapshot()
-		if _, stderr, code := h.run("put-back-state", "--from", h.copy, "--trust-floor", "12"); code != 1 || !strings.Contains(stderr, "holds /"+dropProfileLock+"; nothing was changed") {
+		if _, stderr, code := h.run(append([]string{"put-back-state"}, from(h.copy)...)...); code != 1 || !strings.Contains(stderr, "holds /"+dropProfileLock+"; nothing was changed") {
 			t.Errorf("exit %d: %s", code, stderr)
 		}
 		assertRestored(t, before, h.snapshot())
@@ -971,14 +1105,14 @@ func TestRemoteAlphaUpgradeESPutBackStateHoldsTheUserIdentityLock(t *testing.T) 
 	t.Run("held from the first read to the exchange", func(t *testing.T) {
 		h := newPutBackStateHost(t, es)
 		out := filepath.Join(t.TempDir(), "span.json")
-		cmd := exec.Command("python3", "-I", "-c", lockSpanDriver, repoPath(upgradeESPython), h.path(dropProfileLock), out,
-			"--host-root", h.root, "put-back-state", "--from", h.copy, "--trust-floor", "12")
+		cmd := exec.Command("python3", append([]string{"-I", "-c", lockSpanDriver, repoPath(upgradeESPython), h.path(dropProfileLock), out,
+			"--host-root", h.root, "put-back-state"}, from(h.copy)...)...)
 		cmd.Dir, cmd.Env = h.state, h.environ()
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("the driver failed: %v\n%s", err, output)
 		}
 		const config, look = `["put-back-state's read of a config", "held"], `, `["put-back-state's look at es.service", "held"], `
-		want := `{"code": 0, "seen": [` + config + config + look + `["put-back-state's read of the floor", "held"], ` + look + `["the end of the run", "held"]]}`
+		want := `{"code": 0, "seen": [` + config + config + look + `["put-back-state's read of the floors", "held"], ` + look + `["the end of the run", "held"]]}`
 		if got := mustRead(t, out); got != want {
 			t.Fatalf("the driver saw\n%s\nwant\n%s", got, want)
 		}
@@ -1000,18 +1134,20 @@ func rollbackNotes(t *testing.T) []string {
 // The note on the database names this command, by the name and the options that
 // it has.
 func TestRemoteAlphaESBinaryDeploymentRollbackNotesNamePutBackState(t *testing.T) {
-	named := regexp.MustCompile(`sudo (scripts/remote_alpha_upgrade_es\.sh) (\S+) (--\S+) <the copy of the state\.dir folder [^>]*> (--\S+) <the highest publication\.update_revision [^>]*>`).
+	named := regexp.MustCompile(`sudo (scripts/remote_alpha_upgrade_es\.sh) (\S+) (--\S+) <the copy of the state\.dir folder [^>]*> (--\S+) <the highest publication\.update_revision [^>]*>\. ` +
+		`For an ES that has the owner policy, add (--\S+) <the newest revision [^>]*> (--\S+) <the digest [^>]*>\.`).
 		FindStringSubmatch(strings.Join(rollbackNotes(t), "\n"))
 	if named == nil {
 		t.Fatal("no rollback note names a command that puts a copy of the state.dir folder back")
 	}
 	h := newPutBackStateHost(t, buildES(t))
-	cmd := exec.Command("bash", repoPath(named[1]), "--host-root", h.root, named[2], named[3], h.copy, named[4], "12")
+	digest := strings.Repeat("a", 64)
+	cmd := exec.Command("bash", repoPath(named[1]), "--host-root", h.root, named[2], named[3], h.copy, named[4], "12", named[5], "1", named[6], "sha256:"+digest)
 	cmd.Dir, cmd.Env = h.state, h.environ()
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
-	if got := stateOf(t, h.path(putBackStateDir)); got != "epoch 2, floor 12" {
+	if got := stateOf(t, h.path(putBackStateDir)) + ", policy " + policyFloorOf(t, h.path(putBackStateDir)); got != "epoch 2, floor 12, policy 1 "+digest {
 		t.Fatalf("the database in place has %s", got)
 	}
 }

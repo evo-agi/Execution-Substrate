@@ -35,6 +35,7 @@ import (
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
 	"execution-substrate/es/internal/ownershipnorm"
+	"execution-substrate/es/ownerpolicy/ownerpolicytest"
 	"execution-substrate/internal/callerauth/callerauthtest"
 	"execution-substrate/internal/contracts/runtimeconfig"
 )
@@ -254,6 +255,7 @@ func newVanishedAllocationConfig(
 	if _, _, err := controlstate.Init(context.Background(), stateDir, 0); err != nil {
 		t.Fatal(err)
 	}
+	ownerpolicytest.Install(t, stateDir, ownerpolicytest.PermitEverything)
 	return esconfig.Config{
 		HTTP: esconfig.HTTPConfig{
 			BindAddress:            "127.0.0.1",

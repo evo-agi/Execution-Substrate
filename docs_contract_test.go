@@ -802,7 +802,7 @@ func TestMountAndRequestStringLimitsAreDocumented(t *testing.T) {
 			"The run root stays, like that of every other failed submission.",
 			"A Submit that ends while ES resolves the run, checks Nomad's access control, stores the run's admit (section 5C), or stages or checks the run's files gets the `500` `submission_failed` answer for its cause above, and no run was started.",
 			"Two refusals stand instead: one that came before the end of the request, and, when the time limit ended it, the one of the step that ran then. When ES cannot store its decision, it answers `503` `decision_record_unavailable` instead, as section 5C says.",
-			"If the limit cut off a request to EGS, ARS or Nomad's access control, that is the refusal ES gives whenever this request fails: for example `503` `trust_model_unavailable` for EGS, and `403` `admission_policy_input_unavailable` for the payload that the admission policy reads from ARS. No run was started then either.",
+			"If the limit cut off a request to EGS, ARS or Nomad's access control, that is the refusal ES gives whenever this request fails: for example `503` `trust_model_unavailable` for EGS, and `503` `payload_unavailable` for the payload that ES reads from ARS to check its shape. No run was started then either.",
 			"One that ends while ES reads the second trust model, after it stages and checks the files, gets `503` `trust_model_unavailable`, and no run was started.",
 			"One that ends while ES stores a newer trust floor from that read gets the refusal of the read, when ES could not store the floor or the newer lists refuse an artifact or a signer, and otherwise one of the three `500` messages above. No run was started in either case.",
 			"One that ends while ES waits for Nomad's answer to the job gets `503` `execution submission failed`, like every submission Nomad did not confirm: the run may have started.",
@@ -841,7 +841,7 @@ func TestMountAndRequestStringLimitsAreDocumented(t *testing.T) {
 			"It revalidates each already captured compressed mount sequentially with the existing governed mount parser and the same per-mount and aggregate body/stream limits and shared file-and-folder limit, and compares ordered parsed names, kinds, full normalized modes, content lengths and bytes.",
 		}},
 		{path: ".docs/standing_rules/execution_admission_and_custody.md", sentences: []string{
-			"**Bounded material and custody rules:** `:prepare` and `:submit` request bodies, dependency JSON and admission-policy payloads are each limited to 256 KiB; primary Submit payload to 32 MiB, the most ARS stores as one blob; per-mount compressed transport and extracted regular-file bodies to 8 MiB, with 32 MiB aggregate limits for each; complete decompressed tar streams to 16 MiB per mount and 64 MiB aggregate, including headers and trailing bytes; all mounts together to 4,096 files and folders, and each path in a mount archive to 64 names of at most 255 bytes; runtime support to one stable no-follow regular file of at most 32 MiB; normalized Vault and selected system CA inputs to 256 KiB each, with a combined bundle limit of 524,289 bytes.",
+			"**Bounded material and custody rules:** `:prepare` and `:submit` request bodies, dependency JSON and `static-script` payloads are each limited to 256 KiB; primary Submit payload to 32 MiB, the most ARS stores as one blob; per-mount compressed transport and extracted regular-file bodies to 8 MiB, with 32 MiB aggregate limits for each; complete decompressed tar streams to 16 MiB per mount and 64 MiB aggregate, including headers and trailing bytes; all mounts together to 4,096 files and folders, and each path in a mount archive to 64 names of at most 255 bytes; runtime support to one stable no-follow regular file of at most 32 MiB; normalized Vault and selected system CA inputs to 256 KiB each, with a combined bundle limit of 524,289 bytes.",
 			"Each observation is processed immediately and validation stops after at most the expected-child count plus one observed entry, so it never materializes or sorts the complete untrusted directory inventory.",
 			"The validation opens each directory from its held parent, never again from the root, so its work is linear in the staged objects however deep they are, and it holds one descriptor for each level of its current path.",
 			"These are structural bounds, not exact Go heap, allocator, stack, descriptor, RSS, or secure-erasure claims.",
@@ -984,6 +984,7 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	goMod := mustRead(t, "go.mod")
 	assertContainsAll(t, "go.mod Go 1.26.12 baseline", goMod,
 		"\ngo 1.26.12\n",
+		"github.com/cedar-policy/cedar-go v1.9.5",
 		"github.com/go-jose/go-jose/v4 v4.1.6",
 		"github.com/spiffe/go-spiffe/v2 v2.7.0",
 		"google.golang.org/grpc v1.83.2",
@@ -1003,7 +1004,7 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	)
 
 	goSum := mustRead(t, "go.sum")
-	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(goSum))); got != "0b62d094ecc31ea19d607f63b9cbadeba6e08f91112db7abb3b1b1e18253535c" {
+	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(goSum))); got != "7b0b01ff90f388a2be4d9930a33658fb7d5689635c5a49c1b471b8f129ac0fdb" {
 		t.Fatalf("go.sum SHA-256 changed: got %s", got)
 	}
 
@@ -1088,6 +1089,7 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"One more step runs `GOOS=darwin GOARCH=arm64 go vet ./...`",
 		"It type-checks the files that build only on macOS and runs no test",
 		"Another step fails when `gofmt -l .` names a file or exits with an error, so every Go file of the repository, whatever its build constraints, has to be as `gofmt` of that Go version writes it",
+		"One step runs the tests of every package of the Cedar engine, `github.com/cedar-policy/cedar-go`, from the module cache, on the version that `go.mod` names. They hold the engine to the conformance corpus of the Cedar project.",
 		"Before the tests, the workflow installs Nomad 2.1.1, Vault 2.2.2 and SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256 values, and pulls the container images that the tests run by reviewed digest",
 		"It pulls them from `public.ecr.aws/docker/library`, the copy of the Docker official images on Amazon ECR Public, which serves them under the same digests, and tags each with the name that the tests use",
 		"When ECR Public refuses a pull, the step asks `mirror.gcr.io/library`, Google's cache of Docker Hub images, for the same digest",
@@ -1224,6 +1226,7 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"run: go vet ./...",
 		"run: GOOS=darwin GOARCH=arm64 go vet ./...",
 		"- name: Check formatting\n        run: |\n          set -euo pipefail\n          unformatted=\"$(gofmt -l .)\"\n",
+		"- name: Test the Cedar engine\n        run: |\n          set -euo pipefail\n          engine=\"$(go list -m -f '{{.Dir}}' github.com/cedar-policy/cedar-go)\"\n          go -C \"$engine\" test ./...\n",
 		"run: python3 -I -B .github/ci/go_test_gate_selftest.py",
 		"fetch-depth: 0\n",
 		"run: python3 -I -B .github/ci/merged_files_check.py \"$GITHUB_EVENT_NAME\" \"$GITHUB_EVENT_PATH\" trunk_dev",
@@ -5866,7 +5869,7 @@ func TestConsolidationCheckpointDocsContract(t *testing.T) {
 		"C3: retained-result and `authority_handoff` guardrails",
 		"C4: runtime identity and Vault handoff guardrails",
 		"C5: status/logs/result/cancel compatibility and non-authority guardrails.",
-		"C6: ES Admission Policy Layer v0 and its configurable-input follow-up.",
+		"C6: ES's admission policy, at this checkpoint ES Admission Policy Layer v0, which the owner policy has replaced ([contracts](contracts.md), section 5D).",
 	)
 	assertContainsAll(t, "Workstream C7 compatibility edges", checkpoint,
 		"`execution_substrate.runtime_profile`.",
@@ -5927,7 +5930,7 @@ func TestConsolidationCheckpointDocsContract(t *testing.T) {
 		"C3 is the focused tests/docs guardrail slice for retained-result",
 		"C4 is the focused tests/docs guardrail slice for runtime identity and Vault handoff boundaries.",
 		"C5 is the focused tests/docs guardrail slice for current status/logs/result/cancel compatibility and non-authority posture.",
-		"C6 is ES Admission Policy Layer v0.",
+		"C6 is ES's admission policy, a Workstream C admission extension, not the Workstream D policy-language redesign.",
 	)
 	assertContainsAll(t, "Remote Alpha TLS blocked decision remains blocked", tlsDecision,
 		"Decision status for reusable P0u: blocked.",
@@ -6559,203 +6562,6 @@ func TestLifecycleProjectionAuthorityLabelsAreDocumented(t *testing.T) {
 			"`lifecycle_projection.revision` proves global freshness",
 			"status is CP workflow truth",
 			"status is ES lifecycle-store truth",
-		)
-	}
-}
-
-func TestAdmissionPolicyLayerV0ContractIsDocumented(t *testing.T) {
-	record := workstreamRecord(t, "C")
-	decisionRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
-	decision := compactText(decisionRaw)
-	lifecycleContracts := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
-	systemBoundaries := compactText(mustRead(t, ".docs/system_overview/boundaries.md"))
-	artifactStorage := compactText(mustRead(t, ".docs/system_overview/artifact_publication_storage.md"))
-	mvp := compactText(mustRead(t, ".docs/mvp.md"))
-
-	assertContainsAll(t, "Workstream C record C6 admission policy posture", record,
-		"C6 is the focused ES Admission Policy Layer v0 slice.",
-		"It is a Workstream C admission extension, not the Workstream D policy-language redesign.",
-		"small ES-owned, replaceable policy-evaluation seam in the shared `:prepare`/`:submit` admission path",
-		"one built-in selected-pattern static-script content policy to prove the seam",
-		"ES remains the final admission-policy gate for ES-bound executions.",
-		"A client may preflight or render ES policy decisions, but no client is the final ES admission gate.",
-		"IM remains readiness, provenance, and diagnostics only.",
-		"only through the explicit ARS payload digest relationship already discovered and cross-checked by ES admission",
-		"the ES-owned Admission Policy Layer v0 seam",
-	)
-
-	for _, doc := range []struct {
-		label string
-		text  string
-	}{
-		{label: "Workstream C6 decision metadata", text: decision},
-		{label: "lifecycle contracts C6 metadata", text: lifecycleContracts},
-	} {
-		assertContainsAll(t, doc.label, doc.text,
-			"ES Admission Policy Layer v0",
-			"`execution-substrate.admission.selected-destructive-shell-command/v1`",
-			"`destructive_shell_command_denied`",
-			"`destructive shell command denied by admission policy`",
-			"`admission_policy_input_unavailable`",
-			"`admission policy input unavailable`",
-			"Policy denial",
-			"redacted",
-		)
-	}
-
-	assertContainsAll(t, "Workstream C6 decision prepare and submit path", decision,
-		"C6 adds a small ES-local, replaceable policy-evaluation seam in the shared `:prepare`/`:submit` admission path",
-		"`POST /v1/executions:prepare` validates the request",
-		"evaluates ES Admission Policy Layer v0",
-		"It still creates no run object, staging root, scheduler handoff, or proto-execution state.",
-		"`POST /v1/executions:submit` reuses the full prepare path",
-		"Submit cannot bypass the admission policy path used by prepare",
-		"Policy denial occurs before payload staging or Nomad submission.",
-	)
-	assertContainsAll(t, "lifecycle contracts C6 prepare and submit path", lifecycleContracts,
-		"`:prepare` evaluates ES Admission Policy Layer v0 before success.",
-		"No `run_id` is created.",
-		"No scheduler handoff occurs.",
-		"Submit reuses the same ES Admission Policy Layer v0 path as `:prepare`",
-		"cannot bypass a policy that `:prepare` would deny.",
-		"Policy denial happens before payload staging, mount staging, run ID creation, and Nomad submission.",
-	)
-	assertContainsAll(t, "system boundary C6 final authority", systemBoundaries,
-		"ES Admission Policy Layer v0 is ES-owned final admission policy for ES-bound executions.",
-		"does not make a client the final ES gate",
-		"make IM policy/run/runtime authority",
-	)
-	assertContainsAll(t, "artifact storage C6 bounded payload relationship", artifactStorage,
-		"ES Admission Policy Layer v0 may cause `:prepare` to read bounded static-script payload text",
-		"explicit evidence/payload relationship",
-		"does not treat `artifact_digest` as a payload locator",
-	)
-	assertContainsAll(t, "MVP C6 admission policy row", mvp,
-		"ES Admission Policy Layer v0 | `stable contract`",
-		"redacted denials and one bounded selected-pattern static-script content policy",
-		"A client may preflight or render ES decisions, but no client becomes the final ES gate; IM remains readiness/provenance/diagnostics only.",
-	)
-}
-
-func TestConfigurableAdmissionPolicyInputsAreDocumented(t *testing.T) {
-	record := workstreamRecord(t, "C")
-	decision := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
-	lifecycleContracts := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
-	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
-	mvp := compactText(mustRead(t, ".docs/mvp.md"))
-
-	for _, doc := range []struct {
-		label string
-		text  string
-	}{
-		{label: "Workstream C record C6 configurable inputs", text: record},
-		{label: "Workstream C6 decision configurable inputs", text: decision},
-		{label: "lifecycle contracts C6 configurable inputs", text: lifecycleContracts},
-	} {
-		assertContainsAll(t, doc.label, doc.text,
-			"configurable-input follow-up",
-			"`execution-substrate.admission.configured-static-script-literal-deny/v1`",
-			"`configured_static_script_content_denied`",
-			"`static script content denied by admission policy`",
-			"`disabled`",
-			"`enforce`",
-			"`static_script_payload_text`",
-			"ES deployment/admin config",
-			"CP does not define or supply",
-			"IM remains readiness",
-			"request",
-			"OPA/Rego",
-			"DSL",
-			"external evaluator",
-			"Denials remain redacted",
-		)
-	}
-
-	assertContainsAll(t, "configuration C6 configurable input shape", configuration,
-		"optional `admission_policy.configured_static_script_literal_deny` is ES deployment/admin configuration for one built-in ES admission policy only",
-		"supported `mode` values are `disabled` and `enforce`",
-		"the only supported `input_class` is `static_script_payload_text`",
-		"current validation limits are at most 32 entries, at most 256 bytes per literal, and at most 64 bytes per entry ID",
-		"not whitespace-only",
-		"format/invisible",
-		"regex-looking text is treated as literal text",
-		"there is no regex, glob, shell expression, Boolean policy language, OPA/Rego, DSL, customer policy bundle, external evaluator service",
-		"request-supplied policy entry",
-		"CP-supplied policy input",
-	)
-
-	assertContainsAll(t, "MVP C6 configurable input non-claims", mvp,
-		"configurable inputs for built-in ES admission policies as a broad policy engine",
-		"evaluator injection hook",
-		"OPA/Rego",
-		"DSL",
-		"regex engine",
-		"customer-authored policy bundles",
-		"external evaluator service",
-		"CP-defined ES policy input",
-		"request-supplied policy entries",
-	)
-}
-
-func TestAdmissionPolicyNonClaimsAreDocumented(t *testing.T) {
-	decision := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
-	lifecycleContracts := compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md"))
-	mvp := compactText(mustRead(t, ".docs/mvp.md"))
-
-	nonClaims := []string{
-		"not universal malware detection",
-		"complete command sandboxing",
-		"proof that all destructive behavior is impossible",
-		"production endpoint security proof",
-		"runtime identity or Vault proof",
-		"IM support-bundle proof",
-		"public/demo readiness proof",
-		"independent audit proof",
-		"cancel/failure/intervention proof",
-		"CP-owned final ES policy",
-		"IM-owned policy authority",
-		"semantic understanding of all Control Plane prompts, workspaces, scripts",
-	}
-	for _, doc := range []struct {
-		label string
-		text  string
-	}{
-		{label: "Workstream C6 decision non-claims", text: decision},
-		{label: "lifecycle contracts C6 non-claims", text: lifecycleContracts},
-	} {
-		assertContainsAll(t, doc.label, doc.text, nonClaims...)
-	}
-	assertContainsAll(t, "MVP C6 non-claims", mvp,
-		"The current MVP does not claim:",
-		"ES Admission Policy Layer v0 as universal malware detection",
-		"complete command sandboxing",
-		"proof that all destructive behavior is impossible",
-		"production endpoint security proof",
-		"runtime identity or Vault proof",
-		"IM support-bundle proof",
-		"public/demo readiness proof",
-		"independent audit proof",
-		"cancel/failure/intervention proof",
-		"CP-owned final ES policy",
-		"IM-owned policy authority",
-		"semantic understanding of all Control Plane prompts, workspaces, scripts",
-	)
-
-	for _, doc := range []struct {
-		label string
-		text  string
-	}{
-		{label: "Workstream C6 decision overclaims", text: decision},
-		{label: "lifecycle contracts C6 overclaims", text: lifecycleContracts},
-		{label: "MVP C6 overclaims", text: mvp},
-	} {
-		assertContainsNone(t, doc.label, doc.text,
-			"ES Admission Policy Layer v0 is universal malware detection",
-			"ES Admission Policy Layer v0 proves all destructive behavior is impossible",
-			"ES Admission Policy Layer v0 is production endpoint security proof",
-			"Control Plane is the final ES admission gate",
-			"IM owns ES admission policy",
-			"ES understands all Control Plane prompts, workspaces, and scripts",
 		)
 	}
 }
@@ -14640,7 +14446,7 @@ func operationalV1RemovalRule(owner string) bool {
 }
 
 func operationalAdmissionOutcomeRule(owner string) bool {
-	return strings.Contains(owner, "| Retained original: signer not allowed or revoked, artifact revoked, built-in policy denies | `OperationalDenied` | No |") &&
+	return strings.Contains(owner, "| Retained original: signer not allowed or revoked, artifact revoked, no rule of the owner policy permits the run, a rule fails on it, or the payload is not a `static-script` ES can run | `OperationalDenied` | No |") &&
 		strings.Contains(owner, "| Retained evidence does not verify under the current verifier | `OperationalDenied`.") &&
 		strings.Contains(owner, "| First delivery that ordinary resolution refuses, whatever the cause: the rules, an unsupported request or an unavailable dependency | `OperationalUnavailable`. No claim is stored. | No |") &&
 		strings.Contains(owner, "| The context of the call has ended and the admission returned no refusal of its own in this call | `OperationalCanceled`. `OperationalTimeout` where the deadline of the call passes while the provider is asked about the job (below) | No, except while a durable marker is reconciled, where the stored run is returned (below) |") &&
@@ -14989,14 +14795,14 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2Contract(t *testing.T) {
 		"Unknown variants fail closed", "Re-derivation of the reliable-submit Reopened redesign seam",
 		"schema 5 is unmerged, stays on the reopened seam and is not a Current invariant")
 	assertContainsAll(t, "durable admission row and operations", owner,
-		"SHA-256 over the label `ESOHADM3`", "Only the store mints a nonzero token",
+		"SHA-256 over the label `ESOHADM4`", "Only the store mints a nonzero token",
 		"| Commission | Empty table: insert generation 1 with this digest and floor.",
 		"| Advance (expected generation g) | Row at generation g with a different digest, enabled or withdrawn",
 		"| Withdraw | Enabled row with the token's installation and epoch: write withdrawn.",
 		"Withdrawal sets the local latch first and then writes the durable row",
 		"advances the generation in the same\nepoch and does not invalidate any original",
 		"None of the three operations may run\ninside a writer turn",
-		"The digest covers trust, verifier and policy configuration",
+		"The digest covers trust, verifier, owner policy and the release",
 		"Confirmation is attempted at\nmost once per invocation and only at three points",
 		"can only add a non-negative skew")
 	assertContainsAll(t, "authority and independent evidence obligations", owner,
@@ -15034,7 +14840,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2Contract(t *testing.T) {
 		".github/ci/environment-only-tests.txt, which gains two lines",
 		"A/reliable_submit_operational_admission_redteam2_test.go (new),\nA/reliable_submit_operational_admission_redteam2_crash_test.go (new),\nA/reliable_submit_operational_admission_redteam2_guard_test.go (new) and\nA/reliable_submit_operational_admission_limits_test.go (new)",
 		"A/internal/admissionstate/state.go (new) and\nA/internal/admissionstate/state_test.go (new)",
-		"A retry after a changed configured literal policy, artifact revocation or", "a denial does not")
+		"A retry after a changed owner policy, artifact revocation or", "a denial does not")
 	assertContainsAll(t, "selected plan", record,
 		"PR #12 retained-current-admission v2 repair", "fresh independent audit",
 		"PR #12 v2 field-access guard completion", "red-team review of its",
@@ -15104,7 +14910,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2Contract(t *testing.T) {
 		"delete `operational_local_v1` (D-3)", "no **Temporary compatibility\nedge** remains on this path",
 		"`CP-ROLLBACK`, `CP-EPOCH`, `CP-POLICY-CUSTODY`, `CP-NATIVE`, `CP-RELEASE`,\n`CP-NOMAD-ACL`, `CP-PUBLIC-MAPPING`")
 	assertContainsAll(t, "separate evidence and policy ownership", admission,
-		"separately on `resolvedExecution`", "private SQLite writer accepts only an exact inspected",
+		"separately on `resolvedExecution`", "neither path takes another evaluator",
 		"one durable admission row", "does not change the epoch", "no compatibility edge is retained on this",
 		"The view is held by the admission\nstate package behind its own lock",
 		"naming, copying or restoring that state does not compile\noutside the package",
@@ -15216,7 +15022,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 		t.Fatal("real outcome rule incomplete")
 	}
 	for _, tc := range []struct{ name, from, to string }{
-		{"DenialReportedUnavailable", "built-in policy denies | `OperationalDenied` | No |", "built-in policy denies | `OperationalUnavailable` | No |"},
+		{"DenialReportedUnavailable", "no rule of the owner policy permits the run, a rule fails on it, or the payload is not a `static-script` ES can run | `OperationalDenied` | No |", "no rule of the owner policy permits the run, a rule fails on it, or the payload is not a `static-script` ES can run | `OperationalUnavailable` | No |"},
 		{"DenialNotLimitedToRetainedOriginals", "| Retained original: signer not allowed or revoked", "| Signer not allowed or revoked"},
 		{"FirstDeliveryReportedDenied", "an unavailable dependency | `OperationalUnavailable`. No claim is stored. | No |", "an unavailable dependency | `OperationalDenied`. No claim is stored. | No |"},
 		{"CancellationRowDropped", "returned no refusal of its own in this call | `OperationalCanceled`. `OperationalTimeout` where", "returned no refusal of its own in this call | `OperationalUnavailable`. `OperationalTimeout` where"},
@@ -15235,7 +15041,7 @@ func TestOperationalSubmitHandoffCurrentAdmissionV2RejectsUnsafeMutants(t *testi
 		{"StagingStrandsTheKey", "After staging too,\nthe next submit with the same key finishes the same run in the same stage\n(§5).", "After staging the claim\ncannot stage again."},
 		{"FinishedOnlyAfterDenial", "That holds whatever stopped the call between staging and the marker", "That holds only for a denial between staging and the marker"},
 		{"PendingNeedsANewKey", "The caller resends the\nsame body and key and does not move the work to a new key.", "After staging it\nneeds a new submit key."},
-		{"DenialDisclosesRun", "built-in policy denies | `OperationalDenied` | No |", "built-in policy denies | `OperationalDenied` | Yes |"},
+		{"DenialDisclosesRun", "no rule of the owner policy permits the run, a rule fails on it, or the payload is not a `static-script` ES can run | `OperationalDenied` | No |", "no rule of the owner policy permits the run, a rule fails on it, or the payload is not a `static-script` ES can run | `OperationalDenied` | Yes |"},
 		{"FenceReportedDenied", "missing bounded payload | `OperationalUnavailable` | No |", "missing bounded payload | `OperationalDenied` | No |"},
 		{"CancellationWins", "at reconciliation and at the final sender entry alike", "except at reconciliation and at the final sender entry"},
 		{"DenialNeverPoisons", "so before the marker a denial does not poison the claim", "so a denial never poisons the claim"},
@@ -15914,8 +15720,8 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 		"whose nonce is not the one it sent, whose sequence is out of range",
 		"Decoding is strict: an unknown field is refused.",
 		"- ES reads the trust model on the v2 route only, never on the v1 route. It asks when it starts, and does not start without a trust model it verifies. It asks again for each admission: each Prepare, each Submit and the resolution of each keyed handoff delivery decide under the answer to their own request, so a change of the lists reaches the next admission without an ES restart. Each Submit asks a second time after it has staged the run and immediately before it sends the job to Nomad, and judges the artifact and every mount again under that answer: a revocation that EGS serves while a Submit is under way refuses it with the code the first read would have given, and an answer ES refuses there refuses it with 503 `trust_model_unavailable`; either way ES registers no job with Nomad. `GET /health` asks the same way and reports the trust model loaded only when an admission would have accepted the answer. Requests for it share such reads: one is made at a time, at most four begin in a second, and each request gets the answer of one that began after the request came. -",
-		"- Trust floor: ES keeps its trust floor in its installation database (`.docs/system_overview/configuration.md`, ES, \"state\"): the highest sequence it has seen, with the digest of the lists it saw under it. Every trust read of ES is judged against the floor: the read at startup, each Prepare, both reads of each Submit, each `GET /health`, and the keyed handoff's reads. An answer under a lower sequence is refused. An answer under the floor's sequence must carry the floor's lists, and a floor that names no lists, as `es state init` and `es state restore` leave it, accepts no answer under its own sequence. An answer under a higher sequence is stored as the new floor, with its lists, before anything uses it; when the write fails, or its outcome is unknown, the answer is refused and ES reads the stored floor again before it judges the next answer. After an unknown outcome the floor read again may not be on the disk, so until a higher sequence is stored ES accepts no answer under that floor's own sequence. The floor ES reads at startup is in the same state until ES has written it again: each start writes it again before it trusts it, and a start whose write fails accepts no answer under the floor's own sequence either. ES does not start under trust older than its floor, so neither a running nor a restarted ES goes back to older trust. Each admission decides under the lists of its own answer; startup and the keyed handoff's view keep the lists they accepted. When EGS does not answer, or its answer breaks a rule of this section, the admission is refused with 503 `trust_model_unavailable` and ES logs the reason on one line. ES has no fallback, neither the v1 route nor lists it accepted earlier. ES waits for the trust model of each Prepare, each Submit and each `GET /health` at most `dependencies.execution_governance.timeout_seconds` or four fifths of `http.write_timeout_seconds`, whichever is shorter, at each of a Submit's two reads. A hung EGS therefore holds each Prepare and Submit for that wait (4 s with 5 s for both) before it is refused, and a slow EGS adds its delay to each Prepare and twice to each Submit. The write timeout runs from the moment ES has read the request headers, so a caller that sends its whole request at once receives the 503 of a hung first read, or `GET /health` its answer, before the write timeout closes the connection. A caller of Prepare whose request body arrives later than the write timeout minus that wait after its headers (1 s with 5 s for both), and within the read timeout, gets no answer while EGS hangs. A Submit as a whole ends at four fifths of the write timeout after its headers (`.docs/execution_lifecycle/contracts.md`, section 6), which ends either of its reads sooner, so its caller gets the 503 also after a late body and in a hung second read; ES has then sent Nomad no job. A Submit whose body arrives only after that end asks EGS nothing and answers `500` `submission_failed`. The keyed handoff's own trust reads, the confirmation of a delivery and the read that creates its admission view, wait for the EGS timeout only; that path has no caller yet. -",
-		"- Limits of this rule: the floor holds only while the installation database holds it. A database restored from a copy holds the floor of that copy, and a new one starts from the floor it is given, so after a loss or a restore the operator runs `es state restore` with the highest `publication.update_revision` from a record kept off the host (`.docs/system_overview/configuration.md`, ES, \"state\"). The database is the whole of `state.dir`: ES writes each floor into `es-state.sqlite3`, and syncs it (on macOS with `F_FULLFSYNC`), before it uses it, a crash can leave a write that only the `es-state.sqlite3-journal` beside it undoes, and ES refuses a folder that someone other than root or its own user could replace, through the folder or any folder above it; for ES in a container, `scripts/05_start_es.sh` checks the host's folders before every start. One ES at a time writes the database, under a lock that holds only among one kernel's processes, so `state.dir` must be on storage that only ES's host writes and that no sync tool copies. To tell local storage from shared storage, ES checks only the type of file system, of `state.dir` and of each database file, and accepts only ext4, xfs, btrfs and tmpfs, and APFS on macOS: that refuses the common shared file systems, but not a disk that two hosts mount at once or a folder that a sync tool copies between hosts, which the operator must not use. And a revocation stops no run that ES admitted before it. A Submit whose second read the old EGS answered before its restart can still send its job to Nomad until the EGS timeout plus `nomad.timeout_seconds` (together at most 60 s) after that restart, and Nomad can record the job after ES has stopped waiting, for as long as Nomad was slow or did not answer, with no limit of its own. So the revocation runbook waits two minutes after EGS's restart before it lists the runs to cancel, and lists them again after Nomad was slow, restarted or did not answer. ES's private reliable-submit path (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, \"Admission content, digest, token and view\" and \"Freshness\") also reads the v2 route, and keeps the sequence of the trust it admits under as a durable floor. -",
+		"- Trust floor: ES keeps its trust floor in its installation database (`.docs/system_overview/configuration.md`, ES, \"state\"): the highest sequence it has seen, with the digest of the lists it saw under it. Every trust read of ES is judged against the floor: the read at startup, each Prepare, both reads of each Submit, each `GET /health`, and the keyed handoff's reads. An answer under a lower sequence is refused. An answer under the floor's sequence must carry the floor's lists, and a floor that names no lists, as `es state init` and `es state mark-restored` leave it, accepts no answer under its own sequence. An answer under a higher sequence is stored as the new floor, with its lists, before anything uses it; when the write fails, or its outcome is unknown, the answer is refused and ES reads the stored floor again before it judges the next answer. After an unknown outcome the floor read again may not be on the disk, so until a higher sequence is stored ES accepts no answer under that floor's own sequence. The floor ES reads at startup is in the same state until ES has written it again: each start writes it again before it trusts it, and a start whose write fails accepts no answer under the floor's own sequence either. ES does not start under trust older than its floor, so neither a running nor a restarted ES goes back to older trust. Each admission decides under the lists of its own answer; startup and the keyed handoff's view keep the lists they accepted. When EGS does not answer, or its answer breaks a rule of this section, the admission is refused with 503 `trust_model_unavailable` and ES logs the reason on one line. ES has no fallback, neither the v1 route nor lists it accepted earlier. ES waits for the trust model of each Prepare, each Submit and each `GET /health` at most `dependencies.execution_governance.timeout_seconds` or four fifths of `http.write_timeout_seconds`, whichever is shorter, at each of a Submit's two reads. A hung EGS therefore holds each Prepare and Submit for that wait (4 s with 5 s for both) before it is refused, and a slow EGS adds its delay to each Prepare and twice to each Submit. The write timeout runs from the moment ES has read the request headers, so a caller that sends its whole request at once receives the 503 of a hung first read, or `GET /health` its answer, before the write timeout closes the connection. A caller of Prepare whose request body arrives later than the write timeout minus that wait after its headers (1 s with 5 s for both), and within the read timeout, gets no answer while EGS hangs. A Submit as a whole ends at four fifths of the write timeout after its headers (`.docs/execution_lifecycle/contracts.md`, section 6), which ends either of its reads sooner, so its caller gets the 503 also after a late body and in a hung second read; ES has then sent Nomad no job. A Submit whose body arrives only after that end asks EGS nothing and answers `500` `submission_failed`. The keyed handoff's own trust reads, the confirmation of a delivery and the read that creates its admission view, wait for the EGS timeout only; that path has no caller yet. -",
+		"- Limits of this rule: the floor holds only while the installation database holds it. A database restored from a copy holds the floor of that copy, and a new one starts from the floor it is given, so after a loss or a restore the operator runs `es state mark-restored` with the highest `publication.update_revision` from a record kept off the host (`.docs/system_overview/configuration.md`, ES, \"state\"). The database is the whole of `state.dir`: ES writes each floor into `es-state.sqlite3`, and syncs it (on macOS with `F_FULLFSYNC`), before it uses it, a crash can leave a write that only the `es-state.sqlite3-journal` beside it undoes, and ES refuses a folder that someone other than root or its own user could replace, through the folder or any folder above it; for ES in a container, `scripts/05_start_es.sh` checks the host's folders before every start. One ES at a time writes the database, under a lock that holds only among one kernel's processes, so `state.dir` must be on storage that only ES's host writes and that no sync tool copies. To tell local storage from shared storage, ES checks only the type of file system, of `state.dir` and of each database file, and accepts only ext4, xfs, btrfs and tmpfs, and APFS on macOS: that refuses the common shared file systems, but not a disk that two hosts mount at once or a folder that a sync tool copies between hosts, which the operator must not use. And a revocation stops no run that ES admitted before it. A Submit whose second read the old EGS answered before its restart can still send its job to Nomad until the EGS timeout plus `nomad.timeout_seconds` (together at most 60 s) after that restart, and Nomad can record the job after ES has stopped waiting, for as long as Nomad was slow or did not answer, with no limit of its own. So the revocation runbook waits two minutes after EGS's restart before it lists the runs to cancel, and lists them again after Nomad was slow, restarted or did not answer. ES's private reliable-submit path (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, \"Admission content, digest, token and view\" and \"Freshness\") also reads the v2 route, and keeps the sequence of the trust it admits under as a durable floor. -",
 		"The operator raises `publication.update_revision` by one with every change of `runtime_trust`",
 		"the v1 response keeps it unsigned.")
 	assertContainsNone(t, "EGS v2 trust model contract", contracts,
@@ -16010,7 +15816,7 @@ func TestReadmeSaysPrepareLeavesMountedArtifactsUnchecked(t *testing.T) {
 	assertContainsAll(t, "README prepare and mounted artifacts", readme,
 		"`prepare` runs these checks on the requested package without starting anything; `submit` runs them and then hands the run off.",
 		"For a mount, `prepare` checks only the form of the mount request: its digest, target path and declared target.",
-		"It does not look up a mounted artifact, its signature or a revocation; `submit` does.",
+		"It does not look up a mounted artifact, its signature or a revocation, and does not ask the rules about it; `submit` does.",
 	)
 	assertContainsNone(t, "README prepare and mounted artifacts", readme,
 		"`prepare` runs these checks without starting anything",

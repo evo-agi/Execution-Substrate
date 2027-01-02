@@ -163,8 +163,8 @@ type agentRun struct {
 func newAgentRun(t *testing.T, networkAccess bool) *agentRun {
 	t.Helper()
 	fixture := newPreparedArtifactFixture(t)
-	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	payload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, payload)
 	fixture.evidence.Claims.Admission.Execution.Access.NetworkAccess = networkAccess

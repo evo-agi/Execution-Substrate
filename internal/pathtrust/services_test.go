@@ -558,10 +558,6 @@ import (
 // this host. documentDigest is no field of es.json: it is the digest of the
 // file that Load read.
 var noPath = strings.Fields(`
-	admission_policy.configured_static_script_literal_deny.entries.id
-	admission_policy.configured_static_script_literal_deny.entries.input_class
-	admission_policy.configured_static_script_literal_deny.entries.literal
-	admission_policy.configured_static_script_literal_deny.mode
 	admission_policy.workload_grants.egress_lanes.name
 	admission_policy.workload_grants.rules.artifact_type
 	admission_policy.workload_grants.rules.caller_principal

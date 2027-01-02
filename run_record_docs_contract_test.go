@@ -318,9 +318,10 @@ func TestRunRecordRefersToSectionsThatExist(t *testing.T) {
 }
 
 // controlStateTables lists the tables of ES's installation database. es_decision
-// is the record of admission decisions, and es_run holds the opening and the
-// handoff of each run, step 2 of the page's section 11.
-var controlStateTables = []string{"es_installation", "es_floor", "es_decision", "es_run"}
+// is the record of admission decisions, es_run holds the opening and the handoff
+// of each run, step 2 of the page's section 11, and es_owner_policy holds the
+// revisions of the owner policy.
+var controlStateTables = []string{"es_installation", "es_floor", "es_decision", "es_run", "es_owner_policy"}
 
 var createdTable = regexp.MustCompile("(?i)CREATE\\s+(?:TEMP\\s+|TEMPORARY\\s+)?TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?[\"\\[`]?(\\w+)")
 

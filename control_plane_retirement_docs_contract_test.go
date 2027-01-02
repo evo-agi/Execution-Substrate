@@ -230,7 +230,7 @@ var retirementSentences = map[string][]string{
 		"That order keeps host qualification and smoke execution separate.",
 	},
 	".examples/config/README.md": {
-		"A client may receive and render ES admission outcomes, but it does not define, configure, or supply ES admission-policy inputs.",
+		"A client may receive and render ES admission outcomes, but it does not define, configure, or supply rules.",
 		"Use `es.json`, the operator-only default, for successful, non-denying paths.",
 	},
 	".runbooks/execution/Governed Execution ES Submit Runtime Identity Vault Login Workload.md": {

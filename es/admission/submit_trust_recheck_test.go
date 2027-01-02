@@ -175,7 +175,6 @@ func newTrustRecheckFixtureWithMountArchives(t *testing.T, archives [][]byte, ta
 	}
 	service, stagingRoot, _ := newAdmissionTestService(t, artifact)
 	egs := attachOperationalTrustAuthority(t, service, artifact.trustModel)
-	service.admissionPolicyEvaluator = payloadBlindAdmissionPolicy{}
 	var handler http.Handler = newSignedPayloadHandler(t, artifact, signed).withMount(mounts[0], archives[0])
 	for i := 1; i < count; i++ {
 		handler = moreMountsHandler{t: t, next: handler, mount: mounts[i], payload: archives[i]}

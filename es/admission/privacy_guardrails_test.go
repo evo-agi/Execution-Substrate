@@ -294,8 +294,8 @@ func TestPreparedAdmissionLocalStructure(t *testing.T) {
 		"workloadVaultPlan",
 		"workloadZoneVaultConfigRef",
 		"trustModel",
-		"policyPayloadBytes",
-		"policyPayloadBytesAvailable",
+		"ownerRun",
+		"payloadBytes",
 	}
 	preparedType := reflect.TypeOf(preparedAdmission{})
 	markerType := reflect.TypeOf(privateExecutionValue{})

@@ -2562,7 +2562,7 @@ if "narrow-config" in sys.argv:
     around("atomic_replace", "narrow-config's first write", "narrow-config's last write")
 if "put-back-state" in sys.argv:
     around("read_regular_file", "put-back-state's read of a config")
-    around("trust_floor_in", "put-back-state's read of the floor")
+    around("floors_in", "put-back-state's read of the floors")
     around("refuse_running_es", "put-back-state's look at es.service")
 code = up.main(sys.argv[4:])
 ask("the end of the run")

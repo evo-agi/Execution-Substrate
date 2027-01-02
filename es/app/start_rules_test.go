@@ -271,7 +271,7 @@ func TestStartRulesStateErrorsAndLines(t *testing.T) {
 		if !strings.HasPrefix(err.Error(), wantPrefix) {
 			t.Fatalf("InitState error %v does not start with %q", err, wantPrefix)
 		}
-		if strings.Contains(err.Error(), "es state restore applies the restore rule") {
+		if strings.Contains(err.Error(), "es state mark-restored applies the restore rule") {
 			t.Fatalf("InitState in missing folder used the existing-database message: %v", err)
 		}
 	})
@@ -296,16 +296,18 @@ func TestStartRulesStateErrorsAndLines(t *testing.T) {
 			t.Fatal(err)
 		}
 		wantInit := fmt.Sprintf("es state init: installation %x, epoch %d, trust floor sequence 5; "+
-			"ES accepts only EGS trust under a sequence above 5", installation.ID[:8], installation.Epoch)
+			"ES accepts only EGS trust under a sequence above 5, and starts only once es policy install has installed the owner policy of this installation",
+			installation.ID, installation.Epoch)
 		if line != wantInit {
 			t.Fatalf("init line %q, want %q", line, wantInit)
 		}
-		line, err = esapp.RestoreState(ctx, cfg, 9)
+		line, err = esapp.MarkStateRestored(ctx, cfg, 9, 0, [32]byte{})
 		if err != nil {
-			t.Fatalf("RestoreState: %v", err)
+			t.Fatalf("MarkStateRestored: %v", err)
 		}
-		wantRestore := fmt.Sprintf("es state restore: installation %x, epoch 1 to 2, trust floor sequence 9 (restored 5, given 9); "+
-			"ES accepts only EGS trust under a sequence above 9: set EGS's update_revision above it and restart EGS before you start ES",
+		wantRestore := fmt.Sprintf("es state mark-restored: installation %x, epoch 1 to 2, trust floor sequence 9 (restored 5, given 9), policy floor revision 0 (restored 0, given 0); "+
+			"ES accepts only EGS trust under a sequence above 9: set EGS's update_revision above it and restart EGS before you start ES; "+
+			"ES starts only once es policy install has installed revision 1 of the owner policy",
 			installation.ID[:8])
 		if line != wantRestore {
 			t.Fatalf("restore line %q, want %q", line, wantRestore)
@@ -315,7 +317,7 @@ func TestStartRulesStateErrorsAndLines(t *testing.T) {
 	t.Run("unknown flag is a usage error", func(t *testing.T) {
 		missing := filepath.Join(t.TempDir(), "missing.json")
 		var stdout, stderr bytes.Buffer
-		code := esapp.RunState([]string{"init", "-config", missing, "-trust-floor", "4", "-unknown"}, &stdout, &stderr)
+		code := esapp.RunState([]string{"init", "-config", missing, "-highest-egs-revision", "4", "-unknown"}, &stdout, &stderr)
 		if code != 2 || stdout.String() != "" || !strings.Contains(stderr.String(), "-unknown") {
 			t.Fatalf("unknown flag: exit %d stdout %q stderr %q, want exit 2 and flag error", code, stdout.String(), stderr.String())
 		}
@@ -1122,19 +1124,24 @@ func TestStartRulesESCommand(t *testing.T) {
 		stateDir := filepath.Join(t.TempDir(), "es-state")
 		StartRulesMkdir(t, stateDir, 0o700)
 		path := StartRulesWriteExampleESConfig(t, stateDir)
-		stdout, stderr, code := StartRulesRunCommand(t, bin, "state", "init", "-config", path, "-trust-floor", "0")
+		stdout, stderr, code := StartRulesRunCommand(t, bin, "state", "init", "-config", path, "-highest-egs-revision", "0")
 		if code != 0 || stderr != "" || !strings.Contains(stdout, "es state init: installation ") ||
-			!strings.HasSuffix(stdout, "trust floor sequence 0; ES accepts only EGS trust under a sequence above 0\n") {
+			!strings.HasSuffix(stdout, "trust floor sequence 0; ES accepts only EGS trust under a sequence above 0, "+
+				"and starts only once es policy install has installed the owner policy of this installation\n") {
 			t.Fatalf("state init: exit %d stdout %q stderr %q", code, stdout, stderr)
 		}
-		stdout, stderr, code = StartRulesRunCommand(t, bin, "state", "restore", "-config", path, "-trust-floor", "3")
-		if code != 0 || stderr != "" || !strings.Contains(stdout, "es state restore: installation ") ||
+		stdout, stderr, code = StartRulesRunCommand(t, bin, "state", "mark-restored", "-config", path, "-highest-egs-revision", "3", "-highest-policy-revision", "0")
+		if code != 0 || stderr != "" || !strings.Contains(stdout, "es state mark-restored: installation ") ||
 			!strings.Contains(stdout, "epoch 1 to 2, trust floor sequence 3") {
-			t.Fatalf("state restore: exit %d stdout %q stderr %q", code, stdout, stderr)
+			t.Fatalf("state mark-restored: exit %d stdout %q stderr %q", code, stdout, stderr)
 		}
-		stdout, stderr, code = StartRulesRunCommand(t, bin, "state")
-		if code != 2 || stdout != "" || !strings.Contains(stderr, "usage: es state init|restore") {
-			t.Fatalf("state without subcommand: exit %d stdout %q stderr %q", code, stdout, stderr)
+		for group, usage := range map[string]string{
+			"state": "usage: es state init -config ", "decisions": "usage: es decisions export -config ", "policy": "usage: es policy draft -installation ",
+		} {
+			stdout, stderr, code = StartRulesRunCommand(t, bin, group)
+			if code != 2 || stdout != "" || !strings.HasPrefix(stderr, usage) {
+				t.Fatalf("%s without subcommand: exit %d stdout %q stderr %q", group, code, stdout, stderr)
+			}
 		}
 	})
 

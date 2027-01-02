@@ -65,8 +65,8 @@ print("as", os.getuid(), "with root's key" if found else "without root's key")
 		python(t, `
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
-    db.execute("CREATE TABLE es_floor (name, value)")
-    db.execute("INSERT INTO es_floor VALUES ('egs_trust_sequence', 9)")
+    db.execute("CREATE TABLE es_floor (name, value, digest)")
+    db.execute("INSERT INTO es_floor VALUES ('egs_trust_sequence', 9, NULL)")
 `, filepath.Join(folder, esStateDatabaseName(t)))
 	}
 	return h

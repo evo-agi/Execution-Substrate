@@ -120,8 +120,8 @@ func TestSubmitNomadResponseBoundAndOneDocument(t *testing.T) {
 func TestSubmitRefusesTruncatedNomadRegistrationBody(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service, _, _ := newAdmissionTestService(t, fixture)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
@@ -161,8 +161,8 @@ func TestSubmitPublicNomadFailureIsFixedAndProviderBodyFree(t *testing.T) {
 	const marker = "/private/provider/path uid=9123 argv=secret ENV=secret"
 	fixture := newPreparedArtifactFixture(t)
 	service, _, _ := newAdmissionTestService(t, fixture)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
@@ -213,8 +213,8 @@ func TestStagingClaimFailureMappingHasNoCleanupErrorClass(t *testing.T) {
 func TestSubmitRejectsUnexpectedStagingChildBeforeNomadAndRetainsTree(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
@@ -269,8 +269,8 @@ func TestSubmitRejectsUnexpectedStagingChildBeforeNomadAndRetainsTree(t *testing
 func TestSubmitSyncsEveryStagedFolderBeforeNomadKnowsTheRun(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
@@ -349,8 +349,8 @@ func TestStagedFoldersAreSyncedByTheSystem(t *testing.T) {
 func TestSubmitRejectsSpecialBitMutationBeforeNomadAndRetainsTree(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
@@ -401,8 +401,8 @@ func TestSubmitRejectsSpecialBitMutationBeforeNomadAndRetainsTree(t *testing.T) 
 func TestSubmitRejectsRegistrationWindowSpecialBitBeforeNomadAndRetainsTree(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
@@ -461,8 +461,8 @@ func TestSubmitRejectsRegistrationWindowSpecialBitBeforeNomadAndRetainsTree(t *t
 func TestResolvedPlanCustodyRepairWideTreeSubmitHandoff(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
@@ -493,8 +493,8 @@ func TestResolvedPlanCustodyRepairWideTreeSubmitHandoff(t *testing.T) {
 
 func TestResolvedPlanCustodyRepairMountNamesSubmitHandoff(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t).withMountTargets(t, "/execution/mounts/config")
-	archive := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	archive := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 		"dir /a":                   []byte("space"),
 		"dir/a":                    []byte("plain"),
 	})
@@ -537,7 +537,7 @@ func TestSubmitRejectsOccupiedMountEntryBeforeNomad(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newPreparedArtifactFixture(t).withMountTargets(t, "/execution/mounts/config")
 			archive := mustRuntimeMountArchiveBytes(t,
-				runtimeMountArchiveEntry{name: staticScriptEntrypointName, body: []byte(benignPolicyFixtureText()), typeflag: tar.TypeReg, mode: 0o755},
+				runtimeMountArchiveEntry{name: staticScriptEntrypointName, body: []byte(testScript), typeflag: tar.TypeReg, mode: 0o755},
 				runtimeMountArchiveEntry{name: occupiedName, typeflag: test.typeflag, mode: 0o755},
 			)
 			fixture = fixture.withPayload(t, archive)
@@ -597,8 +597,8 @@ func TestSubmitRejectsOccupiedMountEntryBeforeNomad(t *testing.T) {
 func TestSubmitRejectsRootTopologyDriftBeforeStagingClaimAndNomad(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
-	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	policyPayload := buildStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(testScript),
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))

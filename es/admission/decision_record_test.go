@@ -13,6 +13,7 @@ import (
 	"go/types"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -26,6 +27,8 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
+	"execution-substrate/es/ownerpolicy"
+	"execution-substrate/es/ownerpolicy/ownerpolicytest"
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/observability"
@@ -151,8 +154,12 @@ const (
 	knowsMounts
 	knowsProfile
 	knowsLane
+	knowsOwnerPolicy
+	knowsRunPermitted
+	knowsPermitted
 	knowsMountEvidence
 	knowsMountPublisher
+	knowsMountPermitted
 )
 
 // entry is the entry of a request that ES got as far as known with. It is an
@@ -207,6 +214,19 @@ func (f *decisionFixture) entry(operation string, known int) controlstate.Decisi
 	if known >= knowsLane {
 		entry.EgressLane = "unrestricted"
 	}
+	if known >= knowsOwnerPolicy {
+		// The fixture's policy permits everything with one rule.
+		policy := f.service.ownerPolicy
+		entry.Policy = &controlstate.DecisionPolicy{Revision: 1, Digest: controlstate.DigestText(policy.Digest)}
+		permit := func(effect, mount string, at int) {
+			if known >= at {
+				entry.Policy.Permits = append(entry.Policy.Permits, controlstate.DecisionPermit{Effect: effect, Mount: mount, Rules: []string{"everything"}})
+			}
+		}
+		permit("run", "", knowsRunPermitted)
+		permit("use_network", "", knowsPermitted)
+		permit("mount", f.mount.discovery.Artifact.ArtifactDigest, knowsMountPermitted)
+	}
 	return entry
 }
 
@@ -239,10 +259,9 @@ func (f *decisionFixture) onNomad(path string, then func(*http.Request, http.Rou
 	})
 }
 
-type denyingAdmissionPolicy struct{ payloadBlindAdmissionPolicy }
-
-func (denyingAdmissionPolicy) Evaluate(context.Context, AdmissionPolicyContext) AdmissionPolicyDecision {
-	return DenyAdmissionPolicyDecision("test_policy", "test_policy_denied", "denied by the test policy")
+// policy makes ES decide by an owner policy with rules.
+func (f *decisionFixture) policy(rules string) {
+	f.service.ownerPolicy = testOwnerPolicy(f.t, rules)
 }
 
 // Every refusal gets one entry that names the stage ES stopped at, the exact
@@ -301,23 +320,34 @@ func TestEveryRefusalIsRecordedWithWhatESKnewWhenItStopped(t *testing.T) {
 		}, knowsMounts, "network_grant", http.StatusBadRequest, codeUnsupportedRuntimeProfile, "unsupported runtime profile"},
 		{"no network grant", both, func(f *decisionFixture) { f.service.cfg.AdmissionPolicy = nil },
 			knowsProfile, "network_grant", http.StatusForbidden, codeNetworkAccessNotGranted, "network access not granted by admission policy"},
-		{"a payload the content policy denies", both, func(f *decisionFixture) { f.service.admissionPolicyEvaluator = denyingAdmissionPolicy{} },
-			knowsLane, "content_policy", http.StatusForbidden, "test_policy_denied", "denied by the test policy"},
-		{"a payload ARS does not serve", submit, func(f *decisionFixture) { f.arsFailing(f.payloadPath(), http.StatusInternalServerError) },
-			knowsLane, "execution", http.StatusServiceUnavailable, codePayloadUnavailable, "artifact payload read returned status 500"},
+		{"no owner policy", both, func(f *decisionFixture) { f.service.ownerPolicy = nil },
+			knowsLane, "owner_policy", http.StatusForbidden, codeOwnerPolicyRefused, ownerPolicyRunRefusedMessage},
+		{"a run no rule permits", both, func(f *decisionFixture) {
+			f.policy(ownerpolicytest.Rule("everything", "", ownerpolicy.EffectUseNetwork, ownerpolicy.EffectMount))
+		}, knowsOwnerPolicy, "owner_policy", http.StatusForbidden, codeOwnerPolicyRefused, ownerPolicyRunRefusedMessage},
+		{"a rule that fails", both, func(f *decisionFixture) { f.policy(ownerpolicytest.PermitEverything + failingRule) },
+			knowsOwnerPolicy, "owner_policy", http.StatusForbidden, codeOwnerPolicyRuleFailed, ownerPolicyRuleFailedMessage},
+		{"a network no rule permits", both, func(f *decisionFixture) {
+			f.policy(ownerpolicytest.Rule("everything", "", ownerpolicy.EffectRun, ownerpolicy.EffectMount))
+		}, knowsRunPermitted, "owner_policy", http.StatusForbidden, codeOwnerPolicyRefused, ownerPolicyNetworkRefusedMessage},
+		{"a payload ARS does not serve", both, func(f *decisionFixture) { f.arsFailing(f.payloadPath(), http.StatusInternalServerError) },
+			knowsPermitted, "payload", http.StatusServiceUnavailable, codePayloadUnavailable, "artifact payload read returned status 500"},
 		{"a mount artifact ARS does not serve", submit, func(f *decisionFixture) {
 			f.arsFailing("/v1/artifacts/"+f.mount.discovery.Artifact.ArtifactDigest+"/discovery", http.StatusInternalServerError)
-		}, knowsLane, "mounts", http.StatusServiceUnavailable, codeArtifactEvidenceUnavailable, "artifact evidence is unavailable"},
+		}, knowsPermitted, "mounts", http.StatusServiceUnavailable, codeArtifactEvidenceUnavailable, "artifact evidence is unavailable"},
+		{"a mount no rule permits", submit, func(f *decisionFixture) {
+			f.policy(ownerpolicytest.Rule("everything", "", ownerpolicy.EffectRun, ownerpolicy.EffectUseNetwork))
+		}, knowsMountPublisher, "mounts", http.StatusForbidden, codeOwnerPolicyRefused, ownerPolicyMountRefusedMessage},
 		{"a mount payload ARS does not serve", submit, func(f *decisionFixture) { f.arsFailing(f.mountPayloadPath(), http.StatusInternalServerError) },
-			knowsMountPublisher, "mounts", http.StatusServiceUnavailable, codePayloadUnavailable, "artifact payload read returned status 500"},
+			knowsMountPermitted, "mounts", http.StatusServiceUnavailable, codePayloadUnavailable, "artifact payload read returned status 500"},
 		{"a staging folder ES cannot use", submit, func(f *decisionFixture) {
 			f.service.cfg.Execution.StagingRootDir = filepath.Join(f.stagingRoot, "missing")
-		}, knowsMountPublisher, "execution", http.StatusInternalServerError, codeSubmissionFailed, "derive execution platform state owner failed"},
+		}, knowsMountPermitted, "execution", http.StatusInternalServerError, codeSubmissionFailed, "derive execution platform state owner failed"},
 		{"a Nomad that does not know ES's token", submit, func(f *decisionFixture) {
 			f.onNomad("/v1/acl/token/self", func(request *http.Request, _ http.RoundTripper) (*http.Response, error) {
 				return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{}, Body: http.NoBody, Request: request}, nil
 			})
-		}, knowsMountPublisher, "nomad_access", http.StatusServiceUnavailable, codeExecutionRuntimeUnavailable, nomadAccessControlCheckFailedMessage},
+		}, knowsMountPermitted, "nomad_access", http.StatusServiceUnavailable, codeExecutionRuntimeUnavailable, nomadAccessControlCheckFailedMessage},
 	} {
 		for _, operation := range test.operations {
 			t.Run(test.name+"/"+operation, func(t *testing.T) {
@@ -353,7 +383,7 @@ func TestAnAdmitIsRecordedWithEverythingItRestsOn(t *testing.T) {
 		}
 		// :prepare names the mounts and reads none of their artifacts, and it
 		// admits no run.
-		requireEntries(t, f.record, f.entry(OperationPrepare, knowsLane))
+		requireEntries(t, f.record, f.entry(OperationPrepare, knowsPermitted))
 	})
 	t.Run("submit", func(t *testing.T) {
 		f := newDecisionFixture(t)
@@ -361,7 +391,7 @@ func TestAnAdmitIsRecordedWithEverythingItRestsOn(t *testing.T) {
 		if refusal != nil || runID == "" || f.nomad.count() != 1 {
 			t.Fatalf("submit: run %q, %+v, %d Nomad jobs", runID, refusal, f.nomad.count())
 		}
-		want := f.entry(OperationSubmit, knowsMountPublisher)
+		want := f.entry(OperationSubmit, knowsMountPermitted)
 		want.Run = &controlstate.DecisionRun{ID: runID}
 		requireEntries(t, f.record, want)
 	})
@@ -377,15 +407,18 @@ func TestEachMountIsRecordedInItsPlace(t *testing.T) {
 			f.arsFailing("/v1/blobs/"+f.mounts[failing].discovery.Payload.Digest+":bytes", http.StatusInternalServerError)
 		}
 		runID, refusal := f.run(OperationSubmit)
-		want := f.entry(OperationSubmit, knowsLane)
+		want := f.entry(OperationSubmit, knowsPermitted)
 		for index, target := range targets {
-			// ES has read the evidence of the mount whose payload it did not get.
-			known := knowsMountPublisher
+			// ES has read the evidence of the mount whose payload it did not
+			// get, and the owner's rules have permitted it.
+			known := knowsMountPermitted
 			if index > failing {
-				known = knowsLane
+				known = knowsPermitted
 			}
 			f.mount = f.mounts[index]
-			want.Mounts[index] = f.entry(OperationSubmit, known).Mounts[index]
+			of := f.entry(OperationSubmit, known)
+			want.Mounts[index] = of.Mounts[index]
+			want.Policy.Permits = append(want.Policy.Permits, of.Policy.Permits[2:]...)
 			if want.Mounts[index].TargetPath != target {
 				t.Fatalf("control: mount %d is at %q, want %q", index, want.Mounts[index].TargetPath, target)
 			}
@@ -486,7 +519,7 @@ func TestWhatStopsAnAdmittedRunIsRecordedAfterItsAdmit(t *testing.T) {
 		if len(entries) != 2 || entries[0].Run == nil || entries[0].Run.ID == "" {
 			t.Fatalf("the record holds %+v, want an admit and what stopped the run", entries)
 		}
-		admit := f.entry(OperationSubmit, knowsMountPublisher)
+		admit := f.entry(OperationSubmit, knowsMountPermitted)
 		admit.Run = entries[0].Run
 		return admit, admit
 	}
@@ -565,7 +598,11 @@ func TestWhatStopsAnAdmittedRunIsRecordedAfterItsAdmit(t *testing.T) {
 				}
 				admit, after := admitted(t, f)
 				if mounts == 0 {
+					// Without the mount, the rules permitted the run and its network only.
+					policy := *admit.Policy
+					policy.Permits = policy.Permits[:2]
 					admit.Mounts, after.Mounts = nil, nil
+					admit.Policy, after.Policy = &policy, &policy
 				}
 				requireEntries(t, f.record, admit, refusedAt(after, "staging", refusal.Status, refusal.Code, refusal.Message))
 			})
@@ -651,7 +688,7 @@ func TestASubmitThatEndsBeforeItsAdmitIsRecordedAsRefused(t *testing.T) {
 			defer end(nil)
 			known, stage := knowsRequest, "request"
 			if test.inNomad {
-				known, stage = knowsMountPublisher, "nomad_access"
+				known, stage = knowsMountPermitted, "nomad_access"
 				f.onNomad("/v1/acl/token/self", func(*http.Request, http.RoundTripper) (*http.Response, error) {
 					end(test.cause)
 					return nil, test.cause
@@ -811,7 +848,7 @@ func TestARequestWhoseCallerLeftIsStillRecorded(t *testing.T) {
 	if refusal == nil || ctx.Err() == nil {
 		t.Fatalf("control: the caller must have left before the answer %+v", refusal)
 	}
-	requireEntries(t, f.record, refusedAt(f.entry(OperationSubmit, knowsMountPublisher), "nomad_access", refusal.Status, refusal.Code, refusal.Message))
+	requireEntries(t, f.record, refusedAt(f.entry(OperationSubmit, knowsMountPermitted), "nomad_access", refusal.Status, refusal.Code, refusal.Message))
 }
 
 // ES says in its log which entry it stored, with the entry's hash, so that a
@@ -846,8 +883,8 @@ func TestTheLogNamesEachEntryAndItsHash(t *testing.T) {
 func TestESSaysInItsLogWhenTheRecordIsNearlyFull(t *testing.T) {
 	const (
 		plenty     = 50_000
-		recordLine = "es decision: the record has room for %s more entries, and without room ES admits nothing: copy the oldest entries elsewhere and remove them with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")"
-		callerLine = "es decision: the record has room for %s more entries of the caller " + testGrantCaller + ", and without room ES refuses that caller: check why it sends so many requests, and trim the record with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")"
+		recordLine = "es decision: the record has room for %s more entries, and without room ES admits nothing: copy the oldest entries elsewhere and remove them with es decisions trim (.docs/system_overview/configuration.md, \"state\")"
+		callerLine = "es decision: the record has room for %s more entries of the caller " + testGrantCaller + ", and without room ES refuses that caller: check why it sends so many requests, and trim the record with es decisions trim (.docs/system_overview/configuration.md, \"state\")"
 	)
 	for _, test := range []struct {
 		room controlstate.DecisionRoom
@@ -1103,7 +1140,7 @@ func TestNoArtifactTypeKeepsADecisionOutOfTheRecord(t *testing.T) {
 			if refusal != nil {
 				t.Fatal(refusal)
 			}
-			want := f.entry(OperationSubmit, knowsMountPublisher)
+			want := f.entry(OperationSubmit, knowsMountPermitted)
 			want.Run = &controlstate.DecisionRun{ID: runID}
 			want.Mounts[0].Type = recorded
 			requireEntries(t, f.record, want)
@@ -1142,8 +1179,9 @@ func TestTheRecordedArtifactTypeIsAShortName(t *testing.T) {
 }
 
 // The longest entry that a request can make fits the record: eight mounts,
-// every part at its longest, in the second entry of a run, which is longer than
-// its admit. The SPIFFE standard limits an ID to 2,048 bytes, and the owner's SPIRE
+// every part at its longest, each effect permitted by every rule the owner's
+// policy can hold, in the second entry of a run, which is longer than its
+// admit. The SPIFFE standard limits an ID to 2,048 bytes, and the owner's SPIRE
 // registrations keep to that.
 func TestTheLongestEntryFitsTheRecord(t *testing.T) {
 	f := newDecisionFixture(t)
@@ -1167,6 +1205,16 @@ func TestTheLongestEntryFitsTheRecord(t *testing.T) {
 	}
 	d.profile(runtimeProfileDefaultStaticScript, runLimits{timeoutSeconds: esconfig.MaximumRunLimit, cpu: esconfig.MaximumRunLimit, memoryMB: esconfig.MaximumRunLimit})
 	d.lane(strings.Repeat("l", 63))
+	rules := make([]string, ownerpolicy.MaxRules)
+	for i := range rules {
+		rules[i] = fmt.Sprintf("%064d", i)
+	}
+	d.askOwner(&ownerpolicy.Policy{Revision: math.MaxInt64})
+	d.permitted(ownerpolicy.EffectRun, "", rules)
+	d.permitted(ownerpolicy.EffectUseNetwork, "", rules)
+	for range maxRuntimeMounts {
+		d.permitted(ownerpolicy.EffectMount, labeledDigest("a1"), rules)
+	}
 	if refusal := d.admit(f.context(), executionLocator{RunID: "run-" + strings.Repeat("0", 32)}); refusal != nil {
 		t.Fatalf("the admit: %+v", refusal)
 	}
@@ -1342,10 +1390,8 @@ func TestEveryMessageThatIsNotFixedIsKnown(t *testing.T) {
 			`resolveExecutionForSubmit: reservedErr.Error()`,
 			`resolveRuntimeMounts: archiveErr.Error()`,
 			`validateRuntimeMounts: err.Error()`,
-			// A content policy's message, fixed where the policy denies, and one
-			// of the fixed messages for a Submit that has ended
+			// One of the fixed messages for a Submit that has ended
 			// (requireFixedErrors).
-			`policyDenialError: message`,
 			`requestEndedSubmissionError: message`,
 		}
 		sortedWant := append([]string(nil), want...)
@@ -1478,11 +1524,10 @@ func messagesNotFixed(t *testing.T, pkg *typedProductionPackage) []string {
 
 // requireFixedErrors requires that every error made in the files whose errors
 // become messages is fixed text, a format that takes in nothing but constants,
-// that a content policy denies with a fixed message, and that the message for a
-// Submit that has ended is one of fixed ones.
+// and that the message for a Submit that has ended is one of fixed ones.
 func requireFixedErrors(t *testing.T, pkg *typedProductionPackage) {
 	t.Helper()
-	made, denials, endings := 0, 0, 0
+	made, endings := 0, 0
 	for name, file := range pkg.files {
 		base := filepath.Base(name)
 		for _, declaration := range file.Decls {
@@ -1505,17 +1550,11 @@ func requireFixedErrors(t *testing.T, pkg *typedProductionPackage) {
 			if !ok {
 				return true
 			}
-			arguments := call.Args
-			switch called := types.ExprString(call.Fun); {
-			case called == "DenyAdmissionPolicyDecision":
-				denials++
-				arguments = call.Args[2:3]
-			case (base == "mounts.go" || base == "runtimeidentity.go") && (called == "fmt.Errorf" || called == "errors.New"):
-				made++
-			default:
+			if called := types.ExprString(call.Fun); (base != "mounts.go" && base != "runtimeidentity.go") || (called != "fmt.Errorf" && called != "errors.New") {
 				return true
 			}
-			for _, argument := range arguments {
+			made++
+			for _, argument := range call.Args {
 				if pkg.info.Types[argument].Value == nil {
 					t.Errorf("%s: a text that becomes a message takes in %s", base, types.ExprString(argument))
 				}
@@ -1523,7 +1562,7 @@ func requireFixedErrors(t *testing.T, pkg *typedProductionPackage) {
 			return true
 		})
 	}
-	if made < 30 || denials < 2 || endings != 3 {
-		t.Errorf("control: read %d errors in mounts.go and runtimeidentity.go, %d denials and %d texts for a Submit that has ended", made, denials, endings)
+	if made < 30 || endings != 3 {
+		t.Errorf("control: read %d errors in mounts.go and runtimeidentity.go and %d texts for a Submit that has ended", made, endings)
 	}
 }

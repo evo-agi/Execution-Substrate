@@ -23,9 +23,12 @@ import (
 // every later one.
 
 const (
-	// DecisionSchemaName and DecisionSchemaVersion are the schema of an entry.
-	DecisionSchemaName    = "execution-substrate.admission-decision"
-	DecisionSchemaVersion = "v1"
+	// DecisionSchemaName and DecisionSchemaVersion are the schema of the
+	// entries ES writes. A record can also hold older ones, of version
+	// earlierDecisionSchemaVersion, from before the owner policy.
+	DecisionSchemaName           = "execution-substrate.admission-decision"
+	DecisionSchemaVersion        = "v2"
+	earlierDecisionSchemaVersion = "v1"
 	// MaxDecisions is how many entries the record holds. ES deletes none by
 	// itself: at the limit AppendDecision refuses with ErrRecordFull until the
 	// owner trims the record. Only the entry that follows a run's admit is stored
@@ -84,6 +87,7 @@ type Decision struct {
 	Limits         *DecisionLimits   `json:"limits,omitempty"`
 	// EgressLane is empty for a run that gets no network.
 	EgressLane string           `json:"egress_lane,omitempty"`
+	Policy     *DecisionPolicy  `json:"policy,omitempty"`
 	Trust      *DecisionTrust   `json:"trust,omitempty"`
 	Config     *DecisionConfig  `json:"config,omitempty"`
 	Release    *DecisionRelease `json:"release,omitempty"`
@@ -135,6 +139,30 @@ type DecisionLimits struct {
 	MemoryMB       int `json:"memory_mb"`
 	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 }
+
+// DecisionPolicy names the revision of the owner's policy that ES asked, and
+// what it permitted, in the order ES asked.
+type DecisionPolicy struct {
+	Revision int64            `json:"revision"`
+	Digest   string           `json:"digest"`
+	Permits  []DecisionPermit `json:"permits,omitempty"`
+}
+
+// DecisionPermit is one effect of the run that the owner's rules permitted.
+type DecisionPermit struct {
+	Effect string `json:"effect"`
+	// Mount is the digest of the mounted artifact, for a mount.
+	Mount string `json:"mount,omitempty"`
+	// Rules are the ids of the rules that permitted it, in order, up to
+	// MaxDecisionRules, and MoreRules is how many more there were.
+	Rules     []string `json:"rules"`
+	MoreRules int      `json:"more_rules,omitempty"`
+}
+
+// MaxDecisionRules is the most rule ids that an entry names for one effect. A
+// policy whose rules overlap could otherwise fill an entry past
+// MaxDecisionBytes, and what the record cannot hold ES does not admit.
+const MaxDecisionRules = 4
 
 // DecisionTrust names the EGS trust model ES judged under.
 type DecisionTrust struct {
@@ -234,16 +262,18 @@ type DecisionRecord interface {
 	Decisions(ctx context.Context, after int64, visit func(StoredDecision) error) error
 	// TrimDecisions removes every entry up to and including through, only if
 	// the entry with that sequence has that hash, and never the newest entry.
-	// It returns the range that is left.
+	// It returns the range that is left. After ErrStoredUnconfirmed what is at the
+	// path of the database may still have the entries.
 	TrimDecisions(ctx context.Context, through int64, hash [32]byte) (DecisionRange, error)
 }
 
 // Database is an open installation database: the floors, the record of
-// admission decisions and the run records.
+// admission decisions, the run records and the owner's policy.
 type Database interface {
 	Store
 	DecisionRecord
 	RunRecords
+	OwnerPolicies
 }
 
 const (
@@ -377,10 +407,25 @@ func (s *sqliteStore) decisionsStopped() error {
 	return nil
 }
 
+// requireNewestFormat refuses a database of an older format for a write of an
+// admission decision or of a run: that database still belongs to an older ES.
+func requireNewestFormat(ctx context.Context, q queryer) error {
+	format, err := loadFormat(ctx, q)
+	if err == nil && format < schemaVersion {
+		err = fmt.Errorf("%w: its record takes entries of this ES in format %d, and it has format %d", ErrUnavailable, schemaVersion, format)
+	}
+	return err
+}
+
 // loadDecisionEnd reads what the next entry follows: the installation, the
 // range of entries and the hash of the newest, zero when there is none. With a
-// record that is full it returns ErrRecordFull beside all of them.
+// record that is full it returns ErrRecordFull beside all of them. It refuses a
+// database of an older format: an older ES would call the record damaged by an
+// entry of this one.
 func (s *sqliteStore) loadDecisionEnd(ctx context.Context, q queryer) (installation Installation, held DecisionRange, newest [32]byte, err error) {
+	if err := requireNewestFormat(ctx, q); err != nil {
+		return installation, held, newest, err
+	}
 	if installation, err = loadInstallation(ctx, q); err != nil {
 		return installation, held, newest, err
 	}
@@ -422,6 +467,9 @@ func (s *sqliteStore) Decisions(ctx context.Context, after int64, visit func(Sto
 // readDecisions reads the whole record and checks each entry against the one
 // before it. The caller holds mu.
 func (s *sqliteStore) readDecisions(ctx context.Context, after int64, visit func(StoredDecision) error) (err error) {
+	if format, err := loadFormat(ctx, s.conn); err != nil || format < decisionFormat {
+		return err
+	}
 	installation, err := loadInstallation(ctx, s.conn)
 	if err != nil {
 		return err
@@ -465,22 +513,21 @@ func (s *sqliteStore) TrimDecisions(ctx context.Context, through int64, hash [32
 	if s.closed {
 		return DecisionRange{}, ErrClosed
 	}
-	var held DecisionRange
 	var removed map[string]int64
-	err := s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		var entry []byte
-		err := tx.QueryRowContext(ctx, oneDecisionSQL, through).Scan(&entry)
-		if errors.Is(err, sql.ErrNoRows) {
+	written, err := s.commandWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		held, err := loadDecisionRange(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if through < max(held.First, 1) || through > held.Last {
 			return fmt.Errorf("%w: no entry %d", ErrNotInRecord, through)
 		}
-		if err != nil {
+		var entry []byte
+		if err := tx.QueryRowContext(ctx, oneDecisionSQL, through).Scan(&entry); err != nil {
 			return err
 		}
 		if sha256.Sum256(entry) != hash {
 			return fmt.Errorf("%w: entry %d has the hash %s", ErrNotInRecord, through, DigestText(sha256.Sum256(entry)))
-		}
-		if held, err = loadDecisionRange(ctx, tx); err != nil {
-			return err
 		}
 		if through >= held.Last {
 			return fmt.Errorf("%w that a trim can remove: entry %d is the newest, and the next entry names it", ErrNotInRecord, through)
@@ -488,10 +535,7 @@ func (s *sqliteStore) TrimDecisions(ctx context.Context, through int64, hash [32
 		if removed, err = countOldDecisions(ctx, tx, through); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, trimDecisionsSQL, through); err != nil {
-			return err
-		}
-		held, err = loadDecisionRange(ctx, tx)
+		_, err = tx.ExecContext(ctx, trimDecisionsSQL, through)
 		return err
 	})
 	if err != nil {
@@ -500,7 +544,7 @@ func (s *sqliteStore) TrimDecisions(ctx context.Context, through int64, hash [32
 	for caller, entries := range removed {
 		s.entriesOf[caller] -= entries
 	}
-	return held, nil
+	return written.decisions, nil
 }
 
 // countOldDecisions says how many of the entries up to number through each
@@ -523,6 +567,9 @@ func countOldDecisions(ctx context.Context, tx *sql.Tx, through int64) (map[stri
 }
 
 func loadDecisionRange(ctx context.Context, q queryer) (DecisionRange, error) {
+	if format, err := loadFormat(ctx, q); err != nil || format < decisionFormat {
+		return DecisionRange{}, err
+	}
 	var held DecisionRange
 	if err := q.QueryRowContext(ctx, decisionRangeSQL).Scan(&held.First, &held.Last); err != nil {
 		return DecisionRange{}, mapError(err)
@@ -580,8 +627,10 @@ func checkDecision(installation Installation, last, next StoredDecision, epoch i
 	damaged := func(what string) (int64, error) {
 		return 0, fmt.Errorf("%w: entry %d of the record of admission decisions %s", ErrCorrupt, next.Sequence, what)
 	}
-	rest, ok := bytes.CutPrefix(next.Entry, []byte(`{"schema":{"name":"`+DecisionSchemaName+`","version":"`+DecisionSchemaVersion+`"},"sequence":`+
-		strconv.FormatInt(next.Sequence, 10)+`,"previous":"`))
+	rest, ok := cutDecisionStart(next, DecisionSchemaVersion)
+	if !ok {
+		rest, ok = cutDecisionStart(next, earlierDecisionSchemaVersion)
+	}
 	if !ok || len(rest) < len(digestLabel)+2*sha256.Size {
 		return damaged("does not begin as one")
 	}
@@ -604,6 +653,13 @@ func checkDecision(installation Installation, last, next StoredDecision, epoch i
 		return damaged("names an epoch out of order")
 	}
 	return named, nil
+}
+
+// cutDecisionStart returns what follows the start of an entry of version, up
+// to the digest it names.
+func cutDecisionStart(entry StoredDecision, version string) ([]byte, bool) {
+	return bytes.CutPrefix(entry.Entry, []byte(`{"schema":{"name":"`+DecisionSchemaName+`","version":"`+version+`"},"sequence":`+
+		strconv.FormatInt(entry.Sequence, 10)+`,"previous":"`))
 }
 
 // decisionCaller returns the SPIFFE ID of the caller that a stored entry names.

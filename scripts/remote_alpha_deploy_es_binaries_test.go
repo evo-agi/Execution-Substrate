@@ -30,11 +30,14 @@ type esBinaryDeploymentFixture struct {
 	// an ES that runs whatever that file holds.
 	ProcRoot    string
 	ProcExePath string
+	// ProcDatabasePath is the link there of the one file that the process has
+	// open. It leads to the installation database, as for an ES that runs on it.
+	ProcDatabasePath string
 	// ConfigCheckLog holds one line per run of a payload config check:
 	// its name and the config it judged.
 	ConfigCheckLog string
-	// StateDir is es.json's state.dir. It holds a stand-in for the
-	// installation database, which the deployment only looks for.
+	// StateDir is es.json's state.dir. It holds the installation database, with
+	// an owner policy.
 	StateDir string
 }
 
@@ -123,6 +126,8 @@ func setupESBinaryDeploymentFixture(t *testing.T, tmpDir string) esBinaryDeploym
 	mutationLogPath := filepath.Join(tmpDir, "mutations.log")
 	procRoot := filepath.Join(tmpDir, "proc")
 	procExePath := filepath.Join(procRoot, "4242", "exe")
+	stateDir := filepath.Join(tmpDir, "es-state")
+	procDatabasePath := filepath.Join(procRoot, "4242", "fd", "7")
 
 	for _, dir := range []string{
 		payloadDir,
@@ -130,6 +135,7 @@ func setupESBinaryDeploymentFixture(t *testing.T, tmpDir string) esBinaryDeploym
 		filepath.Dir(configPath),
 		filepath.Dir(serviceUnitPath),
 		filepath.Dir(procExePath),
+		filepath.Dir(procDatabasePath),
 	} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", dir, err)
@@ -184,19 +190,22 @@ echo "%s config accepted"
 		t.Fatalf("write live runtime support: %v", err)
 	}
 
-	stateDir := filepath.Join(tmpDir, "es-state")
-	if err := os.Mkdir(stateDir, 0o700); err != nil {
-		t.Fatalf("mkdir %s: %v", stateDir, err)
-	}
-	if err := os.WriteFile(filepath.Join(stateDir, esStateDatabaseName(t)), nil, 0o600); err != nil {
-		t.Fatalf("write the installation database: %v", err)
-	}
 	configPayload := map[string]any{
 		"http": map[string]any{
 			"bind_address": "127.0.0.1",
 			"port":         8445,
 		},
 		"state": map[string]any{"dir": stateDir},
+	}
+	// The installation database, with an owner policy: the running ES has it
+	// open, and no ES runs on one without.
+	if err := os.Mkdir(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initStateDatabase(t, stateDir)
+	installFirstOwnerPolicy(t, stateDir)
+	if err := os.Symlink(filepath.Join(stateDir, esStateDatabaseName(t)), procDatabasePath); err != nil {
+		t.Fatal(err)
 	}
 	configBytes, err := json.MarshalIndent(configPayload, "", "  ")
 	if err != nil {
@@ -224,6 +233,7 @@ echo "%s config accepted"
 		MutationLogPath:  mutationLogPath,
 		ProcRoot:         procRoot,
 		ProcExePath:      procExePath,
+		ProcDatabasePath: procDatabasePath,
 		ConfigCheckLog:   configCheckLog,
 		StateDir:         stateDir,
 	}
@@ -259,6 +269,8 @@ exec /usr/bin/id "$@"
 	// REMOTE_ALPHA_TEST_SYSTEMCTL_SUB_STATE_AFTER_PROBES is the SubState of
 	// each show after the first probe in that log. As systemctl does, show
 	// prints only the properties it is asked for.
+	// REMOTE_ALPHA_TEST_STOPPED_UNTIL names a file that a restart makes, and
+	// until then the unit is inactive.
 	writeExecutable(t, dir, "systemctl", fmt.Sprintf(`#!/bin/sh
 if [ -n "${REMOTE_ALPHA_TEST_CALL_LOG:-}" ]; then
   printf 'systemctl %%s\n' "$1" >> "${REMOTE_ALPHA_TEST_CALL_LOG}"
@@ -268,12 +280,19 @@ case "$1" in
     if [ -n "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH:-}" ]; then
       printf '%%s\n' "systemctl restart" >> "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH}"
     fi
+    if [ -n "${REMOTE_ALPHA_TEST_STOPPED_UNTIL:-}" ]; then
+      : > "${REMOTE_ALPHA_TEST_STOPPED_UNTIL}"
+    fi
     if [ -n "${REMOTE_ALPHA_TEST_ON_RESTART:-}" ]; then
       /bin/sh -c "${REMOTE_ALPHA_TEST_ON_RESTART}" || exit 1
     fi
     exit 0
     ;;
   show)
+    if [ -n "${REMOTE_ALPHA_TEST_STOPPED_UNTIL:-}" ] && [ ! -e "${REMOTE_ALPHA_TEST_STOPPED_UNTIL}" ]; then
+      REMOTE_ALPHA_TEST_SYSTEMCTL_ACTIVE_STATE=inactive
+      REMOTE_ALPHA_TEST_SYSTEMCTL_SUB_STATE=dead
+    fi
     user="${REMOTE_ALPHA_TEST_SYSTEMCTL_USER:-es}"
     group="${REMOTE_ALPHA_TEST_SYSTEMCTL_GROUP:-es}"
     sub_state="${REMOTE_ALPHA_TEST_SYSTEMCTL_SUB_STATE:-running}"
@@ -880,12 +899,12 @@ func requireESBinaryDeploymentBackup(t *testing.T, summary map[string]any, fixtu
 			"pre_apply_es_binary_copy":       es,
 			"pre_apply_runtime_support_copy": runtimeSupport,
 			"rollback_notes": []any{
-				"These notes put back ES alone. They may not be enough when EGS, AGS, egs.json or ags.json changed too. Never put an older egs.json or ags.json back (" + esBinaryDeploymentRevocationRunbook + ").",
-				"First keep a copy of " + fixture.LiveESBinaryPath + " and " + fixture.LiveRuntimePath + ", with owner and mode (cp -p). To keep the new ES after all, stop es.service, put these two back and leave es.json as it is: what was taken out of it stays out until the owner allows it again. If put-back-state replaced the state.dir folder, run it again, now for the new ES, with --from the folder that it kept, and raise EGS as the database note says. Then restart as the last note says.",
+				"These notes put back ES alone. They may not be enough when EGS, AGS, egs.json or ags.json changed too. Never put an older egs.json or ags.json back (" + esBinaryDeploymentRevocationRunbook + "). An old ES from before the owner policy does not know it and admits whatever es.json allows: keep the new ES where the policy must hold.",
+				"First keep a copy of " + fixture.LiveESBinaryPath + " and " + fixture.LiveRuntimePath + ", with owner and mode (cp -p). To keep the new ES after all, stop es.service, put these two back and leave es.json as it is: what was taken out of it stays out until the owner allows it again. If put-back-state replaced the state.dir folder, run it again, now for the new ES, with --from the folder that it kept and with both options for the owner policy, and raise EGS as the database note says. Then restart as the last note says.",
 				"Install " + es + " back to " + fixture.LiveESBinaryPath + " as root:root mode 0755.",
 				"Install " + runtimeSupport + " back to " + fixture.LiveRuntimePath + " as root:root mode 0755.",
 				"If the old ES refuses the current es.json, its log names what it refuses. Do not edit " + fixture.ConfigPath + " itself. In a copy of it, take out only what the log names, with whatever it limits, such as a caller or a grant. Then run, from a checkout of the new ES on this host: sudo scripts/remote_alpha_upgrade_es.sh narrow-config --from <the copy>. It compares the copy with the current es.json and puts it in place only if nobody, and no run, gets more by it. Where it refuses, or the old ES needs a setting that es.json does not have, keep the new ES, as the second note says. Never put an older es.json back.",
-				"If the old ES refuses the format of the installation database, stop es.service and run, from a checkout of the new ES on this host: sudo scripts/remote_alpha_upgrade_es.sh put-back-state --from <the copy of the state.dir folder made before the deployment> --trust-floor <the highest publication.update_revision that EGS ever had on this host>. It runs es state restore of the installed ES on that copy before it puts it in place, and keeps the folder it replaces. Never put such a folder in place by hand. Then set publication.update_revision in the current egs.json above the trust floor that it prints, and restart EGS before you start ES.",
+				"If the old ES refuses the format of the installation database, stop es.service and run, from a checkout of the new ES on this host: sudo scripts/remote_alpha_upgrade_es.sh put-back-state --from <the copy of the state.dir folder from before its database had that format> --highest-egs-revision <the highest publication.update_revision that EGS ever had on this host>. For an ES that has the owner policy, add --highest-policy-revision <the newest revision of it that this host ever had> --policy-digest <the digest of that revision>. It has the installed ES apply the restore rule to that copy before it puts it in place, and keeps the folder it replaces. Never put such a folder in place by hand. Then set publication.update_revision in the current egs.json above the trust floor that it prints, and restart EGS before you start ES.",
 				"Restart es.service once after restoring the old binaries. Run systemctl reset-failed es.service first: systemd can refuse a start after too many failed ones.",
 			},
 		}

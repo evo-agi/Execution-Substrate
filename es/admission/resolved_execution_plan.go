@@ -506,8 +506,10 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 			Message: "derive execution host context failed",
 		}
 	}
-	limits := runtimeProfile.limits(prepared.admittedRequest)
-	resources, timeoutSeconds := resolvedTaskResources{cpu: limits.cpu, memoryMB: limits.memoryMB}, limits.timeoutSeconds
+	// The run gets the limits the owner's rules permitted, not a second
+	// reading of the request or of the runtime profile.
+	resources := resolvedTaskResources{cpu: prepared.ownerRun.CPU, memoryMB: prepared.ownerRun.MemoryMB}
+	timeoutSeconds := prepared.ownerRun.TimeoutSeconds
 	workloadVaultPlan := prepared.workloadVaultPlan
 	workloadZoneVaultConfigDigest := strings.TrimSpace(prepared.workloadZoneVaultConfigRef.Digest)
 	runtimeIdentityTmpfsSize := config.runtimeIdentityTmpfsSize
@@ -523,15 +525,8 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 		supervisorOptions = agentSupervisorOptions()
 	}
 
-	payloadBytes := prepared.policyPayloadBytes
-	prepared.policyPayloadBytes = nil
-	if !prepared.policyPayloadBytesAvailable {
-		payload, payloadErr := s.fetchPayloadBytes(ctx, prepared.artifact.payloadDigest)
-		if payloadErr != nil {
-			return resolvedExecution{}, payloadErr
-		}
-		payloadBytes = payload
-	}
+	payloadBytes := prepared.payloadBytes
+	prepared.payloadBytes = nil
 
 	runtimeSupportBytes, runtimeSupportDigest, runtimeSupportErr := captureRuntimeSupport(config.runtimeSupportBinary)
 	if runtimeSupportErr != nil {
@@ -543,7 +538,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 	}
 
 	decision.at(stageMounts)
-	mountPlans, mountMaterial, mountSubjects, mountErr := s.resolveRuntimeMounts(ctx, prepared.trustModel, prepared.admittedRequest.Invocation.Mounts)
+	mountPlans, mountMaterial, mountSubjects, mountErr := s.resolveRuntimeMounts(ctx, prepared.trustModel, prepared.ownerRun, prepared.admittedRequest.Invocation.Mounts)
 	if mountErr != nil {
 		return resolvedExecution{}, mountErr
 	}

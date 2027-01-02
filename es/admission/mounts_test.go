@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"execution-substrate/es/ownerpolicy"
 )
 
 func TestValidateRuntimeMountsRejectsOverlappingTargets(t *testing.T) {
@@ -384,6 +386,7 @@ func TestResolveRuntimeMountsEnforcesMountBudgetsAndErrorMapping(t *testing.T) {
 	serve := func(t *testing.T, archive []byte) (*Service, preparedArtifactFixture) {
 		fixture := newPreparedArtifactFixture(t).withPayload(t, archive)
 		service := fixture.service()
+		service.ownerPolicy = permissiveOwnerPolicy(t)
 		service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, archive, nil))
 		return &service, fixture
 	}
@@ -396,7 +399,7 @@ func TestResolveRuntimeMountsEnforcesMountBudgetsAndErrorMapping(t *testing.T) {
 	}
 	resolve := func(t *testing.T, archive []byte, count int) ([]resolvedMountPlan, *Error) {
 		service, fixture := serve(t, archive)
-		plans, _, _, err := service.resolveRuntimeMounts(context.Background(), fixture.trustModel, mounts(count, fixture.discovery.Artifact.ArtifactDigest))
+		plans, _, _, err := service.resolveRuntimeMounts(context.Background(), fixture.trustModel, ownerpolicy.Run{Caller: testGrantCaller}, mounts(count, fixture.discovery.Artifact.ArtifactDigest))
 		return plans, err
 	}
 	_, err := resolve(t, []byte("not a gzip stream"), 1)
@@ -434,7 +437,7 @@ func TestResolveRuntimeMountsEnforcesMountBudgetsAndErrorMapping(t *testing.T) {
 	t.Run("mount plan carries the artifact and payload digests", func(t *testing.T) {
 		service, fixture := serve(t, mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "config", body: []byte("x"), typeflag: tar.TypeReg, mode: 0o644}))
 		digest := fixture.discovery.Artifact.ArtifactDigest
-		plans, _, _, err := service.resolveRuntimeMounts(context.Background(), fixture.trustModel, mounts(1, digest))
+		plans, _, _, err := service.resolveRuntimeMounts(context.Background(), fixture.trustModel, ownerpolicy.Run{Caller: testGrantCaller}, mounts(1, digest))
 		if err != nil || len(plans) != 1 || plans[0].artifactDigest != fixture.discovery.Artifact.ArtifactDigest || plans[0].verifiedArtifactDigest != fixture.discovery.Artifact.ArtifactDigest || plans[0].payloadDigest != fixture.discovery.Payload.Digest {
 			t.Fatalf("mount plan = %+v, %+v; want the digests of the artifact and its payload", plans, err)
 		}
@@ -460,6 +463,7 @@ func TestResolveRuntimeMountCompressedBudgetBoundaries(t *testing.T) {
 	digest4Plus1 := register(mustRuntimeMountArchiveOfSize(t, 4<<20+1))
 	log := newARSRequestLog()
 	service := base.service()
+	service.ownerPolicy = permissiveOwnerPolicy(t)
 	service.arsClient = newResolvedPlanDependencyClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		log.record(r.URL.Path)
 		respond, ok := responses[r.URL.Path]
@@ -473,7 +477,7 @@ func TestResolveRuntimeMountCompressedBudgetBoundaries(t *testing.T) {
 		for index, digest := range digests {
 			mounts[index] = RuntimeMount{Source: MountSource{ArtifactDigest: digest}, TargetPath: fmt.Sprintf("/execution/mounts/m%d", index), ReadOnly: true}
 		}
-		plans, _, _, err := service.resolveRuntimeMounts(context.Background(), base.trustModel, mounts)
+		plans, _, _, err := service.resolveRuntimeMounts(context.Background(), base.trustModel, ownerpolicy.Run{Caller: testGrantCaller}, mounts)
 		return plans, err
 	}
 	if plans, err := resolve(digest8, digest8, digest8, digest8); err != nil || len(plans) != 4 {

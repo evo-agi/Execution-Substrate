@@ -38,8 +38,8 @@ host steps:
                   difference and name it
   put-back-state  (root) put a copy of ES's installation database in place of
                   the one in use, for the ES that is installed now: with ES
-                  stopped, run that ES's es state restore on the copy first,
-                  and put nothing in place when it fails or when the trust
+                  stopped, have that ES apply the restore rule to the copy
+                  first, and put nothing in place when it does not or when a
                   floor it is given is below one this host has used
 
 and the host-independent pieces they are built on:
@@ -2425,11 +2425,15 @@ STATE_FILES = tuple(STATE_DATABASE + end for end in ("", "-journal", "-wal", "-s
 
 # SQLite acts on what the files beside a database say, and ES's user can write
 # those. So this runs as that user, and root never opens a database.
-READ_TRUST_FLOOR = """
+# It prints the trust floor, and the floor of the owner policy with its digest,
+# which is 0 in a database that never had a policy.
+READ_FLOORS = """
 import contextlib, sqlite3, sys
 try:
     with contextlib.closing(sqlite3.connect(sys.argv[1])) as database:
-        print(int(database.execute("SELECT value FROM es_floor WHERE name = 'egs_trust_sequence'").fetchone()[0]))
+        trust = int(database.execute("SELECT value FROM es_floor WHERE name = 'egs_trust_sequence'").fetchone()[0])
+        policy = database.execute("SELECT value, hex(digest) FROM es_floor WHERE name = 'owner_policy_revision'").fetchone()
+        print(trust, int(policy[0]) if policy else 0, "sha256:" + policy[1].lower() if policy else "sha256:")
 except (sqlite3.Error, TypeError, ValueError) as exc:
     sys.exit(str(exc))
 """
@@ -2524,15 +2528,29 @@ def run_as_es(uid, gid, step, args, timeout):
         raise Refusal(f"{step}: {exc}; nothing was changed")
 
 
-def trust_floor_in(source, folder, uid, gid):
-    """The trust floor that the installation database in source holds. SQLite
+def floors_in(source, folder, uid, gid):
+    """What READ_FLOORS reads from the installation database in source. SQLite
     may have to take an unfinished write back first, so it reads a copy."""
     copy_state_for_es(source, folder, uid, gid)
-    done = run_as_es(uid, gid, "reading the trust floor",
-                     [sys.executable, "-I", "-c", READ_TRUST_FLOOR, os.path.join(folder, STATE_DATABASE)], 120)
+    done = run_as_es(uid, gid, "reading the floors",
+                     [sys.executable, "-I", "-c", READ_FLOORS, os.path.join(folder, STATE_DATABASE)], 120)
     if done.returncode != 0:
         raise ValueError(repr(done.stderr.strip()[-400:]))
-    return int(done.stdout)
+    found = re.fullmatch(r"([0-9]+) ([0-9]+) (sha256:[0-9a-f]*)\n", done.stdout)
+    if not found:
+        raise ValueError(repr(done.stdout[-400:]))
+    return int(found[1]), int(found[2]), found[3]
+
+
+def restore_rule_arguments(args, config):
+    """ES's command that applies the restore rule, without ES itself. An ES from
+    before the owner policy has it under another name, and knows no policy."""
+    egs = str(args.highest_egs_revision)
+    if args.highest_policy_revision is None:
+        return ["state", "restore", "-config", config, "-trust-floor", egs]
+    return ["state", "mark-restored", "-config", config, "-highest-egs-revision", egs,
+            "-highest-policy-revision", str(args.highest_policy_revision),
+            *([] if args.policy_digest is None else ["-policy-digest", args.policy_digest])]
 
 
 def refuse_shared_parents(folder):
@@ -2556,9 +2574,11 @@ def refuse_running_es():
 def cmd_put_back_state(args):
     """Put a copy of the installation database in place of the one in state.dir,
     for the ES that is installed now. That ES applies the restore rule to the
-    copy (es state restore) before the copy gets the folder's name, so ES can't
-    start on a database that was put back without it. The database that was in
-    use stays beside it. This starts nothing."""
+    copy before the copy gets the folder's name, so ES can't start on a database
+    that was put back without it. The database that was in use stays beside it.
+    This starts nothing."""
+    if args.policy_digest is not None and args.highest_policy_revision is None:
+        raise Refusal("--policy-digest is the digest of a revision: give --highest-policy-revision too; nothing was changed")
     take_user_identity_lock()
     for signum in INTERRUPT_SIGNALS:
         signal.signal(signum, raise_interrupted)
@@ -2593,25 +2613,34 @@ def put_back_state(args):
         os.chown(stage, root_ids()[0], gid)
         os.chmod(stage, 0o750)
         try:
-            floor = trust_floor_in(folder, os.path.join(stage, "in-use"), uid, gid)
+            trust, policy, digest = floors_in(folder, os.path.join(stage, "in-use"), uid, gid)
         except ValueError as exc:
-            raise Refusal(f"cannot read the trust floor of the database in {state_dir} ({exc}); nothing was changed")
-        for value, where in ((floor, f"the trust floor of the database in {state_dir}"),
+            raise Refusal(f"cannot read the floors of the database in {state_dir} ({exc}); nothing was changed")
+        for value, where in ((trust, f"the trust floor of the database in {state_dir}"),
                              (revision, f"publication.update_revision in {EGS_CONFIG}")):
-            if args.trust_floor < value:
-                raise Refusal(f"--trust-floor {args.trust_floor} is below {value}, {where}: give the highest "
+            if args.highest_egs_revision < value:
+                raise Refusal(f"--highest-egs-revision {args.highest_egs_revision} is below {value}, {where}: give the highest "
                               "publication.update_revision that EGS ever had on this host; nothing was changed")
+        if args.highest_policy_revision is not None:
+            had = f"revision {policy} of the owner policy, which the database in {state_dir} has had"
+            if args.highest_policy_revision < policy:
+                raise Refusal(f"--highest-policy-revision {args.highest_policy_revision} is below {had}: give the newest "
+                              "revision that this host ever had; nothing was changed")
+            if args.highest_policy_revision == policy > 0 and args.policy_digest not in (None, digest):
+                raise Refusal(f"--policy-digest {args.policy_digest} is not {digest}, the digest of {had}: "
+                              "give the digest from your record; nothing was changed")
         new, config = os.path.join(stage, "state"), os.path.join(stage, "es.json")
         copy_state_for_es(args.source, new, uid, gid)
         doc["state"]["dir"] = new
         write_new_file(config, render_json(doc))
         os.chown(config, root_ids()[0], gid)
         os.chmod(config, ES_CONFIG_MODE)
-        done = run_as_es(uid, gid, "es state restore",
-                         [host(ES_BINARY), "state", "restore", "-config", config, "-trust-floor", str(args.trust_floor)], 600)
+        done = run_as_es(uid, gid, "applying the restore rule", [host(ES_BINARY), *restore_rule_arguments(args, config)], 600)
         if done.returncode != 0:
-            raise Refusal(f"es state restore of the installed ES failed on a copy of {args.source}: "
-                          f"{(done.stderr or done.stdout).strip()[:400]!r}; nothing was changed")
+            hint = ("" if args.highest_policy_revision is not None else
+                    "an ES that has the owner policy needs --highest-policy-revision and --policy-digest too; ")
+            raise Refusal(f"the installed ES did not apply the restore rule to a copy of {args.source}: "
+                          f"{(done.stderr or done.stdout).strip()[:400]!r}; {hint}nothing was changed")
         kept = unused_name(f"{folder}.replaced-")
         refuse_running_es()
         # A signal between the two renames would leave no folder in place.
@@ -2650,10 +2679,16 @@ def source_argument(text):
     return text
 
 
-def trust_floor_argument(text):
+def revision_argument(text):
     if not re.fullmatch("0|[1-9][0-9]{0,18}", text, re.ASCII):
         raise argparse.ArgumentTypeError(f"{text!r} is not a whole number from 0")
     return int(text)
+
+
+def digest_argument(text):
+    if not re.fullmatch("sha256:[0-9a-f]{64}", text, re.ASCII):
+        raise argparse.ArgumentTypeError(f"{text!r} is not sha256: and 64 lower-case hexadecimal digits")
+    return text
 
 
 # --- go build info ---
@@ -3677,7 +3712,9 @@ def main(argv):
 
     ps = sub.add_parser("put-back-state")
     ps.add_argument("--from", dest="source", type=source_argument, required=True)
-    ps.add_argument("--trust-floor", type=trust_floor_argument, required=True)
+    ps.add_argument("--highest-egs-revision", type=revision_argument, required=True)
+    ps.add_argument("--highest-policy-revision", type=revision_argument)
+    ps.add_argument("--policy-digest", type=digest_argument)
     ps.set_defaults(func=cmd_put_back_state)
 
     bd = sub.add_parser("build")
