@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,7 +28,18 @@ var agentVendorNamesAllowed = map[string]struct {
 }{
 	`es/admission/service.go: "CODEX_"`:  {1, "a prefix of environment keys a caller may not set"},
 	`es/admission/service.go: "OPENAI_"`: {1, "a prefix of environment keys a caller may not set"},
+
+	`addons/mags/app/app.go: "execution-substrate/addons/mags/anthropicmessages"`: {1, "the import of agentVendorPackage"},
+	`addons/mags/app/app.go: anthropicmessages`:                                   {1, "its entry in the list of model APIs that MAGS knows"},
+	`addons/mags/vendorclient/standin/standin.go: "api.anthropic.com"`:            {1, "the name on the certificate of the vendor of tests"},
+	`.examples/config/mags.json: "name": "anthropic-coding",`:                     {1, "a name that the owner of the example chose"},
+	`.examples/config/mags.json: "api": "anthropic-messages",`:                    {1, "a model API is one vendor's, and the owner says which"},
+	`.examples/config/mags.json: "models": ["claude-sonnet-5-5"]`:                 {1, "a model of that vendor"},
 }
+
+// agentVendorPackage is the one package that is about a vendor: MAGS's code for
+// its model API. The rest of MAGS sees it through an interface.
+const agentVendorPackage = "addons/mags/anthropicmessages/"
 
 // isServiceCode reports whether the file name builds into a service: Go code
 // outside scripts/ and tests. An example config is one too, because ES's
@@ -93,9 +105,13 @@ func agentVendorMentions(name string, body []byte) (map[string]int, error) {
 // of formats, so a format added later is covered too.
 func TestServiceFormatsNameNoAgentVendor(t *testing.T) {
 	found := map[string]int{}
-	goFiles, configs := 0, 0
+	goFiles, configs, ofVendor := 0, 0, 0
 	for name, body := range repositoryTextFiles(t) {
 		if !isServiceCode(name) {
+			continue
+		}
+		if strings.HasPrefix(name, agentVendorPackage) {
+			ofVendor++
 			continue
 		}
 		if strings.HasSuffix(name, ".go") {
@@ -111,8 +127,8 @@ func TestServiceFormatsNameNoAgentVendor(t *testing.T) {
 			found[place] = count
 		}
 	}
-	if goFiles == 0 || configs == 0 {
-		t.Fatalf("read %d Go files and %d example configs, want some of each", goFiles, configs)
+	if goFiles == 0 || configs == 0 || ofVendor == 0 {
+		t.Fatalf("read %d Go files and %d example configs, and found %d files in %s, want some of each", goFiles, configs, ofVendor, agentVendorPackage)
 	}
 	for _, problem := range agentVendorProblems(found) {
 		t.Error(problem)
@@ -143,19 +159,28 @@ func agentVendorProblems(found map[string]int) []string {
 // place that is gone.
 func TestAgentVendorProblemsFindsEachDifference(t *testing.T) {
 	const codex, openai = `es/admission/service.go: "CODEX_"`, `es/admission/service.go: "OPENAI_"`
-	if problems := agentVendorProblems(map[string]int{codex: 1, openai: 1}); len(problems) != 0 {
+	allowed := map[string]int{}
+	for place, allowance := range agentVendorNamesAllowed {
+		allowed[place] = allowance.count
+	}
+	if problems := agentVendorProblems(allowed); len(problems) != 0 {
 		t.Errorf("problems with the allowed places alone: %q", problems)
 	}
 	for _, tc := range []struct {
-		found map[string]int
+		place string
+		count int
 		want  string
 	}{
-		{map[string]int{codex: 1, openai: 1, "es/api/server.go: ClaudeRun": 1}, "es/api/server.go: ClaudeRun names an agent or its vendor 1 times, want 0"},
-		{map[string]int{codex: 2, openai: 1}, codex + " names an agent or its vendor 2 times, want 1"},
-		{map[string]int{codex: 1}, openai + " is gone"},
+		{"es/api/server.go: ClaudeRun", 1, "es/api/server.go: ClaudeRun names an agent or its vendor 1 times, want 0"},
+		{codex, 2, codex + " names an agent or its vendor 2 times, want 1"},
+		{openai, 0, openai + " is gone"},
 	} {
-		if problems := agentVendorProblems(tc.found); len(problems) != 1 || !strings.HasPrefix(problems[0], tc.want) {
-			t.Errorf("agentVendorProblems(%v) = %q, want one that starts with %q", tc.found, problems, tc.want)
+		found := maps.Clone(allowed)
+		if found[tc.place] = tc.count; tc.count == 0 {
+			delete(found, tc.place)
+		}
+		if problems := agentVendorProblems(found); len(problems) != 1 || !strings.HasPrefix(problems[0], tc.want) {
+			t.Errorf("%s %d times gives %q, want one that starts with %q", tc.place, tc.count, problems, tc.want)
 		}
 	}
 }

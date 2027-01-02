@@ -22,6 +22,7 @@ This document records the repository's current service ownership in the bounded 
 | AGS | Artifact publication service | Evidence-first publication assembly, caller-bound publication claims, and publication into ARS |
 | EGS | Trust model publication service | Signed signer/artifact runtime-trust publication plus separate EGS-owned publication metadata |
 | ES | Admission, submission, and lifecycle projection service | Execution request validation, composition across upstream services, Nomad submission, and bounded execution status/log projection |
+| MAGS (optional add-on) | Door from runs to model APIs | What each scope may do, the closed list of requests to a model API, the price table, and the spend ledger of each run |
 
 Important absences in the current Go repo:
 
@@ -40,6 +41,7 @@ Those absences are current facts, not design commitments.
   runtime-trust payload. ES asks EGS for the signed trust model when it
   starts and again for each admission, so every admission depends on EGS; EGS
   plays no part in a run after its admission.
+- MAGS is an optional add-on: the way from a run on an egress lane to a model API. It decides which models a run may use and how much it may spend, from its own configuration. It is implemented, and ES does not use it yet (`model_access_governance.md`, section 1).
 - ARS is the storage and discoverability authority, not the governance or execution authority. Other services must not rely on ARS to make trust or policy decisions for them.
 - `internal/contracts/runtimeconfig` is the shared schema surface for the workload-zone Vault config reference and blob. It is not a standalone service boundary.
 - The Workstream E E0 runtime-config ownership decision lives in
@@ -887,6 +889,43 @@ Publish a signed trust model that downstream execution logic can verify and enfo
 
 This section described CGS, which is retired and removed ([Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)). The number stays unused, so that references to the later sections keep their meaning.
 
+## 10A. MAGS boundary
+
+**Purpose**
+
+Be the only way from a run on an egress lane to a model API, so that a run never holds a vendor key and is stopped at its cap. MAGS is an optional add-on in `addons/mags`. ES does not depend on it: a run that calls no model needs no MAGS, and nothing outside `addons/mags` may import from it. MAGS's code names no platform either. The contract is `model_access_governance.md`.
+
+**Current ownership**
+
+- What a scope means: the models of its runs, the vendor key, and the most that one run may spend
+- The closed list of requests, headers, and answer headers of each model API
+- The use of the vendor keys, which it reads from its folder of the secret store
+- The price table, the reservation and charge of each request, and the spend ledger of each run
+
+**Explicit non-ownership**
+
+- Whether a run is active, which scope it has, and when it ends: MAGS asks ES (`addons.md`, section 6) and does not read a run identity itself
+- Which run gets a lane: ES decides that from owner configuration
+- The network of a lane and the host's rules around it: the runtime and the host own them
+- A run's status, admission, or result: the ledger decides nothing in ES
+- Storing or making a vendor key: the operator puts it into the secret store
+- Workload identity, the workload-zone Vault, and any credential other than the vendor keys and its own certificates
+
+**Current consumers / collaborators**
+
+- ES, or another platform, which says what an identity stands for. ES has no such answer yet
+- Runs on a lane, once ES gives them one
+- The secret store
+- The vendor of each model API
+
+**Temporary compatibility edges**
+
+- None.
+
+**Reopened seams**
+
+- None. `model_access_governance.md`, section 10, lists what is still open.
+
 ## 11. Cross-cutting packages that are not service boundaries
 
 | Package / layer | Current role | Boundary note |
@@ -898,8 +937,9 @@ This section described CGS, which is retired and removed ([Workstream D decision
 | `internal/observability` | Cross-cutting utility for request tracing, dependency logging, and trace propagation decisions | Support layer only; it does not own business behavior or define service authority |
 | `internal/callerauth` | Cross-cutting caller authentication for ARS, AGS, EGS, and ES: reads the caller's SPIFFE ID from the verified client certificate and applies the one rule in `contracts.md` section 3A, including the bootstrap-issuer refusal | Authentication only; every allowlist, route, and policy decision (authorization) stays service-local. It also tells ES when a caller sends more before its request is answered, because it alone reads the connections ES accepts. `internal/callerauth/callerauthtest` is test support that only test files import |
 | `internal/callerallowlist` | Cross-cutting path-prefix allowlist rule for ARS, AGS, and ES: checks each configured prefix against the canonical SPIFFE ID path of `contracts.md` section 3A, with at least two segments, and matches an authenticated caller's path against the prefixes | Shape of a valid prefix and the match only; which prefixes each service configures and which routes they open stay service-local |
-| `internal/pathtrust` | Cross-cutting startup check for ARS, AGS, EGS, and ES: refuses a secret, trust anchor, state folder or program that someone other than root or the service's user could replace through a folder above it (`configuration.md`, "Paths a service trusts") | The rule only; each service's `config` package lists its own paths, and the launchers apply the same rule on the host with `scripts/internal/service_paths_host_check.py`, which `internal/pathtrust` tests against the services |
+| `internal/pathtrust` | Cross-cutting startup check for ARS, AGS, EGS, ES, and MAGS: refuses a secret, trust anchor, state folder or program that someone other than root or the service's user could replace through a folder above it (`configuration.md`, "Paths a service trusts") | The rule only; each service's `config` package lists its own paths, and the launchers apply the same rule on the host with `scripts/internal/service_paths_host_check.py`, which `internal/pathtrust` tests against the services |
 | `internal/mountinfo` | Cross-cutting reader of the records of Linux's table of mounts, for `internal/pathtrust` and for the proof in `es/admission` that ES's execution roots do not overlap | Support layer only; it parses one record and decides nothing |
+| `internal/exactkeys` | Cross-cutting check of JSON config files for ES and MAGS: refuses a key repeated in one object and a key that differs from its field in letter case only | Support layer only; which files a service holds to it stays service-local |
 | service contract packages (`ars/contract`, `egs/contract`) | The types of a service-owned contract that another service's code reads: ARS's registration and discovery records, and EGS's signed runtime-trust payload with its canonical bytes | Owned by the service whose folder holds it, not shared kernel; it imports no service code, so a consumer does not link the owner's server or storage. `service_layout_test.go` allows production cross-service imports only through these packages, apart from the exceptions it lists by file; tests may also start another service through its `app` and `config` packages |
 | service bootstrap / config entrypoints | Service-local startup wiring, config loading, auth setup, and dependency client construction | Support layer; may reveal coupling, but does not by itself define a service boundary |
 

@@ -11,7 +11,9 @@ Model Access Governance Service, is the first add-on
 
 ## 1. Status
 
-Nothing on this page is implemented. The implementing changes are in
+MAGS keeps its side of this page (sections 4 and 7). ES has none of it yet: no
+list of add-ons, no question before a run, no run identity and no lookup. The
+changes that bring this are in
 `.docs/system_overview/runtime_identity_handoff.md`, section 11.10.
 
 ## 2. What passes between them

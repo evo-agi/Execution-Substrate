@@ -25,7 +25,7 @@ A service that asks another service has a group for it under `dependencies`. Its
 
 ES and AGS do not follow a redirect from a service they ask. It counts as an answer with an unexpected status, and nothing is sent to the address it names.
 
-In ARS, EGS, AGS and ES, `http.read_timeout_seconds`, `http.write_timeout_seconds` and `http.shutdown_timeout_seconds` must be at most 3600 (one hour); the service refuses a larger value at startup.
+In ARS, EGS, AGS, ES and MAGS, `http.read_timeout_seconds`, `http.write_timeout_seconds` and `http.shutdown_timeout_seconds` must be at most 3600 (one hour); the service refuses a larger value at startup.
 
 All path values are expected to be explicit local filesystem paths.
 
@@ -1173,6 +1173,121 @@ adding the Nomad TLS keys to its `es.json`. On a box it already moved it
 only verifies; it refuses any other host shape and names what each part
 looks like; see `.docs/system_overview/remote_supported_host_alpha.md`,
 section "Remote ES Upgrade And Nomad HTTPS".
+
+## MAGS
+
+MAGS, the Model Access Governance Service, is the way from a run to a model API
+([model_access_governance.md](model_access_governance.md)). It is an optional
+add-on: its code and its program are in `addons/mags`. ES does not use it yet,
+so no bring-up runbook starts it. `mags -config <file>` starts it, and
+`.examples/config/mags.json` is a template.
+
+MAGS reads its config with exact keys, as ES does: it refuses a key that it does
+not know, a key repeated in one object and a key in another letter case.
+
+### Required config groups
+
+- `http`: where others ask MAGS whether it is ready. No run may reach it, so
+  `bind_address` is one IP address of this host that no scope has, and never
+  `0.0.0.0` or `::`. After a stop, requests in progress have
+  `shutdown_timeout_seconds` to end. MAGS then cuts them off and charges them
+  in full
+- `tls`: the certificate that MAGS shows there, and the CA of the callers that
+  it lets in
+- `run_lookup`: where MAGS asks about a run, and with which certificate
+- `secret_store`: where the vendor keys are
+- `scopes`: what the runs that come in at each address may do, at least one
+- `state`: the spend ledgers
+
+### Required fields
+
+- every field of `http`, `tls` and `run_lookup`
+- every field of `secret_store` ([secret_store.md](secret_store.md#4-configuration))
+- every field of each scope but `max_answer_age_seconds`, which is 300 when it
+  is left out
+- `state.dir`, the folder of the spend ledgers
+- `state.max_bytes`, the most that they may take together
+
+What the fields of `run_lookup` and of a scope mean is in
+[model_access_governance.md](model_access_governance.md), section 3. No field
+changes where a vendor is, which certificates MAGS trusts there, or a limit of
+section 5 of that page.
+
+### Required external dependencies
+
+- the platform that answers at `run_lookup.url` ([addons.md](addons.md), section
+  6). MAGS starts without it and refuses every run until it answers
+- the secret store, with every vendor key that a scope names (below)
+- the vendor's API on port 443, and a name resolver that finds it. MAGS trusts
+  the certificate authorities of its operating system for the vendor, so its
+  host or image must have them. It ignores `SSL_CERT_FILE`, `SSL_CERT_DIR` and
+  proxy variables
+
+### Minimal valid configuration
+
+- `state.dir` is an absolute path to a folder of the user that runs MAGS. Make
+  it once, before the first start, with mode `0700`. MAGS never makes it: a
+  folder that is gone would look like runs that have spent nothing. So would an
+  empty one: when `state.dir` lies on a volume of its own, start MAGS only after
+  that volume is mounted
+- `http.port` and the `port` of each scope are at least 1. MAGS picks no free
+  port by itself
+- No account but root and the one that runs MAGS may be able to replace the
+  config file, a file that `tls`, `run_lookup` or `secret_store` names, or
+  `state.dir`, by its own mode or that of a folder above it ("Paths a service
+  trusts"). MAGS checks this when it starts
+- Only one MAGS may use a `state.dir`. A second one does not start
+
+### Vendor keys
+
+- The key is an API key that starts with `sk-ant-api`. MAGS refuses the token
+  of a subscription login.
+- The operator puts it into the store. In Vault it is the field `value` of the
+  secret `<role>/<key_name>` in the engine `secrets/`, such as
+  `mags/agent-runs` ([secret_store.md](secret_store.md#6-vault)). MAGS's role
+  may read that folder and nothing else. `scripts/vault_setup.sh` does not make
+  this role yet.
+- To replace a key, store the new one under the same name. MAGS needs no
+  restart: while the store answers, the new key serves every request that starts
+  after that.
+- To take a key away, delete the secret. Once the store has told MAGS that it is
+  gone, MAGS refuses every request that needs it with `vendor_key_unavailable`,
+  and says that it is not ready. While the store is unavailable, MAGS goes on
+  with the key that it read last. So also end a key at the vendor.
+- There is no file, variable or command that gives MAGS a key.
+
+### How much memory MAGS needs
+
+Give MAGS 2 GiB of memory for each scope. When the host ends MAGS because the
+memory is used up, each run with a request in progress loses its budget
+([model_access_governance.md](model_access_governance.md#6-spending),
+"Restart").
+
+MAGS holds the body of a request, of up to 8 MiB, until the answer has ended,
+and at most one line of each answer, of up to 2 MiB. One run has at most 8
+requests in progress, and MAGS checks one body of it at a time, so a single run
+takes only a small part of the memory. Measured on Linux with the largest
+bodies, MAGS took 0.2 GiB with the requests of one run, and 1.3 GiB with 8 runs
+on all 64 connections of a scope.
+
+### How much `state.max_bytes` must allow
+
+A run may write a ledger of up to 40 MiB, so MAGS counts that much for each run
+whose `expires_at` has not passed. It counts the real size for each other run.
+It begins no new ledger, and refuses that run with `spend_record_unavailable`,
+when the total would pass `state.max_bytes` or the disk has no room for 40 MiB
+and two files more. While one more would not fit, MAGS says that it is not
+ready. For example, 4 GiB is room for about 100 runs at the same time.
+
+- MAGS deletes no ledger. Remove the file `<state.dir>/<run ID>.jsonl` only after
+  the `expires_at` in its first line. Without it, the run can get its cap once
+  more after a restart of MAGS.
+- After a restart or a failed write MAGS writes a run's ledger anew before it
+  goes on, so for a moment that ledger is there twice. Leave that room on the
+  disk. Without it MAGS refuses the requests of that run. A crash in that moment
+  leaves the second one behind, as `<run ID>.jsonl.new`. MAGS removes it when it
+  next writes the ledger anew. If it is still there when you remove the ledger,
+  remove it too.
 
 ## Nomad And Docker
 

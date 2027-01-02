@@ -1,0 +1,53 @@
+{
+  "http": {
+    "bind_address": "127.0.0.1",
+    "port": 8447,
+    "read_timeout_seconds": 5,
+    "write_timeout_seconds": 5,
+    "shutdown_timeout_seconds": 60
+  },
+  "tls": {
+    "cert_file": "/abs/path/tls/mags-server-cert.pem",
+    "key_file": "/abs/path/tls/mags-server-key.pem",
+    "client_ca_file": "/abs/path/tls/runtime-ca.pem"
+  },
+  "run_lookup": {
+    "url": "https://127.0.0.1:8445/v1/executions:lookup",
+    "server_name": "server.execution-substrate.internal",
+    "client_cert_file": "/abs/path/tls/mags-client-cert.pem",
+    "client_key_file": "/abs/path/tls/mags-client-key.pem",
+    "root_ca_file": "/abs/path/tls/runtime-ca.pem",
+    "timeout_seconds": 5
+  },
+  "secret_store": {
+    "type": "vault",
+    "base_url": "https://127.0.0.1:8200",
+    "server_name": "127.0.0.1",
+    "root_ca_file": "/etc/execution-substrate/secret-store/vault-ca.pem",
+    "client_cert_file": "/etc/execution-substrate/secret-store/mags.pem",
+    "client_key_file": "/etc/execution-substrate/secret-store/mags-key.pem",
+    "role": "mags",
+    "timeout_seconds": 5
+  },
+  "scopes": [
+    {
+      "name": "anthropic-coding",
+      "bind_address": "10.0.0.1",
+      "port": 8080,
+      "client_subnet": "10.0.0.0/24",
+      "model_apis": [
+        {
+          "api": "anthropic-messages",
+          "key_name": "agent-runs",
+          "models": ["claude-sonnet-5-5"]
+        }
+      ],
+      "max_run_spend_usd": "5.00",
+      "max_answer_age_seconds": 300
+    }
+  ],
+  "state": {
+    "dir": "/abs/path/mags-ledgers",
+    "max_bytes": 4294967296
+  }
+}

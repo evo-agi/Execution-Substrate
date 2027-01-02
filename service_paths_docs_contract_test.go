@@ -84,14 +84,14 @@ func TestPathsAServiceTrustsAreDocumented(t *testing.T) {
 		"Storage that an earlier bring-up wrote as root, or that ARS could use only through another group, fails that check with the exact `sudo chown` that hands it back, storage that a group can write is refused before the container starts, and a directory above the storage that the identity cannot search is refused with its path;",
 	)
 	assertContainsAll(t, "boundaries.md", compactText(mustRead(t, ".docs/system_overview/boundaries.md")),
-		"| `internal/pathtrust` | Cross-cutting startup check for ARS, AGS, EGS, and ES: refuses a secret, trust anchor, state folder or program that someone other than root or the service's user could replace through a folder above it (`configuration.md`, \"Paths a service trusts\") | The rule only; each service's `config` package lists its own paths, and the launchers apply the same rule on the host with `scripts/internal/service_paths_host_check.py`, which `internal/pathtrust` tests against the services |",
+		"| `internal/pathtrust` | Cross-cutting startup check for ARS, AGS, EGS, ES, and MAGS: refuses a secret, trust anchor, state folder or program that someone other than root or the service's user could replace through a folder above it (`configuration.md`, \"Paths a service trusts\") | The rule only; each service's `config` package lists its own paths, and the launchers apply the same rule on the host with `scripts/internal/service_paths_host_check.py`, which `internal/pathtrust` tests against the services |",
 		"| `internal/mountinfo` | Cross-cutting reader of the records of Linux's table of mounts, for `internal/pathtrust` and for the proof in `es/admission` that ES's execution roots do not overlap | Support layer only; it parses one record and decides nothing |",
 	)
 	assertContainsAll(t, "implementation.md", compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md")),
 		"The parser of one record, `internal/mountinfo`, accepts unknown bounded optional fields, parents outside the visible root, and one unique `/` top self-parent.",
 	)
 	assertContainsAll(t, "architecture.md", compactText(mustRead(t, ".docs/system_overview/architecture.md")),
-		"- `internal/pathtrust` is the cross-cutting startup check that ARS, AGS, EGS, and ES hold their paths to, so that only root and the service's user can replace a secret, a trust anchor, state or code it runs. Each service's `config` package lists its paths.",
+		"- `internal/pathtrust` is the cross-cutting startup check that ARS, AGS, EGS, ES, and MAGS hold their paths to, so that only root and the service's user can replace a secret, a trust anchor, state or code it runs. Each service's `config` package lists its paths.",
 		"- `internal/mountinfo` is the cross-cutting reader of Linux's table of mounts that `internal/pathtrust` and `es/admission` share.",
 	)
 	assertContainsAll(t, "bring-up runbook", compactText(mustRead(t, bringUpRunbookPath)),

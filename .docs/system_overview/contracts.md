@@ -427,7 +427,8 @@ whose private half is public, or that needs none, proves nothing.
 The services reach the secrets that they do not keep themselves through one
 interface, `internal/secretstore`: read a secret by its name, and have a
 message signed by a key that no service can read. The store is Vault, and only `internal/secretstore/vault` knows that. AGS and
-EGS sign through the interface; ES does not use it yet. The contract is on its own page,
+EGS sign through the interface, and MAGS, an optional add-on, reads its vendor
+keys through it; ES does not use it yet. The contract is on its own page,
 [secret store](secret_store.md): what belongs in the store, the interface, the
 `secret_store` configuration group, how a service behaves when the store fails,
 and what Vault has to provide.

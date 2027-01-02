@@ -7,6 +7,8 @@ import (
 	"io"
 	"reflect"
 	"strings"
+
+	"execution-substrate/internal/exactkeys"
 )
 
 // DecodePart decodes one part of an ES config document: the value at path,
@@ -51,7 +53,7 @@ func DecodePart[T any](document []byte, path ...string) (T, error) {
 		if member == nil {
 			return part, nil
 		}
-		raw, at = member, jsonPathJoin(at, key)
+		raw, at = member, exactkeys.Join(at, key)
 	}
 	partDecoder := json.NewDecoder(bytes.NewReader(raw))
 	partDecoder.DisallowUnknownFields()
@@ -59,7 +61,7 @@ func DecodePart[T any](document []byte, path ...string) (T, error) {
 	if err := partDecoder.Decode(&decoded); err != nil {
 		return part, fmt.Errorf("decode config: %w", err)
 	}
-	if err := checkExactKeys(raw, reflect.TypeOf(decoded), at); err != nil {
+	if err := exactkeys.CheckPart(raw, decoded, at); err != nil {
 		return part, fmt.Errorf("decode config: %w", err)
 	}
 	return decoded, nil
@@ -78,7 +80,7 @@ func checkPartPath(want reflect.Type, path []string) error {
 		}
 		var ok bool
 		if t.Kind() == reflect.Struct {
-			t, ok = jsonFieldTypes(t)[key]
+			t, ok = exactkeys.Fields(t)[key]
 		}
 		if !ok {
 			return fmt.Errorf("decode config: %s is not a part of ES's config", strings.Join(path[:i+1], "."))
@@ -97,29 +99,29 @@ func checkPartPath(want reflect.Type, path []string) error {
 func jsonObjectMember(raw json.RawMessage, key string, path string) (json.RawMessage, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
-		return nil, fmt.Errorf("%s: not a JSON object", jsonPathOrTop(path))
+		return nil, fmt.Errorf("%s: not a JSON object", exactkeys.OrTop(path))
 	}
 	var found json.RawMessage
 	for decoder.More() {
 		token, err := decoder.Token()
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", jsonPathOrTop(path), err)
+			return nil, fmt.Errorf("%s: %w", exactkeys.OrTop(path), err)
 		}
 		name, ok := token.(string)
 		if !ok {
-			return nil, fmt.Errorf("%s: not a JSON object", jsonPathOrTop(path))
+			return nil, fmt.Errorf("%s: not a JSON object", exactkeys.OrTop(path))
 		}
 		var value json.RawMessage
 		if err := decoder.Decode(&value); err != nil {
-			return nil, fmt.Errorf("%s: %w", jsonPathOrTop(path), err)
+			return nil, fmt.Errorf("%s: %w", exactkeys.OrTop(path), err)
 		}
 		switch {
 		case name == key && found != nil:
-			return nil, fmt.Errorf("%s: the key %q appears more than once", jsonPathOrTop(path), key)
+			return nil, fmt.Errorf("%s: the key %q appears more than once", exactkeys.OrTop(path), key)
 		case name == key:
 			found = value
 		case strings.EqualFold(name, key):
-			return nil, fmt.Errorf("%s: the key %q must be spelled exactly %q", jsonPathOrTop(path), name, key)
+			return nil, fmt.Errorf("%s: the key %q must be spelled exactly %q", exactkeys.OrTop(path), name, key)
 		}
 	}
 	return found, nil

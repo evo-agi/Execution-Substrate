@@ -10,8 +10,12 @@ from going around it is in `.docs/system_overview/egress_lanes.md`.
 
 ## 1. Status
 
-Nothing on this page is implemented. The implementing changes are in
-`.docs/system_overview/runtime_identity_handoff.md`, section 11.10.
+MAGS is implemented, in `addons/mags`. No run reaches it yet: ES gives no run a
+lane or an identity to show, and does not answer when MAGS asks about one. The
+changes that bring this are in
+`.docs/system_overview/runtime_identity_handoff.md`, section 11.10. All that
+its configuration has to hold, and what it needs to start, is in
+`.docs/system_overview/configuration.md`, "MAGS".
 
 ## 2. Terms
 
@@ -517,8 +521,10 @@ model, as the vendor wrote them (section 5).
 
 After a restart, a ledger that is missing looks like a run that never called. So
 whoever deletes the ledger of a run in progress can give that run its cap once
-more. MAGS makes this harder in one way: it does not start when its folder of
-ledgers is missing, and never makes that folder itself.
+more. The address that the run is held to goes with it, so the next address that
+shows the run's identity counts as the run's. MAGS makes this harder in one way:
+it does not start when its folder of ledgers is missing, and never makes that
+folder itself.
 
 Every ledger names its format in a `schema` object
 (`.docs/system_overview/naming.md`, section 5). MAGS refuses the requests of a

@@ -24,6 +24,7 @@ import (
 	"execution-substrate/internal/callerallowlist"
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/contracts/runtimeconfig"
+	"execution-substrate/internal/exactkeys"
 	"execution-substrate/internal/knownkeys"
 	"execution-substrate/internal/pathtrust"
 	"execution-substrate/internal/timeoutlimit"
@@ -298,7 +299,7 @@ func Load(path string) (Config, error) {
 	if err := decoder.Decode(&trailing); err != io.EOF {
 		return Config{}, fmt.Errorf("decode config: trailing data after first JSON document")
 	}
-	if err := refuseAmbiguousKeys(document, cfg); err != nil {
+	if err := exactkeys.Check(document, cfg); err != nil {
 		return Config{}, fmt.Errorf("decode config: %w", err)
 	}
 

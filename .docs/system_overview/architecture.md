@@ -28,6 +28,7 @@ The current Go system is a governed publication + storage + policy + admission +
 | AGS | Evidence-first artifact publication service |
 | EGS | Signed runtime-trust publication service |
 | ES | Admission, submission, and Nomad-backed lifecycle projection service |
+| MAGS | Optional add-on in `addons/mags`: the way from a run to a model API, with the vendor keys, models, and spending cap. Implemented, and not yet in use by ES |
 | Nomad | Scheduler and authoritative submitted-execution lifecycle source |
 | Docker | Task runtime under Nomad for the current bounded execution slice |
 
@@ -53,10 +54,18 @@ execution caller -> ES -> ARS
                     -> Nomad -> Docker
 ```
 
+With the optional add-on MAGS, once ES gives runs a lane:
+
+```text
+run -> MAGS -> model API
+       MAGS -> ES
+```
+
 Top-level interaction notes:
 
 - AGS is the write-time publication boundary. It publishes artifacts through ARS rather than owning storage itself.
 - ES is the main composition boundary. It consumes ARS, EGS, and startup-owned runtime-config inputs to admit and submit work.
+- MAGS is an optional add-on that runs as a service of its own. ES and every run that calls no model work without it. No run reaches it yet: ES gives a run a lane with an endpoint only when the later changes of `.docs/system_overview/runtime_identity_handoff.md`, section 11.10, land. The contract is `.docs/system_overview/model_access_governance.md`.
 - Nomad is the execution backend and lifecycle authority for submitted work.
 - ES status exposes a bounded `lifecycle_projection` fact derived from Nomad observation so consumers can compare status reads without inferring scheduler identifiers or run states kept by ES.
 - ES submit/status expose a bounded non-secret `authority_handoff` fact when ES can state the submitted runtime authority path from facts it selected and handed off. This is not live credential state or scheduler identity.
@@ -91,8 +100,9 @@ Top-level interaction notes:
 - `internal/observability` is cross-cutting support, not a system boundary.
 - `internal/callerauth` is cross-cutting caller authentication shared by every service; authorization stays in each service.
 - `internal/callerallowlist` is the cross-cutting path-prefix allowlist rule shared by ARS, AGS, and ES: which configured prefixes are valid and how a caller's path matches one. Each of those services owns its own allowlist.
-- `internal/pathtrust` is the cross-cutting startup check that ARS, AGS, EGS, and ES hold their paths to, so that only root and the service's user can replace a secret, a trust anchor, state or code it runs. Each service's `config` package lists its paths.
+- `internal/pathtrust` is the cross-cutting startup check that ARS, AGS, EGS, ES, and MAGS hold their paths to, so that only root and the service's user can replace a secret, a trust anchor, state or code it runs. Each service's `config` package lists its paths.
 - `internal/mountinfo` is the cross-cutting reader of Linux's table of mounts that `internal/pathtrust` and `es/admission` share.
+- `internal/exactkeys` is the cross-cutting check that a config file repeats no key and spells every key exactly, used by ES and MAGS.
 
 ## 5. Primary system flows
 

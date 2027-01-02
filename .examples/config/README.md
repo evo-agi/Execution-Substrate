@@ -37,3 +37,8 @@ This template is not OPA/Rego, a DSL, regex support, a policy bundle, an
 external evaluator, request-supplied policy, CP-supplied policy, or broad
 policy-engine support. The only supported input class for this policy is
 `static_script_payload_text`.
+
+`mags.json` is the template of MAGS, the Model Access Governance Service. ES
+does not use MAGS yet. The file holds no vendor key: the operator puts the key
+into the secret store (`.docs/system_overview/configuration.md`, "MAGS"). The
+network of its scope, `10.0.0.0/24`, is a placeholder.

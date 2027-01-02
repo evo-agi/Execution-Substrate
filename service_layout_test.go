@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,15 +27,23 @@ import (
 //	<svc>/<domain>/   packages named for what they do
 //	<svc>/internal/   packages private to the service
 //
+// An optional add-on has that shape too, in addons/<name>/, with its programs in
+// addons/<name>/cmd/.
+//
 // Apart from the repository-wide tests at the repository root, Go code
-// lives only in the service directories, cmd/, internal/ and scripts/. Code
-// of one service reaches another service only through that service's
+// lives only in the service directories, addons/, cmd/, internal/ and scripts/.
+// Code of one service reaches another service only through that service's
 // contract package. A test may also start another service
 // in-process through its app and config packages. Anything else is listed by
-// file in layoutCrossServiceExceptions, with its reason.
+// file in layoutCrossServiceExceptions, with its reason. No code at all
+// reaches into an add-on from outside it, and no exception can allow that.
 
 // layoutServices are the services of this repository.
 var layoutServices = []string{"ags", "ars", "egs", "es"}
+
+// layoutAddOns are the optional add-ons, by their folder. Everything else
+// builds without them.
+var layoutAddOns = []string{"addons/mags"}
 
 // layoutRequiredPackages are the packages every service has.
 var layoutRequiredPackages = []string{"api", "app", "config"}
@@ -48,7 +57,7 @@ var layoutGenericPackageNames = map[string]bool{
 }
 
 // layoutOtherTopDirectories are the top-level directories besides the
-// services that may hold Go code.
+// services and addons/ that may hold Go code.
 var layoutOtherTopDirectories = map[string]bool{"cmd": true, "internal": true, "scripts": true}
 
 // layoutCommandService names, for each program under cmd/, the one service
@@ -97,6 +106,18 @@ var layoutCrossServiceExceptions = map[layoutImport]string{
 	{"scripts/remote_alpha_user_identity_test.go", "es/api"}:           "serves the minted identity through the real ES handlers",
 }
 
+// layoutOwner splits a repository-relative path into the folder of the service
+// or add-on that holds it and what comes below that folder. The folder is
+// empty when neither holds it.
+func layoutOwner(path string) (owner string, below []string) {
+	for _, folder := range slices.Concat(layoutServices, layoutAddOns) {
+		if rest, inside := strings.CutPrefix(path, folder+"/"); inside {
+			return folder, strings.Split(rest, "/")
+		}
+	}
+	return "", nil
+}
+
 // layoutGoFileVisible reports whether the go command builds or tests the
 // file at this repository-relative path: a .go file outside testdata and
 // outside any file or directory whose name starts with "." or "_".
@@ -117,70 +138,84 @@ func layoutGoFileVisible(file string) bool {
 // It returns one line per violation, sorted.
 func serviceLayoutViolations(module string, files map[string][]string, exceptions map[layoutImport]string) []string {
 	var violations []string
-	isService := make(map[string]bool, len(layoutServices))
-	for _, service := range layoutServices {
-		isService[service] = true
-	}
-	topPackages := make(map[string]map[string]bool, len(layoutServices))
+	topPackages := make(map[string]map[string]bool)
 	used := make(map[layoutImport]bool, len(exceptions))
-	commands := make(map[string]bool)
+	programs := make(map[string]bool)
 
 	for file, imports := range files {
 		segments := strings.Split(file, "/")
-		owner, command := "", ""
+		owner, below := layoutOwner(file)
+		// program is the folder of the program that the file belongs to, and
+		// programOwner the one service or add-on whose packages it may import.
+		program, programOwner := "", ""
 		switch {
-		case isService[segments[0]]:
-			owner = segments[0]
-			if len(segments) < 3 {
-				violations = append(violations, fmt.Sprintf("%s: a service directory holds packages, not Go files", file))
+		case owner != "":
+			if len(below) < 2 {
+				violations = append(violations, fmt.Sprintf("%s: the directory of a service or add-on holds packages, not Go files", file))
 				continue
 			}
 			if topPackages[owner] == nil {
 				topPackages[owner] = make(map[string]bool)
 			}
-			topPackages[owner][segments[1]] = true
-			for _, directory := range segments[1 : len(segments)-1] {
+			topPackages[owner][below[0]] = true
+			for _, directory := range below[:len(below)-1] {
 				if layoutGenericPackageNames[directory] {
 					violations = append(violations, fmt.Sprintf("%s: package directory %q has a generic name; name it for what it holds", file, directory))
 				}
 			}
-		case segments[0] == "cmd" && len(segments) >= 3:
-			command = segments[1]
-			commands[command] = true
-			if _, known := layoutCommandService[command]; !known {
-				violations = append(violations, fmt.Sprintf("%s: program cmd/%s is not in layoutCommandService", file, command))
+			if below[0] == "cmd" {
+				if !slices.Contains(layoutAddOns, owner) || len(below) < 3 {
+					violations = append(violations, fmt.Sprintf("%s: a program is in cmd/<program>/, or in addons/<add-on>/cmd/<program>/", file))
+					continue
+				}
+				program, programOwner = owner+"/cmd/"+below[1], owner
 			}
+		case segments[0] == "cmd" && len(segments) >= 3:
+			service, known := layoutCommandService[segments[1]]
+			if !known {
+				violations = append(violations, fmt.Sprintf("%s: program cmd/%s is not in layoutCommandService", file, segments[1]))
+			}
+			program, programOwner = "cmd/"+segments[1], service
+		case segments[0] == "addons":
+			violations = append(violations, fmt.Sprintf("%s: addons/ holds only the add-ons in layoutAddOns", file))
 		case len(segments) >= 2 && !layoutOtherTopDirectories[segments[0]]:
-			violations = append(violations, fmt.Sprintf("%s: top-level directory %s/ holds Go code but is not a service in layoutServices, cmd/, internal/ or scripts/", file, segments[0]))
+			violations = append(violations, fmt.Sprintf("%s: top-level directory %s/ holds Go code but is not a service in layoutServices, addons/, cmd/, internal/ or scripts/", file, segments[0]))
+		}
+		if program != "" {
+			programs[program] = true
 		}
 		test := strings.HasSuffix(file, "_test.go")
-		contract := owner != "" && segments[1] == "contract"
+		contract := owner != "" && below[0] == "contract"
 
 		for _, imported := range imports {
 			relative, ok := strings.CutPrefix(imported, module+"/")
 			if !ok {
 				continue
 			}
-			target := strings.Split(relative, "/")
-			if !isService[target[0]] {
+			target, targetBelow := layoutOwner(relative)
+			if target == "" {
+				continue
+			}
+			if target != owner && slices.Contains(layoutAddOns, target) {
+				violations = append(violations, fmt.Sprintf("%s imports %s: %s is an optional add-on, so nothing outside it may need it", file, relative, target))
 				continue
 			}
 			if contract && !test {
 				violations = append(violations, fmt.Sprintf("%s imports %s: a contract package imports no service package", file, relative))
 				continue
 			}
-			if target[0] == owner {
-				continue
-			}
-			if command != "" {
-				if layoutCommandService[command] != target[0] {
-					violations = append(violations, fmt.Sprintf("%s imports %s: cmd/%s may import only %s", file, relative, command, layoutCommandService[command]))
+			if program != "" {
+				if programOwner != target {
+					violations = append(violations, fmt.Sprintf("%s imports %s: %s may import only %s", file, relative, program, programOwner))
 				}
 				continue
 			}
+			if target == owner {
+				continue
+			}
 			allowed := false
-			if len(target) == 2 {
-				switch target[1] {
+			if len(targetBelow) == 1 {
+				switch targetBelow[0] {
 				case "contract":
 					// Shared code in internal/ sits below every service and
 					// depends on none of them.
@@ -202,18 +237,25 @@ func serviceLayoutViolations(module string, files map[string][]string, exception
 	}
 
 	for command, service := range layoutCommandService {
-		if !isService[service] {
+		if !slices.Contains(layoutServices, service) {
 			violations = append(violations, fmt.Sprintf("program cmd/%s belongs to %s, which is not in layoutServices", command, service))
 		}
 	}
+	required := make(map[string]string, len(layoutServices)+len(layoutAddOns)) // the program of each
 	for _, service := range layoutServices {
-		for _, required := range layoutRequiredPackages {
-			if !topPackages[service][required] {
-				violations = append(violations, fmt.Sprintf("%s has no %s/ package", service, required))
+		required[service] = "cmd/" + service
+	}
+	for _, addOn := range layoutAddOns {
+		required[addOn] = addOn + "/cmd/" + path.Base(addOn)
+	}
+	for owner, program := range required {
+		for _, name := range layoutRequiredPackages {
+			if !topPackages[owner][name] {
+				violations = append(violations, fmt.Sprintf("%s has no %s/ package", owner, name))
 			}
 		}
-		if !commands[service] {
-			violations = append(violations, fmt.Sprintf("%s has no cmd/%s program", service, service))
+		if !programs[program] {
+			violations = append(violations, fmt.Sprintf("%s has no %s program", owner, program))
 		}
 	}
 	for key := range exceptions {
@@ -300,6 +342,12 @@ func TestServiceLayoutRefusals(t *testing.T) {
 			}
 			files["cmd/"+service+"/main.go"] = []string{"example/" + service + "/app", "example/" + service + "/config"}
 		}
+		for _, required := range layoutRequiredPackages {
+			files["addons/mags/"+required+"/"+required+".go"] = nil
+		}
+		files["addons/mags/api/server.go"] = []string{"example/ars/contract", "example/internal/httpx", "example/addons/mags/config"}
+		files["addons/mags/app/app_test.go"] = []string{"example/es/app", "example/es/config", "example/addons/mags/app"}
+		files["addons/mags/cmd/mags/main.go"] = []string{"example/addons/mags/app", "example/addons/mags/config"}
 		files["ars/api/server.go"] = []string{"example/ars/contract", "example/ars/index", "example/ars/store"}
 		return files
 	}
@@ -376,7 +424,7 @@ func TestServiceLayoutRefusals(t *testing.T) {
 		},
 		"a Go file directly in a service directory": {
 			change: func(f map[string][]string) { f["egs/main.go"] = nil },
-			want:   "egs/main.go: a service directory holds packages",
+			want:   "egs/main.go: the directory of a service or add-on holds packages",
 		},
 		"a service without a config package": {
 			change: func(f map[string][]string) { delete(f, "egs/config/config.go") },
@@ -385,6 +433,85 @@ func TestServiceLayoutRefusals(t *testing.T) {
 		"a service without a program": {
 			change: func(f map[string][]string) { delete(f, "cmd/egs/main.go") },
 			want:   "egs has no cmd/egs program",
+		},
+		"a program inside a core service": {
+			change: func(f map[string][]string) { f["es/cmd/es/main.go"] = nil },
+			want:   "es/cmd/es/main.go: a program is in cmd/<program>/, or in addons/<add-on>/cmd/<program>/",
+		},
+		"a service reaching an add-on": {
+			change: func(f map[string][]string) {
+				f["es/admission/service.go"] = append(f["es/admission/service.go"], "example/addons/mags/contract")
+			},
+			want: "es/admission/service.go imports addons/mags/contract: addons/mags is an optional add-on",
+		},
+		"a contract package reaching an add-on": {
+			change: func(f map[string][]string) { f["ars/contract/record.go"] = []string{"example/addons/mags/money"} },
+			want:   "ars/contract/record.go imports addons/mags/money: addons/mags is an optional add-on",
+		},
+		"a program reaching an add-on": {
+			change: func(f map[string][]string) {
+				f["cmd/es/main.go"] = append(f["cmd/es/main.go"], "example/addons/mags/app")
+			},
+			want: "cmd/es/main.go imports addons/mags/app: addons/mags is an optional add-on",
+		},
+		"shared internal code reaching an add-on": {
+			change: func(f map[string][]string) { f["internal/httpx/httpx.go"] = []string{"example/addons/mags/config"} },
+			want:   "internal/httpx/httpx.go imports addons/mags/config: addons/mags is an optional add-on",
+		},
+		"a tool reaching an add-on": {
+			change: func(f map[string][]string) { f["scripts/tool/main.go"] = []string{"example/addons/mags/config"} },
+			want:   "scripts/tool/main.go imports addons/mags/config: addons/mags is an optional add-on",
+		},
+		"a test reaching an add-on, although it is listed": {
+			change: func(f map[string][]string) {
+				f["es/app/app_test.go"] = append(f["es/app/app_test.go"], "example/addons/mags/app")
+			},
+			exceptions: map[layoutImport]string{{"es/app/app_test.go", "addons/mags/app"}: "wanted"},
+			want:       "es/app/app_test.go imports addons/mags/app: addons/mags is an optional add-on",
+		},
+		"a test at the root reaching an add-on": {
+			change: func(f map[string][]string) { f["a_test.go"] = []string{"example/addons/mags/config"} },
+			want:   "a_test.go imports addons/mags/config: addons/mags is an optional add-on",
+		},
+		"an add-on reaching a service's store": {
+			change: func(f map[string][]string) {
+				f["addons/mags/api/server.go"] = append(f["addons/mags/api/server.go"], "example/ars/store")
+			},
+			want: "addons/mags/api/server.go imports ars/store: another service",
+		},
+		"a program of an add-on importing a service": {
+			change: func(f map[string][]string) {
+				f["addons/mags/cmd/mags/main.go"] = append(f["addons/mags/cmd/mags/main.go"], "example/es/contract")
+			},
+			want: "addons/mags/cmd/mags/main.go imports es/contract: addons/mags/cmd/mags may import only addons/mags",
+		},
+		"an unknown add-on": {
+			change: func(f map[string][]string) { f["addons/zz/api/a.go"] = nil },
+			want:   "addons/zz/api/a.go: addons/ holds only the add-ons in layoutAddOns",
+		},
+		"a Go file directly in addons/": {
+			change: func(f map[string][]string) { f["addons/a.go"] = nil },
+			want:   "addons/a.go: addons/ holds only the add-ons in layoutAddOns",
+		},
+		"a Go file directly in an add-on": {
+			change: func(f map[string][]string) { f["addons/mags/a.go"] = nil },
+			want:   "addons/mags/a.go: the directory of a service or add-on holds packages",
+		},
+		"a Go file directly in the cmd/ of an add-on": {
+			change: func(f map[string][]string) { f["addons/mags/cmd/main.go"] = nil },
+			want:   "addons/mags/cmd/main.go: a program is in",
+		},
+		"a generic name in an add-on": {
+			change: func(f map[string][]string) { f["addons/mags/models/a.go"] = nil },
+			want:   `package directory "models" has a generic name`,
+		},
+		"an add-on without a config package": {
+			change: func(f map[string][]string) { delete(f, "addons/mags/config/config.go") },
+			want:   "addons/mags has no config/ package",
+		},
+		"an add-on without a program": {
+			change: func(f map[string][]string) { delete(f, "addons/mags/cmd/mags/main.go") },
+			want:   "addons/mags has no addons/mags/cmd/mags program",
 		},
 		"an exception nothing needs any more": {
 			change:     func(map[string][]string) {},
@@ -411,6 +538,7 @@ func TestServiceLayoutRefusals(t *testing.T) {
 	// entry from a list, which would let a rule lapse without failing any
 	// other test, fails here.
 	wantServices := []string{"ags", "ars", "egs", "es"}
+	wantAddOns := []string{"addons/mags"}
 	wantRequired := []string{"api", "app", "config"}
 	wantGeneric := []string{"common", "helper", "helpers", "lib", "misc", "model", "models", "shared", "types", "util", "utils"}
 	gotGeneric := make([]string, 0, len(layoutGenericPackageNames))
@@ -423,6 +551,7 @@ func TestServiceLayoutRefusals(t *testing.T) {
 		got, want []string
 	}{
 		{"layoutServices", layoutServices, wantServices},
+		{"layoutAddOns", layoutAddOns, wantAddOns},
 		{"layoutRequiredPackages", layoutRequiredPackages, wantRequired},
 		{"layoutGenericPackageNames", gotGeneric, wantGeneric},
 	} {
@@ -574,12 +703,24 @@ func serviceListViolations(docs map[string]string, services []string) []string {
 		}
 	}
 	// A row of the Components table is a service's when its first cell is a
-	// short name with the long name in parentheses.
-	var rows []string
-	for _, row := range regexp.MustCompile(`(?m)^\| ([A-Z]+) \([^|]*\) \|`).FindAllStringSubmatch(docs["README.md"], -1) {
-		rows = append(rows, row[1])
+	// short name with the long name in parentheses. The table of the add-ons
+	// comes after it.
+	components, addOns, _ := strings.Cut(docs["README.md"], "\n| Add-on | What it does |\n")
+	names := func(table string) string {
+		var rows []string
+		for _, row := range regexp.MustCompile(`(?m)^\| ([A-Z]+) \([^|]*\) \|`).FindAllStringSubmatch(table, -1) {
+			rows = append(rows, row[1])
+		}
+		return strings.Join(rows, " ")
 	}
-	check("README.md: the Components table", strings.Join(rows, " "))
+	check("README.md: the Components table", names(components))
+	var folders []string
+	for _, folder := range layoutAddOns {
+		folders = append(folders, strings.ToUpper(path.Base(folder)))
+	}
+	if got, want := names(addOns), strings.Join(folders, " "); got != want {
+		violations = append(violations, fmt.Sprintf("README.md: the table of add-ons names %q, want %q", got, want))
+	}
 	return violations
 }
 
@@ -608,6 +749,7 @@ func TestDocsNameTheServices(t *testing.T) {
 		"the folder list counts another number":                       {"README.md", "for the four Go services", "for the five Go services", `the first line of the Repo Structure list counts "five"`},
 		"the sentence on Go code counts another number":               {"README.md", "in the four service folders", "in the five service folders", `the sentence on where Go code lives counts "five"`},
 		"the Components table has a row for a new service":            {"README.md", "\n| Nomad |", "\n| ZGS (Zebra Governance Service) | Stripes. |\n| Nomad |", `the Components table names the services "ags ars egs es zgs"`},
+		"the table of add-ons has a row for an unknown one":           {"README.md", "\n| MAGS (", "\n| ZAGS (Zebra Add-on) | Stripes. |\n| MAGS (", `the table of add-ons names "ZAGS MAGS"`},
 		"the Components table has no row for a service":               {"README.md", "\n| EGS (Execution Governance Service) |", "\n| Trust |", `the Components table names the services "ags ars es"`},
 		"the plan's folder list has another folder":                   {plans, "- `es/`\n", "- `es/`\n- `zgs/`\n", `the list of folders that show the architecture names the services "ags ars egs es zgs"`},
 		"the plan counts another number":                              {plans, "implements four primary", "implements five primary", `the sentence on the current services counts "five"`},
